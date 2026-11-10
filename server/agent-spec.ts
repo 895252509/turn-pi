@@ -12,6 +12,7 @@
  * 仍走原路径，等 `npm run check:agent-spec` 的逐字节对比全绿后才换入口（回滚 = 改回一行）。
  */
 
+import { createHash } from 'node:crypto';
 import type { CodemodeMode, SessionLoaderOptions } from './session-config.ts';
 import type { AgentCard } from './agents.ts';
 
@@ -124,7 +125,38 @@ function dedupe(list: string[] | undefined): string[] {
  * 在 CARD 里还没有对应 key（见 docs/agent-spec.md §4 的"未实现"列），所以给默认值，
  * 默认值必须与旧路径等价 —— 逐字节对比（check:agent-spec）就是用来钉死这句话的。
  */
-export function resolveAgentSpec(card: AgentCard): AgentSpec {
+export type AgentCardLike = Partial<AgentCard> & { id: string };
+
+/**
+ * 装配指纹：只覆盖会影响行为的 spec 字段 + 技能内容 hash。
+ *
+ * 不覆盖 description / appliesTo / status 这些编排字段（改一句说明不该报"配置变了"），
+ * 也不覆盖会话事实（workspace / readonly / MCP 连接状态）——那些不是 CARD 定义的。
+ */
+export function specFingerprint(
+	spec: AgentSpec,
+	skillHashes: { id: string; sha256: string }[] = [],
+): string {
+	return createHash('sha256')
+		.update(
+			JSON.stringify({
+				tools: spec.tools,
+				excludeTools: spec.excludeTools,
+				customTools: spec.customTools,
+				skills: spec.skills,
+				prompt: spec.prompt,
+				systemPrompt: spec.systemPrompt,
+				model: spec.model,
+				thinking: spec.thinking,
+				extensions: spec.extensions,
+				sections: spec.sections,
+				skillHashes: skillHashes.map((item) => `${item.id}@${item.sha256}`).sort(),
+			}),
+		)
+		.digest('hex');
+}
+
+export function resolveAgentSpec(card: AgentCardLike): AgentSpec {
 	return {
 		id: card.id,
 		description: card.description ?? '',
@@ -242,7 +274,7 @@ export function createSpecSectionsApplier(sections: Record<string, string>): (pi
 export function specLoaderOptions(
 	spec: AgentSpec,
 	ctx: SpecContext,
-	session: { codemode: CodemodeMode },
+	session: { codemode: CodemodeMode; mcp?: SessionLoaderOptions['mcp'] },
 ): SessionLoaderOptions {
 	// codemode 的强制段由 createSessionLoader 统一追加，这里不重复拼：
 	// 两处各拼一次就多一段，而提示词重复是那种"看起来也能跑"的 bug。
@@ -256,6 +288,7 @@ export function specLoaderOptions(
 		appendSystemPrompt: specAppendPrompt(spec),
 		codemode: session.codemode,
 		extraFactories: ctx.extraFactories,
+		...(session.mcp ? { mcp: session.mcp } : {}),
 	};
 }
 

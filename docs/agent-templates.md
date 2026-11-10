@@ -12,7 +12,7 @@
 - **唯一真相是磁盘上的 `CARD.md`**。页面只是它的编辑器，不建 `state.json`、不在内存里存"当前值"。
 - **预览必须来自真实装载**：建一个 `SessionManager.inMemory()` 的 dry-run 会话，读 `session.systemPrompt` / `getActiveToolNames()` / `getAllTools()`。前端不重拼提示词 —— 拼两遍必然分叉，而分叉正是这个页面要消除的东西。
 - **fork 有方向，合并只有一个方向**：`base → domain`（永不并回）、`domain|variant → variant`（可并回父模板）；`base` 永远不能作为合并目标，`main` 永远不能 fork。
-- **合并只并配置**（工具 / 技能 / 提示词 / 模型 / 思考 / 说明 / 域）。岗位记忆还没有存储，所以不做记忆合并，也不假装能做。
+- **合并只并配置**（工具 / MCP / 技能 / 提示词 / 模型 / 思考 / 说明 / 域）。岗位记忆还没有存储，所以不做记忆合并，也不假装能做。
 - 工具的真相在代码里（`PI_TOOLS` + SDK 注册表），CARD 只是"选择"。两边会静默分叉 —— 由 `npm run check:agent-card` 兜住。
 - **CARD.md 是 `docs/agent-spec.md` 那份 spec 的序列化格式**，不是第二套配置。翻译层 `server/agent-spec.ts` 已写好但未接线，靠 `npm run check:agent-spec` 与现有装配逐字节对比钉住等价（见 §6）。
 
@@ -40,10 +40,11 @@
 ```yaml
 ---
 id: agent-hr
-kind: domain            # base | domain | variant | orchestrator（由 parent 推导，不由调用方指定）
+kind: domain            # base | domain | variant | orchestrator | environment（environment 是保留 id）
 domain: hr
 appliesTo: [hr, payroll]
 tools: [read, grep, find, ls, bash, edit, write]
+mcp: [github]                # 选中的 MCP 服务器；翻译成 mcp__github__* 后进 allowlist
 skills: [pdf@sha256:9f2c…]   # 钉住的技能引用；空 = 不注入
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
@@ -92,7 +93,7 @@ const card = requestedAgent ? await cardById(requestedAgent) : undefined;
 if (requestedAgent && !card) return 400;          // 选了但不存在 = 报错，不静默回退
 ```
 
-- 没选模板 = 老行为（`PI_TOOLS` + 设置勾选），完全不变。
+- 没选模板 = **环境工具集**（`environment`）：磁盘上有 `runtime/agents/environment/CARD.md` 就按它装；没有就由 `PI_TOOLS` + 默认自定义工具 + 固定出口合成一张（与改造前逐字节等价），第一次在 Agent 页保存才落盘。环境卡不写 `agent-template` entry，不可 fork / 合并。
 - 选了模板：`desiredTools = card.tools + 固定出口`；模型 / 思考级别 / 系统提示词 / 技能都按 CARD。
 - 模板 id 作为 `agent-template` custom entry 写进 session（不参与上下文），**重开 / 服务重启后按它恢复**；否则重开一个 CARD 会话会悄悄退回环境默认工具集。
 - 会话内改不了模板：换工具集等于重建提示词，prompt cache 全掉。要换就新建会话。

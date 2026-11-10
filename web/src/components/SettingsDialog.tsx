@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Cpu, Info, KeyRound, Monitor, Moon, Server, SlidersHorizontal, Sun, X } from 'lucide-react';
+import { Info, KeyRound, Monitor, Moon, Server, SlidersHorizontal, Sun, X } from 'lucide-react';
 import { ProviderSettings } from '@/components/ProviderSettings';
 import { CredentialSettings } from '@/components/CredentialSettings';
 import { useStore } from '@/lib/store';
 
-type SettingsTab = 'general' | 'providers' | 'credentials' | 'runtime' | 'about';
+type SettingsTab = 'general' | 'providers' | 'credentials' | 'about';
 
 const THEME_OPTIONS = [
 	{ id: 'system' as const, label: '跟随系统', icon: Monitor },
@@ -22,25 +22,11 @@ const TABS: Array<{
 	{ id: 'general', label: '通用设置', hint: '通知与声音', icon: SlidersHorizontal },
 	{ id: 'providers', label: '模型供应商', hint: 'API 协议、地址与凭据', icon: Server },
 	{ id: 'credentials', label: '凭据', hint: 'env / scoped、租约与审计', icon: KeyRound },
-	{ id: 'runtime', label: '模型与工具', hint: '当前模型、思考、域与工具', icon: Cpu },
 	{ id: 'about', label: '关于', hint: '运行状态与版本', icon: Info },
 ];
 
 export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
 	const [tab, setTab] = useState<SettingsTab>('general');
-	const [domainDraft, setDomainDraft] = useState('');
-
-	const models = useStore((s) => s.models);
-	const model = useStore((s) => s.model);
-	const setModel = useStore((s) => s.setModel);
-
-	const thinking = useStore((s) => s.thinking);
-	const thinkingLevels = useStore((s) => s.thinkingLevels);
-	const setThinking = useStore((s) => s.setThinking);
-
-	const domain = useStore((s) => s.domain);
-	const setDomain = useStore((s) => s.setDomain);
-	const pinnedTools = useStore((s) => s.pinnedTools);
 
 	const theme = useStore((s) => s.theme);
 	const setTheme = useStore((s) => s.setTheme);
@@ -58,10 +44,6 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 	const setApprovalSound = useStore((s) => s.setApprovalSound);
 	const previewApprovalSound = useStore((s) => s.previewApprovalSound);
 
-	const tools = useStore((s) => s.tools);
-	const toolCatalog = useStore((s) => s.toolCatalog);
-	const toggleTool = useStore((s) => s.toggleTool);
-
 	const agentId = useStore((s) => s.agentId);
 	const piVersion = useStore((s) => s.piVersion);
 
@@ -73,10 +55,6 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 	useEffect(() => {
 		onCloseRef.current = onClose;
 	}, [onClose]);
-
-	useEffect(() => {
-		setDomainDraft(domain);
-	}, [domain]);
 
 	useEffect(() => {
 		if (!open) return;
@@ -117,19 +95,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 
 	if (!open) return null;
 
-	const groups = new Map<string, typeof models>();
-	for (const item of models) {
-		if (!groups.has(item.provider)) groups.set(item.provider, []);
-		groups.get(item.provider)!.push(item);
-	}
-	const catalog = toolCatalog.length ? toolCatalog : tools.map((name) => ({ name }));
 	const activeTab = TABS.find((item) => item.id === tab) ?? TABS[0];
-
-	const commitDomain = () => {
-		const next = domainDraft.trim() || 'general';
-		setDomainDraft(next);
-		if (next !== domain) setDomain(next);
-	};
 
 	return createPortal(
 		<div
@@ -361,101 +327,6 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 					{tab === 'providers' ? <ProviderSettings /> : null}
 
 					{tab === 'credentials' ? <CredentialSettings /> : null}
-
-					{tab === 'runtime' ? (
-						<section
-							id="settings-panel-runtime"
-							className="settings-panel"
-							role="tabpanel"
-							aria-labelledby="settings-tab-runtime"
-						>
-							<div className="settings-field">
-								<label htmlFor="model">模型</label>
-								<select
-									id="model"
-									className="select"
-									value={model}
-									onChange={(event) => {
-										setModel(event.target.value).catch(() => {});
-									}}
-								>
-									{[...groups.entries()].map(([groupProvider, list]) => (
-										<optgroup key={groupProvider} label={groupProvider}>
-											{list.map((item) => (
-												<option key={item.key} value={item.key}>
-													{`${item.name}${item.reasoning ? ' · reasoning' : ''}`}
-												</option>
-											))}
-										</optgroup>
-									))}
-								</select>
-							</div>
-
-							<div className="settings-field">
-								<label htmlFor="thinking">思考级别</label>
-								<select
-									id="thinking"
-									className="select"
-									value={thinking}
-									disabled={thinkingLevels.length <= 1}
-									onChange={(event) => {
-										setThinking(event.target.value).catch(() => {});
-									}}
-								>
-									{(thinkingLevels.length ? thinkingLevels : ['off']).map((level) => (
-										<option key={level} value={level}>
-											{level}
-										</option>
-									))}
-								</select>
-							</div>
-
-							<div className="settings-field">
-								<label htmlFor="domain">域（domain）</label>
-								<input
-									id="domain"
-									value={domainDraft}
-									spellCheck={false}
-									onChange={(event) => setDomainDraft(event.target.value)}
-									onBlur={commitDomain}
-									onKeyDown={(event) => {
-										if (event.key === 'Enter') {
-											event.preventDefault();
-											commitDomain();
-											event.currentTarget.blur();
-										}
-									}}
-								/>
-								<p className="settings-note">域目前只作标签用，同一个域才会互相撞车。</p>
-							</div>
-
-							<div className="settings-section">
-								<h3>工具</h3>
-								<div id="tools" className="tools-toggle">
-									{catalog.map((tool) => {
-										const active = tools.includes(tool.name);
-										const pinned = pinnedTools.includes(tool.name);
-										return (
-											<label
-												key={tool.name}
-												className={`tool-toggle${active ? ' on' : ''}${pinned ? ' pinned' : ''}`}
-											>
-												<input
-													type="checkbox"
-													checked={active}
-													disabled={pinned}
-													onChange={() => {
-														toggleTool(tool.name).catch(() => {});
-													}}
-												/>
-												<span>{tool.name}</span>
-											</label>
-										);
-									})}
-								</div>
-							</div>
-						</section>
-					) : null}
 
 					{tab === 'about' ? (
 						<section

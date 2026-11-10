@@ -201,20 +201,40 @@ if (offline) {
 
 		// spec 侧：完全按 specLoaderOptions / specSessionInputs 给的东西建会话。
 		const { getRuntime } = await import(join(root, 'server/chat.ts'));
+		const { createCustomTools } = await import(join(root, 'server/custom-tools.ts'));
+		const { staticToolSpecs } = await import(join(root, 'server/tools.ts'));
+		const registryNames = staticToolSpecs().map((tool) => tool.name);
+		// 与预览 / 真会话同一份自定义工具定义（stub host 只拿 schema）。
+		const customTools = createCustomTools({
+			chatId: 'spec-check',
+			sessionId: 'spec-check',
+			cwd: process.cwd(),
+			emit() {},
+			turn: () => 1,
+		});
 		const runtime = await getRuntime();
 		const [provider, ...rest] = modelKey.split('/');
 		const model = runtime.getModel(provider, rest.join('/'));
 		if (!model) throw new Error(`模型不可用：${modelKey}`);
 
-		const loader = createSessionLoader(specLoaderOptions(spec, { ...ctx, skillPaths: [] }, { codemode: 'auto' }));
+		// 技能库组合两边必须一样：真会话/预览都会把它交给 loader，spec 侧不能空着。
+		const { loadSkillComposition } = await import(join(root, 'server/skills.ts'));
+		const composition = await loadSkillComposition();
+		const loader = createSessionLoader(
+			specLoaderOptions(
+				spec,
+				{ ...ctx, skillPaths: composition.paths, skillEntries: composition.entries },
+				{ codemode: 'auto' },
+			),
+		);
 		await loader.reload();
 		const created = await createAgentSession({
 			cwd: process.cwd(),
 			agentDir: ctx.agentDir,
 			modelRuntime: runtime,
 			model,
-			tools: [...new Set([...spec.tools, ...TOOLS, ...PINNED_CUSTOM_TOOLS])],
-			customTools: [],
+			tools: [...new Set([...spec.tools, ...TOOLS, ...registryNames, ...PINNED_CUSTOM_TOOLS])],
+			customTools,
 			resourceLoader: loader,
 			sessionManager: SessionManager.inMemory(),
 		});
@@ -227,14 +247,19 @@ if (offline) {
 				system === reference.system,
 				`长度 ${system.length} vs ${reference.system.length}`,
 			);
+			ok(
+				'预览包含技能库组合（不再传 skillPaths: []）',
+				(reference.compositionSkills?.length ?? -1) === composition.entries.filter((entry) => entry.inPrompt).length,
+				`${reference.compositionSkills?.length} vs ${composition.entries.filter((entry) => entry.inPrompt).length}`,
+			);
 			const active = [...(session.getActiveToolNames?.() ?? [])].sort();
 			const expected = [...reference.activeTools].sort();
 			ok('逐字节：生效工具集一致', JSON.stringify(active) === JSON.stringify(expected), `${JSON.stringify(active)} vs ${JSON.stringify(expected)}`);
 			// 记一笔坑：allowlist 里有名字 ≠ 会话里真的生效。固定出口是 customTools，
-			// 不传对象就只是字符串，`getActiveToolNames()` 不会报它 —— 建会话时两处都得给。
+			// 必须同时给对象（只给字符串时 `getActiveToolNames()` 不会报它）。
 			ok(
-				'没注册对象时固定出口不会出现在生效工具集（allowlist ≠ 注册表）',
-				PINNED_CUSTOM_TOOLS.every((name) => !active.includes(name)),
+				'固定出口注册对象后出现在生效工具集（allowlist 与注册表两处都得给）',
+				PINNED_CUSTOM_TOOLS.every((name) => active.includes(name)),
 				JSON.stringify(active),
 			);
 		} finally {

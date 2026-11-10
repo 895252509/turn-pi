@@ -41,6 +41,10 @@ runtime/skill-market.json.*.tmp
 runtime/skill-translations.json
 runtime/skill-translations.json.*.tmp
 runtime/skill-market-content.json
+
+# 工具发现缓存（可重建；不进 git）
+runtime/tools-cache.json
+runtime/tools-cache.json.tmp-*
 runtime/skill-market-content.json.*.tmp
 
 # 平台托管的 MCP 配置（可能含 header/env 里的令牌），只存在于运行态

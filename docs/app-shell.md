@@ -30,7 +30,7 @@
 - 非对话视图渲染各自的模块视图（`jobs` → `JobsView`、`agents` → `AgentsView`、`mcp` → `McpView`、`skills` → `SkillsSidebar` + `SkillsView`），
   `.app` 收成 `56px + 1fr`（`.app.view-module`），右栏不渲染。
 - **定时任务已从设置弹窗迁到 rail 模块**：配置/执行记录是整页工作，放在 `#/jobs` 里既能深链、
-  也不会被「关闭设置」误关；设置弹窗只剩通用 / 供应商 / 凭据 / 模型与工具 / 关于 5 个 tab。
+  也不会被「关闭设置」误关；设置弹窗只剩通用 / 供应商 / 凭据 / 关于 4 个 tab（模型与工具已收进 Agent 模块）。
 
 ### 1.2 历史会话列表（`web/src/components/SessionList.tsx`）
 

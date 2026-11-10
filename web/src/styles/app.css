@@ -1665,6 +1665,18 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 .tool-toggle.on { color: var(--text); border-color: rgba(122, 162, 247, 0.4); background: rgba(122, 162, 247, 0.08); }
 .tool-toggle.pinned { border-color: rgba(99, 214, 155, 0.35); color: var(--ok); cursor: default; }
 .tool-toggle input { display: none; }
+.assembly-drift {
+	border-bottom: 1px solid rgba(230, 180, 80, 0.28);
+	background: rgba(230, 180, 80, 0.08);
+	color: var(--muted); font: 11px var(--mono);
+	padding: 6px 12px;
+}
+.tool-group { margin: 6px 0 10px; }
+.tool-group-head { display: flex; align-items: center; gap: 6px; font: 10.5px var(--mono); color: var(--muted); cursor: pointer; }
+.tool-group-head strong { color: var(--text); font-weight: 600; }
+.tool-group-head small { color: var(--muted); }
+.tool-group-head input { margin: 0; accent-color: var(--accent); }
+.tool-group .tools-toggle { margin-top: 4px; }
 .notify-preview {
 	border: 1px solid var(--line); border-radius: 999px; padding: 3px 8px;
 	background: transparent; color: var(--muted); font: 10.5px var(--mono); cursor: pointer;
