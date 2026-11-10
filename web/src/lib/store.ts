@@ -667,6 +667,7 @@ function gitPanelTarget(state: Pick<ChatStore, 'workspaceId' | 'worktreeId' | 'w
 }
 
 const emptyStats = () => ({
+	assemblyDrift: null as { from: string; to: string; at: number } | null,
 	turns: 0,
 	steps: 0,
 	toolCalls: 0,
@@ -764,6 +765,8 @@ export interface ChatStore {
 	modelName: string;
 	thinking: string;
 	thinkingLevels: string[];
+	/** 重开时发现 CARD 与创建时不同（只提示，不恢复） */
+	assemblyDrift: { from: string; to: string; at: number } | null;
 	tools: string[];
 	toolCatalog: ToolCatalogItem[];
 	pinnedTools: string[];
@@ -859,14 +862,12 @@ export interface ChatStore {
 	loadSessions: () => Promise<void>;
 	clearSearchSources: () => void;
 	refreshEngine: () => Promise<void>;
-	setDomain: (domain: string) => void;
 	setWorkspace: (workspaceId: string) => void;
 	setTheme: (theme: ThemeMode) => void;
 	setFileCardsEnabled: (enabled: boolean) => void;
 	setFileCardsMinImportance: (importance: FileImportance) => void;
 	setModel: (key: string) => Promise<void>;
 	setThinking: (level: string) => Promise<void>;
-	toggleTool: (name: string) => Promise<void>;
 	compact: (instructions?: string) => Promise<void>;
 	setDraft: (text: string) => void;
 	pickSample: (text: string) => void;
@@ -1030,6 +1031,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 	tools: [],
 	toolCatalog: [],
 	pinnedTools: [],
+	assemblyDrift: null,
 	turns: 0,
 	steps: 0,
 	toolCalls: 0,
@@ -1536,6 +1538,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 			tools: stats.tools ?? [],
 			// 服务端会话的策略：只读展示（会话内不允许改，否则掉缓存）
 			...(stats.codemode ? { sessionCodemode: stats.codemode } : {}),
+			...(stats.assemblyDrift !== undefined ? { assemblyDrift: stats.assemblyDrift } : {}),
 			toolCatalog: stats.toolCatalog ?? [],
 			pinnedTools: stats.pinnedTools ?? [],
 			turns: stats.turns ?? 0,
@@ -2113,12 +2116,6 @@ export const useStore = create<ChatStore>((set, get) => ({
 		set({ fileCardsMinImportance: minImportance });
 	},
 
-	setDomain: (domain) => {
-		const value = domain.trim() || 'general';
-		set({ domain: value });
-		storage.set(DOMAIN_KEY, value);
-	},
-
 	setModel: async (key) => {
 		const info = get().models.find((m) => m.key === key);
 		const label = info ? `${info.name}${info.reasoning ? ' · reasoning' : ''}` : key;
@@ -2149,17 +2146,6 @@ export const useStore = create<ChatStore>((set, get) => ({
 		const updated = await api<ChatStats>('/api/session/settings', {
 			sessionId: get().sessionId ?? streamKey(get().sessionId, get().clientId),
 			thinking: level,
-		}).catch(() => null);
-		if (updated?.model) get().applyStats(updated);
-	},
-
-	toggleTool: async (name) => {
-		const next = new Set(get().tools);
-		if (next.has(name)) next.delete(name);
-		else next.add(name);
-		const updated = await api<ChatStats>('/api/session/settings', {
-			sessionId: get().sessionId ?? streamKey(get().sessionId, get().clientId),
-			tools: [...next],
 		}).catch(() => null);
 		if (updated?.model) get().applyStats(updated);
 	},

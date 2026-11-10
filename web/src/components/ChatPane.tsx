@@ -40,6 +40,7 @@ export function ChatPane() {
 	const worktrees = useStore((s) => s.worktrees);
 	const worktree = worktrees.find((item) => item.id === worktreeId);
 	const sessionCodemode = useStore((s) => s.sessionCodemode);
+	const assemblyDrift = useStore((s) => s.assemblyDrift);
 	const workspace = workspaces.find((item) => item.id === workspaceId);
 	const WorkspaceIcon = workspace?.kind === 'git' ? FolderGit2 : Folder;
 	const renameSession = useStore((s) => s.renameSession);
@@ -110,6 +111,11 @@ export function ChatPane() {
 
 	return (
 		<main className="chat">
+			{assemblyDrift ? (
+				<div className="assembly-drift" role="status">
+					此会话创建时的 CARD 与当前不同（{assemblyDrift.from} → {assemblyDrift.to}），已按当前 CARD 装载。
+				</div>
+			) : null}
 			<header className="chat-head">
 				<div className="chat-head-row">
 					<button

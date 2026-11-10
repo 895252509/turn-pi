@@ -864,6 +864,7 @@ globalThis.fetch = async (url, options = {}) => {
 			activeTools: tools,
 			pinnedTools: ['record_method', 'cred_list', 'cred_use'],
 			skills: [],
+			compositionSkills: [],
 			skillsText: '',
 			chars: { system: 40, tools: 40, skills: 0 },
 			tokens: { system: 20, tools: 30, skills: 0, total: 50 },
@@ -1556,7 +1557,7 @@ settingsToggle?.click();
 await waitFor('打开设置弹窗', () => $('#settings-dialog') !== null);
 assert(settingsToggle?.getAttribute('aria-expanded') === 'true', '点击设置按钮后弹窗打开');
 assert(document.body.classList.contains('settings-open'), '设置弹窗打开时锁定页面滚动');
-assert($$('.settings-tabs .settings-tab').length === 5, '设置弹窗左侧有 5 个 tab（定时任务已迁到 rail）');
+assert($$('.settings-tabs .settings-tab').length === 4, '设置弹窗左侧有 4 个 tab（定时任务已迁到 rail，模型与工具已收进 Agent）');
 assert($('#settings-tab-jobs') === null, '设置弹窗里不再有定时任务 tab');
 assert(text('.settings-tab.active') === '通用设置', '默认打开通用设置');
 assert($('#settings-panel-general') !== null, '通用设置面板渲染');
@@ -1677,14 +1678,6 @@ assert(text('#quota-ring-preview .ring-val') === '46', '余量预览显示最低
 $('#quota-ring-order-30d')?.click();
 $('#quota-ring-metric-used')?.click();
 await waitFor('恢复默认环设置', () => $('#quota-ring-order-30d')?.getAttribute('aria-pressed') === 'true' && $('#quota-ring-metric-used')?.getAttribute('aria-pressed') === 'true');
-$('#settings-tab-runtime')?.click();
-await waitFor('模型与工具 tab', () => $('#settings-panel-runtime') !== null);
-assert(text('.settings-tab.active') === '模型与工具', '切换到模型与工具 tab');
-assert(($('#model')?.options.length ?? 0) >= 2, '模型与工具页有模型下拉');
-assert($('#thinking')?.disabled === false, '多档思考级别可选');
-assert($('#thinking')?.value === 'high', '设置页思考级别与输入框选择同步');
-assert($('#tools .tool-toggle') !== null, '模型与工具页包含工具开关');
-assert($('#tools .tool-toggle.pinned') !== null, '凭据工具固定不可关');
 $('#settings-tab-about')?.click();
 await waitFor('关于 tab', () => $('#settings-panel-about') !== null);
 assert(text('.settings-tab.active') === '关于', '切换到关于 tab');

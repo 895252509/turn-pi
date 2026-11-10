@@ -715,10 +715,13 @@ const CODEMODE_HINT: Record<CodemodeMode, string> = {
 const CodemodeSlider = memo(function CodemodeSlider({
 	mode,
 	disabled,
+	disabledModes,
 	onChange,
 }: {
 	mode: CodemodeMode;
 	disabled?: boolean;
+	/** 依赖 codemode 的 Agent（如选中 MCP 服务器）不允许的档位。 */
+	disabledModes?: CodemodeMode[];
 	onChange: (mode: CodemodeMode) => void;
 }) {
 	const step = (delta: number) => {
@@ -744,21 +747,24 @@ const CodemodeSlider = memo(function CodemodeSlider({
 			}}
 		>
 			<span className="mode-slider-knob" aria-hidden="true" />
-			{CODEMODE_MODES.map((item) => (
-				<button
-					key={item.value}
-					type="button"
-					role="radio"
-					aria-checked={mode === item.value}
-					data-codemode-mode={item.value}
-					title={item.hint}
-					className={`mode-slider-option${mode === item.value ? ' active' : ''}`}
-					disabled={disabled}
-					onClick={() => onChange(item.value)}
-				>
-					{item.label}
-				</button>
-			))}
+			{CODEMODE_MODES.map((item) => {
+				const blocked = disabledModes?.includes(item.value) ?? false;
+				return (
+					<button
+						key={item.value}
+						type="button"
+						role="radio"
+						aria-checked={mode === item.value}
+						data-codemode-mode={item.value}
+						title={blocked ? '选中的 Agent 含 MCP 工具：它们只能通过脚本调用，不能关闭 codemode' : item.hint}
+						className={`mode-slider-option${mode === item.value ? ' active' : ''}`}
+						disabled={disabled || blocked}
+						onClick={() => onChange(item.value)}
+					>
+						{item.label}
+					</button>
+				);
+			})}
 		</div>
 	);
 });
@@ -775,8 +781,14 @@ function EmptyState() {
 	const agents = useStore((s) => s.agents);
 	const agentTemplateId = useStore((s) => s.agentTemplateId);
 	const setAgentTemplate = useStore((s) => s.setAgentTemplate);
-	const selectableAgents = agents.filter((agent) => agent.kind !== 'base' && agent.status === 'active');
+	// 环境工具集是"默认"选项本身，不作为模板条目重复出现。
+	const selectableAgents = agents.filter((agent) => agent.kind !== 'base' && agent.kind !== 'environment' && agent.status === 'active');
 	const selectedAgent = selectableAgents.find((agent) => agent.id === agentTemplateId);
+	// MCP 工具只能从 codemode 脚本调用：选中这类 Agent 时 off 不可用，已选 off 就联动到 auto。
+	const requiresCodemode = Boolean(selectedAgent?.requiresCodemode);
+	useEffect(() => {
+		if (requiresCodemode && codemodeMode === 'off') setCodemodeMode('auto');
+	}, [requiresCodemode, codemodeMode, setCodemodeMode]);
 	const workspace = workspaces.find((item) => item.id === workspaceId);
 	const canWorktree = Boolean(workspace?.kind === 'git' && !workspace.readonly && workspace.available !== false);
 	return (
@@ -830,12 +842,14 @@ function EmptyState() {
 				<CodemodeSlider
 					mode={codemodeMode}
 					disabled={Boolean(sessionId)}
+					disabledModes={requiresCodemode ? ['off'] : undefined}
 					onChange={setCodemodeMode}
 				/>
 			</div>
 			<p className="empty-hint">
 				选定工作区后发送第一条消息；之后的工具 cwd 就固定在这里。
 				{worktreeEnabled ? ' 当前会在隔离 worktree 中创建会话。' : ''}
+				{requiresCodemode ? ' 这个 Agent 选了 MCP 工具，只能走 codemode。' : ''}
 				{CODEMODE_HINT[codemodeMode]}
 			</p>
 			<div className="samples">

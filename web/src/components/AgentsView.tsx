@@ -36,6 +36,7 @@ interface Draft {
 	kind: AgentSummary['kind'];
 	domain: string;
 	tools: string[];
+	mcp: string[];
 	skills: string[];
 	model: string;
 	thinking: string;
@@ -58,6 +59,7 @@ function toDraft(card: AgentSummary): Draft {
 		kind: card.kind,
 		domain: card.domain,
 		tools: [...card.tools],
+		mcp: [...(card.mcp ?? [])],
 		skills: [...card.skills],
 		model: card.model,
 		thinking: card.thinking || 'high',
@@ -76,6 +78,7 @@ const KIND_LABELS: Record<Draft['kind'], string> = {
 	domain: '岗位',
 	variant: '临时工',
 	orchestrator: '主脑',
+	environment: '环境',
 };
 
 function k(value: number): string {
@@ -117,7 +120,9 @@ export function AgentsView() {
 			setPayload(data);
 			// 默认落在可用的岗位上：main 是主脑（不直接执行），base 是只读原型，
 			// 默认打开它们只会让人看到一堆不能动的东西。
-			const rank = (kind: string) => (kind === 'domain' ? 0 : kind === 'variant' ? 1 : kind === 'orchestrator' ? 2 : 3);
+			// 环境卡是默认入口，排最前；其余按可编辑程度排序。
+			const rank = (kind: string) =>
+				kind === 'environment' ? 0 : kind === 'domain' ? 1 : kind === 'variant' ? 2 : kind === 'orchestrator' ? 3 : 4;
 			const preferred = [...data.agents].sort((a, b) => rank(a.kind) - rank(b.kind))[0]?.id ?? null;
 			const next = select ?? selected ?? preferred;
 			setSelected(next);
@@ -191,6 +196,78 @@ export function AgentsView() {
 		patch({ tools: has ? draft.tools.filter((item) => item !== name) : [...draft.tools, name] });
 	}
 
+	/** MCP 以服务器为单位选择：Catalog 里一条 = 一个命名空间。 */
+	function mcpServerOf(tool: AgentToolInfo): string | undefined {
+		if (tool.kind !== 'mcp') return undefined;
+		if (tool.source?.startsWith('mcp:')) return tool.source.slice(4);
+		return tool.name.split('__')[1];
+	}
+
+	function toolDisabledReason(tool: AgentToolInfo): string | undefined {
+		if ((payload?.pinnedTools ?? []).includes(tool.name)) return '固定出口，CARD 关不掉';
+		if (tool.exposure === 'deferred') return '需要 tool_search，本版本未加载';
+		if (tool.status === 'not-connected') return 'MCP 服务器未连接';
+		if (tool.tagsKnown === false) return '发现段工具：能力标签未知，只读工作区默认不装';
+		return undefined;
+	}
+
+	function isToolActive(tool: AgentToolInfo): boolean {
+		const server = mcpServerOf(tool);
+		if (server) return Boolean(draft?.mcp.includes(server));
+		if ((payload?.pinnedTools ?? []).includes(tool.name)) return true;
+		return Boolean(draft?.tools.includes(tool.name));
+	}
+
+	function toggleToolItem(tool: AgentToolInfo) {
+		const server = mcpServerOf(tool);
+		if (server && draft) {
+			const has = draft.mcp.includes(server);
+			patch({ mcp: has ? draft.mcp.filter((item) => item !== server) : [...draft.mcp, server] });
+			return;
+		}
+		toggleTool(tool.name);
+	}
+
+	/** 组勾选 = 把当前成员一次性写入（快照），不引入“组引用”。 */
+	function toggleGroup(members: AgentToolInfo[]) {
+		if (!draft) return;
+		const actionable = members.filter((tool) => !toolDisabledReason(tool));
+		if (!actionable.length) return;
+		const allOn = actionable.every(isToolActive);
+		const tools = new Set(draft.tools);
+		const mcp = new Set(draft.mcp);
+		for (const tool of actionable) {
+			const server = mcpServerOf(tool);
+			if (server) {
+				if (allOn) mcp.delete(server);
+				else mcp.add(server);
+			} else if (allOn) tools.delete(tool.name);
+			else tools.add(tool.name);
+		}
+		patch({ tools: [...tools], mcp: [...mcp] });
+	}
+
+	function toolGroups(list: AgentToolInfo[]) {
+		const groups = new Map<string, { id: string; label: string; rank: number; members: AgentToolInfo[] }>();
+		const add = (id: string, label: string, rank: number, tool: AgentToolInfo) => {
+			const group = groups.get(id) ?? { id, label, rank, members: [] };
+			group.members.push(tool);
+			groups.set(id, group);
+		};
+		for (const tool of list) {
+			const pinned = (payload?.pinnedTools ?? []).includes(tool.name);
+			if (pinned) add('pinned', '固定出口', 0, tool);
+			else if (tool.kind === 'mcp') {
+				const server = mcpServerOf(tool) ?? tool.name;
+				add(`mcp:${server}`, `MCP · ${server}`, 5, tool);
+			} else if (tool.kind === 'extension') add('extension', '扩展工具', 4, tool);
+			else if (['web_search', 'web_fetch', 'read_fetched'].includes(tool.name)) add('web', '联网', 2, tool);
+			else if (tool.name === 'report_files') add('deliver', '交付', 3, tool);
+			else add('builtin', '内置', 1, tool);
+		}
+		return [...groups.values()].sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label));
+	}
+
 	function toggleSkill(id: string) {
 		if (!draft) return;
 		const has = draft.skills.some((ref) => ref.split('@')[0] === id);
@@ -256,14 +333,17 @@ export function AgentsView() {
 			showToast('base 是原型，不能直接激活：先 fork 出一个岗位');
 			return;
 		}
-		setAgentTemplate(draft.id);
+		// 环境卡就是"默认"：选择器里用 null 表示，不把它当普通模板 id。
+		setAgentTemplate(draft.kind === 'environment' ? null : draft.id);
 		setView('chat');
-		showToast(`下一条新对话使用 ${draft.id}`);
+		showToast(draft.kind === 'environment' ? '下一条新对话使用环境工具集' : `下一条新对话使用 ${draft.id}`);
 	}
 
 	const total = preview?.tokens.total ?? 0;
 	const contextWindow = preview?.contextWindow ?? 0;
 	const skills = payload?.skills ?? [];
+	// 兼容旧服务端 / smoke mock：新字段可能缺席。
+	const compositionSkills = preview?.compositionSkills ?? [];
 
 	return (
 		<main className="agents-view" id="module-agents" data-pane={pane}>
@@ -319,7 +399,13 @@ export function AgentsView() {
 							>
 								<span className="agents-pick-id">
 									{card.id}
-									{selectAgentTemplate === card.id ? <Check aria-hidden="true" /> : null}
+									{card.kind === 'environment'
+										? selectAgentTemplate === null
+											? <Check aria-hidden="true" />
+											: null
+										: selectAgentTemplate === card.id
+											? <Check aria-hidden="true" />
+											: null}
 								</span>
 								<span className="agents-pick-meta">
 									{KIND_LABELS[card.kind]} · {card.tools.length} 工具 · {card.skills.length} 技能
@@ -340,7 +426,13 @@ export function AgentsView() {
 							spellCheck={false}
 							onChange={(event) => setForkName(event.target.value)}
 						/>
-						<button type="button" className="ghost" onClick={fork} disabled={!draft} title="fork 当前模板">
+						<button
+							type="button"
+							className="ghost"
+							onClick={fork}
+							disabled={!draft || draft.kind === 'environment'}
+							title={draft?.kind === 'environment' ? '环境工具集不可 fork' : 'fork 当前模板'}
+						>
 							<GitFork aria-hidden="true" />
 						</button>
 					</div>
@@ -370,7 +462,7 @@ export function AgentsView() {
 								</p>
 							</div>
 							<div className="agents-head-actions">
-								<button type="button" className="ghost" onClick={openMerge} disabled={!draft.parent}>
+								<button type="button" className="ghost" onClick={openMerge} disabled={!draft.parent || draft.kind === 'environment'}>
 									<Merge aria-hidden="true" />
 									合并回
 								</button>
@@ -380,7 +472,7 @@ export function AgentsView() {
 								</button>
 								<button type="button" className="primary agents-cta" onClick={useInNewChat}>
 									<Plus aria-hidden="true" />
-									用这个开新对话
+									{draft.kind === 'environment' ? '设为默认（新对话）' : '用这个开新对话'}
 								</button>
 							</div>
 						</header>
@@ -388,6 +480,11 @@ export function AgentsView() {
 						{draft.kind === 'base' ? (
 							<p className="agents-note">
 								base 是只读原型：所有岗位从这里 fork，改这里等于改所有未来岗位的默认值。
+							</p>
+						) : null}
+						{draft.kind === 'environment' ? (
+							<p className="agents-note">
+								环境工具集：没选模板的会话都按这份卡装载。不可 fork、不可合并；保存后新会话生效。
 							</p>
 						) : null}
 
@@ -452,32 +549,59 @@ export function AgentsView() {
 							<h3>
 								<Wrench aria-hidden="true" />
 								工具
-								<span>{draft.tools.length} 个</span>
+								<span>
+									{draft.tools.length} 个{draft.mcp.length ? ` · ${draft.mcp.length} MCP` : ''}
+								</span>
 							</h3>
-							<div className="tools-toggle">
-								{tools.map((tool) => {
-									const pinned = (payload?.pinnedTools ?? []).includes(tool.name);
-									const active = pinned || draft.tools.includes(tool.name);
-									const unknown = !(payload?.tools ?? []).some((known) => known.name === tool.name) && !pinned;
-									return (
-										<label
-											key={tool.name}
-											className={`tool-toggle${active ? ' on' : ''}${pinned ? ' pinned' : ''}${unknown ? ' missing' : ''}`}
-											title={tool.description ?? undefined}
-										>
+							{toolGroups(tools).map((group) => {
+								const actionable = group.members.filter((tool) => !toolDisabledReason(tool));
+								const activeCount = actionable.filter(isToolActive).length;
+								const allOn = actionable.length > 0 && activeCount === actionable.length;
+								return (
+									<div key={group.id} className="tool-group">
+										<label className="tool-group-head">
 											<input
 												type="checkbox"
-												checked={active}
-												disabled={pinned}
-												onChange={() => toggleTool(tool.name)}
+												checked={allOn}
+												disabled={!actionable.length}
+												ref={(el) => {
+													if (el) el.indeterminate = activeCount > 0 && !allOn;
+												}}
+												onChange={() => toggleGroup(group.members)}
 											/>
-											<span>{tool.name}</span>
-											{pinned ? <small className="agents-badge">固定</small> : null}
-											{unknown ? <small className="agents-badge missing">未注册</small> : null}
+											<strong>{group.label}</strong>
+											<small>{group.members.length}</small>
 										</label>
-									);
-								})}
-							</div>
+										<div className="tools-toggle">
+											{group.members.map((tool) => {
+												const pinned = (payload?.pinnedTools ?? []).includes(tool.name);
+												const active = isToolActive(tool);
+												const disabledReason = toolDisabledReason(tool);
+												const unknown = !(payload?.tools ?? []).some((known) => known.name === tool.name) && !pinned;
+												return (
+													<label
+														key={tool.name}
+														className={`tool-toggle${active ? ' on' : ''}${pinned ? ' pinned' : ''}${unknown ? ' missing' : ''}`}
+														title={disabledReason ?? tool.description ?? undefined}
+													>
+														<input
+															type="checkbox"
+															checked={active}
+															disabled={Boolean(disabledReason)}
+															onChange={() => toggleToolItem(tool)}
+														/>
+														<span>{tool.name}</span>
+														{pinned ? <small className="agents-badge">固定</small> : null}
+														{tool.kind === 'mcp' && tool.exposure ? <small className="agents-badge">{tool.exposure}</small> : null}
+														{tool.exposure === 'deferred' ? <small className="agents-badge">需 tool_search</small> : null}
+														{unknown ? <small className="agents-badge missing">未注册</small> : null}
+													</label>
+												);
+											})}
+										</div>
+									</div>
+								);
+							})}
 							<p className="agents-hint">
 								codemode 也在这里开：不开的会话里模型看不到脚本入口；强制走脚本由新对话的 codemode 策略决定。
 							</p>
@@ -636,7 +760,7 @@ export function AgentsView() {
 						</details>
 
 						<details className="agents-preview-block">
-							<summary>技能 {preview.skills.length} 个</summary>
+							<summary>技能 {preview.skills.length} 个（钉住）+ 组合 {compositionSkills.length} 个</summary>
 							{preview.skills.length ? (
 								<ul className="agents-token-list">
 									{preview.skills.map((skill) => (
@@ -649,6 +773,19 @@ export function AgentsView() {
 							) : (
 								<p className="agents-hint">没有钉住技能。</p>
 							)}
+							{compositionSkills.length ? (
+								<>
+									<p className="agents-hint">技能库组合（已计入 system，不额外注入全文）：</p>
+									<ul className="agents-token-list">
+										{compositionSkills.map((skill) => (
+											<li key={skill.id} className="dim">
+												<span>{skill.id}</span>
+												<small>{k(skill.tokens)}</small>
+											</li>
+										))}
+									</ul>
+								</>
+							) : null}
 						</details>
 
 						<details className="agents-preview-block">

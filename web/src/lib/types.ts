@@ -585,6 +585,8 @@ export interface ChatStats {
 	templateId?: string;
 	/** 建会话时定下的 codemode 策略；会话内不可改 */
 	codemode?: CodemodeMode;
+	/** 重开时发现 CARD 与创建时不同（只提示，不恢复） */
+	assemblyDrift?: { from: string; to: string; at: number } | null;
 	toolCatalog: ToolCatalogItem[];
 	/** 固定出口工具名：设置页勾选但不可关 */
 	pinnedTools?: string[];
@@ -818,9 +820,13 @@ export interface SessionSummary {
 export interface AgentSummary {
 	id: string;
 	description: string;
-	kind: 'base' | 'domain' | 'variant' | 'orchestrator';
+	kind: 'base' | 'domain' | 'variant' | 'orchestrator' | 'environment';
 	domain: string;
 	tools: string[];
+	/** 选中的 MCP 服务器名 */
+	mcp: string[];
+	/** 选中了 codemode-exposure 的 MCP 服务器：新会话的 off 必须禁用 */
+	requiresCodemode?: boolean;
 	skills: string[];
 	model: string;
 	thinking: string;
@@ -846,6 +852,8 @@ export interface AgentPreview {
 	activeTools: string[];
 	pinnedTools: string[];
 	skills: { id: string; sha256: string; tokens: number; text: string }[];
+	/** 技能库组合（native skills，已计入 system）；预览面板只展示，不重复注入全文。 */
+	compositionSkills: { id: string; tokens: number }[];
 	skillsText: string;
 	chars: { system: number; tools: number; skills: number };
 	tokens: { system: number; tools: number; skills: number; total: number };
@@ -857,6 +865,14 @@ export interface AgentToolInfo {
 	name: string;
 	label?: string;
 	description?: string;
+	pinned?: boolean;
+	kind?: 'builtin' | 'sdk' | 'extension' | 'mcp';
+	exposure?: string;
+	tags?: string[];
+	tagsKnown?: boolean;
+	status?: 'available' | 'not-connected' | 'unknown';
+	source?: string;
+	namespace?: { name: string; description?: string };
 }
 
 export interface AgentSkillRef {
