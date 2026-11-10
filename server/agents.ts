@@ -13,16 +13,25 @@
 
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { createAgentSession, parseFrontmatter, SessionManager } from '@earendil-works/pi-coding-agent';
 import { AGENT_DIR, getRuntime, skillInjectionText, TOOLS } from './chat.ts';
 import { createSessionLoader } from './session-config.ts';
 import { availableSkills, blocksForPinned } from './skill-blocks.ts';
+import { createCustomTools } from './custom-tools.ts';
+import { DEFAULT_CUSTOM_TOOLS } from './agent-spec.ts';
+import { resolveAgentSpec, specLoaderOptions } from './agent-spec.ts';
+import { loadSkillComposition } from './skills.ts';
+import { MCP_ENABLED, readMcpFile } from './mcp.ts';
+import { mergeDiscoveredTools, staticToolSpecs, type DiscoveredTool, type ToolSpec } from './tools.ts';
 
 export { availableSkills };
 
 const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'));
 export const AGENTS_DIR = resolve(process.env.PI_AGENTS_DIR ?? join(RUNTIME_DIR, 'agents'));
+/** 工具发现段的持久缓存：重启后不用等页面打开才能看见扩展工具（S5）。 */
+const TOOLS_CACHE_FILE = resolve(process.env.PI_TOOLS_CACHE_FILE ?? join(RUNTIME_DIR, 'tools-cache.json'));
 const MAIN_DIR = resolve(process.env.PI_MAIN_AGENT_DIR ?? join(RUNTIME_DIR, 'mainAgent'));
 const PROVIDER = process.env.PI_PROVIDER ?? 'opencode-go';
 const MODEL_ID = process.env.PI_MODEL ?? 'deepseek-v4.1-flash';
@@ -30,7 +39,10 @@ const MODEL_ID = process.env.PI_MODEL ?? 'deepseek-v4.1-flash';
 /** 产品固定出口：CARD 关不掉，建会话时总会被加回 allowlist。 */
 export const PINNED_TOOLS = ['cred_list', 'cred_use'];
 
-export type AgentKind = 'base' | 'domain' | 'variant' | 'orchestrator';
+export type AgentKind = 'base' | 'domain' | 'variant' | 'orchestrator' | 'environment';
+
+/** 保留 id：没选模板的会话都按这张卡装载（不可 fork / 合并）。 */
+export const ENV_AGENT_ID = 'environment';
 
 export interface AgentCard {
 	id: string;
@@ -39,6 +51,8 @@ export interface AgentCard {
 	domain: string;
 	appliesTo: string[];
 	tools: string[];
+	/** 选中的 MCP 服务器名；翻译成 `mcp__<server>__*` 后进入 allowlist。 */
+	mcp: string[];
 	/** `id` 或 `id@sha256`；空 = 走域自动授权 */
 	skills: string[];
 	model: string;
@@ -62,6 +76,13 @@ export interface AgentToolInfo {
 	label?: string;
 	description?: string;
 	pinned?: boolean;
+	kind?: string;
+	exposure?: string;
+	tags?: string[];
+	tagsKnown?: boolean;
+	status?: string;
+	source?: string;
+	namespace?: { name: string; description?: string };
 }
 
 export interface AgentPreview {
@@ -109,7 +130,7 @@ function asBool(value: unknown, fallback = false): boolean {
 
 function normalizeKind(value: unknown, parent: string | null): AgentKind {
 	const kind = asString(value);
-	if (kind === 'base' || kind === 'domain' || kind === 'variant' || kind === 'orchestrator') return kind;
+	if (kind === 'base' || kind === 'domain' || kind === 'variant' || kind === 'orchestrator' || kind === 'environment') return kind;
 	return parent ? 'domain' : 'domain';
 }
 
@@ -136,6 +157,7 @@ function serializeCard(card: AgentCard): string {
 		`domain: ${yamlScalar(card.domain)}`,
 		`appliesTo: ${yamlList(card.appliesTo)}`,
 		`tools: ${yamlList(card.tools)}`,
+		`mcp: ${yamlList(card.mcp ?? [])}`,
 		`skills: ${yamlList(card.skills)}`,
 		`model: ${yamlScalar(card.model)}`,
 		`thinking: ${yamlScalar(card.thinking)}`,
@@ -166,6 +188,7 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		domain: asString(frontmatter.domain) || 'general',
 		appliesTo: asStringList(frontmatter.appliesTo),
 		tools: asStringList(frontmatter.tools),
+		mcp: asStringList(frontmatter.mcp),
 		skills: asStringList(frontmatter.skills),
 		model: asString(frontmatter.model),
 		thinking: asString(frontmatter.thinking),
@@ -214,14 +237,60 @@ export async function listAgents(): Promise<AgentCard[]> {
 			return [];
 		}
 	})();
-	const agents = await readCards(AGENTS_DIR);
-	// base 排最前（它是所有新岗位的起点），主脑其次，其余按 id。
-	const rank = (card: AgentCard) => (card.kind === 'base' ? 0 : card.id === 'main' ? 1 : 2);
-	return [...agents, ...main].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id));
+	// 环境卡可能是磁盘上的，也可能是合成的；readCards 里若已有一份就跳过，避免重复。
+	const agents = (await readCards(AGENTS_DIR)).filter((card) => card.id !== ENV_AGENT_ID);
+	const environment = await environmentCard();
+	// 环境排最前（默认会话用它），base 其次，主脑再次，其余按 id。
+	const rank = (card: AgentCard) =>
+		card.kind === 'environment' ? 0 : card.kind === 'base' ? 1 : card.id === 'main' ? 2 : 3;
+	return [environment, ...agents, ...main].sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id));
+}
+
+/**
+ * 环境工具集：磁盘上有就按磁盘装，没有就由当前代码默认值合成一张。
+ *
+ * 合成卡保证"还没配过"与改造前逐字节等价；第一次在 Agent 页保存才落盘。
+ * 它不可 fork / 不可合并 / 不作为普通模板出现在选择器里。
+ */
+export async function environmentCard(): Promise<AgentCard> {
+	const disk = await (async () => {
+		try {
+			return parseCard(ENV_AGENT_ID, await readFile(cardPath(ENV_AGENT_ID), 'utf8'), cardPath(ENV_AGENT_ID));
+		} catch {
+			return undefined;
+		}
+	})();
+	if (disk) return { ...disk, kind: 'environment', parent: null, writable: true };
+	const tools = [...new Set([...TOOLS, ...PINNED_TOOLS, ...DEFAULT_CUSTOM_TOOLS])];
+	return {
+		id: ENV_AGENT_ID,
+		description: '默认环境：没选模板的会话都按这份卡装载',
+		kind: 'environment',
+		domain: 'general',
+		appliesTo: [],
+		tools,
+		mcp: [],
+		skills: [],
+		// 空 = 继承环境默认（PI_MODEL / SDK 默认思考），保存时也不补默认值。
+		model: '',
+		thinking: '',
+		parent: null,
+		forkedAt: null,
+		forkOffset: 0,
+		expiresAt: null,
+		external: false,
+		maxActive: 0,
+		status: 'active',
+		prompt: '',
+		path: cardPath(ENV_AGENT_ID),
+		writable: true,
+		warnings: [],
+	};
 }
 
 export async function cardById(id: string): Promise<AgentCard | undefined> {
 	if (!ID_RE.test(id)) return undefined;
+	if (id === ENV_AGENT_ID) return environmentCard();
 	const path = cardPath(id);
 	try {
 		return parseCard(id, await readFile(path, 'utf8'), path);
@@ -230,11 +299,111 @@ export async function cardById(id: string): Promise<AgentCard | undefined> {
 	}
 }
 
-/** 工具注册表：建一个 dry-run 会话问 SDK 要，别在这里抄一份名单。 */
-let registryCache: { at: number; tools: AgentToolInfo[] } | undefined;
+/**
+ * MCP 服务器在 Catalog 里是一条命名空间记录（`mcp__<server>__*`），不是几十个动态工具名。
+ * 连接后才知道具体工具；这里只表达"可配 / 默认 exposure / 是否 deferred"。
+ */
+function mcpServerSpecs(): ToolSpec[] {
+	if (!MCP_ENABLED) return [];
+	const state = readMcpFile();
+	return state.servers
+		.filter((server) => (server.config as any)?.enabled !== false)
+		.map((server) => {
+			const config = server.config as any;
+			const exposure = String(config?.exposure ?? 'codemode');
+			// 单工具覆盖也是事实：服务器整体 direct、某个工具覆盖成 codemode 时，
+			// 仍然需要 codemode 才能调到它（否则 UI 会允许 off，工具静默不可达）。
+			const toolExposures =
+				config?.toolExposure && typeof config.toolExposure === 'object'
+					? Object.values(config.toolExposure).map((value) => String(value))
+					: [];
+			const requiresCodemode = exposure === 'codemode' || toolExposures.includes('codemode');
+			const namespace = `mcp__${server.name}`;
+			return {
+				name: `${namespace}__*`,
+				label: `MCP · ${server.name}`,
+				description: config?.description ? String(config.description) : `MCP 服务器 ${server.name}（连接后按命名空间注入）`,
+				kind: 'mcp' as const,
+				tags: [],
+				tagsKnown: false,
+				exposure,
+				requiresCodemode,
+				source: `mcp:${server.name}`,
+				namespace: { name: namespace, description: config?.description ? String(config.description) : undefined },
+				status: 'available' as const,
+			};
+		})
+		.filter((spec) => spec.exposure !== 'hidden')
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
 
-export async function toolRegistry(force = false): Promise<AgentToolInfo[]> {
-	if (!force && registryCache && Date.now() - registryCache.at < 60_000) return registryCache.tools;
+/** 工具注册表的发现段缓存：建会话只读缓存，Agent 页打开时才刷新。 */
+type SpecCache = { at: number; specs: ToolSpec[]; source: 'discovered' | 'fallback' };
+let specCache: SpecCache | undefined;
+let cacheLoaded = false;
+
+/** 启动时先从磁盘缓存恢复：不为了看一眼工具而建 dry-run 会话，也不依赖页面打开。 */
+function ensureSpecCacheFromDisk(): void {
+	if (cacheLoaded) return;
+	cacheLoaded = true;
+	try {
+		const raw = JSON.parse(readFileSync(TOOLS_CACHE_FILE, 'utf8'));
+		if (raw?.version !== 1 || !Array.isArray(raw.tools)) return;
+		// 换了 agentDir（扩展目录）就不认旧缓存：里面的扩展工具可能已经不存在。
+		if (raw.agentDir && raw.agentDir !== AGENT_DIR) return;
+		specCache = {
+			at: Number(raw.at) || Date.now(),
+			specs: raw.tools as ToolSpec[],
+			source: raw.source === 'fallback' ? 'fallback' : 'discovered',
+		};
+	} catch {
+		/* 没有缓存或坏了：退回静态段 */
+	}
+}
+
+function persistSpecCache(cache: SpecCache): void {
+	try {
+		mkdirSync(dirname(TOOLS_CACHE_FILE), { recursive: true });
+		const tmp = `${TOOLS_CACHE_FILE}.tmp-${process.pid}`;
+		writeFileSync(
+			tmp,
+			JSON.stringify({ version: 1, at: cache.at, agentDir: AGENT_DIR, source: cache.source, tools: cache.specs }),
+			'utf8',
+		);
+		renameSync(tmp, TOOLS_CACHE_FILE);
+	} catch (error) {
+		process.stderr.write(
+			`[agents] 工具发现缓存写入失败：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+	}
+}
+
+/** MCP 命名空间来自 mcp.json，读盘很便宜：每次现算，避免缓存过期导致"配了却没有"。 */
+function withFreshMcp(specs: ToolSpec[]): ToolSpec[] {
+	return [...specs.filter((tool) => tool.kind !== 'mcp'), ...mcpServerSpecs()];
+}
+
+/** 同步读：磁盘缓存 / 内存缓存 / 静态段。给 `Chat.init` 用。 */
+export function cachedToolSpecs(): ToolSpec[] {
+	ensureSpecCacheFromDisk();
+	return withFreshMcp(specCache?.specs ?? staticToolSpecs());
+}
+
+/** 发现段是否真的加载过。false = 只有静态段（或上次发现失败），扩展工具此时不可见。 */
+export function toolSpecsSource(): 'discovered' | 'static' {
+	ensureSpecCacheFromDisk();
+	return specCache?.source === 'discovered' ? 'discovered' : 'static';
+}
+
+/**
+ * 建一个**不带 allowlist** 的 dry-run 会话问 SDK 要工具清单。
+ *
+ * 不带 allowlist 是关键：带 allowlist 时 `_isAllowedTool` 会把第三方扩展注册的工具
+ * 直接滤掉，页面就永远看不到“可配但未启用”的工具。
+ */
+export async function discoverToolSpecs(force = false): Promise<ToolSpec[]> {
+	ensureSpecCacheFromDisk();
+	if (!force && specCache && Date.now() - specCache.at < 60_000) return specCache.specs;
 	try {
 		const runtime = await getRuntime();
 		const model = runtime.getModel(PROVIDER, MODEL_ID);
@@ -252,32 +421,69 @@ export async function toolRegistry(force = false): Promise<AgentToolInfo[]> {
 			agentDir: AGENT_DIR,
 			modelRuntime: runtime,
 			model,
-			tools: [...TOOLS, ...PINNED_TOOLS],
-			customTools: [],
+			// 故意不传 tools：要枚举“全部注册过的工具”，不是“这个 agent 装了哪些”。
+			customTools: createCustomTools({
+				chatId: 'tool-registry',
+				sessionId: 'tool-registry',
+				cwd: process.cwd(),
+				emit() {},
+				turn: () => 1,
+			}),
 			resourceLoader: loader,
 			sessionManager: SessionManager.inMemory(),
 		});
 		const all: any[] = created.session.getAllTools?.() ?? [];
 		created.session.dispose?.();
-		const tools = all
-			.map((tool) => ({
+		const discovered: DiscoveredTool[] = all.map((tool) => {
+			const source = String(tool?.sourceInfo?.source ?? '');
+			const kind = source === 'builtin' ? 'builtin' : source === 'sdk' ? 'sdk' : 'extension';
+			return {
 				name: String(tool.name),
 				label: tool.label ? String(tool.label) : undefined,
 				description: tool.description ? String(tool.description) : undefined,
-			}))
-			.sort((a, b) => a.name.localeCompare(b.name));
-		registryCache = { at: Date.now(), tools };
-		return tools;
+				parameters: tool.parameters,
+				kind,
+				source: tool?.sourceInfo?.path ? String(tool.sourceInfo.path) : undefined,
+				exposure: tool?.exposure ? String(tool.exposure) : undefined,
+				namespace: tool?.namespace
+					? {
+							name: String(tool.namespace.name),
+							description: tool.namespace.description ? String(tool.namespace.description) : undefined,
+						}
+					: undefined,
+			};
+		});
+		const specs = [...mergeDiscoveredTools(discovered), ...mcpServerSpecs()];
+		specCache = { at: Date.now(), specs, source: 'discovered' };
+		persistSpecCache(specCache);
+		return specs;
 	} catch (error) {
 		process.stderr.write(
-			`[agents] 工具注册表读取失败，退回环境白名单：${error instanceof Error ? error.message : String(error)}\n`,
+			`[agents] 工具注册表读取失败，退回静态段：${error instanceof Error ? error.message : String(error)}\n`,
 		);
-		const tools = [...new Set([...TOOLS, ...PINNED_TOOLS])]
-			.map((name) => ({ name }))
-			.sort((a, b) => a.name.localeCompare(b.name));
-		registryCache = { at: Date.now(), tools };
-		return tools;
+		specCache = { at: Date.now(), specs: [...staticToolSpecs(), ...mcpServerSpecs()], source: 'fallback' };
+		persistSpecCache(specCache);
+		return specCache.specs;
 	}
+}
+
+/** 兼容旧调用点：Agent 页 / 保存校验要的是 name/label/description。 */
+export async function toolRegistry(force = false): Promise<AgentToolInfo[]> {
+	const specs = await discoverToolSpecs(force);
+	return specs.map((tool) => ({
+		name: tool.name,
+		label: tool.label,
+		description: tool.description,
+		...(tool.pinned ? { pinned: true } : {}),
+		kind: tool.kind,
+		...(tool.exposure ? { exposure: tool.exposure } : {}),
+		...(tool.requiresCodemode ? { requiresCodemode: true } : {}),
+		tags: tool.tags,
+		...(tool.tagsKnown === false ? { tagsKnown: false } : {}),
+		status: tool.status,
+		...(tool.source ? { source: tool.source } : {}),
+		...(tool.namespace ? { namespace: tool.namespace } : {}),
+	}));
 }
 
 
@@ -287,19 +493,35 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 	if (!ID_RE.test(id)) throw Object.assign(new Error(`模板 id 不合法：${id || '(空)'}（字母数字开头，最多 64 位）`), { status: 400 });
 	if (id === 'main') throw Object.assign(new Error('main 是保留字：主脑只能编辑，不能作为新岗位创建'), { status: 400 });
 	const existing = await cardById(id);
-	const kind = normalizeKind(input.kind ?? existing?.kind, asString(input.parent) || null);
+	const kind = id === ENV_AGENT_ID
+		? 'environment'
+		: normalizeKind(input.kind ?? existing?.kind, asString(input.parent) || null);
 	if (kind === 'base' && existing) throw Object.assign(new Error('base 是只读原型，不允许保存修改'), { status: 400 });
+	if (kind === 'environment' && id !== ENV_AGENT_ID) {
+		throw Object.assign(new Error('environment 是保留 id：环境工具集只能编辑，不能作为新岗位创建'), { status: 400 });
+	}
 	const tools = [...new Set(asStringList(input.tools))];
+	const mcp = [...new Set(asStringList(input.mcp))];
 	const warnings: string[] = [];
 	const registry = await toolRegistry();
 	const known = new Set(registry.map((tool) => tool.name));
 	for (const name of tools) {
 		if (!known.has(name) && !PINNED_TOOLS.includes(name)) warnings.push(`工具 ${name} 不在 SDK 注册表里，会话里不会出现`);
 	}
-	const model = asString(input.model) || `${PROVIDER}/${MODEL_ID}`;
-	const [provider, ...rest] = model.split('/');
-	const runtime = await getRuntime();
-	if (!runtime.getModel(provider, rest.join('/'))) warnings.push(`模型 ${model} 当前不可用`);
+	if (mcp.length) {
+		const configured = new Set(readMcpFile().servers.map((server) => server.name));
+		for (const name of mcp) {
+			if (!configured.has(name)) warnings.push(`MCP 服务器 ${name} 不在 mcp.json 里`);
+		}
+	}
+	// 环境卡的空 model / thinking = 继承环境默认，不能补成具体值（否则换台机器就漂）。
+	const isEnvironment = kind === 'environment';
+	const model = asString(input.model) || (isEnvironment ? '' : `${PROVIDER}/${MODEL_ID}`);
+	if (model) {
+		const [provider, ...rest] = model.split('/');
+		const runtime = await getRuntime();
+		if (!runtime.getModel(provider, rest.join('/'))) warnings.push(`模型 ${model} 当前不可用`);
+	}
 	return {
 		id,
 		description: String(input.description ?? existing?.description ?? '').replace(/\s+/g, ' ').trim(),
@@ -307,15 +529,16 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		domain: asString(input.domain) || existing?.domain || 'general',
 		appliesTo: asStringList(input.appliesTo),
 		tools,
+		mcp,
 		skills: [...new Set(asStringList(input.skills))],
 		model,
-		thinking: asString(input.thinking) || 'high',
-		parent: asString(input.parent) || null,
+		thinking: asString(input.thinking) || (isEnvironment ? '' : 'high'),
+		parent: isEnvironment ? null : asString(input.parent) || null,
 		forkedAt: asString(input.forkedAt) || null,
 		forkOffset: asNumber(input.forkOffset, 0),
 		expiresAt: asString(input.expiresAt) || null,
 		external: asBool(input.external),
-		maxActive: asNumber(input.maxActive, kind === 'orchestrator' ? 3 : 1),
+		maxActive: isEnvironment ? 0 : asNumber(input.maxActive, kind === 'orchestrator' ? 3 : 1),
 		status: asString(input.status) || 'active',
 		prompt: String(input.prompt ?? existing?.prompt ?? '').trim(),
 		path: cardPath(id),
@@ -352,6 +575,9 @@ function slug(value: string): string {
 export async function forkAgent(id: string, options: { name?: string; domain?: string } = {}): Promise<AgentCard> {
 	const parent = await cardById(id);
 	if (!parent) throw Object.assign(new Error(`模板不存在：${id}`), { status: 404 });
+	if (parent.kind === 'environment') {
+		throw Object.assign(new Error('环境工具集不可 fork：要分化就复制一份普通岗位'), { status: 400 });
+	}
 	if (parent.kind === 'base') {
 		// 允许，但目标 kind 是 domain
 	} else if (parent.kind === 'orchestrator') {
@@ -390,7 +616,7 @@ async function extraIdExists(id: string): Promise<boolean> {
 }
 
 export interface MergeChange {
-	field: 'tools' | 'skills' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain';
+	field: 'tools' | 'mcp' | 'skills' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain';
 	label: string;
 	from: string;
 	to: string;
@@ -400,6 +626,9 @@ export interface MergeChange {
 export async function mergeDiff(id: string): Promise<{ parent: AgentCard; child: AgentCard; changes: MergeChange[]; blocked?: string }> {
 	const child = await cardById(id);
 	if (!child) throw Object.assign(new Error(`模板不存在：${id}`), { status: 404 });
+	if (child.kind === 'environment') {
+		throw Object.assign(new Error('环境工具集不可合并：它没有父模板'), { status: 400 });
+	}
 	const parent = child.parent ? await cardById(child.parent) : undefined;
 	if (!parent) throw Object.assign(new Error('这个模板没有父模板，无法合并'), { status: 400 });
 	if (parent.kind === 'base') {
@@ -427,6 +656,8 @@ export async function mergeDiff(id: string): Promise<{ parent: AgentCard; child:
 	};
 	const tools = listDiff('tools', '工具', parent.tools, child.tools);
 	if (tools) changes.push(tools);
+	const mcp = listDiff('mcp', 'MCP', parent.mcp, child.mcp);
+	if (mcp) changes.push(mcp);
 	const skills = listDiff('skills', '技能', parent.skills, child.skills);
 	if (skills) changes.push(skills);
 	if (parent.prompt.trim() !== child.prompt.trim()) {
@@ -450,6 +681,9 @@ export async function mergeApply(id: string, fields?: MergeChange['field'][]): P
 		switch (change.field) {
 			case 'tools':
 				next.tools = child.tools;
+				break;
+			case 'mcp':
+				next.mcp = child.mcp;
 				break;
 			case 'skills':
 				next.skills = child.skills;
@@ -492,12 +726,6 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 	const skills = [...new Set(asStringList(input.skills))];
 	const codemode = asString((input as any).codemode) === 'on' ? 'on' : 'auto';
 	const modelKey = asString(input.model) || `${PROVIDER}/${MODEL_ID}`;
-	const key = createHash('sha256')
-		.update(JSON.stringify({ prompt, tools, skills, codemode, model: modelKey }))
-		.digest('hex');
-	const cached = previewCache.get(key);
-	if (cached) return cached;
-
 	const runtime = await getRuntime();
 	const [provider, ...rest] = modelKey.split('/');
 	const model = runtime.getModel(provider, rest.join('/'));
@@ -505,9 +733,57 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 
 	const blocks = await blocksForPinned(skills);
 	const skillsText = blocks.length ? skillInjectionText(blocks) : '';
+	// 预览与真会话用同一份自定义工具定义（stub host：只读 schema，不执行）。
+	const customTools = createCustomTools({
+		chatId: 'preview',
+		sessionId: 'preview',
+		cwd: process.cwd(),
+		emit() {},
+		turn: () => 1,
+	});
+	const registryNames = cachedToolSpecs().map((tool) => tool.name);
 	const warnings = skills
 		.filter((ref) => !blocks.some((block) => block.id === ref.split('@')[0]))
 		.map((ref) => `技能 ${ref} 读不到内容（不存在或 hash 不符），不会注入`);
+	if ((Array.isArray(input.mcp) ? input.mcp : []).length) {
+		warnings.push('MCP 工具在连接后按命名空间注入，dry-run 预览未计入它们的 schema 与 token');
+	}
+
+	// 技能库组合：真会话会把它作为 native skills 交给 loader。预览不带上它 = 预览的 system
+	// 比真会话少一段，而"预览要显示模型真正收到的东西"正是这个页面存在的理由。
+	let skillPaths: string[] = [];
+	let skillEntries: Awaited<ReturnType<typeof loadSkillComposition>>['entries'] = [];
+	let compositionSkills: { id: string; tokens: number }[] = [];
+	try {
+		const composition = await loadSkillComposition();
+		skillPaths = composition.paths;
+		skillEntries = composition.entries;
+		compositionSkills = composition.entries
+			.filter((entry) => entry.inPrompt)
+			.map((entry) => ({
+				id: entry.name,
+				tokens: estimate(entry.name.length + (entry.specFields.description ?? '').length),
+			}));
+	} catch (error) {
+		warnings.push(`技能库加载失败，预览未计入技能库组合：${error instanceof Error ? error.message : String(error)}`);
+	}
+
+	// 缓存键必须带上技能组合：组合/信任状态变了，system prompt 也变了。
+	const key = createHash('sha256')
+		.update(
+			JSON.stringify({
+				prompt,
+				tools,
+				skills,
+				codemode,
+				model: modelKey,
+				skillPaths,
+				skillTrust: skillEntries.map((entry) => `${entry.name}:${entry.trust}`),
+			}),
+		)
+		.digest('hex');
+	const cached = previewCache.get(key);
+	if (cached) return cached;
 
 	let system = '';
 	let toolsText = '';
@@ -516,14 +792,15 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 	let contextWindow = Number(model.contextWindow ?? 0);
 	let degraded: string | undefined;
 	try {
-		const loader = createSessionLoader({
-			cwd: process.cwd(),
-			agentDir: AGENT_DIR,
-			skillEntries: [],
-			skillPaths: [],
-			appendSystemPrompt: prompt ? [prompt] : [],
-			codemode,
-		});
+		// 与真会话同一份映射：prompt / 技能 / codemode 都从 spec + 同一份 ctx 走。
+		const spec = resolveAgentSpec({ ...input, id });
+		const loader = createSessionLoader(
+			specLoaderOptions(
+				spec,
+				{ cwd: process.cwd(), agentDir: AGENT_DIR, knownTools: [], skillEntries, skillPaths },
+				{ codemode },
+			),
+		);
 		await loader.reload();
 		const created = await createAgentSession({
 			cwd: process.cwd(),
@@ -531,8 +808,8 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 			modelRuntime: runtime,
 			model,
 			// 只读 + 写工具都放进去，再由 active 过滤：预览要能显示"选了但不生效"的工具
-			tools: [...new Set([...tools, ...TOOLS, ...PINNED_TOOLS])],
-			customTools: [],
+			tools: [...new Set([...tools, ...TOOLS, ...registryNames, ...PINNED_TOOLS])],
+			customTools,
 			resourceLoader: loader,
 			sessionManager: SessionManager.inMemory(),
 		});
@@ -582,6 +859,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 			tokens: estimate(block.text.length),
 			text: block.text,
 		})),
+		compositionSkills,
 		skillsText,
 		chars: { system: system.length, tools: toolsText.length, skills: skillsText.length },
 		tokens: { ...tokens, total: tokens.system + tokens.tools + tokens.skills },

@@ -78,6 +78,8 @@ import { searchStatus, testSearch } from './search.ts';
 import {
 	availableSkills,
 	cardById,
+	discoverToolSpecs,
+	environmentCard,
 	forkAgent,
 	listAgents,
 	mergeApply,
@@ -452,9 +454,22 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		if (req.method === 'GET' && path === '/api/agents') {
 			try {
-				const domain = url.searchParams.get('domain') ?? 'general';
 				const [agents, tools, skills] = await Promise.all([listAgents(), toolRegistry(), availableSkills()]);
-				return json(res, 200, { agents, tools, skills, pinnedTools: PINNED_TOOLS });
+				// 选中的 MCP 服务器是否只能从脚本调用：前端据此禁用 codemode 的 off。
+				const needsCodemode = new Map(
+					tools
+						.filter((tool) => tool.kind === 'mcp' && tool.source?.startsWith('mcp:'))
+						.map((tool) => [
+							String(tool.source).slice(4),
+							tool.requiresCodemode || tool.exposure === 'codemode',
+						]),
+				);
+				const agentsWithFlags = agents.map((agent) => ({
+					...agent,
+					// 配置里找不到的服务器按 codemode 处理：宁可多要求脚本，也不要"选上了却调不到"。
+					requiresCodemode: (agent.mcp ?? []).some((name) => exposure.get(name) ?? true),
+				}));
+				return json(res, 200, { agents: agentsWithFlags, tools, skills, pinnedTools: PINNED_TOOLS });
 			} catch (error) {
 				return json(res, 500, { error: error instanceof Error ? error.message : String(error) });
 			}
@@ -772,12 +787,19 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 					...(Number.isInteger(Number(ref.turn)) && Number(ref.turn) > 0 ? { turn: Number(ref.turn) } : {}),
 				}));
 			const clientId = body.clientId ?? body.sid ?? `web-${Math.random().toString(16).slice(2, 8)}`;
-			// 选了 AgentTemplate 就用它；没选 = 老行为（环境默认工具集）。
+			// 选了 AgentTemplate 就用它；没选 = 环境工具集（磁盘或合成卡）。
 			// 选了但不存在直接报错，不静默回退到 web-xxx：那会让“页面配了但没生效”变成默认行为。
+			// 已有会话不在这里解析默认卡：由 Chat 按 session 里的 template entry 恢复（没有 entry = 环境卡）。
+			const openingSession = Boolean(body.sessionId);
 			const requestedAgent = typeof body.agentId === 'string' ? body.agentId.trim() : '';
-			const card = requestedAgent ? await cardById(requestedAgent).catch(() => undefined) : undefined;
+			const card = requestedAgent
+				? await cardById(requestedAgent).catch(() => undefined)
+				: openingSession
+					? undefined
+					: await environmentCard();
 			if (requestedAgent && !card) return json(res, 400, { error: `未知 agent 模板：${requestedAgent}` });
-			const agentId = card?.id ?? `web-${clientId.slice(0, 8)}`;
+			// 环境卡不改变 agentId 口径：默认会话仍是 web-<client>，历史统计/归档不受影响。
+			const agentId = card && card.kind !== 'environment' ? card.id : `web-${clientId.slice(0, 8)}`;
 			let chat = body.sessionId ? chats.find(body.sessionId) : undefined;
 			if (!chat && body.sessionId) {
 				chat = await chats.open({
@@ -1270,7 +1292,6 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			if (!chat) return json(res, 404, { error: 'session not found' });
 			if (body.model) await chat.setModel(body.model);
 			if (body.thinking) chat.setThinking(body.thinking);
-			if (Array.isArray(body.tools) && body.tools.length) chat.setTools(body.tools);
 			return json(res, 200, chat.stats());
 		}
 
@@ -1317,6 +1338,11 @@ try {
 } catch (error) {
 	process.stderr.write(`[providers] 初始化失败：${error instanceof Error ? error.message : String(error)}\n`);
 }
+// 启动后台刷新工具发现：不阻塞 listen；失败会退回磁盘缓存 / 静态段。
+// 这样"能不能看见扩展工具"不再取决于有没有人打开过 Agent 页。
+void discoverToolSpecs(true).catch((error) => {
+	process.stderr.write(`[agents] 启动工具发现失败：${error instanceof Error ? error.message : String(error)}\n`);
+});
 const server = createServer((req, res) => {
 	handler(req, res).catch((error) => json(res, 500, { error: String(error) }));
 });

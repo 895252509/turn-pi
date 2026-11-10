@@ -21,7 +21,9 @@ const mainDir = process.env.PI_MAIN_AGENT_DIR ?? join(runtime, 'mainAgent');
 
 const { parseFrontmatter } = await import('@earendil-works/pi-coding-agent');
 // 只读注册表，不建会话：这里要能在没有模型/凭据的 CI 里跑。
+// known 取并集：静态段（内置 + SDK 自定义）∪ PI_TOOLS（可能额外加了扩展工具名）。
 const { TOOLS } = await import(join(root, 'server/chat.ts'));
+const { staticToolSpecs } = await import(join(root, 'server/tools.ts'));
 
 const PINNED = ['cred_list', 'cred_use'];
 
@@ -53,7 +55,7 @@ const asList = (value) => {
 };
 
 const problems = [];
-const known = new Set(TOOLS);
+const known = new Set([...staticToolSpecs().map((tool) => tool.name), ...TOOLS]);
 for (const file of await cardFiles()) {
 	let text;
 	try {
@@ -79,11 +81,12 @@ for (const file of await cardFiles()) {
 
 	if (!tools.length) problems.push({ file, message: 'tools 为空：这个模板建出来的会话没有工具' });
 	const kind = String(frontmatter.kind ?? '');
-	if (!['base', 'domain', 'variant', 'orchestrator'].includes(kind)) {
+	if (!['base', 'domain', 'variant', 'orchestrator', 'environment'].includes(kind)) {
 		problems.push({ file, message: `kind 不合法：${kind || '(空)'}` });
 	}
 	const model = String(frontmatter.model ?? '').trim();
-	if (!model) problems.push({ file, message: 'model 为空：会静默回落到环境默认模型' });
+	// 环境卡的 model/thinking 空 = 继承环境默认，是合法状态；普通模板空着才是坑。
+	if (!model && kind !== 'environment') problems.push({ file, message: 'model 为空：会静默回落到环境默认模型' });
 
 	const label = id || file;
 	if (tools.length) console.log(`${label.padEnd(24)} kind=${kind.padEnd(12)} tools=${tools.join(',')}`);

@@ -97,7 +97,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 |---|---|
 | 对话 | Pi SDK 内嵌；流式输出、思考与工具调用可展开、生成中插话（Enter）与排队（Ctrl/Cmd+Enter） |
 | 轨迹 | 三轮道时间线 + 按时间还原执行过程；展开任一步看该步之前的系统提示词 / 工具 schema / 消息上下文 / 原始 provider payload |
-| Agent 模板 | 左栏「Agent」：把 `runtime/agents/<id>/CARD.md` 当唯一真相，可视化编辑工具 / 技能 / 系统提示词 / 模型；预览用 **dry-run 会话**读出模型真正会收到的提示词（含 token 估算）；支持 fork 与合并 |
+| Agent 模板 | 左栏「Agent」：把 `runtime/agents/<id>/CARD.md` 当唯一真相，可视化编辑工具 / MCP / 技能 / 系统提示词 / 模型；预览用 **dry-run 会话**读出模型真正会收到的提示词（含 token 估算）；支持 fork 与合并。**环境工具集**（`environment`）是默认卡：没选模板的会话都按它装载，不可 fork / 合并 |
 | 技能 | 内容寻址技能库（`runtime/skillstore/<kind>/<name>/<hash>/`）+ 有序组合；左侧「技能」页接入 GitHub 技能市场（Superpowers / OK Skills / GameDev / Anthropic …），可看原文与中文对照、审计后进 prompt；模板只钉引用，注入时现读现验 hash |
 | MCP | 平台托管一份 `runtime/mcp.json`，stdio / streamable HTTP 都支持，带连接测试；默认 `exposure=codemode`，工具只在 codemode 脚本里可达，不占工具声明 |
 | 凭据 | 加密 vault；scoped 凭据给 agent `cred_list` / `cred_use`，审批后发租约 + loopback 代理，真实密钥由服务端注入；env 层保存后即时生效；带轮换、撤销、审计流水 |
@@ -142,6 +142,8 @@ make check          # server 语法（Node 自带 TS 解析器）+ 联网搜索/
 make check-web      # 前端 tsc + 构建 + happy-dom 冒烟（不需要浏览器）
 npm run check:agent-card    # Agent 模板：CARD 校验
 npm run check:agent-spec    # AgentSpec 组装
+npm run check:tools         # 工具注册表 / 解析器（离线）
+npm run check:assembly      # 真会话装配（需要模型运行时，缺了会打印跳过）
 npm run check:mcp           # MCP 管理 API（会去连服务器，离线环境请加超时）
 npm run check:git-panel     # Git tab 数据装配
 npm run check:worktree-deps # worktree 依赖共享
@@ -152,7 +154,7 @@ npm run check:worktree-deps # worktree 依赖共享
 诚实清单，都是为了先跑通而留的：
 
 - **单用户**：一个访问 token、所有会话共享一个运行态。没有多用户、没有 RBAC、没有按人隔离的会话。
-- **「域（domain）」目前只是标签**：设置页可以填，会存进会话，但还没有基于它的分组或权限。
+- **「域（domain）」目前只是标签**：CARD 里有这个字段，但没有 UI 入口，也没有基于它的分组或权限。
 - **没有数据库**：状态都是文件，单进程内串行写。要横向扩就得先换掉这一层。
 - **中文界面**：UI 与文档目前是中文，没有 i18n。
 - **移动端**：能看能发，但右栏与 Git 图在窄屏是降级体验。

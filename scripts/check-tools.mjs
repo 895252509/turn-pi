@@ -1,0 +1,182 @@
+/**
+ * 回归检查：工具注册表（静态段）必须自洽，并且与散落在各处的旧名单一致。
+ *
+ *   node scripts/check-tools.mjs
+ *
+ * 为什么需要它：这次改动的目标是把"工具存在"从五处（PI_TOOLS / Chat.init 闭包 /
+ * PINNED_TOOLS / CUSTOM_TOOLS / WRITE_TOOLS）收成一份注册表。收的过程中最容易发生的是
+ * "新表建好了，旧常量没跟上"——会话照跑，但 Agent 页少一个工具、只读工作区多一个写工具。
+ *
+ * 只读静态段，不建会话、不读盘、不需要模型与凭据。
+ * 退出码：任何不一致 → 1。
+ */
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const {
+	CUSTOM_TOOL_META,
+	createCustomTools,
+} = await import(join(root, 'server/custom-tools.ts'));
+const {
+	DEFAULT_ENV_TOOL_NAMES,
+	PINNED_TOOL_NAMES,
+	STATIC_TOOL_META,
+	staticToolSpecs,
+	toolNamesWithTag,
+} = await import(join(root, 'server/tools.ts'));
+const { TOOLS } = await import(join(root, 'server/chat.ts'));
+const { PINNED_TOOLS } = await import(join(root, 'server/agents.ts'));
+const { CUSTOM_TOOLS, DEFAULT_CUSTOM_TOOLS, PINNED_CUSTOM_TOOLS } = await import(
+	join(root, 'server/agent-spec.ts')
+);
+const { WRITE_TOOLS } = await import(join(root, 'server/workspaces.ts'));
+
+const failures = [];
+const checks = [];
+function ok(name, condition, detail) {
+	if (condition) checks.push(name);
+	else failures.push(detail ? `${name} —— ${detail}` : name);
+}
+const names = STATIC_TOOL_META.map((tool) => tool.name);
+const set = new Set(names);
+
+// ── 1. 静态段自洽 ────────────────────────────────────────────────────────
+ok('工具名唯一', set.size === names.length, names.join(','));
+ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify(names) === JSON.stringify([
+	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
+	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
+]), names.join(','));
+
+const VALID_KINDS = new Set(['builtin', 'sdk', 'extension', 'mcp']);
+const VALID_TAGS = new Set(['write', 'network', 'credential', 'meta']);
+for (const tool of STATIC_TOOL_META) {
+	ok(`${tool.name}: kind 合法`, VALID_KINDS.has(tool.kind), tool.kind);
+	ok(`${tool.name}: tags 是数组且合法`, Array.isArray(tool.tags) && tool.tags.every((tag) => VALID_TAGS.has(tag)), JSON.stringify(tool.tags));
+	ok(`${tool.name}: 有 kind 与 defaultOn`, typeof tool.defaultOn === 'boolean', String(tool.defaultOn));
+}
+
+for (const meta of CUSTOM_TOOL_META) {
+	ok(`${meta.name}: label / description / parameters 齐全`, Boolean(meta.label && meta.description && meta.parameters));
+	ok(`${meta.name}: kind 是 sdk`, meta.kind === 'sdk', meta.kind);
+}
+
+// ── 2. 与旧名单一致（防"新表建好、旧常量没跟"） ─────────────────────────────
+ok('PI_TOOLS 里的每个名字都在注册表里', TOOLS.every((name) => set.has(name)), TOOLS.filter((name) => !set.has(name)).join(','));
+ok('固定出口 = cred_list / cred_use', JSON.stringify(PINNED_TOOL_NAMES) === JSON.stringify(['cred_list', 'cred_use']), PINNED_TOOL_NAMES.join(','));
+ok('agents.ts 的 PINNED_TOOLS 与注册表一致', JSON.stringify([...PINNED_TOOLS]) === JSON.stringify(PINNED_TOOL_NAMES), PINNED_TOOLS.join(','));
+ok('agent-spec.ts 的 PINNED_CUSTOM_TOOLS 与注册表一致', JSON.stringify([...PINNED_CUSTOM_TOOLS]) === JSON.stringify(PINNED_TOOL_NAMES), PINNED_CUSTOM_TOOLS.join(','));
+ok('只读工作区摘除名单 = 注册表 write 标签', JSON.stringify(toolNamesWithTag('write')) === JSON.stringify([...WRITE_TOOLS]), `${toolNamesWithTag('write').join(',')} vs ${WRITE_TOOLS.join(',')}`);
+ok('write 标签只出现在 bash / edit / write', JSON.stringify(toolNamesWithTag('write')) === JSON.stringify(['bash', 'edit', 'write']), toolNamesWithTag('write').join(','));
+
+ok('agent-spec 的 CUSTOM_TOOLS 名字都在注册表里', Object.keys(CUSTOM_TOOLS).every((name) => set.has(name)), Object.keys(CUSTOM_TOOLS).filter((name) => !set.has(name)).join(','));
+ok(
+	'可选自定义工具的默认值 = 注册表里非固定的 sdk 工具',
+	JSON.stringify(DEFAULT_CUSTOM_TOOLS) === JSON.stringify(CUSTOM_TOOL_META.filter((tool) => !tool.pinned).map((tool) => tool.name)),
+	`${DEFAULT_CUSTOM_TOOLS.join(',')} vs ${CUSTOM_TOOL_META.filter((tool) => !tool.pinned).map((tool) => tool.name).join(',')}`,
+);
+
+const envBase = [...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_TOOL_NAMES];
+ok('默认环境工具集覆盖 PI_TOOLS + 默认自定义 + 固定出口', envBase.every((name) => DEFAULT_ENV_TOOL_NAMES.includes(name)), envBase.filter((name) => !DEFAULT_ENV_TOOL_NAMES.includes(name)).join(','));
+ok('默认环境工具集没有多余项', DEFAULT_ENV_TOOL_NAMES.every((name) => envBase.includes(name)), DEFAULT_ENV_TOOL_NAMES.filter((name) => !envBase.includes(name)).join(','));
+
+// ── 3. 运行时工厂与元数据同源 ────────────────────────────────────────────
+const stubHost = {
+	chatId: 'check-tools',
+	sessionId: 'check-tools',
+	cwd: root,
+	emit() {},
+	turn: () => 1,
+};
+const built = createCustomTools(stubHost);
+ok('createCustomTools 顺序与 CUSTOM_TOOL_META 一致', JSON.stringify(built.map((tool) => tool.name)) === JSON.stringify(CUSTOM_TOOL_META.map((tool) => tool.name)), built.map((tool) => tool.name).join(','));
+for (const [index, tool] of built.entries()) {
+	const meta = CUSTOM_TOOL_META[index];
+	ok(`${tool.name}: 运行时带 execute`, typeof tool.execute === 'function');
+	ok(`${tool.name}: description / parameters 与元数据同源`, tool.description === meta.description && tool.parameters === meta.parameters);
+	ok(`${tool.name}: promptGuidelines 与元数据同源`, JSON.stringify(tool.promptGuidelines ?? []) === JSON.stringify(meta.promptGuidelines ?? []));
+}
+
+// ── 4. 目录形状 ──────────────────────────────────────────────────────────
+const specs = staticToolSpecs();
+ok('catalog 条目都带 status=available', specs.every((tool) => tool.status === 'available'));
+ok('catalog 与静态段一一对应', specs.length === STATIC_TOOL_META.length && specs.every((tool, index) => tool.name === names[index]));
+
+// ── 5. 解析器：选择 → 事实 ─────────────────────────────────────────────────
+const { applyToolFacts, mergeDiscoveredTools, resolveToolSelection } = await import(join(root, 'server/tools.ts'));
+const fake = (overrides) => ({ name: 'x', kind: 'extension', tags: [], status: 'available', ...overrides });
+
+const unknown = resolveToolSelection({ tools: ['read', 'no_such_tool', 'bash'], registry: specs });
+const mcpSel = resolveToolSelection({
+	tools: ['read'],
+	mcp: ['gh'],
+	registry: [...specs, fake({ name: 'mcp__gh__*', kind: 'mcp', exposure: 'codemode' }), fake({ name: 'mcp__other__*', kind: 'mcp', exposure: 'codemode' })],
+});
+ok('选中的 MCP 命名空间进 tools，未选中的进 excludeTools', mcpSel.tools.includes('mcp__gh__*') && !mcpSel.tools.includes('mcp__other__*') && mcpSel.excludeTools.includes('mcp__other__*'), JSON.stringify(mcpSel));
+ok('codemode-exposure 的 MCP 推导 requiresCodemode', mcpSel.requiresCodemode === true);
+const mcpOff = applyToolFacts(mcpSel, { codemode: 'auto', mcpEnabled: false }, [...specs, fake({ name: 'mcp__gh__*', kind: 'mcp', exposure: 'codemode' })]);
+ok('平台关 MCP 时选中的命名空间也不装', !mcpOff.tools.includes('mcp__gh__*') && mcpOff.omitted.some((item) => item.reason === 'mcp-off'), JSON.stringify(mcpOff));
+ok('未知名字进 omitted，不阻断其余工具', unknown.omitted.some((item) => item.name === 'no_such_tool' && item.reason === 'unknown') && !unknown.tools.includes('no_such_tool'), JSON.stringify(unknown));
+ok('固定出口即使没写也会加回', PINNED_TOOL_NAMES.every((name) => unknown.tools.includes(name)), unknown.tools.join(','));
+
+const excluded = resolveToolSelection({ tools: ['read', 'web_search'], excludeTools: ['web_search'], registry: specs });
+ok('显式排除的名字会从 tools 去掉并记原因', excluded.omitted.some((item) => item.name === 'web_search' && item.reason === 'excluded') && !excluded.tools.includes('web_search'), JSON.stringify(excluded));
+ok('固定出口不受显式排除影响', resolveToolSelection({ tools: ['read'], excludeTools: ['cred_list'], registry: specs }).tools.includes('cred_list'));
+
+const defaults = resolveToolSelection({ tools: [], registry: specs });
+ok('空声明 = 注册表默认集', DEFAULT_ENV_TOOL_NAMES.every((name) => defaults.tools.includes(name)), defaults.tools.join(','));
+
+const deferred = resolveToolSelection({ tools: ['read', 'slow_tool'], registry: [...specs, fake({ name: 'slow_tool', exposure: 'deferred' })] });
+ok('deferred 不启用并记原因', deferred.omitted.some((item) => item.name === 'slow_tool' && item.reason === 'deferred') && !deferred.tools.includes('slow_tool'), JSON.stringify(deferred));
+
+const offline = resolveToolSelection({ tools: ['mcp__gh__search'], registry: [fake({ name: 'mcp__gh__search', kind: 'mcp', exposure: 'codemode', status: 'not-connected' })] });
+ok('未连接的工具不启用并记原因', offline.omitted.some((item) => item.name === 'mcp__gh__search' && item.reason === 'not-connected') && !offline.tools.includes('mcp__gh__search'), JSON.stringify(offline));
+
+const needsScripts = resolveToolSelection({ tools: ['mcp__gh__search'], registry: [fake({ name: 'mcp__gh__search', kind: 'mcp', exposure: 'codemode' })] });
+ok('codemode-exposure 工具会推导 requiresCodemode', needsScripts.requiresCodemode === true && needsScripts.tools.includes('mcp__gh__search'), JSON.stringify(needsScripts));
+
+const readonly = applyToolFacts(defaults, { readonly: true, codemode: 'auto' }, specs);
+ok('只读工作区摘掉 write 标签的工具', ['bash', 'edit', 'write'].every((name) => !readonly.tools.includes(name)) && readonly.tools.includes('read'), readonly.tools.join(','));
+ok('只读摘除记原因', ['bash', 'edit', 'write'].every((name) => readonly.omitted.some((item) => item.name === name && item.reason === 'readonly')), JSON.stringify(readonly.omitted));
+
+const codemodeOff = applyToolFacts(defaults, { codemode: 'off' }, specs);
+ok('codemode off 移除 codemode 并记原因', !codemodeOff.tools.includes('codemode') && codemodeOff.omitted.some((item) => item.name === 'codemode' && item.reason === 'codemode-off'), JSON.stringify(codemodeOff));
+const codemodeOn = applyToolFacts(resolveToolSelection({ tools: ['read'], registry: specs }), { codemode: 'on' }, specs);
+ok('codemode on 确保工具存在', codemodeOn.tools.includes('codemode'), codemodeOn.tools.join(','));
+
+const merged = mergeDiscoveredTools([
+	{ name: 'ext_tool', kind: 'extension', exposure: 'codemode', source: '/tmp/ext.ts' },
+	{ name: 'read', description: 'SDK 提供的 read 描述' },
+], specs);
+const mergedExt = merged.find((tool) => tool.name === 'ext_tool');
+ok('发现段新增工具标记为 extension 且带 exposure', mergedExt?.kind === 'extension' && mergedExt?.exposure === 'codemode', JSON.stringify(mergedExt));
+ok('静态段优先：不覆盖自定义工具的 meta，只补空缺', merged.find((tool) => tool.name === 'read')?.description === 'SDK 提供的 read 描述' && merged.find((tool) => tool.name === 'web_search')?.kind === 'sdk');
+ok('合并后静态名字一个不少', names.every((name) => merged.some((tool) => tool.name === name)));
+
+const unknownCaps = applyToolFacts(resolveToolSelection({ tools: ['ext_tool'], registry: merged }), { readonly: true, codemode: 'auto' }, merged);
+ok('标签未知的发现段工具在只读工作区不装（只读承诺不能靠猜）', !unknownCaps.tools.includes('ext_tool') && unknownCaps.omitted.some((item) => item.name === 'ext_tool' && item.reason === 'readonly'), JSON.stringify(unknownCaps));
+
+// ── 6. 环境卡（合成 / 保留 id / 不可 fork 合并） ───────────────────────────
+const { ENV_AGENT_ID, environmentCard, forkAgent, listAgents, mergeDiff } = await import(join(root, 'server/agents.ts'));
+const env = await environmentCard();
+ok('环境卡 id/kind 固定', env.id === ENV_AGENT_ID && env.kind === 'environment', `${env.id}/${env.kind}`);
+ok('环境卡没有父模板、不可激活', env.parent === null && env.maxActive === 0);
+ok('环境卡 model / thinking 为空 = 继承环境', env.model === '' && env.thinking === '', `${env.model}/${env.thinking}`);
+const envTools = new Set(env.tools);
+ok('环境卡工具 = PI_TOOLS + 默认自定义 + 固定出口', [...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_TOOL_NAMES].every((name) => envTools.has(name)), env.tools.join(','));
+const listed = await listAgents();
+ok('Agent 列表里环境卡排最前', listed[0]?.id === ENV_AGENT_ID, listed.map((card) => card.id).join(','));
+let forkRejected = false;
+try { await forkAgent(ENV_AGENT_ID); } catch { forkRejected = true; }
+ok('环境卡不可 fork', forkRejected);
+let mergeRejected = false;
+try { await mergeDiff(ENV_AGENT_ID); } catch { mergeRejected = true; }
+ok('环境卡不可合并', mergeRejected);
+
+if (failures.length) {
+	console.error(`\n${failures.length} 个问题：`);
+	for (const failure of failures) console.error(`  - ${failure}`);
+	process.exit(1);
+}
+for (const check of checks) void check;
+console.log(`工具注册表自洽（${STATIC_TOOL_META.length} 个工具，${CUSTOM_TOOL_META.length} 个自定义，${PINNED_TOOL_NAMES.length} 个固定出口）`);
