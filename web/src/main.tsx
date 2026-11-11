@@ -11,6 +11,7 @@ migrateLegacyStorageKeys();
 import './styles/tailwind.css';
 import './styles/app.css';
 import './styles/chat.css';
+import './styles/diff.css';
 import './styles/splitter.css';
 import './styles/skills.css';
 import './styles/agents.css';

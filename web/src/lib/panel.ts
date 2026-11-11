@@ -32,6 +32,13 @@ export interface PanelTabSpec {
 	line?: number;
 }
 
+export type DiffTab = {
+	id: `diff:${string}`;
+	kind: 'diff';
+	source: DiffSource;
+	nav: number;
+};
+
 export type PanelTab =
 	| { id: 'guide'; kind: 'guide' }
 	| { id: 'files'; kind: 'files' }
@@ -43,7 +50,16 @@ export type PanelTab =
 			path: string;
 			line?: number;
 			nav: number;
-	  };
+	  }
+	| DiffTab;
+
+/**
+ * 右栏 diff 的两个来源：一次提交里的文件，或工作区（HEAD → 磁盘）里的文件。
+ * `rel` 是仓库相对工作区根的路径（根仓库为空）；`path` 是仓库内相对路径。
+ */
+export type DiffSource =
+	| { kind: 'commit'; root: string; rel: string; sha: string; path?: string }
+	| { kind: 'worktree'; root: string; rel: string; path: string };
 
 export interface GuideEntry {
 	id: string;
@@ -85,6 +101,30 @@ export function createGuideTab(): PanelTab {
 
 export function fileTabId(root: string, path: string): `file:${string}` {
 	return `file:${root}:${path}`;
+}
+
+/** diff tab 身份：来源 + 仓库 + sha/path；同一文件重复打开只切 tab。 */
+export function diffTabId(source: DiffSource): `diff:${string}` {
+	return `diff:${source.kind}:${source.root}:${source.rel}:${
+		source.kind === 'commit' ? source.sha : ''
+	}:${source.path ?? ''}`;
+}
+
+/** tab 标题：文件名；整次提交退回 `提交 <短 sha>`。 */
+export function diffTabTitle(source: DiffSource): string {
+	if (source.path) return basename(source.path);
+	if (source.kind === 'commit') return `提交 ${source.sha.slice(0, 7)}`;
+	return '工作区改动';
+}
+
+export function diffTabTooltip(source: DiffSource): string {
+	const repo = source.rel || '工作区根仓库';
+	const scope = source.kind === 'commit' ? `提交 ${source.sha}` : '工作区（HEAD → 磁盘）';
+	return `${scope}${source.path ? ` · ${source.path}` : ''}\n${repo}`;
+}
+
+export function createDiffTab(source: DiffSource): DiffTab {
+	return { id: diffTabId(source), kind: 'diff', source, nav: 1 };
 }
 
 /** tab 实例化；文件 tab 需要 root + path */
@@ -222,6 +262,23 @@ function validTab(raw: any): PanelTab | null {
 			line: positiveLine(raw.line),
 			nav: Number.isFinite(Number(raw.nav)) ? Math.max(1, Math.floor(Number(raw.nav))) : 1,
 		};
+	}
+	if (raw.kind === 'diff') {
+		const source = raw.source;
+		if (!source || typeof source !== 'object' || (source.kind !== 'commit' && source.kind !== 'worktree')) return null;
+		const root = typeof source.root === 'string' && source.root ? source.root : 'workspace';
+		const rel = normalizeWorkspacePath(typeof source.rel === 'string' ? source.rel : '');
+		const path = normalizeWorkspacePath(typeof source.path === 'string' ? source.path : '');
+		if (rel == null || path == null) return null;
+		if (source.kind === 'commit') {
+			const sha = String(source.sha ?? '').trim();
+			if (!/^[0-9a-f]{4,40}$/i.test(sha)) return null;
+			const tab = createDiffTab({ kind: 'commit', root, rel, sha, ...(path ? { path } : {}) });
+			return { ...tab, nav: Number.isFinite(Number(raw.nav)) ? Math.max(1, Math.floor(Number(raw.nav))) : 1 };
+		}
+		if (!path) return null;
+		const tab = createDiffTab({ kind: 'worktree', root, rel, path });
+		return { ...tab, nav: Number.isFinite(Number(raw.nav)) ? Math.max(1, Math.floor(Number(raw.nav))) : 1 };
 	}
 	return null;
 }

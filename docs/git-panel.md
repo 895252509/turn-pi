@@ -65,6 +65,8 @@
 
 `＋` tab（`GitAddView`）负责手动登记子目录仓库，并列出/移除已登记的条目。
 
+提交详情里的「整次 diff」按钮不传 `path`，一个 tab 里看这次提交的全部文件。
+
 ## 3. API
 
 | 方法 | 路径 | 说明 |
@@ -74,6 +76,7 @@
 | POST | `/api/git/repos/remove?root=…` `{ path }` | 只删手动登记，不动目录 |
 | GET | `/api/git/log?root=…&worktree=…&rel=<仓库相对路径>&limit=200` | 单仓库提交记录 + 泳道布局；`rel` 同样做 realpath containment |
 | GET | `/api/git/commit?root=…&rel=…&sha=<4~40 位十六进制>` | 单条提交详情：提交信息 + 相对第一个父的改动文件与行数 |
+| GET | `/api/git/diff?root=…&rel=…&scope=commit\|worktree&sha=…&path=…` | 只读 unified patch；`path` 省略时提交 diff 覆盖整次提交 |
 | GET | `/api/git/branches?root=…&worktree=…&rel=…` | 本地分支 + 按远端名分组的远端分支（含 ahead/behind、当前分支标记） |
 | GET | `/api/git/log?…&ref=refs/heads/<name>` | 同上，但只走某条 ref；`ref` 只收 `refs/heads|refs/remotes` 下真实存在的引用 |
 
@@ -95,18 +98,25 @@
 
 - **只读**：不提供 stage / commit / branch 切换 / push，避免 agent 与人在同一仓库上互相踩；
   要操作仍走工具调用，人工确认；
-- **没有 diff 页**：点击文件只打开现有文件预览（右栏），看不了「改了什么」；
-  删除的文件只会提示，暂不展示；diff 视图留待后续（见 §5.1）；
+- **diff 只读**：点击改动文件打开右栏 diff 页（提交相对第一个父、工作区相对 HEAD），
+  不提供 stage / unstage / hunk 操作；见 `docs/diff-view.md`；
 - 不监听文件系统：状态变化靠仓库 tab 里的「刷新」按钮（**不自动轮询**，避免大仓库反复 `git status`）；
 - 自动扫描不跟随符号链接、不扫 3 层以上；更深的仓库用「添加子仓库」手动登记；
 - 非 git 工作区（`kind === 'dir'`）不显示这个 tab。
 
 
-## 5.1 后续：diff 页（未做）
+## 5.1 diff 页（A 版已做）
 
-计划：点文件时打开「改动 diff」而不是当前内容，数据从 `git diff`（含 staged）或
-`git show HEAD:path` + 工作区内容生成；只读展示，不提供 hunk 级暂存。
-删除文件用 `git show HEAD:path` 渲染旧内容，仍不写入。
+点提交里的文件 / 未提交改动里的文件，右栏打开 `diff` tab：
+
+- 提交：`git diff <第一个父> <sha> -- <path>`，根提交按空树算；
+- 工作区：`git diff HEAD -- <path>`（staged + unstaged），未跟踪文件用
+  `git diff --no-index /dev/null <path>` 补；
+- 删除/新增/二进制都能显示；patch 超过 200k 字符截断；
+- diff 页仍保留「打开当前文件内容」按钮。
+
+轮次内的 edit patch 与轮末汇总见 `docs/diff-view.md`；整轮净 diff（含 write/bash）
+需要基线快照，仍是 B 版。
 
 ## 6. 代码落点
 
@@ -119,6 +129,8 @@
 | `web/src/components/GitRepoView.tsx` | 单个仓库：头部 + 改动目录树 + 点击文件打开预览 |
 | `web/src/components/GitAddView.tsx` | `＋` tab：手动登记表单 + 已登记条目管理 |
 | `web/src/components/GitGraph.tsx` | 提交记录树：按服务端给的泳道坐标画 SVG（竖线 / 汇入 / 分叉 / dot），整行可点 |
+| `web/src/components/previews/DiffView.tsx` | 右栏 diff 页：提交 / 工作区 patch，打开当前文件、刷新 |
+| `web/src/lib/diff.ts` + `web/src/components/diff/DiffPatch.tsx` | unified patch 解析与只读渲染（行号 / 红绿 / hunk / 二进制） |
 | `web/src/components/GitBranches.tsx` | 左栏分支列表：本地 / 每个远端一组，点一条按它过滤提交 |
 | `web/src/lib/git-tabs.ts` | 纯函数：绑了工作树时标题栏只留工作树那条 tab（`check:git-panel` 里单测） |
 | `web/src/components/ChatPane.tsx` | 每个仓库一个 tab + `＋` tab，按 `workspace.kind === 'git'` 显示 |
@@ -128,7 +140,7 @@
 ## 7. 验收
 
 ```bash
-npm run check:git-panel   # 84 项：扫描边界、去重、越界、手动登记、工作树卡片、提交记录泳道、提交详情、分支列表与 ref 过滤、tab 过滤规则
+npm run check:git-panel   # 109 项：扫描边界、去重、越界、手动登记、工作树卡片、提交记录泳道、提交详情、diff 接口、分支列表与 ref 过滤、tab 过滤规则
 npm run check:web         # typecheck + build + happy-dom 冒烟（含 Git tab 交互）
 ```
 

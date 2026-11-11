@@ -115,6 +115,13 @@ function broadcastStats(stats) {
 
 // ---------- 测试数据 ----------
 const now = Date.now();
+const HISTORY_EDIT_PATCH = `--- a/a.ts
++++ b/a.ts
+@@ -1,3 +1,4 @@
+ const a = 1;
+-const b = 2;
++const b = 3;
++const c = 4;`;
 const history = [
 	{ role: 'user', text: '你好' },
 	{
@@ -124,7 +131,24 @@ const history = [
 		tools: [{ id: 'h-tool-1', name: 'read', detail: 'a.ts', args: '{\n  "path": "a.ts"\n}', result: 'file contents', durationMs: 40 }],
 		completedAt: now - 2000,
 	},
-	{ role: 'assistant', text: '第二轮说明', usage: { input: 10, output: 100, cacheRead: 0, total: 110 }, durationMs: 2000, completedAt: now - 1000 },
+	{
+		role: 'assistant',
+		text: '第二轮说明\n\n```diff\n- old value\n+ new value\n```',
+		tools: [
+			{
+				id: 'h-tool-edit',
+				name: 'edit',
+				detail: 'a.ts',
+				args: '{\n  "path": "a.ts",\n  "edits": []\n}',
+				result: 'Successfully replaced 1 block(s) in a.ts.',
+				patch: HISTORY_EDIT_PATCH,
+				durationMs: 30,
+			},
+		],
+		usage: { input: 10, output: 100, cacheRead: 0, total: 110 },
+		durationMs: 2000,
+		completedAt: now - 1000,
+	},
 ];
 let currentThinking = 'off';
 const baseStats = {
@@ -218,6 +242,7 @@ const trajectorySnapshot = {
 							args: '{\n  "path": "a.ts"\n}',
 							status: 'ok',
 							result: 'file contents',
+							patch: HISTORY_EDIT_PATCH,
 							startedAt: now - 1000,
 							finishedAt: now - 960,
 							durationMs: 40,
@@ -650,6 +675,27 @@ const gitBranchMock = {
 };
 const gitLogLoads = [];
 const gitCommitLoads = [];
+const gitDiffLoads = [];
+const COMMIT_DIFF_MOCK = `diff --git a/web/src/app.ts b/web/src/app.ts
+index 1111111..2222222 100644
+--- a/web/src/app.ts
++++ b/web/src/app.ts
+@@ -1,3 +1,4 @@
+ export const commitFile = true;
+-export const legacy = true;
++export const diffView = true;`;
+const WORKTREE_DIFF_MOCK = `diff --git a/demo.ts b/demo.ts
+index 3333333..4444444 100644
+--- a/demo.ts
++++ b/demo.ts
+@@ -1,4 +1,5 @@
+ export function demo() {
+-  const value = 1;
++  const value = 2;
++  const diffView = true;
+
+  return value;
+ }`;
 const gitCommitMock = {
 	sha: 'm1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1m1',
 	short: 'm1m1m1',
@@ -934,6 +980,20 @@ globalThis.fetch = async (url, options = {}) => {
 	if (path === '/api/git/commit' && method === 'GET') {
 		gitCommitLoads.push(raw);
 		return json(gitCommitMock);
+	}
+	if (path === '/api/git/diff' && method === 'GET') {
+		gitDiffLoads.push(raw);
+		const params = new URL(raw, 'http://x').searchParams;
+		const scope = params.get('scope') === 'worktree' ? 'worktree' : 'commit';
+		return json({
+			scope,
+			rel: '',
+			path: params.get('path'),
+			sha: scope === 'commit' ? (params.get('sha') ?? undefined) : undefined,
+			patch: scope === 'worktree' ? WORKTREE_DIFF_MOCK : COMMIT_DIFF_MOCK,
+			truncated: false,
+			binary: false,
+		});
 	}
 	if (path === '/api/git/repos' && method === 'POST') {
 		gitRepoAddCalls.push(body);
@@ -1464,6 +1524,31 @@ historyTool?.querySelector('.tool-expand')?.click();
 await waitFor('收起历史工具', () => historyTool?.querySelector('.tool-body') == null);
 assert(historyTool?.querySelector('.tool-expand')?.getAttribute('aria-expanded') === 'false', '再次点击收起工具');
 
+// 历史 edit 的 patch：展开工具行直接显示 diff
+const editTool = $$('.msg.assistant .tools .tool').find((node) => node.textContent.includes('edit'));
+assert(editTool !== undefined, '历史 edit 工具行存在');
+editTool?.querySelector('.tool-expand')?.click();
+await waitFor('edit 工具行显示 patch', () => editTool?.querySelector('.tool-diff .diff-line.add') != null);
+assert(text('.msg.assistant .tool-diff .diff-file-name').includes('a.ts'), 'edit patch 显示文件路径');
+assert($$('.msg.assistant .tool-diff .diff-line.del').length === 1, 'edit patch 删除行单独上色');
+editTool?.querySelector('.tool-expand')?.click();
+await waitFor('收起 edit 工具', () => editTool?.querySelector('.tool-body') == null);
+
+// ```diff 围栏：按行首字符上色
+assert($('.msg.assistant .code-diff .diff-line.add') !== null, 'markdown diff 围栏的新增行上色');
+assert($('.msg.assistant .code-diff .diff-line.del') !== null, 'markdown diff 围栏的删除行上色');
+
+// 轮次 edit 汇总：默认收起，展开后按文件看 patch
+const turnEdits = $('.turn-edits');
+assert(turnEdits !== null, '轮次末尾出现 edit 汇总');
+assert(text('.turn-edits-head').includes('本轮编辑 1 个文件'), '汇总显示文件数');
+$('.turn-edits-head')?.click();
+await waitFor('展开 edit 汇总', () => $('.turn-edits-file') !== null);
+assert(text('.turn-edits-file').includes('a.ts'), '汇总按文件分组');
+$('.turn-edits-file')?.click();
+await waitFor('展开文件 patch', () => $('.turn-edits-patches .diff-line.add') !== null);
+assert($('.turn-edits-patches .diff-file-name') !== null, '卡片里的 patch 复用同一个 diff 渲染');
+
 assert(text('#chat-model') === 'Beam Free', '头部模型名');
 
 // ---------- 会话级 codemode 策略：只回显，会话内不可改 ----------
@@ -1782,6 +1867,7 @@ assert(text('.traj-row.traj-kind-tool .traj-row-preview').startsWith('read'), '�
 $('.traj-row.traj-kind-tool .traj-row-head')?.click();
 await waitFor('轨迹工具展开', () => text('.traj-row.traj-kind-tool .traj-row-body').includes('"path"'));
 assert(text('.traj-row.traj-kind-tool .traj-row-body').includes('file contents'), '轨迹工具显示结果');
+assert($('.traj-row.traj-kind-tool .traj-card-diff .diff-line.add') !== null, '轨迹工具也能显示 edit patch');
 $('#tab-chat')?.click();
 await waitFor('切回对话 tab', () => $('#messages')?.hidden === false);
 assert($('#tab-chat')?.getAttribute('aria-selected') === 'true', '切回对话 tab');
@@ -2069,13 +2155,45 @@ assert($$('.git-commit-file .git-code.added').length === 1, '新增文件用 A �
 assert($$('.git-commit-file .git-code.deleted').length === 1, '删除文件用 D 标记');
 assert(text('.git-commit-file').includes('+12'), '文件行显示行内增删');
 
-// 点文件 → 右栏打开预览
+// 整次提交 diff：不传 path，一个 tab 里看全部文件
+$('.git-diff-btn')?.click();
+await waitFor('整次提交 diff 打开', () => $('.panel-page.active .diff-view') !== null && gitDiffLoads.length > 0);
+const wholeCommitUrl = decodeURIComponent(gitDiffLoads.at(-1));
+assert(
+	wholeCommitUrl.includes('scope=commit') && wholeCommitUrl.includes('sha=m1m1m1') && !wholeCommitUrl.includes('path='),
+	'整次提交 diff 不带 path',
+	wholeCommitUrl,
+);
+assert(text('.panel-page.active .diff-file-name').includes('web/src/app.ts'), '整次提交 diff 包含文件');
+
+// 点文件 → 右栏打开改动 diff
+const diffLoadsBeforeFile = gitDiffLoads.length;
 $$('.git-commit-file').find((row) => row.textContent.includes('web/src/app.ts'))?.click();
 await waitFor(
-	'点提交里的文件打开预览',
+	'点提交里的文件打开 diff',
+	() =>
+		gitDiffLoads.length > diffLoadsBeforeFile &&
+		$('.panel-tab.active .panel-tab-name')?.textContent === 'app.ts' &&
+		$$('.panel-page.active .diff-line.add').length > 0,
+);
+const commitDiffUrl = decodeURIComponent(gitDiffLoads.at(-1));
+assert(
+	commitDiffUrl.includes('scope=commit') && commitDiffUrl.includes('sha=m1m1m1') && commitDiffUrl.includes('path=web/src/app.ts'),
+	'提交 diff 请求带 scope / sha / path',
+	commitDiffUrl,
+);
+assert(text('.panel-page.active .diff-file-name').includes('web/src/app.ts'), 'diff 页显示文件名');
+assert($$('.panel-page.active .diff-line.del').length === 1, 'diff 删除行渲染');
+assert(text('.panel-page.active .diff-ln') === '1', 'diff 显示行号');
+assert(text('.panel-page.active .diff-scope-badge').includes('提交'), 'diff 页标明来源是提交');
+
+// diff 页仍能跳到当前文件内容
+$('.panel-page.active [title="在文件面板打开当前内容"]')?.click();
+await waitFor(
+	'diff 页打开当前文件',
 	() => $('.panel-page.active .cm-content')?.textContent?.includes('commitFile') === true,
 );
-assert($('.panel-page.active .cm-content')?.textContent?.includes('commitFile') === true, '提交里的文件能打开内容');
+assert($('.panel-page.active .cm-content')?.textContent?.includes('commitFile') === true, 'diff 页可以查看当前文件');
 
 // ---------- 左栏分支列表：本地 + 每个远端一组 ----------
 assert($('.git-branches') !== null, '提交树左侧有分支列表');
@@ -2141,10 +2259,23 @@ await waitFor('展开 docs 目录', () => $$('.git-detail .git-file-row').length
 const demoRow = $$('.git-detail .git-file-row').find((row) => row.textContent.includes('demo.ts'));
 demoRow?.click();
 await waitFor(
-	'点改动文件打开预览',
+	'点改动文件打开工作区 diff',
+	() => $('.panel-page.active .diff-view') !== null && $$('.panel-page.active .diff-line.add').length > 0,
+);
+const worktreeDiffUrl = decodeURIComponent(gitDiffLoads.at(-1));
+assert(
+	worktreeDiffUrl.includes('scope=worktree') && worktreeDiffUrl.includes('path=demo.ts'),
+	'工作区 diff 请求带 scope=worktree 与 path',
+	worktreeDiffUrl,
+);
+assert(text('.panel-page.active .diff-file-name').includes('demo.ts'), '工作区 diff 显示文件');
+assert(text('.panel-page.active .preview-banner').includes('HEAD'), '工作区 diff 标出比较基准');
+$('.panel-page.active [title="在文件面板打开当前内容"]')?.click();
+await waitFor(
+	'工作区 diff 打开当前文件',
 	() => $('.panel-page.active .cm-content')?.textContent?.includes('export function demo') === true,
 );
-assert($('.panel-page.active .cm-content')?.textContent?.includes('export function demo') === true, '点击改动文件看到内容');
+assert($('.panel-page.active .cm-content')?.textContent?.includes('export function demo') === true, '工作区 diff 也能跳到文件内容');
 
 // ---------- 「＋」页：手动登记 / 移除 ----------
 $('#tab-git-add')?.click();
@@ -2459,6 +2590,25 @@ assert(text('.msg.assistant .tools .tool .tool-body').includes('"pattern": "TODO
 assert(text('.msg.assistant .tools .tool .tool-body').includes('TODO demo.ts'), '实时工具展开显示结果');
 running?.querySelector('.tool-expand')?.click();
 await waitFor('收起实时工具', () => running?.querySelector('.tool-body') == null);
+
+// 实时 edit：SSE 的 tool 结束事件带上 patch，展开就能看 diff
+source.emit('tool', { id: 't-edit', name: 'edit', args: { path: 'a.ts' }, status: 'running' });
+await waitFor('实时 edit 行出现', () => $$('.tool').some((node) => node.textContent.includes('edit')));
+const liveEdit = $$('.tool').find((node) => node.textContent.includes('edit'));
+source.emit('tool', {
+	id: 't-edit',
+	name: 'edit',
+	status: 'ok',
+	detail: 'Successfully replaced 1 block(s) in a.ts.',
+	result: 'Successfully replaced 1 block(s) in a.ts.',
+	patch: HISTORY_EDIT_PATCH,
+});
+await waitFor('实时 edit 行结束', () => liveEdit?.className === 'tool ok');
+liveEdit?.querySelector('.tool-expand')?.click();
+await waitFor('实时 edit 显示 patch', () => liveEdit?.querySelector('.tool-diff .diff-line.add') != null);
+assert(liveEdit?.querySelector('.tool-diff .diff-file-name')?.textContent.includes('a.ts'), '实时 edit patch 直接渲染');
+liveEdit?.querySelector('.tool-expand')?.click();
+await waitFor('收起实时 edit', () => liveEdit?.querySelector('.tool-body') == null);
 
 // 工具批次结束后的第一段输出 = 新的一步，底部步数应实时 +1
 const stepBefore = Number(text('#step-n'));

@@ -25,6 +25,7 @@ import {
 	type NotifySettings,
 } from './notify';
 import {
+	createDiffTab,
 	createGuideTab,
 	createPanelTab,
 	fileTabId,
@@ -33,6 +34,7 @@ import {
 	pathForWorkspace,
 	savePanelState,
 	sameTabKind,
+	type DiffSource,
 	type PanelTab,
 } from './panel';
 import { currentHash, parseViewHash, writeViewHash, type AppView } from './view';
@@ -288,6 +290,7 @@ function toolRows(tools: {
 	durationMs?: number;
 	path?: string;
 	line?: number;
+	patch?: string;
 	children?: NestedToolCall[];
 }[]) {
 	return tools.map((tool) => ({
@@ -300,6 +303,7 @@ function toolRows(tools: {
 		durationMs: tool.durationMs,
 		path: tool.path,
 		line: tool.line,
+		patch: tool.patch,
 		children: tool.children,
 	}));
 }
@@ -507,6 +511,7 @@ function mergeLive(items: Item[], live: LiveState, baseline?: TurnCounters) {
 									detail: liveRow.detail ?? row.detail,
 									args: row.args ?? liveRow.args,
 									result: liveRow.result ?? row.result,
+									patch: liveRow.patch ?? row.patch,
 									durationMs: liveRow.durationMs ?? row.durationMs,
 									children: liveRow.children ?? row.children,
 								}
@@ -899,6 +904,8 @@ export interface ChatStore {
 	openFile: (path: string, options?: { root?: string; line?: number }) => void;
 	/** 按 pi-resource:// 地址打开右栏文件；跨会话时先走 /api/files/resolve */
 	openAddress: (address: string) => Promise<void>;
+	/** 打开右栏 diff tab（提交文件 / 工作区文件） */
+	openDiff: (source: DiffSource) => void;
 	closePanelTab: (id: string) => void;
 	activatePanelTab: (id: string) => void;
 	bumpPanelRefresh: () => void;
@@ -2437,6 +2444,31 @@ export const useStore = create<ChatStore>((set, get) => ({
 		}
 	},
 
+	openDiff: (source) => {
+		const tab = createDiffTab(source);
+		const tabs = [...get().panelTabs];
+		const index = tabs.findIndex((item) => item.id === tab.id);
+		if (index >= 0) {
+			const current = tabs[index];
+			if (current.kind === 'diff') {
+				tabs[index] = {
+					...current,
+					source: tab.source,
+					nav: Number.isFinite(Number(current.nav)) ? Number(current.nav) + 1 : 2,
+				};
+			}
+		} else {
+			tabs.push(tab);
+		}
+
+		set({
+			panelVisible: true,
+			panelTabs: tabs,
+			activeTabId: tab.id,
+			drawer: isMobileViewport() ? 'panel' : get().drawer,
+		});
+	},
+
 	closePanelTab: (id) => {
 		const tabs = [...get().panelTabs];
 		const index = tabs.findIndex((tab) => tab.id === id);
@@ -2630,6 +2662,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 					args: toolArgsText(payload.args),
 					path: info.path,
 					line: info.line,
+					patch: typeof payload.patch === 'string' ? payload.patch : undefined,
 					children,
 				};
 				set((s) => {
@@ -2663,6 +2696,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 													status: payload.status === 'error' ? 'error' : 'ok',
 													detail,
 													result: result || tool.result,
+													patch: typeof payload.patch === 'string' ? payload.patch : tool.patch,
 													durationMs: payload.durationMs ?? tool.durationMs,
 													children: children ?? tool.children,
 												}

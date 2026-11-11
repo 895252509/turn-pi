@@ -24,6 +24,26 @@ export interface MarkdownOptions {
 	resolveFileRef?: (href: string) => string | null;
 }
 
+/** ```diff 围栏：按行首字符给整行上色，不依赖语法高亮器。 */
+function diffLineClass(line: string): string {
+	if (
+		/^(?:diff --git |index |--- |\+\+\+ |new file mode |deleted file mode |old mode |new mode |similarity index |rename from |rename to |Binary files |GIT binary patch|\\ No newline)/.test(
+			line,
+		)
+	)
+		return 'meta';
+	if (line.startsWith('@@')) return 'hunk';
+	if (line.startsWith('+')) return 'add';
+	if (line.startsWith('-')) return 'del';
+	return 'ctx';
+}
+
+function renderDiffLines(lines: string[]): string {
+	return lines
+		.map((line) => `<span class="diff-line ${diffLineClass(line)}">${line ? escape(line) : ' '}</span>`)
+		.join('');
+}
+
 function inline(text: string, options?: MarkdownOptions): string {
 	let out = escape(text);
 	out = out.replace(/`([^`\n]+)`/g, '<code>$1</code>');
@@ -103,7 +123,13 @@ export function renderMarkdown(source: string, options?: MarkdownOptions): strin
 				i += 1;
 			}
 			if (i < lines.length) i += 1;
-			out.push(`<div class="code-block"${lang ? ` data-lang="${escape(lang)}"` : ''}><pre><code>${escape(buffer.join('\n'))}</code></pre></div>`);
+			const diff = /^(?:diff|patch)$/i.test(lang);
+			const body = diff
+				? renderDiffLines(buffer)
+				: escape(buffer.join('\n'));
+			out.push(
+				`<div class="code-block${diff ? ' code-diff' : ''}"${lang ? ` data-lang="${escape(lang)}"` : ''}><pre><code>${body}</code></pre></div>`,
+			);
 			continue;
 		}
 
