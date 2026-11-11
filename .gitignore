@@ -51,6 +51,11 @@ runtime/skill-market-content.json.*.tmp
 runtime/mcp.json
 runtime/mcp.json.*.tmp
 
+# 运行态产物：环境 Agent 卡（由 PI_TOOLS 合成，base/ 才是手写资产）与工具审计流水
+runtime/agents/environment/
+runtime/tool-audit.jsonl
+runtime/tool-audit.jsonl.1
+
 # 运行日志：deploy-idle / pull-idle 的滚动日志与搜索审计流水
 runtime/*.log
 runtime/search-audit.jsonl
