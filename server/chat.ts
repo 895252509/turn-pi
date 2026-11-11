@@ -555,6 +555,8 @@ type HistoryTool = {
 	args?: string;
 	result?: string;
 	durationMs?: number;
+	/** edit 工具自带的 unified patch；其它工具没有 */
+	patch?: string;
 	/** codemode 的嵌套调用日志 */
 	children?: NestedToolCall[];
 };
@@ -608,6 +610,19 @@ function scriptPreview(code: string): string {
 }
 
 const NESTED_CALL_LIMIT = 40;
+const PATCH_LIMIT = 60_000;
+
+/**
+ * edit 工具的 toolResult.details 里带着 unified patch（Pi 自己生成）。
+ * 这是唯一“零采集成本”的 diff 来源：write / bash 都没有。
+ */
+function editPatchOf(toolName: unknown, details: unknown): string | undefined {
+	if (String(toolName ?? '') !== 'edit') return undefined;
+	const source = details as { patch?: unknown } | undefined;
+	// 只用 patch：details.diff 是带行号的展示文本，不是 unified diff。
+	const text = typeof source?.patch === 'string' ? source.patch.trim() : '';
+	return text ? clipText(text, PATCH_LIMIT) : undefined;
+}
 
 /**
  * codemode 的 `details.calls`：脚本里 `tools.xxx()` 的调用日志。
@@ -715,8 +730,11 @@ function historyItemOf(message: any, completedAt?: number): HistoryMessage | nul
 
 function toolResultsById(
 	messages: any[],
-): Map<string, { text: string; isError: boolean; durationMs?: number; children?: NestedToolCall[] }> {
-	const results = new Map<string, { text: string; isError: boolean; durationMs?: number; children?: NestedToolCall[] }>();
+): Map<string, { text: string; isError: boolean; durationMs?: number; patch?: string; children?: NestedToolCall[] }> {
+	const results = new Map<
+		string,
+		{ text: string; isError: boolean; durationMs?: number; patch?: string; children?: NestedToolCall[] }
+	>();
 	for (const message of messages) {
 		if (message?.role !== 'toolResult') continue;
 		const id = String(message.toolCallId ?? '');
@@ -725,6 +743,8 @@ function toolResultsById(
 			text: textBlocks(message.content),
 			isError: Boolean(message.isError),
 			durationMs: Number.isFinite(Number(message.durationMs)) ? Number(message.durationMs) : undefined,
+			// edit 的 unified patch；其它工具没有这一项
+			patch: editPatchOf(message.toolName, message.details),
 			// codemode 的嵌套调用日志；其它工具没有这一项
 			children: nestedCallsOf(message.details),
 		});
@@ -735,7 +755,7 @@ function toolResultsById(
 /** 把 toolResult 消息挂回同一轮的 toolCall，展开工具行时才能看到结果。 */
 function attachToolResults(
 	items: HistoryMessage[],
-	results: Map<string, { text: string; isError: boolean; durationMs?: number; children?: NestedToolCall[] }>,
+	results: Map<string, { text: string; isError: boolean; durationMs?: number; patch?: string; children?: NestedToolCall[] }>,
 ): HistoryMessage[] {
 	for (const item of items) {
 		if (!item.tools?.length) continue;
@@ -747,6 +767,7 @@ function attachToolResults(
 				ok: !result.isError,
 				result: clipText(result.text, 4000),
 				durationMs: result.durationMs,
+				patch: result.patch,
 				children: result.children,
 			};
 		});
@@ -975,6 +996,7 @@ function buildTrajectory(entries: any[]) {
 				tool.isError = Boolean(message.isError);
 				tool.result = clipText(textBlocks(message.content), 4000);
 				tool.durationMs = Number.isFinite(Number(message.durationMs)) ? Number(message.durationMs) : undefined;
+				tool.patch = editPatchOf(message.toolName, message.details);
 				tool.children = nestedCallsOf(message.details);
 				tool.finishedAt = time;
 				tool.startedAt = time != null && tool.durationMs != null ? Math.max(0, time - tool.durationMs) : time;
@@ -2217,12 +2239,14 @@ export class Chat {
 				});
 			}
 			const children = nestedCallsOf(event.result?.details);
+			const patch = editPatchOf(event.toolName, event.result?.details);
 			const entry = this.live?.tools.find((t) => t.id === event.toolCallId);
 			if (entry) {
 				entry.status = event.isError ? 'error' : 'ok';
 				entry.detail = detail;
 				entry.result = clipText(result, 4000);
 				entry.durationMs = Number.isFinite(Number(event.durationMs)) ? Number(event.durationMs) : undefined;
+				entry.patch = patch;
 				if (children) entry.children = children;
 			}
 			this.lastActiveAt = Date.now();
@@ -2234,6 +2258,7 @@ export class Chat {
 				detail,
 				result: clipText(result, 4000),
 				durationMs: event.durationMs,
+				patch,
 				children: children ?? entry?.children,
 			});
 			this.emitStats();

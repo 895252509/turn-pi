@@ -37,6 +37,10 @@ const MAX_LOG = 200;
 /** 单条提交最多列多少个改动文件：够看清一次提交，又不至于把巨型合并塞给浏览器。 */
 const MAX_COMMIT_FILES = 500;
 const MAX_LOG_LIMIT = 500;
+/** patch 文本上限：够读完一个正常文件的改动，超过就只给前半段。 */
+const MAX_PATCH_CHARS = 200_000;
+/** git diff 的输出缓冲上限：超过直接报“太大”，避免巨型二进制把进程内存吃光。 */
+const MAX_PATCH_BUFFER = 16 * 1024 * 1024;
 /** 目录扫描结果缓存：只缓存「哪些子目录是仓库」，仓库状态每次都现读。 */
 const SCAN_TTL_MS = 15_000;
 
@@ -888,6 +892,126 @@ export async function gitCommit(
 	};
 }
 
+export interface GitDiffResult {
+	scope: 'commit' | 'worktree';
+	/** 仓库相对工作区根的路径；根仓库为空 */
+	rel: string;
+	/** 仓库内相对路径；null 表示整次提交 / 整个工作区 */
+	path: string | null;
+	sha?: string;
+	patch: string;
+	truncated: boolean;
+	binary: boolean;
+}
+
+/**
+ * 跑一条可能“有差异就返回 1”的 git 命令（`diff --no-index`）。
+ * 其它错误照常抛出；输出超缓冲上限时给一个明确的状态码，前端好提示。
+ */
+async function gitPatchOutput(cwd: string, args: string[]): Promise<string> {
+	try {
+		const { stdout } = await execFileAsync('git', args, {
+			cwd,
+			timeout: 30_000,
+			maxBuffer: MAX_PATCH_BUFFER,
+			// GIT_LITERAL_PATHSPECS：路径按字面量处理，避免 `:` / `*` 被当成 pathspec 魔法。
+			env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_LITERAL_PATHSPECS: '1' },
+		});
+		return String(stdout);
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException & { stdout?: string | Buffer; code?: number | string };
+		if ((err.code === 0 || err.code === 1) && err.stdout != null) return String(err.stdout);
+		if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+			throw new GitError(413, 'git/diff-too-large', 'diff 太大，面板里放不下；请用命令行查看');
+		}
+		throw error;
+	}
+}
+
+function clipPatch(raw: string): { patch: string; truncated: boolean; binary: boolean } {
+	const text = raw.replace(/\r\n/g, '\n');
+	const binary = /^Binary files .* differ$/m.test(text) || /^GIT binary patch$/m.test(text);
+	if (text.length <= MAX_PATCH_CHARS) return { patch: text.trim(), truncated: false, binary };
+	let cut = text.slice(0, MAX_PATCH_CHARS);
+	const lineEnd = cut.lastIndexOf('\n');
+	if (lineEnd > 0) cut = cut.slice(0, lineEnd);
+	return { patch: cut, truncated: true, binary };
+}
+
+/**
+ * 只读 diff：提交（相对第一个父提交，与提交详情的文件清单同基准）
+ * 或工作区（HEAD → 工作树，untracked 用 `--no-index /dev/null` 补）。
+ */
+export async function gitDiff(
+	input: PanelQuery & { rel?: string; sha?: string; path?: string; scope?: string },
+): Promise<GitDiffResult> {
+	const root = await resolvePanelRoot(input);
+	const rel = normalizeRel(String(input.rel ?? ''));
+	const real = await resolveRepoRoot(root, rel);
+	const scope = input.scope === 'worktree' ? 'worktree' : 'commit';
+	const file = normalizeRel(String(input.path ?? ''));
+	if (file.startsWith(':')) throw badRequest('路径不合法');
+
+	// 固定 prefix / 关闭外部 diff / 不转义非 ASCII 路径：前端解析器只认标准 unified 头。
+	const args = [
+		'-c', 'core.quotePath=false',
+		'diff', '--no-color', '--no-ext-diff', '--no-renames', '-U3',
+		'--src-prefix=a/', '--dst-prefix=b/',
+	];
+	let sha: string | undefined;
+	if (scope === 'commit') {
+		const requested = String(input.sha ?? '').trim();
+		// 与提交详情同样的白名单：只收 4~40 位十六进制，挡住任意 revision 与 --option
+		if (!/^[0-9a-f]{4,40}$/i.test(requested)) throw badRequest('提交号不合法');
+		const full = await git(real, ['rev-parse', '--verify', '--quiet', `${requested}^{commit}`]).catch(() => '');
+		if (!full) throw notFound(`找不到提交：${requested}`);
+		const parents = await git(real, ['rev-list', '--parents', '-n', '1', full]).catch(() => '');
+		const base = parents.split(/\s+/).filter(Boolean)[1] ?? EMPTY_TREE;
+		args.push(base, full);
+		sha = full;
+	} else {
+		args.push('HEAD');
+	}
+	if (file) args.push('--', file);
+
+	let raw = await gitPatchOutput(real, args).catch((error) => {
+		// 空仓库还没有 HEAD：工作区 diff 按“没有差异”处理；提交 diff 的错误照常抛。
+		if (scope === 'worktree') return '';
+		throw error;
+	});
+
+	// 未跟踪文件不在 `git diff HEAD` 里：单独用 --no-index 与 /dev/null 比一次。
+	if (scope === 'worktree' && file && !raw.trim()) {
+		const status = await gitPatchOutput(real, [
+			'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', file,
+		]).catch(() => '');
+		const untracked = status
+			.split('\0')
+			.some((entry) => entry.slice(0, 2) === '??' && entry.slice(3) === file);
+		if (untracked) {
+			const absolute = resolve(real, file);
+			if (!within(absolute, real)) throw outsideRoot();
+			// 用仓库内相对路径而不是绝对路径：--no-index 会把绝对路径去掉开头的 / 当标题，
+			// 相对路径得到的 `a/<path>` / `b/<path>` 才是正常的 diff 头。
+			raw = await gitPatchOutput(real, [
+				'-c', 'core.quotePath=false',
+				'diff', '--no-index', '--no-color', '-U3', '--src-prefix=a/', '--dst-prefix=b/', '--', '/dev/null', file,
+			]);
+		}
+	}
+
+	const { patch, truncated, binary } = clipPatch(raw);
+	return {
+		scope,
+		rel: relative(root.path, real),
+		path: file || null,
+		sha,
+		patch,
+		truncated,
+		binary,
+	};
+}
+
 export interface GitLogResult {
 	rel: string;
 	path: string;
@@ -992,6 +1116,20 @@ export async function handleGit(req: IncomingMessage, res: ServerResponse, url: 
 					...query,
 					rel: url.searchParams.get('rel') ?? '',
 					sha: url.searchParams.get('sha') ?? '',
+				}),
+			);
+		}
+		if (endpoint === 'diff') {
+			if (method !== 'GET') throw new GitError(405, 'git/method-not-allowed', '只支持 GET');
+			return sendJson(
+				res,
+				200,
+				await gitDiff({
+					...query,
+					rel: url.searchParams.get('rel') ?? '',
+					scope: url.searchParams.get('scope') ?? 'commit',
+					sha: url.searchParams.get('sha') ?? '',
+					path: url.searchParams.get('path') ?? '',
 				}),
 			);
 		}

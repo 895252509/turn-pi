@@ -142,6 +142,14 @@ check(worktreeCard?.branch === worktree.branch, '工作树卡片用它的分支�
 check(worktreeCard?.rel === '', '工作树卡片 rel 为空（路径在工作区外）', worktreeCard?.rel);
 check(panel.repos[0]?.source === 'root', '根仓库排在最前', names(panel));
 
+// 工作树作为 root 时的 diff：路径在工作区外，但 root = worktree id 也能解析
+await writeFile(join(worktree.path, 'wt-notes.txt'), 'from worktree\n');
+const worktreeRootDiff = await gitPanel.gitDiff({
+	root: worktree.id, scope: 'worktree', path: 'wt-notes.txt',
+});
+check(worktreeRootDiff.rel === '', '工作树 diff 的 rel 为空', worktreeRootDiff.rel);
+check(worktreeRootDiff.patch.includes('+from worktree'), '工作树里的未跟踪文件也能出 diff', worktreeRootDiff.patch);
+
 // ---------- 7. 提交记录：泳道布局、ref、limit、路径边界 ----------
 const graphRepo = join(ws, 'graph');
 await mkdir(graphRepo, { recursive: true });
@@ -279,7 +287,106 @@ await expectError('过滤任意 revision', () => gitPanel.gitLog({ root: 'worksp
 await expectError('过滤注入参数', () => gitPanel.gitLog({ root: 'workspace', rel: 'graph', ref: '--upload-pack=x' }), 400);
 await expectError('分支列表越界', () => gitPanel.gitBranches({ root: 'workspace', rel: '../outside' }), 403);
 
-// ---------- 10. 仓库 tab 的过滤规则（纯函数） ----------
+// ---------- 10. diff：提交（相对第一个父）/ 工作区（HEAD → 磁盘） ----------
+const diffRepo = join(ws, 'diffrepo');
+await mkdir(diffRepo, { recursive: true });
+git(diffRepo, ['init', '-q', '-b', 'main']);
+await writeFile(join(diffRepo, 'a.txt'), 'one\ntwo\n');
+await writeFile(join(diffRepo, 'gone.txt'), 'bye\n');
+await writeFile(join(diffRepo, 'bin.dat'), Buffer.from([0, 1, 2, 3, 4]));
+git(diffRepo, ['add', '.']);
+git(diffRepo, ['-c', 'user.email=t@example.com', '-c', 'user.name=tester', 'commit', '-qm', 'init']);
+await writeFile(join(diffRepo, 'a.txt'), 'one\ntwo\nthree\n');
+await writeFile(join(diffRepo, 'fresh.txt'), 'fresh\n');
+await writeFile(join(diffRepo, 'bin.dat'), Buffer.from([5, 6, 7]));
+git(diffRepo, ['rm', '-q', 'gone.txt']);
+git(diffRepo, ['add', '.']);
+git(diffRepo, ['-c', 'user.email=t@example.com', '-c', 'user.name=tester', 'commit', '-qm', 'feat: 改 a / 删 gone / 加 fresh']);
+const diffHead = git(diffRepo, ['rev-parse', 'HEAD']);
+const diffRoot = git(diffRepo, ['rev-parse', 'HEAD~1']);
+
+const commitDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'commit', sha: diffHead, path: 'a.txt',
+});
+check(commitDiff.scope === 'commit' && commitDiff.sha === diffHead, '提交 diff 返回完整 sha', commitDiff);
+check(commitDiff.patch.includes('@@ -1,2 +1,3 @@'), '提交 diff 带 hunk 头', commitDiff.patch);
+check(commitDiff.patch.includes('+three'), '提交 diff 包含新增行', commitDiff.patch);
+check(commitDiff.binary === false && commitDiff.truncated === false, '文本 diff 不标二进制/截断');
+
+const addedDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'commit', sha: diffHead, path: 'fresh.txt',
+});
+check(addedDiff.patch.includes('new file mode') && addedDiff.patch.includes('+fresh'), '新增文件是 new file diff', addedDiff.patch);
+
+const deletedDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'commit', sha: diffHead, path: 'gone.txt',
+});
+check(deletedDiff.patch.includes('deleted file mode') && deletedDiff.patch.includes('-bye'), '删除文件是 deleted file diff', deletedDiff.patch);
+
+const binaryDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'commit', sha: diffHead, path: 'bin.dat',
+});
+check(binaryDiff.binary === true && binaryDiff.patch.includes('Binary files'), '二进制文件识别出来', binaryDiff);
+
+const rootCommitDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'commit', sha: diffRoot, path: 'a.txt',
+});
+check(rootCommitDiff.patch.includes('new file mode') && rootCommitDiff.patch.includes('+two'), '根提交按空树算新增', rootCommitDiff.patch);
+
+const wholeCommit = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'commit', sha: diffHead,
+});
+check(wholeCommit.path === null, '不传 path 表示整次提交', wholeCommit.path);
+check(
+	(wholeCommit.patch.match(/^diff --git /gm) ?? []).length === 4,
+	'整次提交的 patch 包含四个文件',
+	wholeCommit.patch,
+);
+
+await writeFile(join(diffRepo, 'a.txt'), 'one\nTWO\nthree\n');
+const worktreeDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'worktree', path: 'a.txt',
+});
+check(worktreeDiff.scope === 'worktree' && !worktreeDiff.sha, '工作区 diff 没有 sha', worktreeDiff);
+check(worktreeDiff.patch.includes('-two') && worktreeDiff.patch.includes('+TWO'), '工作区 diff 相对 HEAD', worktreeDiff.patch);
+
+await writeFile(join(diffRepo, 'untracked.txt'), 'new\n');
+const untrackedDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'worktree', path: 'untracked.txt',
+});
+check(untrackedDiff.patch.includes('new file mode') && untrackedDiff.patch.includes('+new'), '未跟踪文件也有 diff', untrackedDiff.patch);
+check(
+	untrackedDiff.patch.includes('a/untracked.txt') && untrackedDiff.patch.includes('b/untracked.txt'),
+	'未跟踪文件的 diff 头是仓库相对路径',
+	untrackedDiff.patch,
+);
+
+await writeFile(join(diffRepo, 'untracked.dat'), Buffer.from([0, 9, 0, 9]));
+const untrackedBinary = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'worktree', path: 'untracked.dat',
+});
+check(untrackedBinary.binary === true, '未跟踪的二进制也标出来', untrackedBinary.patch);
+
+await writeFile(join(diffRepo, 'staged.txt'), 'staged\n');
+git(diffRepo, ['add', 'staged.txt']);
+const stagedDiff = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'worktree', path: 'staged.txt',
+});
+check(stagedDiff.patch.includes('+staged'), '已暂存的新文件也包含在工作区 diff 里', stagedDiff.patch);
+
+const noChange = await gitPanel.gitDiff({
+	root: 'workspace', rel: 'diffrepo', scope: 'worktree', path: 'bin.dat',
+});
+check(noChange.patch === '' && noChange.binary === false, '没有改动时 patch 为空', noChange);
+
+await expectError('diff 提交号不像 sha', () => gitPanel.gitDiff({ root: 'workspace', rel: 'diffrepo', sha: '--exec=1', path: 'a.txt' }), 400);
+await expectError('diff 提交号不存在', () => gitPanel.gitDiff({ root: 'workspace', rel: 'diffrepo', sha: 'deadbeefdeadbeef', path: 'a.txt' }), 404);
+await expectError('diff 路径越界', () => gitPanel.gitDiff({ root: 'workspace', rel: 'diffrepo', scope: 'worktree', path: '../x' }), 403);
+await expectError('diff pathspec 魔法', () => gitPanel.gitDiff({ root: 'workspace', rel: 'diffrepo', scope: 'worktree', path: ':a.txt' }), 400);
+await expectError('diff 仓库越界', () => gitPanel.gitDiff({ root: 'workspace', rel: '../outside', sha: diffHead }), 403);
+await expectError('diff 非仓库', () => gitPanel.gitDiff({ root: 'workspace', rel: 'plain', sha: diffHead }), 404);
+
+// ---------- 11. 仓库 tab 的过滤规则（纯函数） ----------
 const { tabRepos } = await import(join(repoDir, 'web/src/lib/git-tabs.ts'));
 const fakeRepos = [
 	{ key: 'root', source: 'root', rel: '', name: 'ws' },
