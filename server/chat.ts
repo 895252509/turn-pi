@@ -1574,10 +1574,15 @@ export class Chat {
 				if (environmentCard) chat.card = await environmentCard().catch(() => undefined);
 			}
 			// 班次会话：重开后仍然认领同一个任务（否则 hub_report / 续跑找不到它）。
-			const hubTaskId = await readHubTaskId(options.sessionPath);
-			if (hubTaskId) {
-				chat.taskId = hubTaskId;
-				chat.hubLocked = true;
+			// 必须核对 sessionId：fork 出来的会话会继承 hub-task entry，但它不是那个班次。
+			const snapshot = await getSessionSnapshot(options.sessionPath);
+			const hubTaskId = snapshot?.hubTaskId;
+			if (hubTaskId && snapshot?.id) {
+				const task = await getTask(hubTaskId);
+				if (task && task.sessionId === snapshot.id) {
+					chat.taskId = hubTaskId;
+					chat.hubLocked = true;
+				}
 			}
 		} else if (options.codemode) {
 			chat.codemode = options.codemode;
@@ -3059,6 +3064,9 @@ export async function listSessions() {
 	const tasks = await Promise.all(sorted.map((snapshot) => (snapshot.hubTaskId ? getTask(snapshot.hubTaskId) : undefined)));
 	return sorted
 		.map((snapshot, index) => {
+			// fork 出来的会话会继承 hub-task entry；task.sessionId 对不上就不算班次。
+			const candidate = tasks[index];
+			const task = candidate && candidate.sessionId === snapshot.id ? candidate : undefined;
 			const worktree = worktreeForCwd(snapshot.cwd);
 			const workspace = worktree ? getWorkspace(worktree.workspaceId) : workspaceForCwd(snapshot.cwd);
 			return {
@@ -3078,9 +3086,9 @@ export async function listSessions() {
 				worktreePath: worktree?.path ?? null,
 				worktreeState: worktree?.state ?? null,
 				archived: archived.has(snapshot.id),
-				taskId: snapshot.hubTaskId ?? null,
-				taskStatus: tasks[index]?.status ?? null,
-				taskLocked: Boolean(tasks[index] && !isTerminal(tasks[index].status)),
+				taskId: task?.id ?? null,
+				taskStatus: task?.status ?? null,
+				taskLocked: Boolean(task && !isTerminal(task.status)),
 			};
 		});
 }

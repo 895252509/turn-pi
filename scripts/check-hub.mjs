@@ -353,6 +353,14 @@ await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、�
 		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-1', did: 'key sk-abcdefghijklmnop1234' }),
 		'E_SECRET',
 	);
+	await rejectionCode(
+		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-2', pitfalls: ['token ghp_abcdefghijklmnopqrstuvwx'] }),
+		'E_SECRET',
+	);
+	await rejectionCode(
+		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-3', evidence: [{ kind: 'cmd', ref: 'Bearer abcdefghijklmnopqrstuvwx' }] }),
+		'E_SECRET',
+	);
 	await hub.appendMemoryEntry({ ...base, taskId: 't-long-1', did: 'x'.repeat(5000) });
 	const entries = await hub.readMemoryEntries(agent);
 	assert.equal(entries.at(-1).did.length, 2000, '超长截断');
@@ -370,6 +378,9 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 		async abort() {},
 		setHubLocked(value) {
 			unlocked = value;
+		},
+		stats() {
+			return { usage: 500, toolCalls: 2 };
 		},
 	};
 	hub.initHub({
@@ -400,6 +411,8 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 	assert.equal(done.status, 'done');
 	assert.equal(done.result.outcome, 'done');
 	assert.ok(done.inboxedAt > 0);
+	assert.equal(done.usage.tokens, 500, '收尾时从会话累计 token 记用量');
+	assert.equal(done.usage.calls, 2);
 	assert.equal(unlocked, false, '收尾后要解锁，让空闲回收生效');
 
 	const inbox = await hub.drainInbox('web-parent');
@@ -434,7 +447,9 @@ await ok('收尾 blocked：任务停在 blocked，可被 hub_send 续跑', async
 	assert.equal(result.status, 'blocked');
 	const sent = await hub.sendToTask({ task: task.id, text: '选 A' }, { sessionId: 'web-parent' });
 	assert.equal(sent.status, 'running');
-	assert.equal((await hub.getTask(task.id)).status, 'running');
+	const resumed = await hub.getTask(task.id);
+	assert.equal(resumed.status, 'running');
+	assert.equal(resumed.result, null, '续跑要清掉上一次的 blocked 结论');
 	assert.ok((await hub.drainInbox('web-parent')).some((entry) => entry.taskId === task.id));
 });
 
@@ -475,6 +490,64 @@ await ok('未读计数：inbox 行数，排空后归零', async () => {
 	assert.equal(await hub.countInbox(), 2);
 	assert.equal((await hub.drainInbox('web-unread')).length, 2);
 	assert.equal(await hub.countInbox(), 0);
+});
+
+await ok('inbox 按 taskId 去重：收尾重试不会投两遍', async () => {
+	const entry = { v: 1, taskId: 't-dup-1', agent: 'agent-ci', outcome: 'done', text: '结果', at: Date.now() };
+	await hub.appendInbox('web-dup', entry);
+	await hub.appendInbox('web-dup', entry);
+	assert.equal((await hub.drainInbox('web-dup')).length, 1);
+});
+
+await ok('用量：按累计 token 记录，终态不再改', async () => {
+	const task = await hub.createTask({ goal: '用量', agent: 'agent-ro', parent: { sessionId: 'web-main' } });
+	await hub.transition(task.id, 'running', { sessionId: 's-usage' }, 1000);
+	await hub.recordUsage(task.id, 1234.6, 3);
+	let current = await hub.getTask(task.id);
+	assert.equal(current.usage.tokens, 1235);
+	assert.equal(current.usage.calls, 3);
+	await hub.transition(task.id, 'done');
+	await hub.recordUsage(task.id, 9999, 9);
+	current = await hub.getTask(task.id);
+	assert.equal(current.usage.tokens, 1235, '终态不再更新');
+});
+
+await ok('有写工具的岗位不能关 worktree', async () => {
+	hub.initHub({
+		registry: { start: async () => ({}), open: async () => ({}), find: () => undefined },
+		wire() {},
+		readCard: async () => ({ id: 'agent-wt', kind: 'domain', domain: 'ci', maxActive: 1, tools: ['bash'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => true,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	await rejectionCode(
+		() => hub.spawnTask({ goal: 'x', agent: 'agent-wt', worktree: false }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' }),
+		'E_WORKTREE',
+	);
+});
+
+await ok('只读工作区不接写任务', async () => {
+	hub.initHub({
+		registry: { start: async () => ({}), open: async () => ({}), find: () => undefined },
+		wire() {},
+		readCard: async () => ({ id: 'agent-ro-write', kind: 'domain', domain: 'ci', maxActive: 1, tools: ['bash'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ro', kind: 'git', readonly: true }),
+		isWriteTool: () => true,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	await rejectionCode(
+		() => hub.spawnTask({ goal: 'x', agent: 'agent-ro-write' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ro' }),
+		'E_READONLY',
+	);
 });
 
 rmSync(sandbox, { recursive: true, force: true });

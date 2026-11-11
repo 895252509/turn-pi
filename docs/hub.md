@@ -78,7 +78,8 @@ interrupted|blocked ──hub_send / resume──▶ running
 | 单任务 token | 200k（软） | `PI_HUB_TASK_MAX_TOKENS` |
 
 - `maxActive` 在 `hub_spawn` 里真正执行；人工开的主脑标签页不受它限制。
-- 子任务强制继承父会话 workspace；卡里有写工具且是 git 工作区时**强制 worktree**。
+- 子任务强制继承父会话 workspace；卡里有写工具且是 git 工作区时**强制 worktree**（传 `worktree:false` 直接报错）。
+- 只读工作区不接写任务：写工具会被摘掉，派了也做不完。
 - 超预算只能拦下一次 `hub_send`：轮内停不了 provider 流。
 
 ## 6. 接口

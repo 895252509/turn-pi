@@ -264,7 +264,7 @@ export function HubView() {
 										打开会话
 									</button>
 								) : null}
-								{task.status === 'interrupted' || task.status === 'blocked' ? (
+								{(task.status === 'interrupted' || task.status === 'blocked') && task.sessionId ? (
 									<button
 										type="button"
 										className="primary"
