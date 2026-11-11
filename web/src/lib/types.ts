@@ -834,6 +834,10 @@ export interface SessionSummary {
 	worktreePath?: string | null;
 	worktreeState?: string | null;
 	archived?: boolean;
+	/** 班次会话：属于哪个任务、任务状态；未终结时输入框只读 */
+	taskId?: string | null;
+	taskStatus?: string | null;
+	taskLocked?: boolean;
 }
 
 export interface AgentSummary {

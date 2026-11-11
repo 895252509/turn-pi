@@ -32,7 +32,7 @@ import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
 import { createCustomTools } from './custom-tools.ts';
-import { drainInbox, readMemoryDigest, renderHubResults } from './hub.ts';
+import { drainInbox, getTask, isTerminal, readMemoryDigest, renderHubResults } from './hub.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
@@ -3054,9 +3054,11 @@ export async function renameSession(idOrPath: string, name: string) {
 
 export async function listSessions() {
 	const [snapshots, archived] = await Promise.all([listSessionSnapshots(), readArchivedSessionIds()]);
-	return snapshots
-		.sort((a, b) => b.modified - a.modified)
-		.map((snapshot) => {
+	const sorted = snapshots.sort((a, b) => b.modified - a.modified);
+	// 班次会话要带任务状态：UI 用它把输入框锁成只读，服务端在 /api/chat 里也拦一次。
+	const tasks = await Promise.all(sorted.map((snapshot) => (snapshot.hubTaskId ? getTask(snapshot.hubTaskId) : undefined)));
+	return sorted
+		.map((snapshot, index) => {
 			const worktree = worktreeForCwd(snapshot.cwd);
 			const workspace = worktree ? getWorkspace(worktree.workspaceId) : workspaceForCwd(snapshot.cwd);
 			return {
@@ -3076,6 +3078,9 @@ export async function listSessions() {
 				worktreePath: worktree?.path ?? null,
 				worktreeState: worktree?.state ?? null,
 				archived: archived.has(snapshot.id),
+				taskId: snapshot.hubTaskId ?? null,
+				taskStatus: tasks[index]?.status ?? null,
+				taskLocked: Boolean(tasks[index] && !isTerminal(tasks[index].status)),
 			};
 		});
 }

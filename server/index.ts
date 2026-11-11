@@ -61,7 +61,21 @@ import { readReportedByTurn } from './file-report.ts';
 import { addWorkspace, defaultWorkspace, getWorkspace, initWorkspaces, listWorkspaces, reloadWorkspaces } from './workspaces.ts';
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
-import { getTask, initHub, isTerminal, reconcileTasks, startHubTicker, stopHubTicker } from './hub.ts';
+import {
+	cancelTask,
+	countInbox,
+	getTask,
+	HUB_LIMITS,
+	initHub,
+	isTerminal,
+	listTasks,
+	reconcileTasks,
+	roster,
+	sendToTask,
+	startHubTicker,
+	stopHubTicker,
+	taskView,
+} from './hub.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, refreshSkills, removeSkill, selectSkills, SkillError } from './skills.ts';
 import {
@@ -1079,6 +1093,56 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '审批请求不存在或已超时' });
 		}
 
+		if (req.method === 'GET' && path === '/api/hub') {
+			const tasks = await listTasks({ limit: 50 });
+			const live = new Map(chats.all().map((chat) => [chat.sessionId, chat]));
+			const approvals: unknown[] = [];
+			for (const task of tasks) {
+				if (!task.sessionId) continue;
+				for (const event of pendingApprovalEvents(task.sessionId)) {
+					approvals.push({ ...event, taskId: task.id, agent: task.agent });
+				}
+			}
+			return json(res, 200, {
+				tasks: tasks.map((task) => ({
+					...taskView(task),
+					busy: live.get(task.sessionId ?? '')?.busy ?? false,
+					approvalPending: approvals.some((item: any) => item.sessionId === task.sessionId),
+				})),
+				agents: await roster(),
+				unread: await countInbox(),
+				approvals,
+				limits: HUB_LIMITS,
+			});
+		}
+
+		if (req.method === 'POST' && path === '/api/hub/cancel') {
+			const body = await readBody(req);
+			const id = String(body.id ?? '').trim();
+			const task = await getTask(id);
+			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
+			const next = await cancelTask(id, { sessionId: task.parent.sessionId });
+			return json(res, 200, { task: taskView(next) });
+		}
+
+		if (req.method === 'POST' && path === '/api/hub/resume') {
+			const body = await readBody(req);
+			const id = String(body.id ?? '').trim();
+			const task = await getTask(id);
+			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
+			if (isTerminal(task.status)) return json(res, 409, { error: `任务已结束（${task.status}）` });
+			try {
+				await sendToTask(
+					{ task: id, text: '继续：先检查已完成的部分，再决定下一步；完成后照常收尾。' },
+					{ sessionId: task.parent.sessionId },
+				);
+			} catch (error) {
+				return json(res, 409, { error: error instanceof Error ? error.message : String(error) });
+			}
+			const next = await getTask(id);
+			return json(res, 200, { ok: true, task: next ? taskView(next) : null });
+		}
+
 		if (req.method === 'GET' && path === '/api/sessions') {
 			const workspaceId = url.searchParams.get('workspaceId')?.trim();
 			const worktreeId = url.searchParams.get('worktreeId')?.trim();
@@ -1341,6 +1405,7 @@ initHub({
 	registry: chats,
 	wire,
 	readCard: (id) => cardById(id),
+	listCards: () => listAgents(),
 	forkCard: async (input) => {
 		const card = await forkAgent('base', { name: input.name, domain: input.domain });
 		return saveAgent({ ...card, description: input.description, prompt: input.prompt });

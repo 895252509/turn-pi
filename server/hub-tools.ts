@@ -10,7 +10,7 @@
  */
 
 import { Type } from 'typebox';
-import { cancelTask, reportTask, sendToTask, spawnTask } from './hub.ts';
+import { cancelTask, getTask, listTasks, renderRoster, renderStatus, reportTask, roster, sendToTask, spawnTask } from './hub.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */
@@ -108,6 +108,44 @@ const hubCancelMeta = {
 	defaultOn: false,
 } satisfies ToolMeta;
 
+const STATUS_GUIDELINES = [
+	'查进度用 hub_status，不要在 hub_spawn 之后反复 hub_send 催。',
+	'结果到了会进你的收件箱，下一次你运行时自动带上；不用轮询等它。',
+];
+
+const ROSTER_GUIDELINES = [
+	'派活前先看目录：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多。',
+	'岗位的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
+];
+
+const hubStatusMeta = {
+	name: 'hub_status',
+	label: 'List task status',
+	description: 'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors.',
+	promptSnippet: 'list task status',
+	promptGuidelines: STATUS_GUIDELINES,
+	parameters: Type.Object({
+		task: Type.Optional(Type.String({ description: 'Task id (t-...). Omit for the 20 most recent tasks.' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubRosterMeta = {
+	name: 'hub_roster',
+	label: 'List agent roster',
+	description: 'List agent cards with domain, description, active task count and the last thing they learned.',
+	promptSnippet: 'list the agent roster and what each one has done',
+	promptGuidelines: ROSTER_GUIDELINES,
+	parameters: Type.Object({
+		query: Type.Optional(Type.String({ description: 'Substring filter over id / domain / description.' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
 const REPORT_GUIDELINES = [
 	'收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
 	'did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
@@ -147,7 +185,14 @@ const hubReportMeta = {
 } satisfies ToolMeta;
 
 /** 目录顺序 = 模型看到的声明顺序；放在自定义工具末尾，默认不开启。 */
-export const HUB_TOOL_META: ToolMeta[] = [hubSpawnMeta, hubSendMeta, hubCancelMeta, hubReportMeta];
+export const HUB_TOOL_META: ToolMeta[] = [
+	hubSpawnMeta,
+	hubSendMeta,
+	hubStatusMeta,
+	hubRosterMeta,
+	hubCancelMeta,
+	hubReportMeta,
+];
 
 export const HUB_TOOL_NAMES: string[] = HUB_TOOL_META.map((tool) => tool.name);
 
@@ -240,5 +285,27 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, send, cancel, report];
+	const status = {
+		...hubStatusMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const id = typeof params?.task === 'string' ? params.task.trim() : '';
+			if (id) {
+				const task = await getTask(id);
+				if (!task) throw new Error(`任务不存在：${id}`);
+				return text(renderStatus([task]));
+			}
+			return text(renderStatus(await listTasks({ limit: 20 })));
+		},
+	};
+
+	const listRoster = {
+		...hubRosterMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			return text(renderRoster(await roster(typeof params?.query === 'string' ? params.query : '')));
+		},
+	};
+
+	return [spawn, send, status, listRoster, cancel, report];
 }

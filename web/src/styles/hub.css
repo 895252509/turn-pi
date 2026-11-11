@@ -1,0 +1,157 @@
+/* 中枢面板：只读看板 + 三个动作（打开 / 取消 / 续跑）。 */
+
+.hub-view {
+	display: flex;
+	flex-direction: column;
+	gap: 18px;
+	height: 100%;
+	overflow: auto;
+	padding: 20px 24px 40px;
+}
+
+.hub-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 16px;
+}
+
+.hub-head h1 {
+	margin: 0;
+	font-size: 20px;
+}
+
+.hub-head p {
+	margin: 4px 0 0;
+	color: var(--muted);
+	font-size: 13px;
+}
+
+.hub-section {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.hub-section-head {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	border-bottom: 1px solid var(--border);
+	padding-bottom: 6px;
+}
+
+.hub-section-head h2 {
+	margin: 0;
+	font-size: 14px;
+	font-weight: 600;
+}
+
+.hub-row {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 16px;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	padding: 10px 12px;
+	background: var(--surface);
+}
+
+.hub-row-main {
+	display: flex;
+	min-width: 0;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.hub-row-main strong {
+	font-size: 13px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.hub-muted {
+	color: var(--muted);
+	font-size: 12px;
+}
+
+.hub-memory {
+	color: var(--muted);
+	font-size: 12px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.hub-actions {
+	display: flex;
+	flex-shrink: 0;
+	gap: 6px;
+}
+
+.hub-badge {
+	border-radius: 999px;
+	background: var(--accent);
+	color: #fff;
+	font-size: 11px;
+	line-height: 1;
+	padding: 3px 7px;
+}
+
+.hub-status {
+	border-radius: 6px;
+	background: var(--surface-2, rgba(127, 127, 127, 0.12));
+	font-size: 11px;
+	margin-right: 6px;
+	padding: 2px 6px;
+}
+
+.hub-status.status-running {
+	background: rgba(56, 139, 253, 0.16);
+	color: #388bfd;
+}
+
+.hub-status.status-blocked {
+	background: rgba(210, 153, 34, 0.16);
+	color: #d29922;
+}
+
+.hub-status.status-failed,
+.hub-status.status-interrupted {
+	background: rgba(248, 81, 73, 0.14);
+	color: #f85149;
+}
+
+.hub-status.status-done {
+	background: rgba(63, 185, 80, 0.16);
+	color: #3fb950;
+}
+
+.hub-empty {
+	color: var(--muted);
+	font-size: 12px;
+	padding: 8px 2px;
+}
+
+.hub-error {
+	border: 1px solid rgba(248, 81, 73, 0.4);
+	border-radius: 8px;
+	color: #f85149;
+	font-size: 12px;
+	padding: 8px 10px;
+}
+
+.hub-error-text {
+	color: #f85149;
+	font-size: 12px;
+}
+
+.hub-approval {
+	border-color: rgba(210, 153, 34, 0.5);
+}
+
+.hub-actions .danger {
+	color: #f85149;
+}

@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { Bot, Clock, MessageSquare, PanelLeftClose, PanelLeftOpen, Plug, Plus, Sparkles } from 'lucide-react';
+import { Bot, Clock, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, Plug, Plus, Sparkles } from 'lucide-react';
 import { GlobalFoot } from '@/components/GlobalFoot';
 import { useContextHidden, useStore } from '@/lib/store';
 import type { AppView } from '@/lib/view';
@@ -8,6 +8,7 @@ import { BrandMark } from '@/components/BrandMark';
 export const MODULES: Array<{ id: AppView; label: string; hint: string; icon: typeof MessageSquare }> = [
 	{ id: 'chat', label: '对话', hint: '对话与会话历史', icon: MessageSquare },
 	{ id: 'agents', label: 'Agent', hint: 'Agent 模板（CARD）与工具、提示词', icon: Bot },
+	{ id: 'hub', label: '中枢', hint: 'Agent 团队、任务与收件箱', icon: Network },
 	{ id: 'skills', label: '技能', hint: '技能库', icon: Sparkles },
 	{ id: 'mcp', label: 'MCP', hint: 'MCP 服务', icon: Plug },
 	{ id: 'jobs', label: '定时任务', hint: '定时任务与执行记录', icon: Clock },

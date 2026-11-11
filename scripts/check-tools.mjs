@@ -47,7 +47,7 @@ ok('工具名唯一', set.size === names.length, names.join(','));
 ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify(names) === JSON.stringify([
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
 	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
-	'hub_spawn', 'hub_send', 'hub_cancel', 'hub_report',
+	'hub_spawn', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel', 'hub_report',
 ]), names.join(','));
 
 const VALID_KINDS = new Set(['builtin', 'sdk', 'extension', 'mcp']);

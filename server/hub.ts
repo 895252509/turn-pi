@@ -491,6 +491,7 @@ export interface HubDeps {
 	registry: HubRegistry;
 	wire(chat: HubChat): void;
 	readCard(id: string): Promise<HubCard | undefined>;
+	listCards(): Promise<HubCard[]>;
 	forkCard(input: { from: 'base'; name: string; domain: string; description: string; prompt: string }): Promise<HubCard>;
 	countAgents(): Promise<number>;
 	/** 不给 id = 默认工作区。 */
@@ -1080,4 +1081,99 @@ export async function reportTask(
 	registry.find(caller.sessionId)?.setHubLocked?.(false);
 	emit('hub_task', { type: 'reported', task: taskView(next) });
 	return { taskId: next.id, status: next.status };
+}
+
+/* ------------------------------ 查询与目录（S4） ------------------------------ */
+
+export interface RosterEntry {
+	id: string;
+	kind: string;
+	domain: string;
+	description: string;
+	maxActive: number;
+	tools: number;
+	/** 能不能接任务（domain/variant 且 maxActive>0）。主脑/原型会带 false。 */
+	spawnable: boolean;
+	active: number;
+	lastMemory: { taskId: string; outcome: TaskOutcome; did: string; at: number } | null;
+}
+
+/** 团队目录：卡 + 最近一条记忆 + 在岗数。读盘但不建会话，Hub 面板和 hub_roster 共用。 */
+export async function roster(query = ''): Promise<RosterEntry[]> {
+	const { listCards } = deps();
+	const cards = await listCards();
+	const active = (await listTasks({ limit: 1000 })).filter((task) => isActive(task.status));
+	const needle = query.trim().toLowerCase();
+	const entries: RosterEntry[] = [];
+	for (const card of cards) {
+		if (card.kind === 'environment' || card.kind === 'base') continue;
+		const haystack = `${card.id} ${card.kind} ${card.domain ?? ''} ${(card as any).description ?? ''}`.toLowerCase();
+		if (needle && !haystack.includes(needle)) continue;
+		const memories = await readMemoryEntries(card.id);
+		const last = memories.at(-1);
+		entries.push({
+			id: card.id,
+			kind: card.kind,
+			domain: card.domain ?? '',
+			description: String((card as any).description ?? ''),
+			maxActive: card.maxActive,
+			tools: card.tools.length,
+			spawnable: (card.kind === 'domain' || card.kind === 'variant') && card.maxActive > 0,
+			active: active.filter((task) => task.agent === card.id).length,
+			lastMemory: last
+				? { taskId: last.taskId, outcome: last.outcome, did: last.did, at: last.ts }
+				: null,
+		});
+	}
+	return entries.sort((a, b) => Number(b.spawnable) - Number(a.spawnable) || a.id.localeCompare(b.id));
+}
+
+/** 未读结果：inbox 里还没被父会话排空的行数（Hub 面板的小圆点）。 */
+export async function countInbox(): Promise<number> {
+	let names: string[] = [];
+	try {
+		names = await readdir(INBOX_DIR);
+	} catch {
+		return 0;
+	}
+	let count = 0;
+	for (const name of names) {
+		if (!name.endsWith('.jsonl')) continue;
+		try {
+			const raw = await readFile(join(INBOX_DIR, name), 'utf8');
+			count += raw.split('\n').filter(Boolean).length;
+		} catch {
+			/* 并发排空时文件可能刚被删 */
+		}
+	}
+	return count;
+}
+
+/** `hub_status` 的文字视图：任务多的时候只回最近 20 条。 */
+export function renderStatus(tasks: readonly Task[]): string {
+	if (!tasks.length) return '还没有任务。';
+	return tasks
+		.slice(0, 20)
+		.map((task) => {
+			const parts = [`${task.id} · ${task.status} · ${task.agent}`];
+			if (task.startedAt) parts.push(`${Math.round((Date.now() - task.startedAt) / 60000)}m`);
+			if (task.usage.tokens != null) parts.push(`${task.usage.tokens} tokens`);
+			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
+			return `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;
+		})
+		.join('\n');
+}
+
+export function renderRoster(entries: readonly RosterEntry[]): string {
+	if (!entries.length) return '没有岗位。先从 base fork 一个。';
+	return entries
+		.slice(0, 20)
+		.map((entry) => {
+			const parts = [`${entry.id} · ${entry.kind} · ${entry.domain || 'general'}`];
+			parts.push(entry.spawnable ? `${entry.tools} 工具` : '不可派活');
+			if (entry.active) parts.push(`在岗 ${entry.active}`);
+			const memory = entry.lastMemory ? `最近：${clip(entry.lastMemory.did, 100)}` : '还没有记忆';
+			return `- ${parts.join(' · ')}  ${entry.description || '（无描述）'}  ${memory}`;
+		})
+		.join('\n');
 }

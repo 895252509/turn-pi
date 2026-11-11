@@ -1,0 +1,326 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { api } from '@/lib/api';
+import { useStore } from '@/lib/store';
+
+/** `/api/hub` 的形状；字段与 server/hub.ts 的 TaskView / RosterEntry 对齐。 */
+interface HubTask {
+	id: string;
+	title: string;
+	status: string;
+	agent: string;
+	sessionId: string | null;
+	parent: { sessionId: string; taskId: string | null };
+	depth: number;
+	createdAt: number;
+	startedAt: number | null;
+	endedAt: number | null;
+	usage: { tokens: number | null; calls: number };
+	outcome: string | null;
+	error: string | null;
+	busy: boolean;
+	approvalPending: boolean;
+}
+
+interface HubAgent {
+	id: string;
+	kind: string;
+	domain: string;
+	description: string;
+	maxActive: number;
+	tools: number;
+	spawnable: boolean;
+	active: number;
+	lastMemory: { taskId: string; outcome: string; did: string; at: number } | null;
+}
+
+interface HubApproval {
+	requestId: string;
+	taskId: string;
+	agent: string;
+	sessionId: string;
+	reason: string;
+	scopes: string[];
+	expiresAt: number;
+	credential?: { name: string; label: string };
+}
+
+interface HubSnapshot {
+	tasks: HubTask[];
+	agents: HubAgent[];
+	unread: number;
+	approvals: HubApproval[];
+	limits: Record<string, number>;
+}
+
+const STATUS_LABELS: Record<string, string> = {
+	queued: '排队',
+	running: '在跑',
+	blocked: '等决定',
+	done: '完成',
+	failed: '失败',
+	cancelled: '已取消',
+	interrupted: '已中断',
+};
+
+const OUTCOME_LABELS: Record<string, string> = {
+	done: '完成',
+	partial: '部分完成',
+	blocked: '等决定',
+	failed: '失败',
+};
+
+function elapsed(task: HubTask): string {
+	const started = task.startedAt ?? task.createdAt;
+	const ended = task.endedAt ?? Date.now();
+	const ms = Math.max(0, ended - started);
+	if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
+	if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`;
+	return `${(ms / 3_600_000).toFixed(1)}h`;
+}
+
+function when(at: number): string {
+	const ms = Date.now() - at;
+	if (ms < 60_000) return '刚刚';
+	if (ms < 3_600_000) return `${Math.round(ms / 60_000)} 分钟前`;
+	if (ms < 86_400_000) return `${Math.round(ms / 3_600_000)} 小时前`;
+	return new Date(at).toISOString().slice(0, 10);
+}
+
+/**
+ * 中枢面板：团队 / 任务 / 收件箱。
+ *
+ * 状态自己拉、自己订阅 `hub` 频道，不进主 store：这个页面只读中枢，
+ * 不参与对话流；把两套状态混在一起会让「切走再回来」变成两次真相。
+ */
+export function HubView() {
+	const [snapshot, setSnapshot] = useState<HubSnapshot | null>(null);
+	const [error, setError] = useState<string | null>(null);
+	const [busyId, setBusyId] = useState<string | null>(null);
+	const mounted = useRef(true);
+	const showToast = useStore((s) => s.showToast);
+	const openSession = useStore((s) => s.openSession);
+	const setView = useStore((s) => s.setView);
+
+	const refresh = useCallback(async () => {
+		try {
+			const next = await api<HubSnapshot>('/api/hub');
+			if (!mounted.current) return;
+			setSnapshot(next);
+			setError(null);
+		} catch (failure) {
+			if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure));
+		}
+	}, []);
+
+	useEffect(() => {
+		mounted.current = true;
+		void refresh();
+		const timer = setInterval(() => void refresh(), 10_000);
+		let stream: EventSource | null = null;
+		try {
+			stream = new EventSource('/api/events?sessionId=hub');
+			const onEvent = () => void refresh();
+			stream.addEventListener('hub_task', onEvent);
+			stream.addEventListener('credential_request', onEvent);
+		} catch {
+			/* 没有 EventSource 时靠轮询 */
+		}
+		return () => {
+			mounted.current = false;
+			clearInterval(timer);
+			stream?.close();
+		};
+	}, [refresh]);
+
+	const act = async (id: string, work: () => Promise<unknown>, done: string) => {
+		setBusyId(id);
+		try {
+			await work();
+			showToast(done);
+			await refresh();
+		} catch (failure) {
+			showToast(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			setBusyId(null);
+		}
+	};
+
+	const tasks = snapshot?.tasks ?? [];
+	const agents = snapshot?.agents ?? [];
+	const approvals = snapshot?.approvals ?? [];
+	const reported = tasks.filter((task) => task.outcome);
+	const unread = snapshot?.unread ?? 0;
+
+	return (
+		<main className="hub-view" id="module-hub">
+			<header className="hub-head">
+				<div>
+					<h1>中枢</h1>
+					<p>团队、任务和收件箱。派活由主脑发起，这里负责看住它。</p>
+				</div>
+				<button type="button" className="ghost" onClick={() => void refresh()} disabled={busyId === 'refresh'}>
+					<RefreshCw aria-hidden="true" />
+					刷新
+				</button>
+			</header>
+
+			{error ? <div className="hub-error">{error}</div> : null}
+
+			<section className="hub-section" aria-labelledby="hub-inbox-title">
+				<div className="hub-section-head">
+					<h2 id="hub-inbox-title">收件箱</h2>
+					{unread || approvals.length ? (
+						<span className="hub-badge">{unread + approvals.length}</span>
+					) : (
+						<span className="hub-muted">没有待处理</span>
+					)}
+				</div>
+				{approvals.map((approval) => (
+					<div className="hub-row hub-approval" key={approval.requestId}>
+						<div className="hub-row-main">
+							<strong>{approval.credential?.label || approval.credential?.name || '凭据请求'}</strong>
+							<span className="hub-muted">
+								{approval.agent} · {approval.reason}
+							</span>
+						</div>
+						<div className="hub-actions">
+							<button
+								type="button"
+								className="primary"
+								disabled={busyId === approval.requestId}
+								onClick={() =>
+									void act(
+										approval.requestId,
+										() => api('/api/credentials/decision', { requestId: approval.requestId, decision: 'approve' }),
+										'已批准',
+									)
+								}
+							>
+								批准
+							</button>
+							<button
+								type="button"
+								className="ghost"
+								disabled={busyId === approval.requestId}
+								onClick={() =>
+									void act(
+										approval.requestId,
+										() => api('/api/credentials/decision', { requestId: approval.requestId, decision: 'deny' }),
+										'已拒绝',
+									)
+								}
+							>
+								拒绝
+							</button>
+						</div>
+					</div>
+				))}
+				{reported.length ? (
+					reported.map((task) => (
+						<div className="hub-row" key={`result-${task.id}`}>
+							<div className="hub-row-main">
+								<strong>{task.title}</strong>
+								<span className="hub-muted">
+									{task.agent} · {OUTCOME_LABELS[task.outcome ?? ''] ?? task.outcome} · {when(task.endedAt ?? task.createdAt)}
+								</span>
+							</div>
+							<div className="hub-actions">
+								{task.sessionId ? (
+									<button type="button" className="ghost" onClick={() => void openSession(task.sessionId!)}>
+										打开会话
+									</button>
+								) : null}
+							</div>
+						</div>
+					))
+				) : !approvals.length ? (
+					<div className="hub-empty">子任务的结果会先落在这里；父会话下次发话时会自动带上。</div>
+				) : null}
+			</section>
+
+			<section className="hub-section" aria-labelledby="hub-tasks-title">
+				<div className="hub-section-head">
+					<h2 id="hub-tasks-title">任务</h2>
+					<span className="hub-muted">{tasks.length} 条</span>
+				</div>
+				{tasks.length ? (
+					tasks.map((task) => (
+						<div className={`hub-row hub-task status-${task.status}`} key={task.id}>
+							<div className="hub-row-main">
+								<strong>{task.title}</strong>
+								<span className="hub-muted">
+									<span className={`hub-status status-${task.status}`}>{STATUS_LABELS[task.status] ?? task.status}</span>
+									{task.agent} · {elapsed(task)}
+									{task.usage.tokens != null ? ` · ${task.usage.tokens} tokens` : ''}
+									{task.busy ? ' · 生成中' : ''}
+									{task.approvalPending ? ' · 等审批' : ''}
+								</span>
+								{task.error ? <span className="hub-error-text">{task.error}</span> : null}
+							</div>
+							<div className="hub-actions">
+								{task.sessionId ? (
+									<button type="button" className="ghost" onClick={() => void openSession(task.sessionId!)}>
+										打开会话
+									</button>
+								) : null}
+								{task.status === 'interrupted' || task.status === 'blocked' ? (
+									<button
+										type="button"
+										className="primary"
+										disabled={busyId === task.id}
+										onClick={() => void act(task.id, () => api('/api/hub/resume', { id: task.id }), '已续跑')}
+									>
+										续跑
+									</button>
+								) : null}
+								{task.status === 'queued' || task.status === 'running' || task.status === 'blocked' ? (
+									<button
+										type="button"
+										className="ghost danger"
+										disabled={busyId === task.id}
+										onClick={() => void act(task.id, () => api('/api/hub/cancel', { id: task.id }), '已取消')}
+									>
+										取消
+									</button>
+								) : null}
+							</div>
+						</div>
+					))
+				) : (
+					<div className="hub-empty">还没有任务。在主脑对话里让它派活，这里就会出现。</div>
+				)}
+			</section>
+
+			<section className="hub-section" aria-labelledby="hub-team-title">
+				<div className="hub-section-head">
+					<h2 id="hub-team-title">团队</h2>
+					<button type="button" className="ghost" onClick={() => setView('agents')}>
+						管理岗位
+					</button>
+				</div>
+				{agents.length ? (
+					agents.map((agent) => (
+						<div className="hub-row" key={agent.id}>
+							<div className="hub-row-main">
+								<strong>{agent.id}</strong>
+								<span className="hub-muted">
+									{agent.kind} · {agent.domain || 'general'} · {agent.spawnable ? `${agent.tools} 工具` : '不可派活'}
+									{agent.active ? ` · 在岗 ${agent.active}` : ''}
+								</span>
+								<span className="hub-muted">{agent.description || '（无描述）'}</span>
+								<span className="hub-memory">
+									{agent.lastMemory
+										? `最近：${agent.lastMemory.did}（${when(agent.lastMemory.at)}）`
+										: '还没有记忆'}
+								</span>
+							</div>
+						</div>
+					))
+				) : (
+					<div className="hub-empty">还没有岗位。先从 base fork 一个。</div>
+				)}
+			</section>
+		</main>
+	);
+}

@@ -438,6 +438,45 @@ await ok('收尾 blocked：任务停在 blocked，可被 hub_send 续跑', async
 	assert.ok((await hub.drainInbox('web-parent')).some((entry) => entry.taskId === task.id));
 });
 
+await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的也标出来', async () => {
+	const cards = [
+		{ id: 'agent-ci', kind: 'domain', domain: 'ci', description: 'CI 修复', maxActive: 1, tools: ['read', 'bash'] },
+		{ id: 'agent-docs', kind: 'domain', domain: 'docs', description: '文档整理', maxActive: 1, tools: ['read'] },
+		{ id: 'agent-report', kind: 'domain', domain: 'docs', description: '报告', maxActive: 1, tools: ['read'] },
+		{ id: 'main', kind: 'orchestrator', domain: 'general', description: '主脑', maxActive: 1, tools: ['read'] },
+		{ id: 'base', kind: 'base', domain: 'general', description: '基线', maxActive: 0, tools: ['read'] },
+		{ id: 'environment', kind: 'environment', domain: 'general', description: '环境', maxActive: 0, tools: ['read'] },
+	];
+	hub.initHub({
+		registry: { start: async () => ({}), open: async () => ({}), find: () => undefined },
+		wire() {},
+		readCard: async () => undefined,
+		listCards: async () => cards,
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => cards.length,
+		workspaceInfo: () => undefined,
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const all = await hub.roster();
+	assert.ok(all.some((entry) => entry.id === 'agent-ci' && entry.spawnable && entry.tools === 2));
+	assert.ok(!all.some((entry) => entry.id === 'base' || entry.id === 'environment'), '原型和环境卡不进目录');
+	assert.equal(all.find((entry) => entry.id === 'main').spawnable, false, '主脑不可派活');
+	assert.deepEqual((await hub.roster('agent-docs')).map((entry) => entry.id), ['agent-docs']);
+	const reported = all.find((entry) => entry.id === 'agent-report');
+	assert.equal(reported?.lastMemory?.did, '写完了', '目录带最近一条记忆');
+	assert.ok(hub.renderRoster(all).includes('agent-ci'));
+});
+
+await ok('未读计数：inbox 行数，排空后归零', async () => {
+	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-1', agent: 'agent-ci', outcome: 'done', text: '结果', at: Date.now() });
+	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-2', agent: 'agent-ci', outcome: 'done', text: '结果 2', at: Date.now() });
+	assert.equal(await hub.countInbox(), 2);
+	assert.equal((await hub.drainInbox('web-unread')).length, 2);
+	assert.equal(await hub.countInbox(), 0);
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 
 if (failures.length) {
