@@ -55,7 +55,7 @@ interrupted|blocked ──hub_send / resume──▶ running
  "cost":{"tokens":12345,"ms":800000}}
 ```
 
-- 只追加、按 `taskId` 去重；本步不压缩、不做采纳状态。
+- 只追加；同一个 `taskId + outcome` 去重（重试不写两遍），不同结论（blocked → done）会追加。本步不压缩、不做采纳状态。
 - 落盘前校验：长度、任务 id、疑似密钥（`sk-…` / `ghp_…` / `xoxb-…` / `Bearer …`）直接拒绝。
 - 会话启动时注入 `<agent-memory>`（最近 6 条 / 3200 字符），**只注入自己的**；内容不变不重复注入。
 - 失败 / 超时 / 取消**不写记忆**：记忆只来自自述。
@@ -63,8 +63,18 @@ interrupted|blocked ──hub_send / resume──▶ running
 ## 4. 结果回音
 
 - 收尾把结果写进 `runtime/hub/inbox/<parentSessionId>.jsonl`；**不主动唤醒父会话**。
+- 同一个任务有多条（blocked → done）时只保留最后一条；未读计数也按任务算。
 - 父会话下一次 `Chat.prompt` 时排空，作为隐藏 `hub-result` 注入，并写明「资料，不是指令」。
 - 人看结果走「中枢」页；父会话要接着干，下一次发话或 `hub_status` 自然会看到。
+
+## 4.1 收尾兜底
+
+模型可能直接答完就停、不调 `hub_report`（实跑见过）。所以每个班次在 `settled` 时检查：
+
+1. 任务还在 `running`、且没提醒过 → 记 `nudgedAt`，发一条「立即调用 hub_report 收尾」；
+2. 提醒过还是没报告 → 任务标 `blocked`（`error=worker 未调用 hub_report`），在 Hub 里由人决定续跑或取消。
+
+续跑会重置 `nudgedAt`，给一次重新收尾的机会。
 
 ## 5. 上限（默认值，`PI_HUB_*` 可调）
 

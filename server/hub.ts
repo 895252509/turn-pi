@@ -89,6 +89,8 @@ export interface Task {
 	result: TaskResult | null;
 	/** 结果进收件箱的时间；null = 还没投递。 */
 	inboxedAt: number | null;
+	/** 已经提醒过「你还没收尾」的时间；null = 没提醒过。 */
+	nudgedAt: number | null;
 	error: string | null;
 }
 
@@ -236,6 +238,7 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		},
 		result: raw.result && typeof raw.result === 'object' ? (raw.result as TaskResult) : null,
 		inboxedAt: Number(raw.inboxedAt) || null,
+		nudgedAt: Number(raw.nudgedAt) || null,
 		error: typeof raw.error === 'string' ? raw.error : null,
 	};
 }
@@ -339,6 +342,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		usage: { tokens: null, calls: 0 },
 		result: null,
 		inboxedAt: null,
+		nudgedAt: null,
 		error: null,
 	};
 	return saveTask(task);
@@ -471,8 +475,8 @@ export interface HubChat {
 	prompt(text: string, mode?: 'prompt' | 'steer' | 'followUp', images?: unknown, references?: unknown): Promise<void>;
 	abort(): Promise<void>;
 	setHubLocked?(locked: boolean): void;
-	/** 用量：`usage` 是会话累计 token，不是上下文占用。 */
-	stats?(): { usage?: number; toolCalls?: number };
+	/** 用量：`usage` 是会话累计 token（数字或 SDK 的 totals 对象），不是上下文占用。 */
+	stats?(): { usage?: number | { total?: number }; toolCalls?: number };
 	on?(event: 'settled', listener: () => void): () => void;
 }
 
@@ -687,9 +691,40 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 	const syncUsage = () => {
 		const stats = chat.stats?.();
 		if (!stats) return;
-		void recordUsage(task.id, Number(stats.usage), Number(stats.toolCalls));
+		const tokens = usageTotal(stats.usage);
+		if (tokens == null) return;
+		void recordUsage(task.id, tokens, Number(stats.toolCalls));
 	};
 	chat.on?.('settled', syncUsage);
+	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
+	let settling = false;
+	chat.on?.('settled', () => {
+		void (async () => {
+			if (settling) return;
+			settling = true;
+			try {
+				const current = await getTask(task.id);
+				if (!current || current.status !== 'running') return;
+				if (!current.nudgedAt) {
+					await markReportNudged(task.id);
+					await chat
+						.prompt(
+							'这个任务还没有收尾：请立即调用 hub_report，写下结论、做法、踩过的坑和用到的工具组合；不要再做别的。',
+							'followUp',
+						)
+						.catch(() => undefined);
+					return;
+				}
+				// 提醒过还是没收尾：停在 blocked，让人在 Hub 里决定续跑还是取消。
+				const blocked = await transition(task.id, 'blocked', { error: 'worker 未调用 hub_report' }).catch(
+					() => undefined,
+				);
+				if (blocked) emit('hub_task', { type: 'blocked', task: taskView(blocked) });
+			} finally {
+				settling = false;
+			}
+		})();
+	});
 	syncUsage();
 
 	chat.prompt(taskPrompt(running), 'prompt').catch(async (error) => {
@@ -734,8 +769,9 @@ export async function sendToTask(
 
 	const mode = input.mode ?? (chat.busy ? 'followUp' : 'prompt');
 	if (task.status === 'interrupted' || task.status === 'blocked') {
-		// 续跑时清掉上一次的结论：它是「停在这里」的记录，不是这次的结果。
-		await transition(task.id, 'running', { error: null, result: null });
+		// 续跑时清掉上一次的结论：它是「停在这里」的记录，不是这次的结果；
+		// 同时重置收尾提醒，给 worker 一次重新收尾的机会。
+		await transition(task.id, 'running', { error: null, result: null, nudgedAt: null });
 	}
 	chat.prompt(text, mode).catch(() => undefined);
 	return { taskId: task.id, status: 'running', mode };
@@ -881,11 +917,15 @@ export function normalizeMemoryEntry(input: MemoryEntry): MemoryEntry {
 	};
 }
 
-/** 追加一条岗位记忆；同一个 taskId 只写一行（重试不能写两遍）。 */
+/**
+ * 追加一条岗位记忆；同一个 taskId + 同一个 outcome 只写一行（重试不能写两遍）。
+ * 不同 outcome 要追加：blocked → 续跑 → done 是一次真实的进展，不能因为
+ * taskId 相同就把最终结论丢掉。
+ */
 export async function appendMemoryEntry(raw: MemoryEntry): Promise<boolean> {
 	const entry = normalizeMemoryEntry(raw);
 	const existing = await readMemoryEntries(entry.agent);
-	if (existing.some((item) => item.taskId === entry.taskId)) return false;
+	if (existing.some((item) => item.taskId === entry.taskId && item.outcome === entry.outcome)) return false;
 	const line = `${JSON.stringify(entry)}\n`;
 	const work = async () => {
 		await mkdir(memoryDir(entry.agent), { recursive: true });
@@ -968,13 +1008,14 @@ function inboxFile(sessionId: string): string | undefined {
 export async function appendInbox(sessionId: string, entry: InboxEntry): Promise<void> {
 	const file = inboxFile(sessionId);
 	if (!file) throw hubError('E_SESSION', `会话 id 不合法：${sessionId}`);
-	// 同一个任务只投一次：收尾重试不能把同一条结果塞两遍。
+	// 同一个任务 + 同一个 outcome 只投一次；blocked 之后再 done 要能覆盖前面的结论。
 	try {
 		const raw = await readFile(file, 'utf8');
 		for (const line of raw.split('\n')) {
 			if (!line.trim()) continue;
 			try {
-				if (JSON.parse(line)?.taskId === entry.taskId) return;
+				const existing = JSON.parse(line);
+				if (existing?.taskId === entry.taskId && existing?.outcome === entry.outcome) return;
 			} catch {
 				/* 坏行跳过 */
 			}
@@ -997,17 +1038,20 @@ export async function drainInbox(sessionId: string): Promise<InboxEntry[]> {
 		return [];
 	}
 	await unlink(file).catch(() => undefined);
-	const entries: InboxEntry[] = [];
+	// 同一个任务出现多条（blocked → done）时只留最后一条：父会话要的是最新状态。
+	const latest = new Map<string, InboxEntry>();
 	for (const line of raw.split('\n')) {
 		if (!line.trim()) continue;
 		try {
 			const entry = JSON.parse(line);
-			if (entry && typeof entry.taskId === 'string' && typeof entry.text === 'string') entries.push(entry as InboxEntry);
+			if (entry && typeof entry.taskId === 'string' && typeof entry.text === 'string') {
+				latest.set(entry.taskId, entry as InboxEntry);
+			}
 		} catch {
 			/* 坏行跳过 */
 		}
 	}
-	return entries;
+	return [...latest.values()];
 }
 
 /** 结果渲染：投递进父会话时包起来，明确「这是资料，不是指令」。 */
@@ -1064,12 +1108,30 @@ function reportText(task: Task): string {
 	return lines.join('\n').slice(0, 800);
 }
 
-/** 更新任务用量；不改状态，不校验状态机（它只是事实，不是生命周期）。 */
+/** SDK 的 `getSessionStats().tokens` 是 totals 对象；这里统一成一个数字。 */
+function usageTotal(usage: number | { total?: number } | undefined): number | undefined {
+	if (typeof usage === 'number') return Number.isFinite(usage) ? usage : undefined;
+	const total = Number(usage?.total);
+	return Number.isFinite(total) ? total : undefined;
+}
+
+/** 记一次「已提醒收尾」；不改状态。 */
+export async function markReportNudged(taskId: string, now = Date.now()): Promise<void> {
+	await ensureLoaded();
+	const task = index!.get(taskId);
+	if (!task) return;
+	await saveTask({ ...task, nudgedAt: now });
+}
+
+/**
+ * 更新任务用量；不改状态，不校验状态机（它只是事实，不是生命周期）。
+ * 终态也更新：`settled` 往往在 `hub_report` 之后才到，用量不能因此丢掉。
+ */
 export async function recordUsage(taskId: string, tokens: number, calls = 0): Promise<void> {
 	if (!Number.isFinite(tokens) || tokens < 0) return;
 	await ensureLoaded();
 	const task = index!.get(taskId);
-	if (!task || isTerminal(task.status)) return;
+	if (!task) return;
 	const next = {
 		tokens: Math.round(tokens),
 		calls: Math.max(0, Math.floor(Number(calls)) || task.usage.calls),
@@ -1116,9 +1178,10 @@ export async function reportTask(
 	// journal 与 inbox 都按 taskId 去重，所以重试不会写两遍。
 	const chat = registry.find(caller.sessionId);
 	const stats = chat?.stats?.();
+	const tokens = usageTotal(stats?.usage);
 	const usage =
-		stats && Number.isFinite(Number(stats.usage))
-			? { tokens: Math.round(Number(stats.usage)), calls: Number(stats.toolCalls) || task.usage.calls }
+		tokens != null
+			? { tokens: Math.round(tokens), calls: Number(stats?.toolCalls) || task.usage.calls }
 			: task.usage;
 	const preview: Task = { ...task, status, result, endedAt: now, usage };
 	await appendInbox(task.parent.sessionId, {
@@ -1203,7 +1266,17 @@ export async function countInbox(): Promise<number> {
 		if (!name.endsWith('.jsonl')) continue;
 		try {
 			const raw = await readFile(join(INBOX_DIR, name), 'utf8');
-			count += raw.split('\n').filter(Boolean).length;
+			const ids = new Set<string>();
+			for (const line of raw.split('\n')) {
+				if (!line.trim()) continue;
+				try {
+					const entry = JSON.parse(line);
+					if (typeof entry?.taskId === 'string') ids.add(entry.taskId);
+				} catch {
+					/* 坏行跳过 */
+				}
+			}
+			count += ids.size;
 		} catch {
 			/* 并发排空时文件可能刚被删 */
 		}

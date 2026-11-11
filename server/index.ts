@@ -1133,7 +1133,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			if (isTerminal(task.status)) return json(res, 409, { error: `任务已结束（${task.status}）` });
 			try {
 				await sendToTask(
-					{ task: id, text: '继续：先检查已完成的部分，再决定下一步；完成后照常收尾。' },
+					{ task: id, text: '继续：先检查已完成的部分，再决定下一步；如果已经做完，立即调用 hub_report 收尾。' },
 					{ sessionId: task.parent.sessionId },
 				);
 			} catch (error) {

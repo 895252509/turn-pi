@@ -341,14 +341,19 @@ await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、�
 		evidence: [{ kind: 'file', ref: 'a.ts:1' }],
 	};
 	assert.equal(await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), true);
-	assert.equal(await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), false, '同一任务只写一行');
+	assert.equal(await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), false, '同一任务同一结论只写一行');
+	assert.equal(
+		await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001', outcome: 'blocked', did: '停在这里' }),
+		true,
+		'同一任务的新结论要追加',
+	);
 	for (let index = 2; index <= 8; index += 1) {
 		await hub.appendMemoryEntry({ ...base, taskId: `t-mem-000${index}`, did: `第 ${index} 件` });
 	}
 	const digest = await hub.readMemoryDigest(agent);
 	assert.ok(digest.startsWith('<agent-memory>') && digest.includes('第 8 件'), digest);
 	assert.ok(!digest.includes('做了 A'), '摘要只取最近 6 条');
-	assert.equal((await hub.readMemoryEntries(agent)).length, 8);
+	assert.equal((await hub.readMemoryEntries(agent)).length, 9);
 	await rejectionCode(
 		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-1', did: 'key sk-abcdefghijklmnop1234' }),
 		'E_SECRET',
@@ -380,7 +385,7 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 			unlocked = value;
 		},
 		stats() {
-			return { usage: 500, toolCalls: 2 };
+			return { usage: { total: 500 }, toolCalls: 2 };
 		},
 	};
 	hub.initHub({
@@ -487,7 +492,8 @@ await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的�
 await ok('未读计数：inbox 行数，排空后归零', async () => {
 	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-1', agent: 'agent-ci', outcome: 'done', text: '结果', at: Date.now() });
 	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-2', agent: 'agent-ci', outcome: 'done', text: '结果 2', at: Date.now() });
-	assert.equal(await hub.countInbox(), 2);
+	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-1', agent: 'agent-ci', outcome: 'blocked', text: '更新', at: Date.now() });
+	assert.equal(await hub.countInbox(), 2, '同一任务只算一条');
 	assert.equal((await hub.drainInbox('web-unread')).length, 2);
 	assert.equal(await hub.countInbox(), 0);
 });
@@ -497,9 +503,15 @@ await ok('inbox 按 taskId 去重：收尾重试不会投两遍', async () => {
 	await hub.appendInbox('web-dup', entry);
 	await hub.appendInbox('web-dup', entry);
 	assert.equal((await hub.drainInbox('web-dup')).length, 1);
+	await hub.appendInbox('web-dup', { ...entry, outcome: 'blocked', text: '卡住了' });
+	await hub.appendInbox('web-dup', { ...entry, outcome: 'done', text: '最终结果' });
+	const drained = await hub.drainInbox('web-dup');
+	assert.equal(drained.length, 1, '同一任务只留最后一条');
+	assert.equal(drained[0].outcome, 'done');
+	assert.equal(drained[0].text, '最终结果');
 });
 
-await ok('用量：按累计 token 记录，终态不再改', async () => {
+await ok('用量：按累计 token 记录，终态也能补记（settled 可能晚于 report）', async () => {
 	const task = await hub.createTask({ goal: '用量', agent: 'agent-ro', parent: { sessionId: 'web-main' } });
 	await hub.transition(task.id, 'running', { sessionId: 's-usage' }, 1000);
 	await hub.recordUsage(task.id, 1234.6, 3);
@@ -509,7 +521,7 @@ await ok('用量：按累计 token 记录，终态不再改', async () => {
 	await hub.transition(task.id, 'done');
 	await hub.recordUsage(task.id, 9999, 9);
 	current = await hub.getTask(task.id);
-	assert.equal(current.usage.tokens, 1235, '终态不再更新');
+	assert.equal(current.usage.tokens, 9999, '终态仍可补记用量');
 });
 
 await ok('有写工具的岗位不能关 worktree', async () => {
@@ -548,6 +560,53 @@ await ok('只读工作区不接写任务', async () => {
 		() => hub.spawnTask({ goal: 'x', agent: 'agent-ro-write' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ro' }),
 		'E_READONLY',
 	);
+});
+
+await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 blocked', async () => {
+	const listeners = [];
+	const prompts = [];
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: 's-nudge',
+		busy: false,
+		async prompt(text) {
+			prompts.push(text);
+		},
+		async abort() {},
+		setHubLocked() {},
+		stats() {
+			return { usage: { total: 100 }, toolCalls: 1 };
+		},
+		on(event, fn) {
+			if (event === 'settled') listeners.push(fn);
+			return () => {};
+		},
+	};
+	hub.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-nudge', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const result = await hub.spawnTask({ goal: '测试兜底', agent: 'agent-nudge' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(listeners.length, 2, 'spawn 注册了两个 settled 监听（用量 + 兜底）');
+	listeners[1]();
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	let task = await hub.getTask(result.taskId);
+	assert.ok(task.nudgedAt, '第一次要记提醒');
+	assert.ok(prompts.some((text) => text.includes('hub_report')), '提醒要明确要求 hub_report');
+	listeners[1]();
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	task = await hub.getTask(result.taskId);
+	assert.equal(task.status, 'blocked');
+	assert.equal(task.error, 'worker 未调用 hub_report');
 });
 
 rmSync(sandbox, { recursive: true, force: true });
