@@ -107,6 +107,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | worktree | 新会话可开在隔离 worktree 里；共享依赖用符号链接，装依赖会写穿到主工作区时直接拦住 |
 | Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情、提交/工作区 diff |
 | 右栏 | 文件树（多 root，含只读 `/tmp`）+ Markdown / 代码 / 图片 / SVG / PDF 预览；检索面板按批次列出 `web_search` 来源 |
+| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`），班次收尾用 `hub_report` 自述；任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页看团队 / 任务 / 待审批。见 [`docs/hub.md`](docs/hub.md) |
 | 定时任务 | 进程内调度器，状态落 `runtime/jobs/` |
 | codemode | `codemode` 工具让模型写一段 JS 在 QuickJS 沙箱里批量调工具，中间结果不进上下文；脚本内每次工具调用在工具行下实时展开 |
 
@@ -170,6 +171,7 @@ npm run check:worktree-deps # worktree 依赖共享
 | [`docs/credential-manager.md`](docs/credential-manager.md) | 凭据 vault、租约、代理与审计 |
 | [`docs/skills-integration.md`](docs/skills-integration.md) | 技能库：内容寻址、组合、模板钉引用 |
 | [`docs/agent-templates.md`](docs/agent-templates.md) | Agent 模板（CARD）格式与 fork / 合并 |
+| [`docs/hub.md`](docs/hub.md) | 中枢：任务、派活、收尾自述、记忆与回音 |
 | [`docs/workspace-and-worktree.md`](docs/workspace-and-worktree.md) | workspace 注册表与隔离 worktree |
 | [`docs/worktree-deps.md`](docs/worktree-deps.md) | worktree 共享依赖（符号链接 + 安装拦截） |
 | [`docs/git-panel.md`](docs/git-panel.md) | Git tab：分支泳道、提交详情 |

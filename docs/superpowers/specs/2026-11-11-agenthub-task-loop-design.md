@@ -343,11 +343,12 @@ rail 上未读/待审批用一个小圆点；不新增弹窗、不复制审批 U
 
 ---
 
-> 进度（2026-11-11）：**S1 ✅、S2 ✅、S3 ✅、S4 ✅**。
+> 进度（2026-11-11）：**S1 ✅、S2 ✅、S3 ✅、S4 ✅、S5 ✅**。
 > S1：任务落盘 / 状态机 / 对账 / 上限（`server/hub.ts` + `check:hub`）。
 > S2：班次归属、`hub_spawn / hub_send / hub_cancel`、强制 worktree、`/api/chat` 409、超时扫除。
 > S3：`hub_report`（按 `taskId` 事实注入）、journal、`<agent-memory>` 注入、inbox 与下次 prompt 注入。
 > S4：`hub_status / hub_roster`、`/api/hub`（任务 + 目录 + 未读 + 审批）、`/api/hub/cancel|resume`、Hub 视图、rail 第 6 项、班次会话输入框只读、smoke。
+> S5：`runtime/mainAgent/CARD.md` 种子卡、`main` 保存守卫修复、base 正文改口径、`docs/hub.md`、README / agent-templates 同步、`check:agent-card` 增加中枢工具归属断言。
 
 ## 8. 实施顺序（每步全绿再下一步）
 

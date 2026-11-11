@@ -491,8 +491,11 @@ export async function toolRegistry(force = false): Promise<AgentToolInfo[]> {
 async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Promise<AgentCard> {
 	const id = asString(input.id);
 	if (!ID_RE.test(id)) throw Object.assign(new Error(`模板 id 不合法：${id || '(空)'}（字母数字开头，最多 64 位）`), { status: 400 });
-	if (id === 'main') throw Object.assign(new Error('main 是保留字：主脑只能编辑，不能作为新岗位创建'), { status: 400 });
 	const existing = await cardById(id);
+	// main 是保留 id：可以编辑已存在的主脑卡，但不能拿它新建岗位。
+	if (id === 'main' && !existing) {
+		throw Object.assign(new Error('main 是保留字：主脑只能编辑，不能作为新岗位创建'), { status: 400 });
+	}
 	const kind = id === ENV_AGENT_ID
 		? 'environment'
 		: normalizeKind(input.kind ?? existing?.kind, asString(input.parent) || null);

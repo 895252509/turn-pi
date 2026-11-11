@@ -3,7 +3,7 @@
 > 状态：已落地（`#/agents` 模块 + `/api/agents/*` + 会话按 CARD 装载）
 > 范围：手工组装岗位、预览、fork / 合并回、新对话选模板
 > 未做（明确留白）：自动派活（dispatch）、岗位记忆与合并、lease / 多激活、订阅与线程
-> 设计背景：`docs/agent-hub.md`（草案，本体论那部分**不要**按本文当成已实现）
+> 派活与记忆：`docs/hub.md`（第一步已实现）。完整 AgentHub 本体（lease / thread / trigger / 记忆合并）仍未实现，别按旧草案当成已有能力。
 
 ---
 
@@ -65,6 +65,7 @@ status: active
 1. **`tools` 是"模型可见的工具集"，不是"注册表"**。没出现在 `PI_TOOLS` 里的名字不会注册，CARD 里写了也没用（页面会标「未注册」，`check:agent-card` 会报错）。
 2. **`skills` 为空 ≠ 没有技能**。为空时走原来的域自动授权（`applicableBundles(state, agentId, domain)`）；一旦钉住就只注入钉住的，并且做 `id@sha256` 校验 —— hash 不符时**跳过注入并告警**，不把替换后的内容当成原来那份。
 3. **`cred_list / cred_use` 关不掉**。它们是产品固定出口，建会话时总会被加回 allowlist（页面显示「固定」）。
+4. **中枢工具只给主脑**：`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel` 只应出现在 `kind: orchestrator` 的卡上；`hub_report` **不写进 CARD**，由 resolver 按会话的任务注入。
 
 ## 2.1 base 的正文是**岗位基线**，不是维护说明
 
@@ -104,8 +105,8 @@ dry-run 会话建不起来（模型不可用、凭据缺失）时，预览不会
 
 ## 5. 已知留白（别顺手补成半套）
 
-- **dispatch / 多智能体派活**：`mainAgent/CARD.md` 里写的 `dispatch / send / status / remember` 目前**不存在**。`npm run check:agent-card` 就是用来把这件事显性化的 —— 在实现之前它一直会是红的。
-- **岗位记忆**：`memory/journal.jsonl` 还没接，所以合并只并配置。
+- **派活已经实现**：`mainAgent/CARD.md` 里的旧名字 `dispatch / send / status / remember` 换成了 `hub_*`（见 [`docs/hub.md`](docs/hub.md)）。`npm run check:agent-card` 仍然会抓「卡里写了但注册表没有」的工具。
+- **岗位记忆**：收尾自述已接（`memory/journal.jsonl`，只追加）；**合并仍只并配置**，记忆合并在第三步。
 - **lease / 多激活 / 订阅**：属于 `agent-hub.md` 的本体，等有真实岗位跑起来再定。
 - **新对话选择器的能力摘要**（工具数 / token）：只有 `N 工具 · M 技能`，token 要等选完才在预览里看。
 
