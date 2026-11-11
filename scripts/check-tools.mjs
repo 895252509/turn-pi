@@ -47,7 +47,7 @@ ok('工具名唯一', set.size === names.length, names.join(','));
 ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify(names) === JSON.stringify([
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
 	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
-	'hub_spawn', 'hub_send', 'hub_cancel',
+	'hub_spawn', 'hub_send', 'hub_cancel', 'hub_report',
 ]), names.join(','));
 
 const VALID_KINDS = new Set(['builtin', 'sdk', 'extension', 'mcp']);
@@ -79,6 +79,8 @@ ok(
 	`${DEFAULT_CUSTOM_TOOLS.join(',')} vs ${defaultCustomMeta.map((tool) => tool.name).join(',')}`,
 );
 ok('中枢工具默认全关（不随环境卡下发）', HUB_TOOL_META.every((tool) => tool.defaultOn === false && !tool.pinned), HUB_TOOL_META.map((tool) => tool.name).join(','));
+ok('hub_report 标记 requiresTask（按事实注入，不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_report')?.requiresTask === true);
+ok('其余中枢工具不带 requiresTask', HUB_TOOL_META.filter((tool) => tool.name !== 'hub_report').every((tool) => !tool.requiresTask));
 ok('中枢工具都在注册表且带 meta 标签', HUB_TOOL_META.every((tool) => names.includes(tool.name) && tool.kind === 'sdk' && tool.tags.includes('meta')));
 
 const envBase = [...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_TOOL_NAMES];
@@ -123,6 +125,11 @@ const mcpOff = applyToolFacts(mcpSel, { codemode: 'auto', mcpEnabled: false }, [
 ok('平台关 MCP 时选中的命名空间也不装', !mcpOff.tools.includes('mcp__gh__*') && mcpOff.omitted.some((item) => item.reason === 'mcp-off'), JSON.stringify(mcpOff));
 ok('未知名字进 omitted，不阻断其余工具', unknown.omitted.some((item) => item.name === 'no_such_tool' && item.reason === 'unknown') && !unknown.tools.includes('no_such_tool'), JSON.stringify(unknown));
 ok('固定出口即使没写也会加回', PINNED_TOOL_NAMES.every((name) => unknown.tools.includes(name)), unknown.tools.join(','));
+
+const withTask = applyToolFacts(resolveToolSelection({ tools: ['read'], registry: specs }), { codemode: 'auto', taskId: 't-1' }, specs);
+ok('有 taskId 时注入 hub_report', withTask.tools.includes('hub_report'), withTask.tools.join(','));
+const withoutTask = applyToolFacts(resolveToolSelection({ tools: ['read', 'hub_report'], registry: specs }), { codemode: 'auto' }, specs);
+ok('没有 taskId 时不装 hub_report，并记 no-task', !withoutTask.tools.includes('hub_report') && withoutTask.omitted.some((item) => item.name === 'hub_report' && item.reason === 'no-task'), JSON.stringify(withoutTask));
 
 const excluded = resolveToolSelection({ tools: ['read', 'web_search'], excludeTools: ['web_search'], registry: specs });
 ok('显式排除的名字会从 tools 去掉并记原因', excluded.omitted.some((item) => item.name === 'web_search' && item.reason === 'excluded') && !excluded.tools.includes('web_search'), JSON.stringify(excluded));

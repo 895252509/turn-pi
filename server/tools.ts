@@ -130,6 +130,7 @@ export type OmitReason =
 	| 'readonly'
 	| 'codemode-off'
 	| 'mcp-off'
+	| 'no-task'
 	| 'discovery-unavailable';
 
 export interface OmittedTool {
@@ -228,6 +229,8 @@ export interface ToolFacts {
 	codemode: 'auto' | 'on' | 'off';
 	/** false = 平台没用 MCP：选中的命名空间也不装。 */
 	mcpEnabled?: boolean;
+	/** 这个会话领的任务；有任务才装 hub_report（它不是岗位能力，不写进 CARD）。 */
+	taskId?: string;
 }
 
 export interface EffectiveTools {
@@ -250,6 +253,15 @@ export function applyToolFacts(
 	const byName = new Map(registry.map((tool) => [tool.name, tool]));
 	const omitted: OmittedTool[] = [];
 	let tools = [...selection.tools];
+
+	// 班次事实：hub_report 跟着任务走。卡里写了但没有任务 = 不装，并记原因。
+	if (byName.has('hub_report')) {
+		if (facts.taskId && !tools.includes('hub_report')) tools = [...tools, 'hub_report'];
+		else if (!facts.taskId && tools.includes('hub_report')) {
+			tools = tools.filter((name) => name !== 'hub_report');
+			omitted.push({ name: 'hub_report', reason: 'no-task' });
+		}
+	}
 
 	if (facts.readonly) {
 		const kept: string[] = [];

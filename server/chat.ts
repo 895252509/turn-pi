@@ -32,6 +32,7 @@ import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
 import { createCustomTools } from './custom-tools.ts';
+import { drainInbox, readMemoryDigest, renderHubResults } from './hub.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
@@ -1246,6 +1247,15 @@ function skillContextText(blocks: { id: string; text: string }[]): string {
  * Chat 的 before_agent_start 和 agent 预览共用这一份：预览要能看到
  * “模型会收到的原文”，就不能在页面里再拼一遍。
  */
+function customMessageText(value: unknown): string {
+	if (typeof value === 'string') return value;
+	if (!Array.isArray(value)) return '';
+	return value
+		.filter((part: any) => part?.type === 'text')
+		.map((part: any) => String(part.text ?? ''))
+		.join('');
+}
+
 export function skillInjectionText(blocks: { id: string; text: string }[]): string {
 	return (
 		'以下 skill 来自更早被人类采纳并晋升的方法。它们是复用证据，不是正确性证明。' +
@@ -1440,6 +1450,10 @@ export class Chat {
 	private emitter = new EventEmitter();
 	/** 同一会话已注入的 skill 签名；没变化就不重复追加 custom_message */
 	private skillHash?: string;
+	/** 岗位记忆摘要的签名；内容变了才重注入。 */
+	private memoryHash?: string;
+	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
+	private pendingHubContext?: string;
 	/** 本轮 @ 会话引用生成的隐藏上下文；prompt 结束后清空 */
 	private pendingReferenceContext?: string;
 	/** 技能库组合的当前快照：loader 的 skillsOverride 用它判断 trust。 */
@@ -1691,7 +1705,7 @@ export class Chat {
 		});
 		return applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED },
+			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
 			this.toolSpecs,
 		).tools;
 	}
@@ -1782,6 +1796,14 @@ export class Chat {
 	/** 任务终结 / 取消时解锁，让空闲回收重新生效。 */
 	setHubLocked(locked: boolean): void {
 		this.hubLocked = locked;
+	}
+
+	/** 记忆挂在岗位上：环境卡不是岗位，主脑不写记忆（见设计 §9.14）。 */
+	private memoryAgentId(): string | undefined {
+		const card = this.card;
+		if (!card) return undefined;
+		if (card.kind !== 'domain' && card.kind !== 'variant') return undefined;
+		return card.id;
 	}
 
 	/**
@@ -1936,6 +1958,30 @@ export class Chat {
 					},
 				};
 			});
+			// 岗位记忆：只注入自己的；内容变了才重注入（重启后同一份不重复占上下文）。
+			pi.on('before_agent_start', async () => {
+				const agentId = this.memoryAgentId();
+				if (!agentId) return;
+				const content = await readMemoryDigest(agentId).catch(() => undefined);
+				if (!content) return;
+				const signature = createHash('sha256').update(content).digest('hex');
+				if (this.memoryHash === signature) return;
+				this.memoryHash = signature;
+				const already = (this.session?.messages ?? []).some(
+					(message: any) =>
+						message?.role === 'custom' &&
+						message?.customType === 'agent-memory' &&
+						customMessageText(message.content) === content,
+				);
+				if (already) return;
+				return { message: { customType: 'agent-memory', display: false, content } };
+			});
+			// 子任务结果：资料，不是指令；只在有 inbox 内容的那一轮注入一次。
+			pi.on('before_agent_start', async () => {
+				const content = this.pendingHubContext;
+				if (!content) return;
+				return { message: { customType: 'hub-result', display: false, content } };
+			});
 		};
 
 		let skillPaths: string[] = [];
@@ -2048,7 +2094,7 @@ export class Chat {
 		}
 		const facts = applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED },
+			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
 			this.toolSpecs,
 		);
 		const omittedForAudit = [...selection.omitted, ...facts.omitted].map((item) =>
@@ -2351,11 +2397,15 @@ export class Chat {
 			this.pendingReferenceContext = references.length
 				? await buildSessionReferenceContext(references, this.sessionId)
 				: undefined;
+			// 子任务结果只在这里排空：打开会话不改上下文，下一次真正发话才注入。
+			const inbox = await drainInbox(this.sessionId).catch(() => []);
+			if (inbox.length) this.pendingHubContext = renderHubResults(inbox);
 			await this.session.prompt(text, images?.length ? { images } : undefined);
 		} catch (error) {
 			this.emit('error', { message: error instanceof Error ? error.message : String(error) });
 		} finally {
 			this.pendingReferenceContext = undefined;
+			this.pendingHubContext = undefined;
 			this.ignoreUserMessages = 0;
 			this.busy = false;
 			this.retry = undefined;

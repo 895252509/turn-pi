@@ -343,6 +343,11 @@ rail 上未读/待审批用一个小圆点；不新增弹窗、不复制审批 U
 
 ---
 
+> 进度（2026-11-11）：**S1 ✅、S2 ✅、S3 ✅**。
+> S1：任务落盘 / 状态机 / 对账 / 上限（`server/hub.ts` + `check:hub`）。
+> S2：班次归属、`hub_spawn / hub_send / hub_cancel`、强制 worktree、`/api/chat` 409、超时扫除。
+> S3：`hub_report`（按 `taskId` 事实注入）、journal、`<agent-memory>` 注入、inbox 与下次 prompt 注入。
+
 ## 8. 实施顺序（每步全绿再下一步）
 
 1. **S1 任务存储**：`server/hub.ts` 的 Task 读写 / 状态机 / 对账 + `scripts/check-hub.mjs`。无工具、无 UI。

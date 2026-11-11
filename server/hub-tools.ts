@@ -10,7 +10,7 @@
  */
 
 import { Type } from 'typebox';
-import { cancelTask, sendToTask, spawnTask } from './hub.ts';
+import { cancelTask, reportTask, sendToTask, spawnTask } from './hub.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */
@@ -108,8 +108,46 @@ const hubCancelMeta = {
 	defaultOn: false,
 } satisfies ToolMeta;
 
+const REPORT_GUIDELINES = [
+	'收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
+	'did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
+	'这是记忆，不是能力变更：它不会改你的工具、技能或模型，也不能替你升级权限。',
+	'不确定的事实不要写成结论；证据给文件路径、命令或链接。',
+];
+
+const hubReportMeta = {
+	name: 'hub_report',
+	label: 'Report the task result and write agent memory',
+	description:
+		'Close the task this session was given: outcome, what you delivered, how you did it, pitfalls, tools. Writes one memory line for this agent and queues the result for the orchestrator.',
+	promptSnippet: 'report the task result and write it to agent memory',
+	promptGuidelines: REPORT_GUIDELINES,
+	parameters: Type.Object({
+		outcome: Type.Union(
+			[Type.Literal('done'), Type.Literal('partial'), Type.Literal('blocked'), Type.Literal('failed')],
+			{ description: 'blocked = 需要人/主脑决定才能继续；failed = 这次没做成。' },
+		),
+		did: Type.String({ description: 'What was delivered or concluded. Required.' }),
+		how: Type.String({ description: 'The reusable approach: what worked, in what order.' }),
+		pitfalls: Type.Optional(Type.Array(Type.String(), { description: 'What went wrong or would trip the next run.' })),
+		tools: Type.Optional(Type.Array(Type.String(), { description: 'Tool names actually used (the combo worth reusing).' })),
+		evidence: Type.Optional(
+			Type.Array(
+				Type.Object({
+					kind: Type.Optional(Type.Union([Type.Literal('file'), Type.Literal('cmd'), Type.Literal('url'), Type.Literal('session')])),
+					ref: Type.String({ description: 'Path, command, URL or session id.' }),
+				}),
+			),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+	requiresTask: true,
+} satisfies ToolMeta;
+
 /** 目录顺序 = 模型看到的声明顺序；放在自定义工具末尾，默认不开启。 */
-export const HUB_TOOL_META: ToolMeta[] = [hubSpawnMeta, hubSendMeta, hubCancelMeta];
+export const HUB_TOOL_META: ToolMeta[] = [hubSpawnMeta, hubSendMeta, hubCancelMeta, hubReportMeta];
 
 export const HUB_TOOL_NAMES: string[] = HUB_TOOL_META.map((tool) => tool.name);
 
@@ -181,5 +219,26 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, send, cancel];
+	const report = {
+		...hubReportMeta,
+		async execute(_toolCallId: string, params: any) {
+			if (!host.taskId) {
+				throw new Error('这个会话没有领任务；hub_report 只给班次会话用');
+			}
+			const result = await reportTask(
+				{
+					outcome: params?.outcome,
+					did: String(params?.did ?? ''),
+					how: String(params?.how ?? ''),
+					pitfalls: params?.pitfalls,
+					tools: params?.tools,
+					evidence: params?.evidence,
+				},
+				{ sessionId: host.sessionId, taskId: host.taskId },
+			);
+			return text(`已收尾：${result.taskId}（${result.status}）。记忆已写入本岗位。`);
+		},
+	};
+
+	return [spawn, send, cancel, report];
 }

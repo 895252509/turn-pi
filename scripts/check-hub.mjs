@@ -21,7 +21,9 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 // 必须在 import 之前定好运行态根，hub.ts 的常量是模块级求值。
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-'));
-process.env.PI_HUB_DIR = sandbox;
+// 记忆写在 <runtime>/agents/<id>/memory 下；整个沙箱都要隔离，别碰仓库 runtime。
+process.env.PI_RUNTIME_DIR = sandbox;
+process.env.PI_HUB_DIR = join(sandbox, 'hub');
 // 这组测试要连着起好几个班次；上限本身用显式 limits 单独测。
 process.env.PI_HUB_MAX_LIVE = '9';
 process.env.PI_HUB_MAX_CHILDREN = '9';
@@ -322,6 +324,118 @@ await ok('超时扫除：只挑超时的 running，审批中的放过', async ()
 	const swept = await hub.sweepHubTimeouts(now);
 	assert.ok(swept.includes(task.id));
 	assert.equal((await hub.getTask(task.id)).status, 'failed');
+});
+
+await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、超长截断', async () => {
+	const agent = 'agent-mem';
+	const base = {
+		v: 1,
+		ts: Date.now(),
+		agent,
+		workspaceId: 'ws',
+		outcome: 'done',
+		did: '做了 A',
+		how: '先 B 再 C',
+		pitfalls: ['坑 D'],
+		tools: ['bash'],
+		evidence: [{ kind: 'file', ref: 'a.ts:1' }],
+	};
+	assert.equal(await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), true);
+	assert.equal(await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), false, '同一任务只写一行');
+	for (let index = 2; index <= 8; index += 1) {
+		await hub.appendMemoryEntry({ ...base, taskId: `t-mem-000${index}`, did: `第 ${index} 件` });
+	}
+	const digest = await hub.readMemoryDigest(agent);
+	assert.ok(digest.startsWith('<agent-memory>') && digest.includes('第 8 件'), digest);
+	assert.ok(!digest.includes('做了 A'), '摘要只取最近 6 条');
+	assert.equal((await hub.readMemoryEntries(agent)).length, 8);
+	await rejectionCode(
+		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-1', did: 'key sk-abcdefghijklmnop1234' }),
+		'E_SECRET',
+	);
+	await hub.appendMemoryEntry({ ...base, taskId: 't-long-1', did: 'x'.repeat(5000) });
+	const entries = await hub.readMemoryEntries(agent);
+	assert.equal(entries.at(-1).did.length, 2000, '超长截断');
+});
+
+await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解锁班次', async () => {
+	const task = await hub.createTask({ goal: '写报告', agent: 'agent-report', parent: { sessionId: 'web-parent' } });
+	await hub.transition(task.id, 'running', { sessionId: 's-report' }, 1000);
+	let unlocked = null;
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: 's-report',
+		busy: false,
+		async prompt() {},
+		async abort() {},
+		setHubLocked(value) {
+			unlocked = value;
+		},
+	};
+	hub.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: (key) => (key === 's-report' ? fakeChat : undefined) },
+		wire() {},
+		readCard: async () => ({ id: 'agent-report', kind: 'domain', domain: 'docs', maxActive: 1, tools: ['read'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+
+	const result = await hub.reportTask(
+		{
+			outcome: 'done',
+			did: '写完了',
+			how: '先读再写',
+			pitfalls: ['别信旧缓存'],
+			tools: ['read', 'edit'],
+			evidence: [{ kind: 'file', ref: 'docs/x.md' }],
+		},
+		{ sessionId: 's-report', taskId: task.id },
+	);
+	assert.equal(result.status, 'done');
+	const done = await hub.getTask(task.id);
+	assert.equal(done.status, 'done');
+	assert.equal(done.result.outcome, 'done');
+	assert.ok(done.inboxedAt > 0);
+	assert.equal(unlocked, false, '收尾后要解锁，让空闲回收生效');
+
+	const inbox = await hub.drainInbox('web-parent');
+	assert.equal(inbox.length, 1);
+	assert.ok(inbox[0].text.includes(task.id) && inbox[0].text.includes('写完了'), inbox[0].text);
+	assert.equal((await hub.drainInbox('web-parent')).length, 0, '排空后文件删除');
+	assert.ok((await hub.readMemoryEntries('agent-report')).some((entry) => entry.taskId === task.id));
+
+	await rejectionCode(() => hub.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: task.id }), 'E_TERMINAL');
+
+	const other = await hub.createTask({ goal: '别人的任务', agent: 'agent-report', parent: { sessionId: 'web-other' } });
+	await hub.transition(other.id, 'running', { sessionId: 's-other' }, 1000);
+	await rejectionCode(() => hub.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: other.id }), 'E_FORBIDDEN');
+});
+
+await ok('收尾 blocked：任务停在 blocked，可被 hub_send 续跑', async () => {
+	const task = await hub.createTask({ goal: '要人决定', agent: 'agent-blocked', parent: { sessionId: 'web-parent' } });
+	await hub.transition(task.id, 'running', { sessionId: 's-blocked' }, 1000);
+	const fakeChat = { id: 'hub:x', sessionId: 's-blocked', busy: false, async prompt() {}, async abort() {}, setHubLocked() {} };
+	hub.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-blocked', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const result = await hub.reportTask({ outcome: 'blocked', did: '需要选 A 还是 B', how: '停在分支点' }, { sessionId: 's-blocked', taskId: task.id });
+	assert.equal(result.status, 'blocked');
+	const sent = await hub.sendToTask({ task: task.id, text: '选 A' }, { sessionId: 'web-parent' });
+	assert.equal(sent.status, 'running');
+	assert.equal((await hub.getTask(task.id)).status, 'running');
+	assert.ok((await hub.drainInbox('web-parent')).some((entry) => entry.taskId === task.id));
 });
 
 rmSync(sandbox, { recursive: true, force: true });
