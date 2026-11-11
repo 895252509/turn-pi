@@ -246,6 +246,11 @@
 }
 
 .turn-edits-head strong {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 	font-weight: 500;
 }
 
@@ -257,8 +262,10 @@
 }
 
 .turn-edits-stats {
+	flex: 0 0 auto;
 	margin-left: auto;
 	font-size: 11px;
+	white-space: nowrap;
 }
 
 .turn-edits-list {
@@ -308,14 +315,18 @@
 
 .turn-edits-file-stats {
 	display: flex;
+	flex: 0 0 auto;
 	gap: 6px;
 	font-size: 10.5px;
+	white-space: nowrap;
 }
 
 .turn-edits-count {
+	flex: 0 0 auto;
 	color: var(--muted-2);
 	font-size: 10.5px;
 	font-family: var(--sans);
+	white-space: nowrap;
 }
 
 .turn-edits-patches {
