@@ -18,6 +18,7 @@ const {
 	CUSTOM_TOOL_META,
 	createCustomTools,
 } = await import(join(root, 'server/custom-tools.ts'));
+const { HUB_TOOL_META } = await import(join(root, 'server/hub-tools.ts'));
 const {
 	DEFAULT_ENV_TOOL_NAMES,
 	PINNED_TOOL_NAMES,
@@ -46,6 +47,7 @@ ok('工具名唯一', set.size === names.length, names.join(','));
 ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify(names) === JSON.stringify([
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
 	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
+	'hub_spawn', 'hub_send', 'hub_cancel',
 ]), names.join(','));
 
 const VALID_KINDS = new Set(['builtin', 'sdk', 'extension', 'mcp']);
@@ -70,11 +72,14 @@ ok('只读工作区摘除名单 = 注册表 write 标签', JSON.stringify(toolNa
 ok('write 标签只出现在 bash / edit / write', JSON.stringify(toolNamesWithTag('write')) === JSON.stringify(['bash', 'edit', 'write']), toolNamesWithTag('write').join(','));
 
 ok('agent-spec 的 CUSTOM_TOOLS 名字都在注册表里', Object.keys(CUSTOM_TOOLS).every((name) => set.has(name)), Object.keys(CUSTOM_TOOLS).filter((name) => !set.has(name)).join(','));
+const defaultCustomMeta = CUSTOM_TOOL_META.filter((tool) => !tool.pinned && tool.defaultOn !== false);
 ok(
-	'可选自定义工具的默认值 = 注册表里非固定的 sdk 工具',
-	JSON.stringify(DEFAULT_CUSTOM_TOOLS) === JSON.stringify(CUSTOM_TOOL_META.filter((tool) => !tool.pinned).map((tool) => tool.name)),
-	`${DEFAULT_CUSTOM_TOOLS.join(',')} vs ${CUSTOM_TOOL_META.filter((tool) => !tool.pinned).map((tool) => tool.name).join(',')}`,
+	'可选自定义工具的默认值 = 注册表里非固定、默认开启的 sdk 工具',
+	JSON.stringify(DEFAULT_CUSTOM_TOOLS) === JSON.stringify(defaultCustomMeta.map((tool) => tool.name)),
+	`${DEFAULT_CUSTOM_TOOLS.join(',')} vs ${defaultCustomMeta.map((tool) => tool.name).join(',')}`,
 );
+ok('中枢工具默认全关（不随环境卡下发）', HUB_TOOL_META.every((tool) => tool.defaultOn === false && !tool.pinned), HUB_TOOL_META.map((tool) => tool.name).join(','));
+ok('中枢工具都在注册表且带 meta 标签', HUB_TOOL_META.every((tool) => names.includes(tool.name) && tool.kind === 'sdk' && tool.tags.includes('meta')));
 
 const envBase = [...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_TOOL_NAMES];
 ok('默认环境工具集覆盖 PI_TOOLS + 默认自定义 + 固定出口', envBase.every((name) => DEFAULT_ENV_TOOL_NAMES.includes(name)), envBase.filter((name) => !DEFAULT_ENV_TOOL_NAMES.includes(name)).join(','));

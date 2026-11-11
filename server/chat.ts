@@ -1059,10 +1059,17 @@ function messagesAsEntries(messages: any[]): any[] {
 const CODEMODE_ENTRY_TYPE = 'codemode-mode';
 /** 会话建在哪个 AgentTemplate 上（custom entry，不参与上下文）。 */
 const TEMPLATE_ENTRY_TYPE = 'agent-template';
+/** 班次归属（custom entry，不参与上下文）：这个会话是哪个任务、谁派的。 */
+const HUB_TASK_ENTRY_TYPE = 'hub-task';
 
 /** 从会话文件读回 AgentTemplate id：取最后一条记录；没有记录（旧会话 / 默认工具集）= undefined。 */
 export async function readTemplateId(path: string): Promise<string | undefined> {
 	return (await getSessionSnapshot(path))?.templateId;
+}
+
+/** 从会话文件读回班次任务 id：重开后 hub_report / 续跑靠它认领。 */
+export async function readHubTaskId(path: string): Promise<string | undefined> {
+	return (await getSessionSnapshot(path))?.hubTaskId;
 }
 
 /** 从会话文件读回装配指纹：取最后一条 `agent-assembly` custom entry。 */
@@ -1420,6 +1427,10 @@ export class Chat {
 	workspaceId?: string;
 	/** 如果 cwd 属于某个隔离 worktree，这里记录它的 id。 */
 	worktreeId?: string;
+	/** 这个会话领的任务；主脑 / 普通会话没有。 */
+	taskId?: string;
+	/** 班次在任务终结前不被 sweeper 回收（人工输入锁在 UI 与 /api/chat 侧）。 */
+	hubLocked = false;
 	busy = false;
 	/** 本轮进行中的内容：切走再切回时用来还原"正在回复的内容" */
 	live: LiveState | null = null;
@@ -1445,6 +1456,8 @@ export class Chat {
 	private excludeTools: string[] = [];
 	/** 建会话时选中的 AgentTemplate；会话内不改（改工具集/提示词会掉缓存） */
 	private card?: AgentCardSpec;
+	/** 新班次的归属；只在建会话时写一次，重开从 session entry 恢复。 */
+	private hub?: { taskId: string; parentSessionId: string; depth: number };
 	/** 首条消息前在 UI 选定的模型（优先于模板默认值）；只在建会话时生效 */
 	private modelOverride?: string;
 	/** codemode 策略；建会话时定下来，会话中途不改 */
@@ -1496,6 +1509,8 @@ export class Chat {
 		codemode?: CodemodeMode;
 		/** 选中的 AgentTemplate（CARD）。已有会话从 session 里的 custom entry 恢复。 */
 		card?: AgentCardSpec;
+		/** 中枢派活：这个会话属于哪个任务（custom entry，重开后按它恢复）。 */
+		hub?: { taskId: string; parentSessionId: string; depth: number };
 		/** 首条消息前在 UI 选定的模型；新会话用它覆盖默认/模板模型。 */
 		model?: string;
 	}): Promise<Chat> {
@@ -1522,6 +1537,11 @@ export class Chat {
 		chat.worktreeId = worktree?.id;
 		chat.sessionPath = options.sessionPath;
 		if (options.card) chat.card = options.card;
+		if (options.hub) {
+			chat.hub = options.hub;
+			chat.taskId = options.hub.taskId;
+			chat.hubLocked = true;
+		}
 		if (options.model && !options.sessionPath) chat.modelOverride = options.model;
 		if (options.sessionPath) {
 			// 已有会话：策略跟着 session 走，不允许会话内改（改工具集/提示词会掉缓存）
@@ -1538,6 +1558,12 @@ export class Chat {
 			if (!templateId && !options.card) {
 				const { environmentCard } = await import('./agents.ts').catch(() => ({ environmentCard: undefined }));
 				if (environmentCard) chat.card = await environmentCard().catch(() => undefined);
+			}
+			// 班次会话：重开后仍然认领同一个任务（否则 hub_report / 续跑找不到它）。
+			const hubTaskId = await readHubTaskId(options.sessionPath);
+			if (hubTaskId) {
+				chat.taskId = hubTaskId;
+				chat.hubLocked = true;
 			}
 		} else if (options.codemode) {
 			chat.codemode = options.codemode;
@@ -1559,6 +1585,7 @@ export class Chat {
 			if (!options.sessionPath) {
 				chat.persistCodemodeMode();
 				chat.persistTemplateId();
+				chat.persistHubTask();
 				chat.persistAssembly();
 			}
 			if (worktree) await bindWorktreeSession(worktree.id, chat.sessionId);
@@ -1737,6 +1764,24 @@ export class Chat {
 				`[chat ${this.id}] 写入 agent 模板绑定失败：${error instanceof Error ? error.message : String(error)}\n`,
 			);
 		}
+	}
+
+	/** 把班次归属写进 session：重开/重启后 hub_report 与续跑靠它认领。 */
+	persistHubTask(): void {
+		const manager = this.session?.sessionManager;
+		if (!manager?.appendCustomEntry || !this.hub) return;
+		try {
+			manager.appendCustomEntry(HUB_TASK_ENTRY_TYPE, { ...this.hub });
+		} catch (error) {
+			process.stderr.write(
+				`[chat ${this.id}] 写入班次归属失败：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		}
+	}
+
+	/** 任务终结 / 取消时解锁，让空闲回收重新生效。 */
+	setHubLocked(locked: boolean): void {
+		this.hubLocked = locked;
 	}
 
 	/**
@@ -2033,6 +2078,9 @@ export class Chat {
 			emit: (event: 'credential_request' | 'presented' | 'search_sources', payload: unknown) =>
 				self.emit(event as any, payload),
 			turn: () => Number(self.session?.getSessionStats?.()?.userMessages ?? 0) || 1,
+			cardKind: self.card?.kind,
+			taskId: self.taskId,
+			workspaceId: self.workspaceId,
 		});
 
 		const created = await createAgentSession({
@@ -3091,6 +3139,8 @@ export class ChatRegistry {
 		worktree?: { baseRef?: string };
 		codemode?: CodemodeMode;
 		card?: AgentCardSpec;
+		/** 中枢派活：班次归属。 */
+		hub?: { taskId: string; parentSessionId: string; depth: number };
 		/** 首条消息前在 UI 选定的模型；新会话用它覆盖默认/模板模型。 */
 		model?: string;
 	}): Promise<Chat> {
@@ -3102,6 +3152,7 @@ export class ChatRegistry {
 			worktree: options.worktree,
 			codemode: options.codemode,
 			card: options.card,
+			hub: options.hub,
 			model: options.model,
 		});
 		this.register(options.clientId, chat);
@@ -3145,7 +3196,7 @@ export class ChatRegistry {
 		this.sweeper = setInterval(() => {
 			const cutoff = Date.now() - 30 * 60_000;
 			for (const [key, chat] of [...this.chats.entries()]) {
-				if (chat.busy || chat.lastActiveAt > cutoff) continue;
+				if (chat.busy || chat.hubLocked || chat.lastActiveAt > cutoff) continue;
 				chat.dispose('idle');
 				for (const [k, v] of [...this.chats.entries()]) if (v === chat) this.chats.delete(k);
 				for (const [k, v] of [...this.clientIds.entries()]) if (v === chat.sessionId) this.clientIds.delete(k);

@@ -22,6 +22,9 @@ const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 // 必须在 import 之前定好运行态根，hub.ts 的常量是模块级求值。
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-'));
 process.env.PI_HUB_DIR = sandbox;
+// 这组测试要连着起好几个班次；上限本身用显式 limits 单独测。
+process.env.PI_HUB_MAX_LIVE = '9';
+process.env.PI_HUB_MAX_CHILDREN = '9';
 
 const hub = await import(join(root, 'server/hub.ts'));
 
@@ -190,6 +193,135 @@ await ok('坏任务文件被跳过，不影响其它任务', async () => {
 	assert.equal(await hub.getTask('t-corrupt-0000'), undefined);
 	assert.equal(await hub.getTask('t-wrongid-0000'), undefined);
 	assert.ok((await hub.listTasks({ limit: 100 })).length > 0, '其它任务仍然读得到');
+});
+
+await ok('派活：起班次、任务转 running、首条消息带任务 id 与目标', async () => {
+	const sent = [];
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: 's-1',
+		busy: false,
+		lastStart: null,
+		async prompt(text, mode) {
+			sent.push({ text, mode });
+		},
+		async abort() {},
+		setHubLocked() {},
+	};
+	const cards = {
+		'agent-ro': { id: 'agent-ro', kind: 'domain', domain: 'docs', maxActive: 1, tools: ['read'] },
+		'agent-rw': { id: 'agent-rw', kind: 'domain', domain: 'ci', maxActive: 1, tools: ['read', 'bash'] },
+	};
+	hub.initHub({
+		registry: {
+			async start(options) {
+				fakeChat.lastStart = options;
+				return fakeChat;
+			},
+			async open() {
+				return fakeChat;
+			},
+			find() {
+				return undefined;
+			},
+		},
+		wire() {},
+		readCard: async (id) => cards[id],
+		forkCard: async (input) => ({ id: `agent-${input.name}`, kind: 'domain', domain: input.domain, maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 2,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: (name) => ['bash', 'edit', 'write'].includes(name),
+		isApprovalPending: () => false,
+		emit() {},
+	});
+
+	const readOnly = await hub.spawnTask({ goal: '写一份说明', agent: 'agent-ro' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	assert.equal(readOnly.status, 'running');
+	const task = await hub.getTask(readOnly.taskId);
+	assert.equal(task.sessionId, 's-1');
+	assert.equal(task.workspaceId, 'ws');
+	assert.equal(task.depth, 1);
+	assert.equal(fakeChat.lastStart.worktree, undefined, '只读岗位不该开 worktree');
+	assert.equal(sent.length, 1);
+	assert.ok(sent[0].text.includes(readOnly.taskId) && sent[0].text.includes('写一份说明'), sent[0].text);
+	assert.equal(sent[0].mode, 'prompt');
+
+	const write = await hub.spawnTask({ goal: '改代码', agent: 'agent-rw' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	assert.equal((await hub.getTask(write.taskId)).status, 'running');
+	assert.deepEqual(fakeChat.lastStart.worktree, {}, '有写工具的岗位必须隔离到 worktree');
+
+	const forked = await hub.spawnTask(
+		{ goal: '整理文档', fork: { name: 'docs', domain: 'docs', description: '文档整理', prompt: '你负责文档' } },
+		{ sessionId: 'web-main', taskId: null, workspaceId: 'ws' },
+	);
+	assert.equal(forked.agent, 'agent-docs');
+});
+
+await ok('派活被拒绝：未知岗位 / 环境卡 / base / 既给 agent 又 fork', async () => {
+	const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws' };
+	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'nope' }, caller), 'E_CARD');
+	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'environment' }, caller), 'E_CARD');
+	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'base' }, caller), 'E_CARD');
+	await rejectionCode(
+		() => hub.spawnTask({ goal: 'x', agent: 'agent-ro', fork: { name: 'd', domain: 'd', description: 'd', prompt: 'p' } }, caller),
+		'E_ARGS',
+	);
+});
+
+await ok('发话：只能给自己派出的班次；忙时默认 followUp；终态拒绝', async () => {
+	const task = (await hub.listTasks({ status: 'running' }))[0];
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: task.sessionId,
+		busy: true,
+		async prompt() {},
+		async abort() {},
+		setHubLocked() {},
+	};
+	hub.initHub({
+		...{
+			registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => undefined },
+			wire() {},
+			readCard: async () => ({ id: 'agent-ro', kind: 'domain', domain: 'docs', maxActive: 1, tools: ['read'] }),
+			forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+			countAgents: async () => 1,
+			workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+			isWriteTool: () => false,
+			isApprovalPending: () => false,
+			emit() {},
+		},
+	});
+	const sent = await hub.sendToTask({ task: task.id, text: '继续' }, { sessionId: task.parent.sessionId });
+	assert.equal(sent.mode, 'followUp');
+	await rejectionCode(() => hub.sendToTask({ task: task.id, text: 'x' }, { sessionId: 'web-other' }), 'E_FORBIDDEN');
+	const cancelled = await hub.cancelTask(task.id, { sessionId: task.parent.sessionId });
+	assert.equal(cancelled.status, 'cancelled');
+	await rejectionCode(() => hub.sendToTask({ task: task.id, text: 'x' }, { sessionId: task.parent.sessionId }), 'E_TERMINAL');
+});
+
+await ok('超时扫除：只挑超时的 running，审批中的放过', async () => {
+	const task = await hub.createTask({ goal: '会超时', agent: 'agent-ro', parent: { sessionId: 'web-main' }, budget: { maxMs: 10 } });
+	await hub.transition(task.id, 'running', { sessionId: 's-2' }, 1000);
+	const now = 2000;
+	const pending = new Set();
+	const fakeChat = { id: 'hub:x', sessionId: 's-2', busy: true, async prompt() {}, async abort() {}, setHubLocked() {} };
+	hub.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-ro', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: (sessionId) => pending.has(sessionId),
+		emit() {},
+	});
+	pending.add('s-2');
+	assert.deepEqual(await hub.sweepHubTimeouts(now), [], '等审批时不该超时');
+	pending.clear();
+	const swept = await hub.sweepHubTimeouts(now);
+	assert.ok(swept.includes(task.id));
+	assert.equal((await hub.getTask(task.id)).status, 'failed');
 });
 
 rmSync(sandbox, { recursive: true, force: true });

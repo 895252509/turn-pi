@@ -454,3 +454,320 @@ export function isTaskOverBudget(task: Task, extraTokens = 0): boolean {
 	if (!task.budget.maxTokens) return false;
 	return (task.usage.tokens ?? 0) + extraTokens > task.budget.maxTokens;
 }
+
+/* ------------------------------ 运行时（S2） ------------------------------ */
+
+/**
+ * 中枢不 import `chat.ts` / `agents.ts`：那会形成 hub ⇄ chat ⇄ agents 的环，
+ * 也会让离线检查把整个 SDK 拉起来。这里只声明它需要的形状，由 `index.ts` 注入。
+ */
+export interface HubChat {
+	readonly id: string;
+	readonly sessionId: string;
+	readonly busy: boolean;
+	readonly worktreeId?: string;
+	prompt(text: string, mode?: 'prompt' | 'steer' | 'followUp', images?: unknown, references?: unknown): Promise<void>;
+	abort(): Promise<void>;
+	setHubLocked?(locked: boolean): void;
+}
+
+export interface HubRegistry {
+	start(options: any): Promise<HubChat>;
+	open(options: any): Promise<HubChat>;
+	find(key: string): HubChat | undefined;
+}
+
+export interface HubCard {
+	id: string;
+	kind: string;
+	domain?: string;
+	maxActive: number;
+	tools: string[];
+}
+
+export interface HubDeps {
+	registry: HubRegistry;
+	wire(chat: HubChat): void;
+	readCard(id: string): Promise<HubCard | undefined>;
+	forkCard(input: { from: 'base'; name: string; domain: string; description: string; prompt: string }): Promise<HubCard>;
+	countAgents(): Promise<number>;
+	/** 不给 id = 默认工作区。 */
+	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean } | undefined;
+	isWriteTool(name: string): boolean;
+	isApprovalPending(sessionId: string): boolean;
+	emit(event: 'hub_task', payload: unknown): void;
+}
+
+let hubDeps: HubDeps | null = null;
+
+export function initHub(next: HubDeps): void {
+	hubDeps = next;
+}
+
+function deps(): HubDeps {
+	if (!hubDeps) throw hubError('E_NO_HUB', '中枢未初始化：先调用 initHub()');
+	return hubDeps;
+}
+
+export interface SpawnCaller {
+	sessionId: string;
+	taskId: string | null;
+	workspaceId: string | null;
+}
+
+export interface SpawnInput {
+	goal: string;
+	title?: string;
+	agent?: string;
+	fork?: { from?: string; name: string; domain: string; description: string; prompt: string };
+	worktree?: boolean;
+	budget?: Partial<TaskBudget>;
+}
+
+export interface SpawnResult {
+	taskId: string;
+	sessionId: string;
+	agent: string;
+	status: TaskStatus;
+}
+
+/** 紧凑视图：SSE / `/api/hub` / `hub_status` 共用，不把 goal 和 result 整段带出去。 */
+export interface TaskView {
+	id: string;
+	title: string;
+	status: TaskStatus;
+	agent: string;
+	sessionId: string | null;
+	parent: { sessionId: string; taskId: string | null };
+	depth: number;
+	createdAt: number;
+	startedAt: number | null;
+	endedAt: number | null;
+	usage: TaskUsage;
+	outcome: TaskOutcome | null;
+	error: string | null;
+}
+
+export function taskView(task: Task): TaskView {
+	return {
+		id: task.id,
+		title: task.title,
+		status: task.status,
+		agent: task.agent,
+		sessionId: task.sessionId,
+		parent: { ...task.parent },
+		depth: task.depth,
+		createdAt: task.createdAt,
+		startedAt: task.startedAt,
+		endedAt: task.endedAt,
+		usage: { ...task.usage },
+		outcome: task.result?.outcome ?? null,
+		error: task.error,
+	};
+}
+
+function taskPrompt(task: Task): string {
+	return [
+		`任务 ${task.id}：${task.title}`,
+		'',
+		task.goal,
+		'',
+		'你是这个任务的执行者：只做这件事，不顺手扩大范围；做完把结果留在会话里；需要人决定就停下来说明原因。',
+	].join('\n');
+}
+
+function clipError(error: unknown): string {
+	return clip(error instanceof Error ? error.message : String(error), 500);
+}
+
+/**
+ * 派活：建任务 → 起班次 → 把目标发过去。
+ *
+ * 第一步消息**不 await**：一轮可能跑几分钟，工具调用不该把主脑卡在那里。
+ * 起会话失败会把任务标 failed，不留「有个任务但没人跑」的半截。
+ */
+export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise<SpawnResult> {
+	const { registry, wire, readCard, forkCard, countAgents, workspaceInfo, isWriteTool, emit } = deps();
+
+	let card: HubCard | undefined;
+	if (input.fork) {
+		if (input.agent) throw hubError('E_ARGS', 'agent 和 fork 只能二选一');
+		const from = input.fork.from ?? 'base';
+		if (from !== 'base') throw hubError('E_FORK', '本步只允许从 base fork 新岗位');
+		if ((await countAgents()) >= HUB_LIMITS.maxAgents) {
+			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先合并或退役再 fork`);
+		}
+		card = await forkCard({
+			from: 'base',
+			name: input.fork.name,
+			domain: input.fork.domain,
+			description: input.fork.description,
+			prompt: input.fork.prompt,
+		});
+	} else {
+		if (!input.agent) throw hubError('E_ARGS', '要么指定 agent，要么 fork 一个新岗位');
+		card = await readCard(input.agent);
+		if (!card) throw hubError('E_CARD', `未知岗位：${input.agent}`);
+	}
+
+	if (card.kind !== 'domain' && card.kind !== 'variant') {
+		throw hubError('E_CARD', `${card.id} 是 ${card.kind}，不接任务（只有 domain / variant 能开班）`);
+	}
+	if (!(card.maxActive > 0)) throw hubError('E_CARD', `${card.id} 的 maxActive=0，不能开班`);
+
+	const callerTask = caller.taskId ? await getTask(caller.taskId) : undefined;
+	const depth = callerTask ? callerTask.depth + 1 : 1;
+	const limit = checkSpawnLimits({
+		tasks: await listTasks({ limit: 1000 }),
+		parentSessionId: caller.sessionId,
+		agent: card.id,
+		agentMaxActive: card.maxActive,
+		depth,
+	});
+	if (!limit.ok) throw hubError(`E_LIMIT_${limit.code.toUpperCase()}`, limit.message);
+
+	const workspace = workspaceInfo(caller.workspaceId ?? undefined);
+	if (workspace?.readonly && input.worktree) {
+		throw hubError('E_READONLY', `只读工作区不能开 worktree：${workspace.id}`);
+	}
+	// 有写工具的岗位默认隔离：两个班次改同一棵工作树是最容易踩的坑。
+	// 非 git 工作区开不了 worktree，如实退回并在返回文本里说明。
+	const wantsWrite = card.tools.some((name) => isWriteTool(name));
+	const wantsWorktree = input.worktree === false ? false : Boolean(input.worktree) || wantsWrite;
+	const worktree = wantsWorktree && workspace?.kind === 'git' && !workspace.readonly ? {} : undefined;
+
+	const task = await createTask({
+		goal: input.goal,
+		title: input.title,
+		agent: card.id,
+		parent: { sessionId: caller.sessionId, taskId: caller.taskId },
+		depth,
+		workspaceId: workspace?.id ?? null,
+		budget: input.budget,
+	});
+
+	let chat: HubChat;
+	try {
+		chat = await registry.start({
+			clientId: `hub:${task.id}`,
+			agentId: card.id,
+			domain: card.domain || 'general',
+			workspaceId: workspace?.id,
+			worktree,
+			card,
+			hub: { taskId: task.id, parentSessionId: caller.sessionId, depth },
+		});
+		wire(chat);
+	} catch (error) {
+		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
+		throw error;
+	}
+
+	const running = await transition(task.id, 'running', {
+		sessionId: chat.sessionId,
+		worktreeId: chat.worktreeId ?? null,
+	});
+	emit('hub_task', { type: 'spawned', task: taskView(running) });
+
+	chat.prompt(taskPrompt(running), 'prompt').catch(async (error) => {
+		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
+		emit('hub_task', { type: 'failed', task: taskView((await getTask(task.id)) ?? running) });
+	});
+
+	return { taskId: task.id, sessionId: chat.sessionId, agent: card.id, status: 'running' };
+}
+
+export interface SendInput {
+	task: string;
+	text: string;
+	mode?: 'prompt' | 'steer' | 'followUp';
+}
+
+/** 往自己派出的班次发话；忙时默认排队，不让模型撞「这一轮还没结束」。 */
+export async function sendToTask(
+	input: SendInput,
+	caller: { sessionId: string },
+): Promise<{ taskId: string; status: TaskStatus; mode: string }> {
+	const { registry, wire } = deps();
+	const task = await getTask(input.task);
+	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
+	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己派出的班次发话');
+	if (isTerminal(task.status)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再发话`);
+	if (isTaskOverBudget(task)) throw hubError('E_BUDGET', '任务已超出 token 预算，不能再发话');
+	const text = String(input.text ?? '').trim();
+	if (!text) throw hubError('E_TEXT', '要发的内容不能为空');
+
+	let chat = task.sessionId ? registry.find(task.sessionId) : undefined;
+	if (!chat && task.sessionId) {
+		chat = await registry.open({
+			clientId: `hub:${task.id}`,
+			agentId: task.agent,
+			domain: 'general',
+			sessionId: task.sessionId,
+		});
+		wire(chat);
+	}
+	if (!chat) throw hubError('E_NO_SESSION', '任务还没有班次会话');
+
+	const mode = input.mode ?? (chat.busy ? 'followUp' : 'prompt');
+	if (task.status === 'interrupted' || task.status === 'blocked') {
+		await transition(task.id, 'running', { error: null });
+	}
+	chat.prompt(text, mode).catch(() => undefined);
+	return { taskId: task.id, status: 'running', mode };
+}
+
+/** 取消：先 abort 再落状态；终态幂等返回，不重复写。 */
+export async function cancelTask(taskId: string, caller: { sessionId: string }): Promise<Task> {
+	const { registry } = deps();
+	const task = await getTask(taskId);
+	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
+	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能取消自己派出的班次');
+	if (isTerminal(task.status)) return task;
+	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
+	if (chat?.busy) await chat.abort().catch(() => undefined);
+	const cancelled = await transition(task.id, 'cancelled', { error: null });
+	chat?.setHubLocked?.(false);
+	return cancelled;
+}
+
+/**
+ * 超时扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
+ * 只 abort 不删会话：人还能打开看它跑到哪了。
+ */
+export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
+	const { registry, isApprovalPending } = deps();
+	const timedOut: string[] = [];
+	for (const task of await listTasks({ limit: 1000 })) {
+		// 已终结的任务如果会话还开着，解锁让空闲回收重新生效（重开时会保守上锁）。
+		if (isTerminal(task.status)) {
+			if (task.sessionId) registry.find(task.sessionId)?.setHubLocked?.(false);
+			continue;
+		}
+		const approvalPending = task.sessionId ? isApprovalPending(task.sessionId) : false;
+		if (!isTaskTimedOut(task, now, { approvalPending })) continue;
+		const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
+		if (chat?.busy) await chat.abort().catch(() => undefined);
+		await transition(task.id, 'failed', { error: 'timeout' }).catch(() => undefined);
+		chat?.setHubLocked?.(false);
+		timedOut.push(task.id);
+	}
+	return timedOut;
+}
+
+let ticker: NodeJS.Timeout | undefined;
+
+export function startHubTicker(intervalMs = 60_000): void {
+	if (ticker) return;
+	ticker = setInterval(() => {
+		void sweepHubTimeouts().catch((error) => {
+			process.stderr.write(`[hub] 超时扫除失败：${error instanceof Error ? error.message : String(error)}\n`);
+		});
+	}, intervalMs);
+	ticker.unref?.();
+}
+
+export function stopHubTicker(): void {
+	if (ticker) clearInterval(ticker);
+	ticker = undefined;
+}
