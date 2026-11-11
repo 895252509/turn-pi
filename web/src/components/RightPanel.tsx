@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import { Compass, FileText, Folder, Globe, PanelRightClose, Plus } from 'lucide-react';
+import { Compass, FileDiff, FileText, Folder, Globe, PanelRightClose, Plus } from 'lucide-react';
 import { GuideView } from '@/components/GuideView';
 import { FilesView } from '@/components/files/FilesView';
+import { DiffView } from '@/components/previews/DiffView';
 import { PreviewView } from '@/components/previews/PreviewView';
 import { SearchSourcesView } from '@/components/SearchSourcesView';
-import { basename, type PanelTab } from '@/lib/panel';
+import { basename, diffTabTitle, diffTabTooltip, type PanelTab } from '@/lib/panel';
 import { useStore } from '@/lib/store';
 
 function tabTitle(tab: PanelTab): string {
 	if (tab.kind === 'guide') return '功能';
 	if (tab.kind === 'files') return '文件';
 	if (tab.kind === 'search') return '检索';
+	if (tab.kind === 'diff') return diffTabTitle(tab.source);
 	return basename(tab.path);
 }
 
@@ -18,6 +20,7 @@ function tabTooltip(tab: PanelTab): string {
 	if (tab.kind === 'guide') return '功能';
 	if (tab.kind === 'files') return '文件';
 	if (tab.kind === 'search') return '联网搜索来源';
+	if (tab.kind === 'diff') return diffTabTooltip(tab.source);
 	return `${tab.root}:${tab.path}`;
 }
 
@@ -25,6 +28,7 @@ function TabIcon({ tab }: { tab: PanelTab }) {
 	if (tab.kind === 'guide') return <Compass aria-hidden="true" />;
 	if (tab.kind === 'files') return <Folder aria-hidden="true" />;
 	if (tab.kind === 'search') return <Globe aria-hidden="true" />;
+	if (tab.kind === 'diff') return <FileDiff aria-hidden="true" />;
 	return <FileText aria-hidden="true" />;
 }
 
@@ -180,6 +184,8 @@ export function RightPanel({ isMobile = false, open = false }: { isMobile?: bool
 								)
 							) : tab.kind === 'search' ? (
 								<SearchSourcesView />
+							) : tab.kind === 'diff' ? (
+								<DiffView tab={tab} active={isActive} visible={shown} />
 							) : (
 								<PreviewView tab={tab} active={isActive} visible={shown} />
 							)}

@@ -28,7 +28,7 @@
 | 终端里难 | Turn Pi 的做法 |
 |---|---|
 | 看不清 agent 到底做了什么 | **轨迹**：输入 / 工具 / 思考三轨时间线，每步可展开看耗时、首 token 延迟、上下文占用 |
-| 改完不知道动了什么 | **Git tab**：每个仓库一个 tab，提交记录画成分支泳道图，未提交改动单独一条，点提交看改动文件 |
+| 改完不知道动了什么 | **Git tab**：每个仓库一个 tab，提交记录画成分支泳道图，未提交改动单独一条，点文件看红绿 diff（提交 / 工作区都支持） |
 | 想看生成的文件 | **右栏工作台**：文件树 + Markdown / 代码（CodeMirror）/ 图片 / SVG / PDF 预览，点工具行的 ↗ 直接定位 |
 | 多轮对话越滚越大 | 上下文环 + 一键压缩；切会话只加载最近 3 轮，上翻按需补 |
 | 密钥在会话里裸奔 | **凭据 vault**：AES-256-GCM 加密，agent 只能拿「租约 + loopback 代理」，明文不进会话记录 |
@@ -105,7 +105,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | 额度 | 自动探测余额与订阅额度（OpenCode Go 的 5h / 7d / 30d 窗口、OpenRouter / DeepSeek / Moonshot 余额、`x-ratelimit-*` 头） |
 | 工作区 | 新会话选 workspace，注册表在 `runtime/workspaces.json`；`readonly` 工作区会摘掉 `bash/edit/write` |
 | worktree | 新会话可开在隔离 worktree 里；共享依赖用符号链接，装依赖会写穿到主工作区时直接拦住 |
-| Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情与改动文件 |
+| Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情、提交/工作区 diff |
 | 右栏 | 文件树（多 root，含只读 `/tmp`）+ Markdown / 代码 / 图片 / SVG / PDF 预览；检索面板按批次列出 `web_search` 来源 |
 | 定时任务 | 进程内调度器，状态落 `runtime/jobs/` |
 | codemode | `codemode` 工具让模型写一段 JS 在 QuickJS 沙箱里批量调工具，中间结果不进上下文；脚本内每次工具调用在工具行下实时展开 |
@@ -145,7 +145,8 @@ npm run check:agent-spec    # AgentSpec 组装
 npm run check:tools         # 工具注册表 / 解析器（离线）
 npm run check:assembly      # 真会话装配（需要模型运行时，缺了会打印跳过）
 npm run check:mcp           # MCP 管理 API（会去连服务器，离线环境请加超时）
-npm run check:git-panel     # Git tab 数据装配
+npm run check:git-panel     # Git tab 数据装配 + diff 接口
+npm run check:diff          # unified diff 解析（行号/增删/二进制）
 npm run check:worktree-deps # worktree 依赖共享
 ```
 
@@ -172,6 +173,7 @@ npm run check:worktree-deps # worktree 依赖共享
 | [`docs/workspace-and-worktree.md`](docs/workspace-and-worktree.md) | workspace 注册表与隔离 worktree |
 | [`docs/worktree-deps.md`](docs/worktree-deps.md) | worktree 共享依赖（符号链接 + 安装拦截） |
 | [`docs/git-panel.md`](docs/git-panel.md) | Git tab：分支泳道、提交详情 |
+| [`docs/diff-view.md`](docs/diff-view.md) | diff 视图：提交 / 工作区 / edit 汇总 |
 | [`docs/input-triggers.md`](docs/input-triggers.md) | 输入框 `/` 命令与 `@` 会话引用 |
 | [`docs/turn-file-cards.md`](docs/turn-file-cards.md) | 轮末文件汇报卡片与 `pi-resource://` |
 | [`docs/app-shell.md`](docs/app-shell.md) | 应用外壳：三栏、上下文列、断点 |

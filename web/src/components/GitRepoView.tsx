@@ -73,10 +73,6 @@ function changeBadge(code: string): { text: string; tone: string } {
 	return { text: code.trim() || '?', tone: 'other' };
 }
 
-function isDeleted(code: string): boolean {
-	return code[0] === 'D' || code[1] === 'D';
-}
-
 /** `git diff --name-status` 的 A/M/D/T 也用同一套配色。 */
 function commitFileTone(status: string): string {
 	if (status === 'A') return 'added';
@@ -113,7 +109,7 @@ function ChangeRow({
 				type="button"
 				className="git-row git-file-row"
 				style={{ paddingLeft: `${depth * 14 + 8}px` }}
-				title={`${change.path}${change.staged ? '（已暂存）' : ''}\n点击查看文件内容`}
+				title={`${change.path}${change.staged ? '（已暂存）' : ''}\n点击查看改动 diff`}
 				onClick={() => onOpen(change)}
 			>
 				<span className="git-row-icon" aria-hidden="true" />
@@ -175,8 +171,7 @@ function DirRows({
 
 /** 仓库 tab：默认就是提交记录树；点一条提交，右栏分成「提交信息 / 改动文件」两块。 */
 export function GitRepoView({ repo }: { repo: GitRepoSummary }) {
-	const openFile = useStore((s) => s.openFile);
-	const showToast = useStore((s) => s.showToast);
+	const openDiff = useStore((s) => s.openDiff);
 	const workspaceId = useStore((s) => s.workspaceId);
 	const worktreeId = useStore((s) => s.worktreeId);
 	const loadGitPanel = useStore((s) => s.loadGitPanel);
@@ -269,24 +264,15 @@ export function GitRepoView({ repo }: { repo: GitRepoSummary }) {
 		});
 	};
 
-	/** 仓库里的相对路径 → 工作区里的路径（工作树的仓库本来就在根上）。 */
-	const repoPath = (path: string) =>
-		repo.source === 'worktree' || !repo.rel ? path : `${repo.rel}/${path}`;
-
-	const openRepoFile = (path: string, code?: string) => {
-		if (code && isDeleted(code)) {
-			showToast(`${path} 已删除；diff 视图还没做`);
-			return;
-		}
-		openFile(repoPath(path), { root });
+	/** 点改动文件 → 右栏看「改了什么」；删除的文件现在也能看 diff。 */
+	const openRepoDiff = (path: string) => {
+		openDiff({ kind: 'worktree', root, rel: repo.rel, path });
 	};
 
+	/** 点提交里的文件 → 右栏看这次提交对它的改动。 */
 	const openCommitFile = (file: GitCommitFile) => {
-		if (file.status === 'D') {
-			showToast(`${file.path} 在这次提交里被删除；diff 视图还没做`);
-			return;
-		}
-		openRepoFile(file.path);
+		if (selection?.kind !== 'commit') return;
+		openDiff({ kind: 'commit', root, rel: repo.rel, sha: selection.sha, path: file.path });
 	};
 
 	return (
@@ -448,7 +434,7 @@ export function GitRepoView({ repo }: { repo: GitRepoSummary }) {
 													depth={0}
 													collapsed={collapsed}
 													onToggle={toggle}
-													onOpen={(change) => openRepoFile(change.path, change.code)}
+													onOpen={(change) => openRepoDiff(change.path)}
 												/>
 											</ul>
 										) : (
@@ -535,6 +521,16 @@ export function GitRepoView({ repo }: { repo: GitRepoSummary }) {
 												<span className="git-add-stat">+{detail.additions}</span>
 												<span className="git-del-stat">−{detail.deletions}</span>
 											</span>
+											<button
+												type="button"
+												className="git-diff-btn"
+												title="在右栏查看这次提交的完整 diff"
+												onClick={() =>
+													openDiff({ kind: 'commit', root, rel: repo.rel, sha: detail.sha })
+												}
+											>
+												整次 diff
+											</button>
 										</div>
 										{detail.files.length ? (
 											<ul className="git-commit-files">
@@ -543,7 +539,7 @@ export function GitRepoView({ repo }: { repo: GitRepoSummary }) {
 														<button
 															type="button"
 															className="git-row git-commit-file"
-															title={`${file.path}\n点击查看文件内容`}
+															title={`${file.path}\n点击查看这次提交的 diff`}
 															onClick={() => openCommitFile(file)}
 														>
 															<span className={`git-code ${commitFileTone(file.status)}`}>{file.status}</span>

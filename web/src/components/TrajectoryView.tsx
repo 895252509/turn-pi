@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { DiffPatch } from '@/components/diff/DiffPatch';
 import { api } from '@/lib/api';
 import { formatDuration, formatK } from '@/lib/format';
 import { renderMarkdown } from '@/lib/markdown';
@@ -655,6 +656,12 @@ function Row({
 								<div className="traj-kicker">结果</div>
 								<pre>{row.tool.result || (row.status === 'running' ? '等待结果…' : '—')}</pre>
 							</div>
+							{row.tool.patch ? (
+								<div className="traj-card-section traj-card-diff">
+									<div className="traj-kicker">diff</div>
+									<DiffPatch patch={row.tool.patch} />
+								</div>
+							) : null}
 						</>
 					) : row.markdown && row.text ? (
 						<div className="msg assistant traj-text">

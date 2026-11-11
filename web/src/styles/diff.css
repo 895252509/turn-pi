@@ -1,0 +1,341 @@
+/*
+ * diff 视图：右栏 Git diff、工具行里的 edit patch、markdown 的 ```diff 围栏共用。
+ * 颜色只从主题变量派生，亮色主题在 theme.css 里不需要再写一套。
+ */
+
+.diff-patch {
+	font-family: var(--mono);
+	font-size: 12px;
+	line-height: 1.55;
+	color: var(--text);
+}
+
+.diff-file + .diff-file {
+	border-top: 1px solid var(--line);
+}
+
+.diff-file-head {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px 12px;
+	background: var(--panel-2);
+	border-bottom: 1px solid var(--line);
+}
+
+.diff-file-name {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-weight: 500;
+}
+
+.diff-file-tag {
+	flex: 0 0 auto;
+	padding: 0 6px;
+	border-radius: 999px;
+	background: rgba(139, 147, 161, 0.16);
+	color: var(--muted);
+	font-size: 10px;
+	font-family: var(--sans);
+}
+
+.diff-file-stats,
+.diff-scope-stats,
+.turn-edits-stats {
+	display: flex;
+	gap: 6px;
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+}
+
+.diff-add-stat {
+	color: var(--ok);
+}
+
+.diff-del-stat {
+	color: var(--err);
+}
+
+.diff-hunk {
+	border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+.diff-hunk-head {
+	padding: 3px 12px;
+	background: color-mix(in srgb, var(--accent) 7%, transparent);
+	color: var(--muted);
+	font-size: 11.5px;
+	white-space: pre;
+	overflow-x: auto;
+}
+
+.diff-patch .diff-line {
+	display: flex;
+	align-items: baseline;
+	min-width: max-content;
+	white-space: pre;
+}
+
+.diff-ln {
+	flex: 0 0 auto;
+	width: 42px;
+	padding-right: 8px;
+	text-align: right;
+	color: var(--muted-2);
+	user-select: none;
+	font-variant-numeric: tabular-nums;
+}
+
+.diff-sign {
+	flex: 0 0 auto;
+	width: 14px;
+	text-align: center;
+	user-select: none;
+	color: var(--muted-2);
+}
+
+.diff-code {
+	flex: 1 1 auto;
+	padding-right: 12px;
+	white-space: pre;
+}
+
+.diff-line.add {
+	background: color-mix(in srgb, var(--ok) 13%, transparent);
+}
+
+.diff-line.del {
+	background: color-mix(in srgb, var(--err) 13%, transparent);
+}
+
+.diff-line.add .diff-sign {
+	color: var(--ok);
+}
+
+.diff-line.del .diff-sign {
+	color: var(--err);
+}
+
+.diff-line.meta,
+.diff-line.hunk {
+	color: var(--muted);
+}
+
+.diff-meta {
+	display: block;
+	padding: 2px 12px;
+	font-style: italic;
+}
+
+.diff-binary,
+.diff-empty {
+	margin: 0;
+	padding: 12px;
+	color: var(--muted);
+	font-size: 12px;
+	font-family: var(--sans);
+}
+
+.diff-raw {
+	margin: 0;
+	padding: 12px;
+	overflow: auto;
+	font-family: var(--mono);
+	font-size: 12px;
+	white-space: pre;
+}
+
+/* ---------- 右栏 diff 页 ---------- */
+
+.preview-body.diff-body {
+	display: block;
+	overflow: auto;
+	padding: 0;
+}
+
+.diff-scope-badge {
+	padding: 1px 7px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--accent) 12%, transparent);
+	color: var(--accent);
+	font-size: 10.5px;
+	white-space: nowrap;
+}
+
+.preview-banner.subtle {
+	color: var(--muted-2);
+	background: transparent;
+}
+
+.git-diff-btn {
+	margin-left: auto;
+	padding: 1px 8px;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	background: none;
+	color: var(--muted);
+	font: 10.5px var(--sans);
+	letter-spacing: 0;
+	cursor: pointer;
+}
+
+.git-diff-btn:hover,
+.git-diff-btn:focus-visible {
+	border-color: var(--accent);
+	color: var(--text);
+}
+
+/* ---------- 工具行里的 edit patch ---------- */
+
+.tool-diff .diff-patch {
+	max-height: 460px;
+	overflow: auto;
+	border: 1px solid var(--line);
+	border-radius: 6px;
+	background: var(--bg);
+}
+
+.traj-card-diff .diff-patch {
+	max-height: 420px;
+	overflow: auto;
+	border: 1px solid var(--line);
+	border-radius: 6px;
+	background: var(--bg);
+}
+
+/* ---------- markdown 的 ```diff 围栏 ---------- */
+
+.code-diff .diff-line {
+	display: block;
+	padding: 0 12px;
+}
+
+.code-diff .diff-line.meta,
+.code-diff .diff-line.hunk {
+	color: var(--muted);
+}
+
+/* ---------- 轮次卡片的 edit 汇总 ---------- */
+
+.turn-edits {
+	margin: 10px 0 2px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	background: var(--panel);
+	overflow: hidden;
+}
+
+.turn-edits-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	padding: 8px 10px;
+	background: none;
+	border: 0;
+	color: var(--text);
+	font-size: 12px;
+	text-align: left;
+	cursor: pointer;
+}
+
+.turn-edits-head strong {
+	font-weight: 500;
+}
+
+.turn-edits-head > svg {
+	width: 14px;
+	height: 14px;
+	flex: 0 0 auto;
+	color: var(--muted);
+}
+
+.turn-edits-stats {
+	margin-left: auto;
+	font-size: 11px;
+}
+
+.turn-edits-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	border-top: 1px solid var(--line);
+}
+
+.turn-edits-list > li + li {
+	border-top: 1px solid var(--line);
+}
+
+.turn-edits-file {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+	padding: 6px 10px;
+	background: none;
+	border: 0;
+	color: var(--text);
+	font-family: var(--mono);
+	font-size: 11.5px;
+	text-align: left;
+	cursor: pointer;
+}
+
+.turn-edits-file:hover {
+	background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.turn-edits-file > svg {
+	width: 12px;
+	height: 12px;
+	flex: 0 0 auto;
+	color: var(--muted);
+}
+
+.turn-edits-path {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.turn-edits-file-stats {
+	display: flex;
+	gap: 6px;
+	font-size: 10.5px;
+}
+
+.turn-edits-count {
+	color: var(--muted-2);
+	font-size: 10.5px;
+	font-family: var(--sans);
+}
+
+.turn-edits-patches {
+	border-top: 1px dashed var(--line);
+	background: var(--bg);
+	padding: 2px 0 8px;
+}
+
+.turn-edit-patch + .turn-edit-patch {
+	border-top: 1px solid var(--line);
+}
+
+.turn-edit-index {
+	display: block;
+	padding: 6px 10px 0;
+	color: var(--muted-2);
+	font-size: 10.5px;
+}
+
+.turn-edits-patches .diff-patch {
+	max-height: 360px;
+	overflow: auto;
+}

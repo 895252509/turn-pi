@@ -1,7 +1,7 @@
 /** /api/git/* 的前端封装：仓库清单、手动登记、移除。 */
 
 import { api } from './api';
-import type { GitBranches, GitCommitDetail, GitLog, GitPanel } from './types';
+import type { GitBranches, GitCommitDetail, GitDiffPayload, GitLog, GitPanel } from './types';
 
 function query(root: string, worktree: string | undefined, extra: Record<string, string> = {}): string {
 	const params = new URLSearchParams();
@@ -52,6 +52,19 @@ export function loadGitCommit(
 	worktree?: string,
 ): Promise<GitCommitDetail> {
 	return api<GitCommitDetail>(`/api/git/commit?${query(root, worktree, { rel, sha })}`);
+}
+
+/** 一次提交里的文件 diff，或工作区文件（HEAD → 磁盘）的 diff。 */
+export function loadGitDiff(
+	root: string,
+	rel: string,
+	options: { scope: 'commit' | 'worktree'; sha?: string; path?: string },
+	worktree?: string,
+): Promise<GitDiffPayload> {
+	const extra: Record<string, string> = { rel, scope: options.scope };
+	if (options.sha) extra.sha = options.sha;
+	if (options.path) extra.path = options.path;
+	return api<GitDiffPayload>(`/api/git/diff?${query(root, worktree, extra)}`);
 }
 
 export function describeGitError(error: unknown): string {

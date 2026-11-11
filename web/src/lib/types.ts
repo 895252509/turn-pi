@@ -39,6 +39,8 @@ export interface ToolRow {
 	args?: string;
 	/** 工具结果（可能被服务端截断），展开时查看 */
 	result?: string;
+	/** edit 工具自带的 unified patch（历史与实时都有）；其它工具为空 */
+	patch?: string;
 	durationMs?: number;
 	/** 工具参数里能映射到工作区的文件路径（用于点击打开右栏预览） */
 	path?: string;
@@ -55,6 +57,7 @@ export interface HistoryTool {
 	detail?: string;
 	args?: string;
 	result?: string;
+	patch?: string;
 	durationMs?: number;
 	path?: string;
 	line?: number;
@@ -309,6 +312,19 @@ export interface GitLog {
 	hasMore: boolean;
 }
 
+/** `/api/git/diff`：提交或工作区单个文件的 unified patch。 */
+export interface GitDiffPayload {
+	scope: 'commit' | 'worktree';
+	/** 仓库相对工作区根的路径；根仓库为空 */
+	rel: string;
+	/** 仓库内相对路径；null 表示整次提交 / 整个工作区 */
+	path: string | null;
+	sha?: string;
+	patch: string;
+	truncated: boolean;
+	binary: boolean;
+}
+
 export interface FileList {
 	root: string;
 	path: string;
@@ -358,6 +374,7 @@ export interface LiveTool {
 	detail?: string;
 	args?: string;
 	result?: string;
+	patch?: string;
 	durationMs?: number;
 	children?: NestedToolCall[];
 }
@@ -433,6 +450,8 @@ export interface TrajectoryTool {
 	args?: string;
 	status: 'running' | 'ok' | 'error';
 	result?: string;
+	/** edit 工具自带的 unified patch */
+	patch?: string;
 	isError?: boolean;
 	startedAt?: number;
 	finishedAt?: number;

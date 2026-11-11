@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Bot, Check, Code2, Copy, GitBranch } from 'lucide-react';
 import { ImageLightbox } from '@/components/ImageLightbox';
+import { DiffPatch } from '@/components/diff/DiffPatch';
 import { ReportedFilesCard } from '@/components/deliverables/ReportedFilesCard';
+import { TurnEditsCard } from '@/components/deliverables/TurnEditsCard';
 import { TurnNavigator, type NavTurn } from '@/components/TurnNavigator';
 import { WorkspacePicker } from '@/components/WorkspacePicker';
 import { copyText } from '@/lib/clipboard';
@@ -209,6 +211,12 @@ const ToolRowView = memo(function ToolRowView({ tool }: { tool: ToolRow }) {
 						<div className="tool-empty">等待结果…</div>
 					) : !args ? (
 						<div className="tool-empty">没有更多详情</div>
+					) : null}
+					{tool.patch ? (
+						<div className="tool-section tool-diff">
+							<div className="tool-kicker">diff</div>
+							<DiffPatch patch={tool.patch} />
+						</div>
 					) : null}
 				</div>
 			) : null}
@@ -622,6 +630,7 @@ const TurnBlock = memo(function TurnBlock({ item }: { item: TurnItem }) {
 					</div>
 				) : null}
 				{item.files ? <ReportedFilesCard files={item.files} /> : null}
+				<TurnEditsCard turn={item} />
 				{showTail ? (
 					<div className="stream-tail">
 						<span className="caret" aria-hidden="true" />
