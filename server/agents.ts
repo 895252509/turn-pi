@@ -24,7 +24,8 @@ import { DEFAULT_CUSTOM_TOOLS } from './agent-spec.ts';
 import { resolveAgentSpec, specLoaderOptions } from './agent-spec.ts';
 import { loadSkillComposition } from './skills.ts';
 import { MCP_ENABLED, readMcpFile } from './mcp.ts';
-import { mergeDiscoveredTools, staticToolSpecs, type DiscoveredTool, type ToolSpec } from './tools.ts';
+import { applyToolFacts, mergeDiscoveredTools, resolveToolSelection, staticToolSpecs, type DiscoveredTool, type ToolSpec } from './tools.ts';
+import { taskPrompt } from './hub.ts';
 
 export { availableSkills };
 
@@ -85,6 +86,17 @@ export interface AgentToolInfo {
 	namespace?: { name: string; description?: string };
 }
 
+/**
+ * 预览的"跑法"：CARD 是选择，跑起来是什么样还取决于这一轮的事实。
+ *
+ * 目前只暴露一个开关：是不是主脑派出去的班次。其余事实（只读工作区 / MCP 开关）
+ * 在 Agent 页还没选工作区，做成勾选就是假精确，所以只在页面上提示。
+ */
+export interface PreviewFacts {
+	/** true = 班次会话（多一个 `hub_report`，首条消息是任务）。默认 = 人开的会话。 */
+	task?: boolean;
+}
+
 export interface AgentPreview {
 	id: string;
 	model: string;
@@ -93,8 +105,17 @@ export interface AgentPreview {
 	/** 真实生效的系统提示词（SDK 基线 + CARD 正文 + codemode 强制段） */
 	system: string;
 	toolsText: string;
+	/** 实际生效的工具（含固定出口），与 `activeTools` 同源 */
 	tools: { name: string; tokens: number }[];
 	activeTools: string[];
+	/** CARD 选定的工具（第一层：与事实无关，含固定出口） */
+	selectedTools: string[];
+	/** 被事实摘掉的工具及原因（如 `no-task`：卡上写了但没领任务） */
+	omitted: { name: string; reason: string }[];
+	/** 本次预览假设的跑法（回显，页面据此显示"你正在看哪一种"） */
+	facts: { task: boolean };
+	/** 班次会话的首条消息；人开的会话没有这一条 */
+	taskPrompt?: string;
 	pinnedTools: string[];
 	skills: { id: string; sha256: string; tokens: number; text: string }[];
 	skillsText: string;
@@ -722,12 +743,13 @@ function estimate(chars: number): number {
  *
  * 不用"把提示词再拼一遍"的办法：两份拼装一定会分叉，而分叉的正是这个页面要消除的东西。
  */
-export async function previewAgent(input: Partial<AgentCard> & { id: string }): Promise<AgentPreview> {
+export async function previewAgent(input: Partial<AgentCard> & { id: string }, facts: PreviewFacts = {}): Promise<AgentPreview> {
 	const id = asString(input.id) || 'preview';
 	const prompt = String(input.prompt ?? '').trim();
 	const tools = [...new Set(asStringList(input.tools))];
 	const skills = [...new Set(asStringList(input.skills))];
 	const codemode = asString((input as any).codemode) === 'on' ? 'on' : 'auto';
+	const asTask = facts.task === true;
 	const modelKey = asString(input.model) || `${PROVIDER}/${MODEL_ID}`;
 	const runtime = await getRuntime();
 	const [provider, ...rest] = modelKey.split('/');
@@ -752,13 +774,13 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 		warnings.push('MCP 工具在连接后按命名空间注入，dry-run 预览未计入它们的 schema 与 token');
 	}
 
-	// 技能库组合：真会话会把它作为 native skills 交给 loader。预览不带上它 = 预览的 system
-	// 比真会话少一段，而"预览要显示模型真正收到的东西"正是这个页面存在的理由。
+	// 技能库组合：真会话把它作为 native skills 交给 loader，来源是**卡的 skills**。
+	// 预览必须用同一份 refs：否则页面写 `skills: []` 的岗位在预览里也会看到别人钉的技能。
 	let skillPaths: string[] = [];
 	let skillEntries: Awaited<ReturnType<typeof loadSkillComposition>>['entries'] = [];
 	let compositionSkills: { id: string; tokens: number }[] = [];
 	try {
-		const composition = await loadSkillComposition();
+		const composition = await loadSkillComposition(skills);
 		skillPaths = composition.paths;
 		skillEntries = composition.entries;
 		compositionSkills = composition.entries
@@ -771,7 +793,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 		warnings.push(`技能库加载失败，预览未计入技能库组合：${error instanceof Error ? error.message : String(error)}`);
 	}
 
-	// 缓存键必须带上技能组合：组合/信任状态变了，system prompt 也变了。
+	// 缓存键必须带上技能组合与跑法：组合/信任/班次任何一样变了，结果都变。
 	const key = createHash('sha256')
 		.update(
 			JSON.stringify({
@@ -779,6 +801,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 				tools,
 				skills,
 				codemode,
+				asTask,
 				model: modelKey,
 				skillPaths,
 				skillTrust: skillEntries.map((entry) => `${entry.name}:${entry.trust}`),
@@ -787,6 +810,24 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 		.digest('hex');
 	const cached = previewCache.get(key);
 	if (cached) return cached;
+
+	// 两层：卡选定（与事实无关）→ 按事实生效。预览必须走和运行时同一个 resolve/apply，
+	// 否则页面上那套工具集就是另一条拼装路径的产物 —— 而分叉正是这个页面要消除的东西。
+	const registry = cachedToolSpecs();
+	const selection = resolveToolSelection({
+		tools,
+		mcp: asStringList(input.mcp),
+		excludeTools: asStringList((input as any).excludeTools),
+		registry,
+	});
+	const effective = applyToolFacts(
+		selection,
+		// readonly / mcp 开关在 Agent 页还不知道（工作区还没选），只算能算的那部分。
+		{ readonly: false, codemode, mcpEnabled: MCP_ENABLED, taskId: asTask ? 'preview-task' : undefined },
+		registry,
+	);
+	const effectiveTools = effective.tools;
+	const omitted = [...selection.omitted, ...effective.omitted];
 
 	let system = '';
 	let toolsText = '';
@@ -818,7 +859,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 		});
 		const session = created.session;
 		try {
-			session.setActiveToolsByName([...new Set([...tools, ...PINNED_TOOLS])]);
+			session.setActiveToolsByName(effectiveTools);
 			system = String(session.systemPrompt ?? '');
 			activeTools = session.getActiveToolNames?.() ?? [];
 			contextWindow = Number(session.model?.contextWindow ?? contextWindow);
@@ -836,9 +877,9 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 		// 装载失败不装作成功：明确告诉页面这次是估算值。
 		degraded = `dry-run 会话创建失败，下面是按文本长度估算的结果：${error instanceof Error ? error.message : String(error)}`;
 		system = prompt;
-		toolsText = JSON.stringify(tools.map((name) => ({ name })), null, 2);
-		activeTools = tools;
-		perTool = tools.map((name) => ({ name, tokens: estimate(JSON.stringify({ name }).length) }));
+		toolsText = JSON.stringify(effectiveTools.map((name) => ({ name })), null, 2);
+		activeTools = effectiveTools;
+		perTool = effectiveTools.map((name) => ({ name, tokens: estimate(JSON.stringify({ name }).length) }));
 	}
 
 	const tokens = {
@@ -855,6 +896,17 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }): 
 		toolsText,
 		tools: perTool,
 		activeTools,
+		selectedTools: selection.tools,
+		omitted,
+		facts: { task: asTask },
+		// 班次比人开的会话多的东西：一条任务消息。用占位符，不偷编真实任务。
+		taskPrompt: asTask
+			? taskPrompt({
+					id: 't_xxx',
+					title: '（派活时主脑写的标题）',
+					goal: '（派活时主脑写的 goal）',
+				})
+			: undefined,
 		pinnedTools: PINNED_TOOLS,
 		skills: blocks.map((block) => ({
 			id: block.id,

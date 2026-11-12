@@ -1991,7 +1991,9 @@ export class Chat {
 
 		let skillPaths: string[] = [];
 		try {
-			const selection = await loadSkillComposition();
+			// 技能只从这张卡来：没有卡（环境会话）就是空，不存在第二个来源把技能
+			// 偷塞给"卡上写着 skills: []"的岗位。
+			const selection = await loadSkillComposition(this.card?.skills ?? []);
 			this.skillEntries = selection.entries;
 			skillPaths = selection.paths;
 			for (const message of selection.diagnostics) {
@@ -2185,7 +2187,8 @@ export class Chat {
 			throw error;
 		}
 		if (!this.session) throw new Error('会话还没初始化完');
-		const selection = await loadSkillComposition();
+		// apply 也是按卡算：卡没变，重新应用的结果就该一致。
+		const selection = await loadSkillComposition(this.card?.skills ?? []);
 		this.skillEntries = selection.entries;
 		// ResourceLoader 没有公开 setter；文档约定的做法是更新这个字段后 reload。
 		// addAdditionalSkillPaths 只会累加，无法表达"换组合"，所以这里必须替换而不是追加。

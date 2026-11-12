@@ -871,8 +871,17 @@ export interface AgentPreview {
 	contextWindow: number;
 	system: string;
 	toolsText: string;
+	/** 实际生效的工具（含固定出口） */
 	tools: { name: string; tokens: number }[];
 	activeTools: string[];
+	/** CARD 选定的工具（事实层之前） */
+	selectedTools: string[];
+	/** 被事实摘掉的工具及原因（`no-task` / `readonly` / `mcp-off` …） */
+	omitted: { name: string; reason: string }[];
+	/** 本次预览假设的跑法 */
+	facts: { task: boolean };
+	/** 班次会话的首条消息；人开的会话没有 */
+	taskPrompt?: string;
 	pinnedTools: string[];
 	skills: { id: string; sha256: string; tokens: number; text: string }[];
 	/** 技能库组合（native skills，已计入 system）；预览面板只展示，不重复注入全文。 */
@@ -903,7 +912,6 @@ export interface AgentSkillRef {
 	state: string;
 	version: string;
 	main: string;
-	injected: boolean;
 }
 
 export interface AgentMergeChange {

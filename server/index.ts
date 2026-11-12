@@ -77,7 +77,7 @@ import {
 	taskView,
 } from './hub.ts';
 import { toolNamesWithTag } from './tools.ts';
-import { auditSkill, installSkill, listSkills, refreshSkills, removeSkill, selectSkills, SkillError } from './skills.ts';
+import { auditSkill, installSkill, listSkills, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
 	deleteMcpServer,
 	MCP_ENABLED,
@@ -498,7 +498,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 		if (req.method === 'POST' && path === '/api/agents/preview') {
 			const body = await readBody(req);
 			try {
-				return json(res, 200, await previewAgent(body.card ?? body));
+				return json(res, 200, await previewAgent(body.card ?? body, body.facts ?? {}));
 			} catch (error) {
 				return json(res, Number((error as any)?.status) || 400, {
 					error: error instanceof Error ? error.message : String(error),
@@ -609,23 +609,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			try {
 				const result = await installSkill(body);
-				if (body.activate === true && result.installed.length) {
-					const current = await listSkills();
-					const refs = [...current.selection.refs];
-					for (const entry of result.installed) {
-						const prefix = `${entry.name}@`;
-						for (let index = refs.length - 1; index >= 0; index--) {
-							if (refs[index].startsWith(prefix)) refs.splice(index, 1);
-						}
-						refs.push(`${entry.name}@sha256:${entry.treeHash}`);
-					}
-					const snapshot = await selectSkills({
-						refs,
-						mode: current.selection.mode,
-						policy: current.selection.policy,
-					});
-					return json(res, 200, { ok: true, ...result, snapshot, entries: snapshot.entries, selection: snapshot.selection });
-				}
+				// 装载 ≠ 生效：技能库是"装了什么"，"哪个岗位用"只能由 CARD.skills 回答。
+				// （旧版这里会把新装的技能写进全局 selection.refs，于是没勾它的岗位也拿到了 —— 已移除。）
 				return json(res, 200, { ok: true, ...result });
 			} catch (error) {
 				const status = error instanceof SkillError ? error.status : 400;
@@ -647,16 +632,6 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			try {
 				return json(res, 200, { ok: true, ...(await removeSkill(body)) });
-			} catch (error) {
-				const status = error instanceof SkillError ? error.status : 400;
-				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
-			}
-		}
-
-		if (req.method === 'POST' && path === '/api/skills/select') {
-			const body = await readBody(req);
-			try {
-				return json(res, 200, { ok: true, ...(await selectSkills(body)) });
 			} catch (error) {
 				const status = error instanceof SkillError ? error.status : 400;
 				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
@@ -1423,6 +1398,16 @@ initHub({
 const reconciled = await reconcileTasks();
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
+}
+// 技能生效的唯一来源是 CARD.skills：旧版的全局 selection.refs 先迁到环境卡再清空。
+try {
+	const migrated = await migrateLegacySelectionRefs();
+	if (migrated.moved.length) {
+		process.stdout.write(`[skills] 全局组合迁到 environment 卡：${migrated.moved.join(', ')}\n`);
+	}
+	if (migrated.cleared) process.stdout.write('[skills] 旧全局组合已清空（现在按 CARD.skills 装配）\n');
+} catch (error) {
+	process.stderr.write(`[skills] 旧组合迁移失败：${error instanceof Error ? error.message : String(error)}\n`);
 }
 startHubTicker();
 registerJob(

@@ -3,7 +3,9 @@
 > 状态：**v1 已实现**（store / 组合 / 审计 / loader 接线 / 左侧 rail 技能市场）。
 > 技能注入只有一条通道：技能库 → `server/skill-blocks.ts` 的 `blocksForPinned`，
 > AgentTemplate 只钉引用（`name` 或 `name@sha256:<前缀>`）。
-> 范围：v1（外部 skill 来源接入 + 内容寻址 store + 有序组合；AgentTemplate 尚未落地，先用全局 selection 承载同一语义）
+> 范围：v1（外部 skill 来源接入 + 内容寻址 store + 有序组合）。**生效只看 `CARD.skills`**：
+> v1 期间用全局 `selection.refs` 临时承载“所有会话装什么”，模板落地后已拆（启动时先迁到
+> `environment` 卡再清空，见 `migrateLegacySelectionRefs`）。库里的 `refs` 现在不决定任何会话。
 > 目标读者：接手实现的工程师
 > 依据：pi SDK 1.5.0（skill / loader 接口与 1.4.0 一致；本仓库已升到 1.5.0）的 `dist/core/resource-loader.js`、`dist/core/skills.d.ts` + 本仓库现状（`server/chat.ts`、`server/skill-blocks.ts`）
 > 关联：`docs/agent-templates.md`（AgentTemplate 的 `skills` 字段）
@@ -17,7 +19,8 @@
 skill 不需要安装隔离（不像插件要 node_modules 和进程隔离），**只需要可见性隔离**：
 
 - **存储全局一份**，内容寻址：`runtime/skillstore/<source>/<name>/<sha12>/`
-- **生效按模板组合**：`AgentTemplate.preset.skills` 是**有序引用列表**，解析成绝对路径
+- **生效按模板组合**：`AgentTemplate.skills`（即 `CARD.skills`）是**有序引用列表**，解析成绝对路径；
+  库级 `selection.refs` 已废弃（历史字段，装配不读）
 - **注入用** `noSkills: true` + `additionalSkillPaths` —— 精确集合，不掺任何默认目录
 - **收权用** `skillsOverride` —— 未审计 skill 翻转 `disableModelInvocation`，不进 prompt 但可手动 `/skill:name`
 - **换模板用** `session.reload()` —— 不重启进程

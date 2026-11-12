@@ -82,15 +82,8 @@ export interface SkillSnapshot {
 	indexFile: string;
 	updatedAt: number;
 	entries: SkillEntry[];
+	/** 库级设置。`refs` 是历史字段：会话装什么只看 CARD.skills，这里不再持有“全局组合”。 */
 	selection: SkillSelection;
-	composition: {
-		skills: SkillCompositionItem[];
-		conflicts: SkillConflict[];
-		warnings: string[];
-		tokens: number;
-		maxSkills: number;
-		mode: 'only' | 'add';
-	};
 	diagnostics: string[];
 }
 
@@ -110,7 +103,6 @@ interface SkillsState {
 	install: (source: InstallSource) => Promise<SkillEntry[]>;
 	audit: (name: string, treeHash: string, trust: SkillTrust, note?: string) => Promise<void>;
 	remove: (name: string, treeHash: string) => Promise<void>;
-	select: (refs: string[]) => Promise<void>;
 	refresh: (name?: string) => Promise<void>;
 	apply: (sessionId: string) => Promise<{ paths: string[]; skills: SkillCompositionItem[]; diagnostics: string[] }>;
 }
@@ -198,22 +190,6 @@ export const useSkills = create<SkillsState>((set, get) => ({
 		set({ pending: `remove:${name}`, error: null });
 		try {
 			await api('/api/skills/remove', { name, treeHash });
-			set({ snapshot: await api<SkillSnapshot>('/api/skills'), pending: null });
-		} catch (error) {
-			set({ pending: null, error: messageOf(error) });
-			throw error;
-		}
-	},
-
-	select: async (refs) => {
-		const current = get().snapshot;
-		set({ pending: 'select', error: null });
-		try {
-			await api('/api/skills/select', {
-				refs,
-				mode: current?.selection.mode ?? 'only',
-				policy: current?.selection.policy,
-			});
 			set({ snapshot: await api<SkillSnapshot>('/api/skills'), pending: null });
 		} catch (error) {
 			set({ pending: null, error: messageOf(error) });

@@ -42,7 +42,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `hub_report` | 班次 | 收尾自述：写记忆 + 改状态 + 投递结果 |
 
 - 中枢工具**默认全关**，不随环境卡下发；主脑卡显式列出来。
-- `hub_report` **不进 CARD**：resolver 在 `facts.taskId` 存在时注入，没有任务时记 `no-task`。
+- `hub_report` **不进 CARD**：resolver 在 `facts.taskId` 存在时注入，没有任务时记 `no-task`。Agent 页预览里切「派活班次」就能看到它出现，以及随之而来的首条消息（`taskPrompt()`）。
 - 服务端也校验：非 orchestrator 调 `hub_spawn/send/cancel` 直接报错；只能动自己派出的班次。
 
 ## 3. 记忆

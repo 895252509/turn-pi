@@ -576,7 +576,8 @@ export function taskView(task: Task): TaskView {
 	};
 }
 
-function taskPrompt(task: Task): string {
+/** 班次的首条消息：任务本身 + 收尾要求。预览靠它展示"派活时模型到底看到什么"。 */
+export function taskPrompt(task: Pick<Task, 'id' | 'title' | 'goal'>): string {
 	return [
 		`任务 ${task.id}：${task.title}`,
 		'',

@@ -17,21 +17,21 @@ import { listSkills } from './skills.ts';
 
 export type SkillBlock = { id: string; sha256: string; text: string };
 
-/** 模板页的技能勾选项（/api/agents 用）。 */
+/** 模板页的技能勾选项（/api/agents 用）。
+ *
+ * 不再报 `injected`："这个技能是否生效"现在只由当前那张卡的 `skills` 回答，
+ * 库级没有"谁在用"这回事。没有参数能算出来的字段不留在返回里（免得有人拿它当真相）。
+ */
 export async function availableSkills(): Promise<
-	{ id: string; state: string; version: string; main: string; injected: boolean }[]
+	{ id: string; state: string; version: string; main: string }[]
 > {
 	const snapshot = await listSkills();
-	const inPrompt = new Set(
-		snapshot.composition.skills.filter((skill) => skill.inPrompt).map((skill) => skill.name),
-	);
 	return snapshot.entries.map((entry) => ({
 		id: entry.name,
 		// trust 直接当状态展示：audited / unreviewed / blocked
 		state: entry.trust,
 		version: entry.treeHash.slice(0, 12),
 		main: entry.specFields.description || entry.name,
-		injected: inPrompt.has(entry.name),
 	}));
 }
 

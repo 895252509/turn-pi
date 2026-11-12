@@ -87,6 +87,22 @@ function k(value: number): string {
 	return `${(value / 1000).toFixed(value < 10000 ? 1 : 0)}k`;
 }
 
+/** 被事实摘掉的原因：文案跟着 `server/tools.ts` 的 `OmitReason` 走。 */
+function omittedLabel(reason: string): string {
+	const labels: Record<string, string> = {
+		'no-task': '任务注入 · 没领任务',
+		readonly: '只读工作区',
+		'codemode-off': 'codemode 关着',
+		'mcp-off': 'MCP 没接',
+		unknown: '未注册',
+		'not-connected': 'MCP 未连接',
+		deferred: '需要 tool_search',
+		excluded: '显式排除',
+		'discovery-unavailable': '发现段不可用',
+	};
+	return labels[reason] ?? reason;
+}
+
 /** 三列：模板列表 / 编辑器 / 预览。预览来自服务端 dry-run 会话，不是前端重拼。 */
 export function AgentsView() {
 	const isMobile = useIsMobile();
@@ -103,6 +119,8 @@ export function AgentsView() {
 	const [preview, setPreview] = useState<AgentPreview | null>(null);
 	const [previewError, setPreviewError] = useState<string | null>(null);
 	const [previewCodemode, setPreviewCodemode] = useState(false);
+	/** 预览的是哪种跑法：false = 人开的会话（默认，也是绝大多数情况），true = 主脑派活的班次。 */
+	const [previewTask, setPreviewTask] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [loading, setLoading] = useState(true);
 	const [forkName, setForkName] = useState('');
@@ -160,6 +178,7 @@ export function AgentsView() {
 		const timer = window.setTimeout(() => {
 			api<AgentPreview>('/api/agents/preview', {
 				card: { ...draft, codemode: previewCodemode ? 'on' : 'auto' },
+				facts: { task: previewTask },
 			})
 				.then((data) => {
 					if (seq !== previewSeq.current) return;
@@ -173,7 +192,7 @@ export function AgentsView() {
 				});
 		}, 400);
 		return () => window.clearTimeout(timer);
-	}, [draft, previewCodemode]);
+	}, [draft, previewCodemode, previewTask]);
 
 	const tools = useMemo(() => {
 		const list = payload?.tools ?? [];
@@ -703,6 +722,14 @@ export function AgentsView() {
 			<aside className="agents-preview" aria-label="模型实际收到的内容">
 				<div className="agents-preview-head">
 					<h2>预览</h2>
+					<label className="agents-inline" title="切到主脑派活时，同一个岗位多一个 hub_report、首条消息是任务">
+						<input
+							type="checkbox"
+							checked={previewTask}
+							onChange={(event) => setPreviewTask(event.target.checked)}
+						/>
+						派活班次
+					</label>
 					<label className="agents-inline">
 						<input
 							type="checkbox"
@@ -747,7 +774,10 @@ export function AgentsView() {
 						</div>
 
 						<details className="agents-preview-block" open>
-							<summary>工具 {preview.tools.length} 个</summary>
+							<summary>
+								工具 {preview.activeTools.length} 个生效 · 卡选定 {preview.selectedTools.length} 个
+								{preview.omitted.length ? ` · ${preview.omitted.length} 个未生效` : ''}
+							</summary>
 							<ul className="agents-token-list">
 								{preview.tools.map((tool) => (
 									<li key={tool.name}>
@@ -762,11 +792,35 @@ export function AgentsView() {
 									</li>
 								))}
 							</ul>
-							<p className="agents-hint">固定工具（cred_list / cred_use）不计入上面的估算。</p>
+							{preview.omitted.length ? (
+								<>
+									<p className="agents-hint">选了但不生效：</p>
+									<ul className="agents-token-list">
+										{preview.omitted.map((item) => (
+											<li key={`${item.name}:${item.reason}`} className="dim">
+												<span>{item.name}</span>
+												<small>{omittedLabel(item.reason)}</small>
+											</li>
+										))}
+									</ul>
+								</>
+							) : null}
+							<p className="agents-hint">
+								固定工具（cred_list / cred_use）不计入上面的估算。只读工作区会再摘掉写工具，预览算不了（工作区还没选）。
+							</p>
 						</details>
 
+						{preview.taskPrompt ? (
+							<details className="agents-preview-block" open>
+								<summary>班次首条消息（人开的会话没有）</summary>
+								<pre className="agents-pre">{preview.taskPrompt}</pre>
+							</details>
+						) : null}
+
 						<details className="agents-preview-block">
-							<summary>技能 {preview.skills.length} 个（钉住）+ 组合 {compositionSkills.length} 个</summary>
+							<summary>
+								技能：卡钉住 {preview.skills.length} 个 · 按需可用 {compositionSkills.length} 个
+							</summary>
 							{preview.skills.length ? (
 								<ul className="agents-token-list">
 									{preview.skills.map((skill) => (
