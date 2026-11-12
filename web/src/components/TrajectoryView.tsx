@@ -365,11 +365,13 @@ function StepContext({ sessionId, stepId }: { sessionId: string; stepId: string 
 								<div className="traj-context-note">已按最近一次上下文压缩裁剪，压缩摘要保留在消息最前面。</div>
 							) : null}
 							{data.counts.skills ? (
-								<div className="traj-context-note">Skills 取 CARD 钉住的技能；历史注入内容未写入 session。</div>
+								<div className="traj-context-note">
+									Skills 按需可用：正文不在上下文里（名字 + 描述在系统提示词中），模型需要时自己读。
+								</div>
 							) : null}
 							<ContextSection title="系统提示词" text={data.system} empty="（无系统提示词）" />
 							<ContextSection title={`工具定义 · ${data.counts.tools} 个`} text={data.tools} empty="（本步没有工具定义）" />
-							<ContextSection title={`Skills · ${data.counts.skills} 个`} text={data.skills} empty="当前没有生效的 skill" />
+							<ContextSection title={`Skills · ${data.counts.skills} 个（按需，不占上下文）`} text={data.skills} empty="当前没有可用的 skill" />
 							<ContextSection title={`对话消息 · ${data.counts.messages} 条`} text={data.messages} empty="（本步之前没有对话消息）" tail />
 						</>
 					) : null}

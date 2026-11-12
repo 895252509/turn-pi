@@ -88,6 +88,11 @@ const pinned = await skills.loadSkillComposition(['legacy-skill']);
 ok('卡钉住 = 装上了', pinned.paths.length === 1 && pinned.paths[0] === skillDir, pinned.paths.join(','));
 ok('卡钉住 = audited 时进 prompt', pinned.entries[0]?.inPrompt === true, JSON.stringify(pinned.entries[0]?.inPrompt));
 
+const treePinned = await skills.loadSkillComposition(['legacy-skill@sha256:abcdef1234567890']);
+ok('带 treeHash 的引用能装配（hash 语义 = store 的 treeHash）', treePinned.paths.length === 1, treePinned.paths.join(','));
+const wrongHash = await skills.loadSkillComposition(['legacy-skill@sha256:0000000000000000']);
+ok('hash 对不上 = 不装配（不静默换成别的版本）', wrongHash.paths.length === 0 && wrongHash.composition.conflicts.some((c) => c.reason === 'missing'), JSON.stringify(wrongHash.composition.conflicts));
+
 const unknown = await skills.loadSkillComposition(['does-not-exist']);
 ok('卡钉了不存在的技能 = 空组合 + 冲突记录', unknown.paths.length === 0 && unknown.composition.conflicts.some((c) => c.reason === 'missing'), JSON.stringify(unknown.composition.conflicts));
 
@@ -100,6 +105,14 @@ for (const [file, expected] of [
 	const calls = [...text.matchAll(/loadSkillComposition\(([^)]*)\)/g)].map((match) => match[1].trim());
 	ok(`${file}: 每处 loadSkillComposition 都显式传 refs`, calls.length > 0 && calls.every((arg) => arg.includes(expected)), JSON.stringify(calls));
 }
+
+// ── 2b. 只有一条投递通道：不再有"全文注入一条消息" ─────────────────────────
+const chatSrc = await source('server/chat.ts');
+ok('chat.ts 不再注入 template-skills 消息', !chatSrc.includes('template-skills'));
+ok('chat.ts 不再有文章注入工具函数', !/skillInjectionText|skillContextText|agentSkillBlocks/.test(chatSrc));
+ok('chat.ts 的上下文视图把 skills 记成 0 token', /contextChars\(built\.system, built\.tools, '', built\.messages\)/.test(chatSrc));
+const blocksSrc = await source('server/skill-blocks.ts');
+ok('skill-blocks 只剩展示层（读正文的通道已删）', !/blocksForPinned|createHash/.test(blocksSrc));
 
 const skillsSrc = await source('server/skills.ts');
 const stripComments = (text) =>

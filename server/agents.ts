@@ -16,9 +16,9 @@ import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promi
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createAgentSession, parseFrontmatter, SessionManager } from '@earendil-works/pi-coding-agent';
-import { AGENT_DIR, getRuntime, skillInjectionText, TOOLS } from './chat.ts';
+import { AGENT_DIR, getRuntime, TOOLS } from './chat.ts';
 import { createSessionLoader } from './session-config.ts';
-import { availableSkills, blocksForPinned } from './skill-blocks.ts';
+import { availableSkills } from './skill-blocks.ts';
 import { createCustomTools } from './custom-tools.ts';
 import { DEFAULT_CUSTOM_TOOLS } from './agent-spec.ts';
 import { resolveAgentSpec, specLoaderOptions } from './agent-spec.ts';
@@ -117,8 +117,6 @@ export interface AgentPreview {
 	/** 班次会话的首条消息；人开的会话没有这一条 */
 	taskPrompt?: string;
 	pinnedTools: string[];
-	skills: { id: string; sha256: string; tokens: number; text: string }[];
-	skillsText: string;
 	chars: { system: number; tools: number; skills: number };
 	tokens: { system: number; tools: number; skills: number; total: number };
 	warnings: string[];
@@ -756,8 +754,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	const model = runtime.getModel(provider, rest.join('/'));
 	if (!model) throw Object.assign(new Error(`未知模型：${modelKey}`), { status: 400 });
 
-	const blocks = await blocksForPinned(skills);
-	const skillsText = blocks.length ? skillInjectionText(blocks) : '';
+	// 技能只有一条投递通道：原生（按需）。不注入正文，所以 skills 桶恒 0。
 	// 预览与真会话用同一份自定义工具定义（stub host：只读 schema，不执行）。
 	const customTools = createCustomTools({
 		chatId: 'preview',
@@ -767,9 +764,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 		turn: () => 1,
 	});
 	const registryNames = cachedToolSpecs().map((tool) => tool.name);
-	const warnings = skills
-		.filter((ref) => !blocks.some((block) => block.id === ref.split('@')[0]))
-		.map((ref) => `技能 ${ref} 读不到内容（不存在或 hash 不符），不会注入`);
+	const warnings: string[] = [];
 	if ((Array.isArray(input.mcp) ? input.mcp : []).length) {
 		warnings.push('MCP 工具在连接后按命名空间注入，dry-run 预览未计入它们的 schema 与 token');
 	}
@@ -789,6 +784,14 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 				id: entry.name,
 				tokens: estimate(entry.name.length + (entry.specFields.description ?? '').length),
 			}));
+		const resolved = new Set(composition.entries.map((entry) => entry.name));
+		for (const ref of skills) {
+			if (!resolved.has(ref.split('@')[0])) warnings.push(`技能 ${ref} 不存在或 hash 对不上，不会生效`);
+		}
+		// 技能正文靠模型自己 read SKILL.md：没有 read / bash 的卡，清单看得见、正文读不到。
+		if (composition.entries.length && !effectiveTools.includes('read') && !effectiveTools.includes('bash')) {
+			warnings.push('钉了技能但没有 read / bash：模型能看到技能清单，却读不到 SKILL.md 正文');
+		}
 	} catch (error) {
 		warnings.push(`技能库加载失败，预览未计入技能库组合：${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -885,7 +888,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	const tokens = {
 		system: estimate(system.length),
 		tools: estimate(toolsText.length),
-		skills: estimate(skillsText.length),
+		skills: 0,
 	};
 	const preview: AgentPreview = {
 		id,
@@ -908,15 +911,9 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 				})
 			: undefined,
 		pinnedTools: PINNED_TOOLS,
-		skills: blocks.map((block) => ({
-			id: block.id,
-			sha256: block.sha256,
-			tokens: estimate(block.text.length),
-			text: block.text,
-		})),
 		compositionSkills,
-		skillsText,
-		chars: { system: system.length, tools: toolsText.length, skills: skillsText.length },
+		// skills 桶恒 0：正文按需读取，不占上下文。
+		chars: { system: system.length, tools: toolsText.length, skills: 0 },
 		tokens: { ...tokens, total: tokens.system + tokens.tools + tokens.skills },
 		warnings,
 		degraded,

@@ -167,6 +167,7 @@ try {
 		`${JSON.stringify(asHuman.selectedTools)} vs ${JSON.stringify(asHuman.activeTools)}`,
 	);
 	ok('预览：没钉技能 = 没有按需技能（全局组合已拆）', asWorker.compositionSkills.length === 0, JSON.stringify(asWorker.compositionSkills));
+	ok('预览：技能不注入正文（skills 桶恒 0）', asWorker.tokens.skills === 0 && asWorker.chars.skills === 0, JSON.stringify(asWorker.tokens));
 } catch (error) {
 	const message = error instanceof Error ? error.message : String(error);
 	if (/Model not available|credential|runtime|未知工作区|不可用/i.test(message)) {

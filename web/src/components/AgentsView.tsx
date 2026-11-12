@@ -818,24 +818,12 @@ export function AgentsView() {
 						) : null}
 
 						<details className="agents-preview-block">
-							<summary>
-								技能：卡钉住 {preview.skills.length} 个 · 按需可用 {compositionSkills.length} 个
-							</summary>
-							{preview.skills.length ? (
-								<ul className="agents-token-list">
-									{preview.skills.map((skill) => (
-										<li key={skill.id}>
-											<span>{skill.id}</span>
-											<small>{k(skill.tokens)}</small>
-										</li>
-									))}
-								</ul>
-							) : (
-								<p className="agents-hint">没有钉住技能。</p>
-							)}
+							<summary>技能：按需可用 {compositionSkills.length} 个（不占上下文）</summary>
 							{compositionSkills.length ? (
 								<>
-									<p className="agents-hint">技能库组合（已计入 system，不额外注入全文）：</p>
+									<p className="agents-hint">
+										名字 + 描述在系统提示词里（已计入 system），正文模型需要时自己读 SKILL.md。
+									</p>
 									<ul className="agents-token-list">
 										{compositionSkills.map((skill) => (
 											<li key={skill.id} className="dim">
@@ -845,7 +833,9 @@ export function AgentsView() {
 										))}
 									</ul>
 								</>
-							) : null}
+							) : (
+								<p className="agents-hint">这张卡一个技能也没钉 —— 会话里就没有可用的 skill。</p>
+							)}
 						</details>
 
 						<details className="agents-preview-block">

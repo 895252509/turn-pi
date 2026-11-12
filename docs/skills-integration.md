@@ -1,8 +1,10 @@
 # skill 接入方案：全局存储 + 模板组合
 
 > 状态：**v1 已实现**（store / 组合 / 审计 / loader 接线 / 左侧 rail 技能市场）。
-> 技能注入只有一条通道：技能库 → `server/skill-blocks.ts` 的 `blocksForPinned`，
-> AgentTemplate 只钉引用（`name` 或 `name@sha256:<前缀>`）。
+> 技能注入**只有一条通道**：技能库 store → `loadSkillComposition(refs)` → loader 的
+> `additionalSkillPaths`（原生、按需）。system prompt 里是 `name` + `description` + `location`，
+> 模型用 `read` 自己读 SKILL.md。CARD 只钉引用（`name` 或 `name@sha256:<treeHash>`）。
+> 「把 SKILL.md 全文注入一条 custom message」那条通道已删（见 §12.8）。
 > 范围：v1（外部 skill 来源接入 + 内容寻址 store + 有序组合）。**生效只看 `CARD.skills`**：
 > v1 期间用全局 `selection.refs` 临时承载“所有会话装什么”，模板落地后已拆（启动时先迁到
 > `environment` 卡再清空，见 `migrateLegacySelectionRefs`）。库里的 `refs` 现在不决定任何会话。
@@ -235,7 +237,7 @@ skillsOverride: (base) => ({
 
 - 每个 skill 的 name + description 常驻 system prompt，约 100 token
 - 模板默认 cap 30（≈3k token），超过 20 在 UI 提示，超过 30 拒绝保存（`error`，不静默截断）
-- 组合面板显示实时估算；`CTX` 明细的 `skills` 桶应等于真实 prompt 中该段长度（见 §11 A6）
+- 组合面板显示实时估算；`CTX` 明细的 `skills` 桶恒为 0（正文不注入，只列清单，见 §11 A6）
 
 ---
 
@@ -347,7 +349,7 @@ AgentTemplate 落地后，把 `selection` 换成模板的 `preset` 即可，Comp
 - **A3** 组合精确：`noSkills:true` 下，prompt 里的 skill 集合 == 模板列表（无默认目录泄漏）
 - **A4** 未审计不进 prompt，但 `/skill:name` 可用
 - **A5** 冲突按模板顺序：`A` 与 `B` 同名，模板写 `[A, B]` 得 A，写 `[B, A]` 得 B，且 API 报告冲突
-- **A6** CTX `skills` 桶 ≈ 真实 prompt 中 skills 段字符数（误差 < 5%）
+- **A6** 技能不占上下文：`CTX` 明细的 `skills` 桶为 0，技能只以 name + description 出现在 system 段
 - **A7** `apply` 后不重启进程，新 skill 在下一轮可用；`busy` 时返回 409
 - **A8** 插件贡献的 skill 在禁用插件后消失（`extendResources` 语义验证）
 
@@ -362,7 +364,12 @@ AgentTemplate 落地后，把 `selection` 换成模板的 `preset` 即可，Comp
 5. **相对路径**：skill 正文里的相对路径按 `baseDir` 解析，pi 会把路径告诉模型。store 路径要稳定且可读（`<name>/<sha12>`，name 在前），否则报错信息人类看不懂。
 6. **本地来源的哈希不稳定**：`local` 每次现算 treeHash，更新检测会频繁变动。建议本地来源在 UI 上标注"开发中，不参与审计"。
 7. **`session.reload()` 语义**：它会重建扩展 runtime（`session_shutdown{reason:"reload"}`），扩展里的 session 级状态会丢。`apply` 只应在空闲时调用——这不只是"不打断对话"，也是"不丢扩展状态"。
-8. **S3 迁移不是等价重构**：全文注入 → 按需读，会改变模型行为（可能少用 skill）。必须用轨迹对比，不能凭感觉宣布完成。
+8. ~~**S3 迁移不是等价重构**：全文注入 → 按需读，会改变模型行为（可能少用 skill）。必须用轨迹对比~~
+   ——**已执行**：全文注入通道删掉，只剩按需一条。理由不只是「少占上下文」：那条通道的 `@sha256`
+   校验比的是 SKILL.md 内容 hash，而引用里存的是 store 的 treeHash，两者语义不同，带 hash 的引用
+   **永远**判「不符」并被静默跳过 —— 通道本身是坏的。hash 归属改到组合层（`resolveRef` 按 treeHash
+   前缀选具体那份）。回归：`npm run check:skills`；召回能力靠模型用 `read` 读 `location`，所以
+   钉了技能却没有 `read` / `bash` 的卡会被预览告警。
 
 ---
 

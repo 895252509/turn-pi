@@ -45,7 +45,7 @@ domain: hr
 appliesTo: [hr, payroll]
 tools: [read, grep, find, ls, bash, edit, write]
 mcp: [github]                # 选中的 MCP 服务器；翻译成 mcp__github__* 后进 allowlist
-skills: [pdf@sha256:9f2c…]   # 钉住的技能引用；空 = 不注入
+skills: [pdf@sha256:9f2c…]   # 钉住的技能引用（treeHash 前缀）；空 = 没有技能
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
 description: 薪酬分摊              # 新增：新对话选择器里的一行说明
@@ -63,7 +63,9 @@ status: active
 五处容易误解的地方：
 
 1. **`tools` 是“模型可见的工具集”，不是“注册表”**。没出现在 `PI_TOOLS` 里的名字不会注册，CARD 里写了也没用（页面会标「未注册」，`check:agent-card` 会报错）。
-2. **`skills` 是这个岗位的全部技能**：`skills: []` = 一个都不装。没有全局组合、没有按域自动授权 —— v1 那套全局 `selection.refs`（曾经让 `skills: []` 的岗位也看到全局那份）已拆，启动时迁到 `environment` 卡。钉住的引用做 `id@sha256` 校验，hash 不符时**跳过注入并告警**，不把替换后的内容当成原来那份。
+2. **`skills` 是这个岗位的全部技能**：`skills: []` = 一个都不装。没有全局组合、没有按域自动授权 —— v1 那套全局 `selection.refs`（曾经让 `skills: []` 的岗位也看到全局那份）已拆，启动时迁到 `environment` 卡。
+   引用格式 `name` 或 `name@sha256:<treeHash 前缀>`，hash 决定「钉的是哪一份」，对不上就当没钉（不静默换成别的版本）。
+   **技能正文不注入**：system prompt 里只有 name + description + 绝对路径，模型用 `read` 自己读——所以钉了技能却没有 `read` / `bash` 的卡，预览会告警。
 3. **`cred_list / cred_use` 关不掉**。它们是产品固定出口，建会话时总会被加回 allowlist（页面显示「固定」）。
 4. **中枢工具只给主脑**：`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel` 只应出现在 `kind: orchestrator` 的卡上；`hub_report` **不写进 CARD**，由 resolver 按会话的任务注入。
 

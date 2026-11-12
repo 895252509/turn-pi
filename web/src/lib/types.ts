@@ -883,10 +883,8 @@ export interface AgentPreview {
 	/** 班次会话的首条消息；人开的会话没有 */
 	taskPrompt?: string;
 	pinnedTools: string[];
-	skills: { id: string; sha256: string; tokens: number; text: string }[];
-	/** 技能库组合（native skills，已计入 system）；预览面板只展示，不重复注入全文。 */
+	/** 按需可用的技能（native skills，名字+描述已计入 system；正文不注入） */
 	compositionSkills: { id: string; tokens: number }[];
-	skillsText: string;
 	chars: { system: number; tools: number; skills: number };
 	tokens: { system: number; tools: number; skills: number; total: number };
 	warnings: string[];
