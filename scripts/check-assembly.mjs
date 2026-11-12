@@ -150,6 +150,24 @@ try {
 	} finally {
 		excludedChat.dispose('check-assembly');
 	}
+
+	// 预览：两层（卡选定 → 按事实生效）。卡里没写 hub_report，没领任务就不装；
+	// 切到“派活班次”才多一个，并且多一条任务消息 —— 页面上看到的就是跑起来的样子。
+	const { previewAgent } = await import(join(root, 'server/agents.ts'));
+	const previewCard = { id: 'assembly-preview', kind: 'domain', domain: 'general', tools: ['read', 'web_search'], skills: [], prompt: '预览检查' };
+	const asHuman = await previewAgent(previewCard, {});
+	const asWorker = await previewAgent(previewCard, { task: true });
+	ok('预览（人开的会话）：不装 hub_report', !asHuman.activeTools.includes('hub_report'), JSON.stringify(asHuman.activeTools));
+	ok('预览（人开的会话）：没有任务消息', asHuman.taskPrompt === undefined);
+	ok('预览（班次）：多一个 hub_report', asWorker.activeTools.includes('hub_report'), JSON.stringify(asWorker.activeTools));
+	ok('预览（班次）：首条消息是任务 + 收尾要求', Boolean(asWorker.taskPrompt?.includes('hub_report')), String(asWorker.taskPrompt));
+	ok(
+		'预览：卡选定与生效一致（没事实可摘时）',
+		JSON.stringify(asHuman.selectedTools) === JSON.stringify(asHuman.activeTools),
+		`${JSON.stringify(asHuman.selectedTools)} vs ${JSON.stringify(asHuman.activeTools)}`,
+	);
+	ok('预览：没钉技能 = 没有按需技能（全局组合已拆）', asWorker.compositionSkills.length === 0, JSON.stringify(asWorker.compositionSkills));
+	ok('预览：技能不注入正文（skills 桶恒 0）', asWorker.tokens.skills === 0 && asWorker.chars.skills === 0, JSON.stringify(asWorker.tokens));
 } catch (error) {
 	const message = error instanceof Error ? error.message : String(error);
 	if (/Model not available|credential|runtime|未知工作区|不可用/i.test(message)) {

@@ -207,7 +207,7 @@ const badProbe = await probeMcpServer(
 );
 check(!badProbe.ok && Boolean(badProbe.error), `probe 失败时给出原因（${badProbe.error}）`);
 
-session.dispose?.();
+await session.dispose?.();
 await rm(root, { recursive: true, force: true });
 
 if (failures.length) {
@@ -215,3 +215,6 @@ if (failures.length) {
 	process.exit(1);
 }
 console.log('\nMCP 接线正常');
+// 断言已经跑完，但 MCP 的 stdio 子进程 / 管道可能在 dispose 后仍握住事件循环，
+// 脚本就不退（之前 CI 里会挂到超时）。检查脚本的退出码只看断言，不靠句柄自然结束。
+process.exit(0);

@@ -45,7 +45,7 @@ domain: hr
 appliesTo: [hr, payroll]
 tools: [read, grep, find, ls, bash, edit, write]
 mcp: [github]                # 选中的 MCP 服务器；翻译成 mcp__github__* 后进 allowlist
-skills: [pdf@sha256:9f2c…]   # 钉住的技能引用；空 = 不注入
+skills: [pdf@sha256:9f2c…]   # 钉住的技能引用（treeHash 前缀）；空 = 没有技能
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
 description: 薪酬分摊              # 新增：新对话选择器里的一行说明
@@ -60,10 +60,12 @@ status: active
 岗位说明正文 = 追加到系统提示词的片段。
 ```
 
-三处容易误解的地方：
+五处容易误解的地方：
 
-1. **`tools` 是"模型可见的工具集"，不是"注册表"**。没出现在 `PI_TOOLS` 里的名字不会注册，CARD 里写了也没用（页面会标「未注册」，`check:agent-card` 会报错）。
-2. **`skills` 为空 ≠ 没有技能**。为空时走原来的域自动授权（`applicableBundles(state, agentId, domain)`）；一旦钉住就只注入钉住的，并且做 `id@sha256` 校验 —— hash 不符时**跳过注入并告警**，不把替换后的内容当成原来那份。
+1. **`tools` 是“模型可见的工具集”，不是“注册表”**。没出现在 `PI_TOOLS` 里的名字不会注册，CARD 里写了也没用（页面会标「未注册」，`check:agent-card` 会报错）。
+2. **`skills` 是这个岗位的全部技能**：`skills: []` = 一个都不装。没有全局组合、没有按域自动授权 —— v1 那套全局 `selection.refs`（曾经让 `skills: []` 的岗位也看到全局那份）已拆，启动时迁到 `environment` 卡。
+   引用格式 `name` 或 `name@sha256:<treeHash 前缀>`，hash 决定「钉的是哪一份」，对不上就当没钉（不静默换成别的版本）。
+   **技能正文不注入**：system prompt 里只有 name + description + 绝对路径，模型用 `read` 自己读——所以钉了技能却没有 `read` / `bash` 的卡，预览会告警。
 3. **`cred_list / cred_use` 关不掉**。它们是产品固定出口，建会话时总会被加回 allowlist（页面显示「固定」）。
 4. **中枢工具只给主脑**：`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel` 只应出现在 `kind: orchestrator` 的卡上；`hub_report` **不写进 CARD**，由 resolver 按会话的任务注入。
 
@@ -99,9 +101,22 @@ if (requestedAgent && !card) return 400;          // 选了但不存在 = 报错
 - 模板 id 作为 `agent-template` custom entry 写进 session（不参与上下文），**重开 / 服务重启后按它恢复**；否则重开一个 CARD 会话会悄悄退回环境默认工具集。
 - 会话内改不了模板：换工具集等于重建提示词，prompt cache 全掉。要换就新建会话。
 
-## 4. 预览的降级
+## 4. 预览：两层，一层都不省
+
+预览回答的不是「这张卡选了什么」，而是「这张卡这么跑起来会拿到什么」。所以分两层：
+
+| 层 | 来源 | 页面 |
+|---|---|---|
+| 卡选定 | `resolveToolSelection`（`CARD.tools` + 固定出口 + 排除/未知） | 工具数里的「卡选定 N」 |
+| 按事实生效 | `applyToolFacts`（`taskId` / readonly / codemode / mcp-off） | 实际列表 + 「选了但不生效」的灰条与原因 |
+
+跑法用预览面板的开关切：**默认「人开的会话」**（你从新对话挑这张卡跑起来的样子），勾上「派活班次」= 主脑派活时的样子——多一个 `hub_report`，且首条消息是 `taskPrompt()`（任务 + 收尾要求），预览会把那段也显示出来。
+
+`readonly` / MCP 开关在 Agent 页还不知道（工作区还没选），所以不做成勾选，只在页面上提示「只读工作区会再摘掉写工具」。
 
 dry-run 会话建不起来（模型不可用、凭据缺失）时，预览不会假装成功：`degraded` 字段会说明"下面是按文本长度估算的"，页面用黄色条显示。
+
+`npm run check:assembly` 钉住这条：卡上没写 `hub_report` 时，人开的会话不装它；切到班次才多一个，且首条消息里必须有收尾要求。
 
 ## 5. 已知留白（别顺手补成半套）
 

@@ -16,7 +16,6 @@ import {
 	ModelRuntime,
 	SessionManager,
 } from '@earendil-works/pi-coding-agent';
-import { blocksForPinned } from './skill-blocks.ts';
 import {
 	DEFAULT_CUSTOM_TOOLS,
 	PINNED_CUSTOM_TOOLS,
@@ -1235,18 +1234,7 @@ function buildStepContext(entries: any[], stepId: string, fallback: { system?: s
 	};
 }
 
-function skillContextText(blocks: { id: string; text: string }[]): string {
-	return blocks
-		.map((block) => `### ${block.id}\n${String(block.text ?? '').trim()}`)
-		.join('\n\n');
-}
-
-/**
- * 首轮注入的 skill 正文。
- *
- * Chat 的 before_agent_start 和 agent 预览共用这一份：预览要能看到
- * “模型会收到的原文”，就不能在页面里再拼一遍。
- */
+/** custom message 的正文取出（去重比较用）：可能是字符串，也可能是 text part 数组。 */
 function customMessageText(value: unknown): string {
 	if (typeof value === 'string') return value;
 	if (!Array.isArray(value)) return '';
@@ -1256,12 +1244,19 @@ function customMessageText(value: unknown): string {
 		.join('');
 }
 
-export function skillInjectionText(blocks: { id: string; text: string }[]): string {
-	return (
-		'以下 skill 来自更早被人类采纳并晋升的方法。它们是复用证据，不是正确性证明。' +
-		'只在适合本次任务时使用，并在回答里说明用了哪个。\n\n' +
-		skillContextText(blocks)
-	);
+/**
+ * 技能在上下文里的样子：**只有清单，没有正文**。
+ *
+ * 技能走 SDK 的原生通道（`additionalSkillPaths`）——system prompt 里是 name + description，
+ * 模型需要时自己去读 SKILL.md。所以这里返回的是"按需可用"的清单，`tokens.skills` 记 0：
+ * 它不占上下文。曾经的"CARD 钉住就把整份 SKILL.md 注入一条消息"已删（同一份内容会被送两遍，
+ * 且那条通道的 hash 校验比的是内容 sha256、引用里存的是 treeHash，永远对不上）。
+ */
+function skillListingText(entries: { name: string; specFields?: { description?: string } }[]): string {
+	return entries
+		.filter((entry) => Boolean(entry.name))
+		.map((entry) => `- ${entry.name}${entry.specFields?.description ? `：${entry.specFields.description}` : ''}`)
+		.join('\n');
 }
 
 function contextChars(system: string, tools: string, skills: string, messages: string) {
@@ -1448,8 +1443,6 @@ export class Chat {
 	private session: any;
 	private unsubscribe?: () => void;
 	private emitter = new EventEmitter();
-	/** 同一会话已注入的 skill 签名；没变化就不重复追加 custom_message */
-	private skillHash?: string;
 	/** 岗位记忆摘要的签名；内容变了才重注入。 */
 	private memoryHash?: string;
 	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
@@ -1839,11 +1832,6 @@ export class Chat {
 		return fallback;
 	}
 
-	/** CARD 钉住的 skill 正文；没钉就是空数组（技能来源只剩技能库一处）。 */
-	private async agentSkillBlocks(): Promise<{ id: string; sha256: string; text: string }[]> {
-		return blocksForPinned(this.card?.skills ?? []);
-	}
-
 	/** 当前会话绑定的 AgentTemplate id（没有绑定 = undefined）。 */
 	get templateId(): string | undefined {
 		return this.card?.id;
@@ -1917,40 +1905,6 @@ export class Chat {
 				}
 				this.emitStats();
 			});
-			pi.on('before_agent_start', async () => {
-				// CARD 钉住的 skill 正文；没钉就是空，不注入。
-				const blocks = await this.agentSkillBlocks();
-				if (!blocks.length) {
-					this.skillHash = undefined;
-					return;
-				}
-				const content = skillInjectionText(blocks);
-				const signature = createHash('sha256').update(content).digest('hex');
-				if (this.skillHash === signature) return;
-				this.skillHash = signature;
-				// 服务重启后 Chat 是新实例，但 branch 里可能已经有同一份注入；
-				// 只要内容完全一致就不重复追加，避免重启后多占一份上下文。
-				const textOf = (value: unknown) =>
-					typeof value === 'string'
-						? value
-						: Array.isArray(value)
-							? value.filter((part: any) => part?.type === 'text').map((part: any) => String(part.text ?? '')).join('')
-							: '';
-				const already = (this.session?.messages ?? []).some(
-					(message: any) =>
-						message?.role === 'custom' &&
-						message?.customType === 'template-skills' &&
-						textOf(message.content) === content,
-				);
-				if (already) return;
-				return {
-					message: {
-						customType: 'template-skills',
-						display: false,
-						content,
-					},
-				};
-			});
 			// @ 会话引用：隐藏 custom_message，不计入可见历史，但会进入本轮模型上下文。
 			pi.on('before_agent_start', async () => {
 				const content = this.pendingReferenceContext;
@@ -1991,7 +1945,9 @@ export class Chat {
 
 		let skillPaths: string[] = [];
 		try {
-			const selection = await loadSkillComposition();
+			// 技能只从这张卡来：没有卡（环境会话）就是空，不存在第二个来源把技能
+			// 偷塞给"卡上写着 skills: []"的岗位。
+			const selection = await loadSkillComposition(this.card?.skills ?? []);
 			this.skillEntries = selection.entries;
 			skillPaths = selection.paths;
 			for (const message of selection.diagnostics) {
@@ -2076,16 +2032,9 @@ export class Chat {
 			}
 		}
 
-		// 装配指纹：只覆盖 spec + 技能内容，不落配置副本；重开时只比对、不恢复。
-		let skillHashes: { id: string; sha256: string }[] = [];
-		try {
-			skillHashes = (await blocksForPinned(spec.skills)).map((block) => ({
-				id: block.id,
-				sha256: block.sha256,
-			}));
-		} catch {
-			/* 技能读不到不影响装配 */
-		}
+		// 装配指纹：只覆盖 spec + 技能标识，不落配置副本；重开时只比对、不恢复。
+		// 技能标识取组合层的 treeHash（技能库的内容寻址 ID）—— 它才是"钉住的是哪一份"。
+		const skillHashes = this.skillEntries.map((entry) => ({ id: entry.name, sha256: entry.treeHash }));
 		const specHash = specFingerprint(spec, skillHashes);
 		this.assemblyHash = specHash;
 		if (this.sessionPath) {
@@ -2185,7 +2134,8 @@ export class Chat {
 			throw error;
 		}
 		if (!this.session) throw new Error('会话还没初始化完');
-		const selection = await loadSkillComposition();
+		// apply 也是按卡算：卡没变，重新应用的结果就该一致。
+		const selection = await loadSkillComposition(this.card?.skills ?? []);
 		this.skillEntries = selection.entries;
 		// ResourceLoader 没有公开 setter；文档约定的做法是更新这个字段后 reload。
 		// addAdditionalSkillPaths 只会累加，无法表达"换组合"，所以这里必须替换而不是追加。
@@ -2803,14 +2753,10 @@ export class Chat {
 
 	private async stepContextData(entries: any[], stepId: string) {
 		const built = buildStepContext(entries, stepId, this.contextFallback());
-		let blocks: { id: string; sha256: string; text: string }[] = [];
-		try {
-			blocks = await this.agentSkillBlocks();
-		} catch {
-			/* skill 读取失败时不影响系统/工具/消息上下文 */
-		}
-		const skills = skillContextText(blocks);
-		const { chars, tokens } = contextChars(built.system, built.tools, skills, built.messages);
+		// 技能不再注入正文：这里给的是"按需可用"的清单，不计入上下文 token。
+		const available = this.skillEntries.filter((entry) => entry.inPrompt);
+		const skills = skillListingText(available);
+		const { chars, tokens } = contextChars(built.system, built.tools, '', built.messages);
 		const target = entries.find((entry) => entry?.type === 'message' && entry?.id === stepId);
 		return {
 			sessionId: this.sessionId,
@@ -2821,7 +2767,7 @@ export class Chat {
 			tools: built.tools,
 			skills,
 			messages: built.messages,
-			counts: { tools: built.toolCount, skills: blocks.length, messages: built.messageCount },
+			counts: { tools: built.toolCount, skills: available.length, messages: built.messageCount },
 			chars,
 			tokens,
 			compacted: built.compacted,
@@ -2918,8 +2864,6 @@ export class Chat {
 	async compact(instructions?: string) {
 		if (this.busy) throw new Error('生成中不能压缩上下文');
 		const result = await this.session.compact(instructions || undefined);
-		// 压缩可能把旧的 custom_message 裁掉，下一轮允许重新注入。
-		this.skillHash = undefined;
 		// 压缩后 SDK 要到下一轮 assistant 才肯给出真实 usage（tokens 会暂时为 null），
 		// 这里先用压缩结果里的估算值刷新上下文环，避免显示成 0%。
 		if (result?.estimatedTokensAfter != null) this.contextEstimate = Number(result.estimatedTokensAfter);

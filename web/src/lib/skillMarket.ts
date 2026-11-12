@@ -122,8 +122,8 @@ export const useSkillMarket = create<MarketState>((set, get) => ({
 					ref: skill.ref,
 					subdir: skill.path,
 				},
-				activate: true,
 			});
+			// 装进库不等于生效：要哪个岗位用，去 Agent 页勾到那张卡上（CARD.skills 是唯一来源）。
 			await Promise.all([get().load(), useSkills.getState().load()]);
 		} catch (error) {
 			set({ error: messageOf(error) });

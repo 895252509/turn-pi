@@ -3,10 +3,12 @@
  *
  * 四条规则：
  *   - 打包看内容寻址：runtime/skillstore/<kind>/<name>/<sha12>/
- *   - 生效看组合列表：selection.refs 是有序引用，顺序就是优先级
+ *   - 生效看 CARD：`CARD.skills` 是有序引用，顺序就是优先级（`loadSkillComposition(refs)`）
  *   - 收权看 override：unreviewed 只翻转 disableModelInvocation，不进 prompt 但仍可手动调用
  *   - 升级看 reload：换组合只改 loader.additionalSkillPaths + session.reload()
  *
+ * **没有任何全局组合**：v1 曾用 `selection.refs` 承载"所有会话装什么"，那是模板落地前的
+ * 临时替身。现在 refs 只存在旧文件里、不参与判定（`dropLegacySelectionRefs` 会清掉它）。
  * 这里只负责磁盘和纯函数；拆包 / HTTP / session.reload 分别在 install 与 server/chat.ts 里。
  * store 绝不能落在自动发现目录（~/.pi/agent/skills、<ws>/.pi/skills、.agents/skills），
  * 否则所有会话会立刻全量可见，模板组合失效。
@@ -78,7 +80,13 @@ export interface SkillEntry {
 
 export interface SkillSelection {
 	mode: 'only' | 'add';
-	/** 有序引用：`name` 或 `name@sha256:<full-or-prefix>` */
+	/**
+	 * 有序引用：`name` 或 `name@sha256:<full-or-prefix>`。
+	 *
+	 * 历史字段：v1 用全局 selection 承载"哪些 skill 生效"，AgentTemplate 落地后
+	 * `refs` 不再决定任何会话装什么（唯一来源是 `CARD.skills`，见 `loadSkillComposition`）。
+	 * 保留是为了旧文件能解析、`policy` 还要继续存库级设置。
+	 */
 	refs: string[];
 	policy: {
 		onConflict: 'template-order' | 'error' | 'last-wins';
@@ -129,8 +137,8 @@ export interface SkillSnapshot {
 	indexFile: string;
 	updatedAt: number;
 	entries: SkillEntry[];
+	/** 库级设置（冲突策略 / 上限 / 未审计处理）。`refs` 是历史字段，不再影响会话。 */
 	selection: SkillSelection;
-	composition: SkillComposition;
 	diagnostics: string[];
 }
 
@@ -569,7 +577,6 @@ async function snapshotFrom(entries: SkillEntry[], selection: SkillSelection, di
 		updatedAt: Date.now(),
 		entries: [...entries].sort((a, b) => a.name.localeCompare(b.name) || b.installedAt - a.installedAt),
 		selection,
-		composition: composeSkills(entries, selection),
 		diagnostics,
 	};
 }
@@ -587,20 +594,35 @@ export async function listSkills(): Promise<SkillSnapshot> {
 	return snapshotFrom(entries, index.selection, diagnostics);
 }
 
-/** 供 Chat 初始化/apply 使用：只返回 loader 需要的路径与信任映射。 */
-export async function loadSkillComposition(): Promise<{
+/**
+ * 会话的技能组合：**refs 只来自 CARD**（`CARD.skills`），别处没有任何来源。
+ *
+ * 为什么是参数而不是读库：库级 `selection.refs` 是 v1 的临时替身（见 `docs/skills-integration.md`
+ * §10）。模板落地后，同一个库被不同岗位按自己的卡取用，"哪些 skill 生效"必须跟着卡走，
+ * 否则页面上写着 `skills: []` 的岗位照样能看到全局那份 —— 选择与运行时分叉。
+ *
+ * `policy`（冲突策略 / 上限 / 未审计怎么办）仍然是库级设置：它回答"这个库怎么维护"，
+ * 不回答"这个岗位看什么"。
+ */
+export async function loadSkillComposition(refs: string[] = []): Promise<{
 	paths: string[];
 	entries: SkillCompositionItem[];
 	selection: SkillSelection;
+	composition: SkillComposition;
 	diagnostics: string[];
 }> {
 	const snapshot = await listSkills();
-	const paths = snapshot.composition.skills.map((skill) => skill.dir);
+	const selection: SkillSelection = {
+		...snapshot.selection,
+		refs: [...new Set(refs.map((ref) => String(ref).trim()).filter(Boolean))],
+	};
+	const composition = composeSkills(snapshot.entries, selection);
 	return {
-		paths,
-		entries: snapshot.composition.skills,
-		selection: snapshot.selection,
-		diagnostics: snapshot.diagnostics,
+		paths: composition.skills.map((skill) => skill.dir),
+		entries: composition.skills,
+		selection,
+		composition,
+		diagnostics: [...snapshot.diagnostics, ...composition.warnings],
 	};
 }
 
@@ -791,15 +813,16 @@ export async function removeSkill(input: any): Promise<SkillSnapshot> {
 	const name = String(input?.name ?? '').trim();
 	const treeHash = String(input?.treeHash ?? '').trim();
 	if (!name) throw new SkillError('name required');
+	// 谁在用：只有 CARD 钉住（那才是唯一来源）。库级 selection.refs 是历史字段，不参与判定，
+	// 否则旧文件里那条引用会让技能永远删不掉。
+	const pinnedBy = await pinnedSkillCards().catch(() => [] as string[]);
+	if (pinnedBy.some((ref) => parseRef(ref).name === name)) {
+		throw new SkillError(`还有岗位钉着这个技能：${pinnedBy.filter((ref) => parseRef(ref).name === name).join(', ')}（先取消聘用）`, 409);
+	}
 	await withIndexLock(async () => {
 		const index = await readIndex();
 		const matches = index.entries.filter((item) => item.name === name && (!treeHash || item.treeHash === treeHash));
 		if (!matches.length) throw new SkillError('技能不存在', 404);
-		const referenced = index.selection.refs.some((ref) => {
-			const parsed = parseRef(ref);
-			return parsed.name === name && (!parsed.hash || matches.some((entry) => entry.treeHash.startsWith(parsed.hash)));
-		});
-		if (referenced) throw new SkillError('技能还在组合里，先停用再删除', 409);
 		const entries = index.entries.filter((item) => !matches.includes(item));
 		for (const entry of matches) {
 			if (entry.source.kind !== 'market') continue;
@@ -811,35 +834,55 @@ export async function removeSkill(input: any): Promise<SkillSnapshot> {
 	return listSkills();
 }
 
-export async function selectSkills(input: any): Promise<SkillSnapshot> {
-	const rawRefs = Array.isArray(input?.refs)
-		? input.refs.filter((ref: unknown): ref is string => typeof ref === 'string' && Boolean(ref.trim())).map((ref: string) => ref.trim())
-		: [];
-	const mode = input?.mode === 'add' ? 'add' : 'only';
+/** 全库钉住的技能引用。动态 import 避开 skills.ts ⇄ agents.ts 的顶层环。 */
+async function pinnedSkillCards(): Promise<string[]> {
+	const { listAgents } = await import('./agents.ts');
+	const cards = await listAgents();
+	return cards.flatMap((card) => (Array.isArray(card.skills) ? card.skills : []));
+}
+
+/**
+ * 丢弃旧文件里的 `selection.refs`：它曾经决定所有会话装什么，现在没有这个权力了。
+ * 留着就是陷阱：下一个看代码的人会以为改它能生效。
+ */
+export async function dropLegacySelectionRefs(): Promise<SkillSnapshot> {
 	await withIndexLock(async () => {
 		const index = await readIndex();
-		const selection = normalizeSelection({
-			...index.selection,
-			mode,
-			refs: rawRefs,
-			policy: {
-				...index.selection.policy,
-				...(input?.policy && typeof input.policy === 'object' ? input.policy : {}),
-			},
-			updatedAt: Date.now(),
-			updatedBy: 'owner',
-		});
-		if (selection.refs.length > selection.policy.maxSkills) {
-			throw new SkillError(`组合最多 ${selection.policy.maxSkills} 个技能（当前 ${selection.refs.length}）`, 400);
-		}
-		const composition = composeSkills(index.entries, selection);
-		if (selection.policy.onConflict === 'error' && composition.conflicts.some((item) => item.reason === 'duplicate-name')) {
-			throw new SkillError('组合里存在同名技能，当前策略是 error', 409);
-		}
-		await writeIndex({ ...index, selection, updatedAt: Date.now() });
+		if (!index.selection.refs.length) return;
+		await writeIndex({ ...index, selection: { ...index.selection, refs: [] }, updatedAt: Date.now() });
 	});
 	return listSkills();
 }
+
+/**
+ * 启动迁移：v1 的全局 `selection.refs` → environment 卡的 `skills`，然后清空 refs。
+ *
+ * 为什么迁而不直接删：refs 曾经对所有会话生效，其中**默认会话（环境卡）本来就该继续
+ * 拿到这些技能**，直接删会让默认会话静默少一段能力。岗位卡不动 —— 它们本来就只该有
+ * 自己 `skills` 里写的东西，而这正是这次要修的 bug（`skills: []` 却看到全局那份）。
+ */
+export async function migrateLegacySelectionRefs(): Promise<{ moved: string[]; cleared: boolean }> {
+	const index = await readIndex();
+	const refs = index.selection.refs;
+	if (!refs.length) return { moved: [], cleared: false };
+	let moved: string[] = [];
+	try {
+		const { environmentCard, saveAgent } = await import('./agents.ts');
+		const env = await environmentCard();
+		const have = new Set((env.skills ?? []).map((ref) => parseRef(ref).name));
+		const add = refs.filter((ref) => !have.has(parseRef(ref).name));
+		if (add.length) {
+			await saveAgent({ ...env, skills: [...(env.skills ?? []), ...add] });
+			moved = add;
+		}
+	} catch (error) {
+		// 环境卡写不进去也不能拦启动：refs 照清，技能只是回到"谁也没钉"的状态。
+		process.stderr.write(`[skills] 迁移全局组合到环境卡失败：${error instanceof Error ? error.message : String(error)}\n`);
+	}
+	await dropLegacySelectionRefs();
+	return { moved, cleared: true };
+}
+
 
 export async function refreshSkills(input: any = {}): Promise<SkillSnapshot> {
 	const name = String(input?.name ?? '').trim();
