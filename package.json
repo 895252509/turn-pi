@@ -40,6 +40,7 @@
 		"check:agent-card": "node scripts/check-agent-card.mjs",
 		"check:agent-spec": "node scripts/check-agent-spec.mjs",
 		"check:tools": "node scripts/check-tools.mjs",
+		"check:hub": "node scripts/check-hub.mjs",
 		"check:assembly": "node scripts/check-assembly.mjs",
 		"check:mcp": "node scripts/check-mcp.mjs",
 		"check:credentials": "node scripts/check-credentials.mjs",

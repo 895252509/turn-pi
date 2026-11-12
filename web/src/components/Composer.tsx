@@ -87,6 +87,10 @@ export function Composer() {
 	const sessionArchived = useStore((s) =>
 		Boolean(s.sessionId && s.sessions.some((item) => item.id === s.sessionId && item.archived)),
 	);
+	// 班次会话对人只读：服务端 /api/chat 也会 409，这里只是别让人白打一段字。
+	const taskLocked = useStore((s) =>
+		Boolean(s.sessionId && s.sessions.some((item) => item.id === s.sessionId && item.taskLocked)),
+	);
 	const send = useStore((s) => s.send);
 	const abort = useStore((s) => s.abort);
 	const focusSeq = useStore((s) => s.focusSeq);
@@ -106,11 +110,13 @@ export function Composer() {
 	// 触屏设备展开模型菜单时不要把焦点塞进搜索框：会直接弹软键盘挡住列表
 	const touchOnly = useTouchOnly();
 	const historyBusy = historyLoading || historyLoadingInitial;
-	const lockedReason = sessionArchived
-		? '已归档会话，恢复后才能发送'
-		: sessionOpening || historyBusy
-			? '正在加载历史消息…'
-			: null;
+	const lockedReason = taskLocked
+		? '这是班次会话，由任务控制；要干预先在「中枢」取消任务'
+		: sessionArchived
+			? '已归档会话，恢复后才能发送'
+			: sessionOpening || historyBusy
+				? '正在加载历史消息…'
+				: null;
 	const locked = Boolean(lockedReason);
 
 	const inputRef = useRef<HTMLTextAreaElement | null>(null);

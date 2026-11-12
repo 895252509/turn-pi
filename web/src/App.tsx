@@ -1,6 +1,7 @@
 import { useEffect, type CSSProperties } from 'react';
 import { AgentsView } from '@/components/AgentsView';
 import { ChatPane } from '@/components/ChatPane';
+import { HubView } from '@/components/HubView';
 import { JobsView } from '@/components/JobsView';
 import { McpView } from '@/components/McpView';
 import { ModuleRail } from '@/components/ModuleRail';
@@ -162,6 +163,8 @@ export default function App() {
 					<JobsView />
 				) : view === 'agents' ? (
 					<AgentsView />
+				) : view === 'hub' ? (
+					<HubView />
 				) : (
 					<McpView />
 				)}

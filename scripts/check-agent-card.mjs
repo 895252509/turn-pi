@@ -5,8 +5,10 @@
  *   node scripts/check-agent-card.mjs --fix-tools # 顺手把未注册的工具从 CARD 里删掉
  *
  * 为什么需要它：CARD 是手写的，工具名是代码里注册的，两者能静默分叉 ——
- * `runtime/mainAgent/CARD.md` 就声明过 dispatch/send/status/remember 四个不存在的工具。
- * 那时候没有任何地方会报错：会话照旧用环境默认工具集跑，看起来一切正常。
+ * `runtime/mainAgent/CARD.md` 当年声明过 dispatch/send/status/remember 四个不存在的工具，
+ * base 正文也承诺过 `record_method`。那时候没有任何地方会报错：
+ * 会话照旧用环境默认工具集跑，看起来一切正常。现在这四个名字换成了 `hub_*`，
+ * 但同样的分叉还会以别的名字出现，所以这条检查保留。
  *
  * 退出码：有未注册工具 / 模板结构错误 → 1。
  */
@@ -84,6 +86,19 @@ for (const file of await cardFiles()) {
 	if (!['base', 'domain', 'variant', 'orchestrator', 'environment'].includes(kind)) {
 		problems.push({ file, message: `kind 不合法：${kind || '(空)'}` });
 	}
+	// 中枢工具只给主脑；worker 的 hub_report 由 resolver 按 taskId 注入，不该写进卡。
+	const orchestratorOnly = new Set(['hub_spawn', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel']);
+	if (kind !== 'orchestrator' && tools.some((name) => orchestratorOnly.has(name))) {
+		problems.push({ file, message: `中枢工具只给 orchestrator，${kind} 卡里出现了：${tools.filter((name) => orchestratorOnly.has(name)).join(',')}` });
+	}
+	if (tools.includes('hub_report')) {
+		problems.push({ file, message: 'hub_report 由 resolver 按 taskId 注入，不要写进 CARD' });
+	}
+	if (id === 'main') {
+		if (kind !== 'orchestrator') problems.push({ file, message: `main 必须是 orchestrator，实际是 ${kind || '(空)'}` });
+		if (!tools.includes('hub_spawn')) problems.push({ file, message: 'main 没有 hub_spawn：主脑不能派活等于没有主脑' });
+	}
+
 	const model = String(frontmatter.model ?? '').trim();
 	// 环境卡的 model/thinking 空 = 继承环境默认，是合法状态；普通模板空着才是坑。
 	if (!model && kind !== 'environment') problems.push({ file, message: 'model 为空：会静默回落到环境默认模型' });

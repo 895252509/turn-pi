@@ -32,6 +32,7 @@ import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
 import { createCustomTools } from './custom-tools.ts';
+import { drainInbox, getTask, isTerminal, readMemoryDigest, renderHubResults } from './hub.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
@@ -1059,10 +1060,17 @@ function messagesAsEntries(messages: any[]): any[] {
 const CODEMODE_ENTRY_TYPE = 'codemode-mode';
 /** 会话建在哪个 AgentTemplate 上（custom entry，不参与上下文）。 */
 const TEMPLATE_ENTRY_TYPE = 'agent-template';
+/** 班次归属（custom entry，不参与上下文）：这个会话是哪个任务、谁派的。 */
+const HUB_TASK_ENTRY_TYPE = 'hub-task';
 
 /** 从会话文件读回 AgentTemplate id：取最后一条记录；没有记录（旧会话 / 默认工具集）= undefined。 */
 export async function readTemplateId(path: string): Promise<string | undefined> {
 	return (await getSessionSnapshot(path))?.templateId;
+}
+
+/** 从会话文件读回班次任务 id：重开后 hub_report / 续跑靠它认领。 */
+export async function readHubTaskId(path: string): Promise<string | undefined> {
+	return (await getSessionSnapshot(path))?.hubTaskId;
 }
 
 /** 从会话文件读回装配指纹：取最后一条 `agent-assembly` custom entry。 */
@@ -1239,6 +1247,15 @@ function skillContextText(blocks: { id: string; text: string }[]): string {
  * Chat 的 before_agent_start 和 agent 预览共用这一份：预览要能看到
  * “模型会收到的原文”，就不能在页面里再拼一遍。
  */
+function customMessageText(value: unknown): string {
+	if (typeof value === 'string') return value;
+	if (!Array.isArray(value)) return '';
+	return value
+		.filter((part: any) => part?.type === 'text')
+		.map((part: any) => String(part.text ?? ''))
+		.join('');
+}
+
 export function skillInjectionText(blocks: { id: string; text: string }[]): string {
 	return (
 		'以下 skill 来自更早被人类采纳并晋升的方法。它们是复用证据，不是正确性证明。' +
@@ -1420,6 +1437,10 @@ export class Chat {
 	workspaceId?: string;
 	/** 如果 cwd 属于某个隔离 worktree，这里记录它的 id。 */
 	worktreeId?: string;
+	/** 这个会话领的任务；主脑 / 普通会话没有。 */
+	taskId?: string;
+	/** 班次在任务终结前不被 sweeper 回收（人工输入锁在 UI 与 /api/chat 侧）。 */
+	hubLocked = false;
 	busy = false;
 	/** 本轮进行中的内容：切走再切回时用来还原"正在回复的内容" */
 	live: LiveState | null = null;
@@ -1429,6 +1450,10 @@ export class Chat {
 	private emitter = new EventEmitter();
 	/** 同一会话已注入的 skill 签名；没变化就不重复追加 custom_message */
 	private skillHash?: string;
+	/** 岗位记忆摘要的签名；内容变了才重注入。 */
+	private memoryHash?: string;
+	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
+	private pendingHubContext?: string;
 	/** 本轮 @ 会话引用生成的隐藏上下文；prompt 结束后清空 */
 	private pendingReferenceContext?: string;
 	/** 技能库组合的当前快照：loader 的 skillsOverride 用它判断 trust。 */
@@ -1445,6 +1470,8 @@ export class Chat {
 	private excludeTools: string[] = [];
 	/** 建会话时选中的 AgentTemplate；会话内不改（改工具集/提示词会掉缓存） */
 	private card?: AgentCardSpec;
+	/** 新班次的归属；只在建会话时写一次，重开从 session entry 恢复。 */
+	private hub?: { taskId: string; parentSessionId: string; depth: number };
 	/** 首条消息前在 UI 选定的模型（优先于模板默认值）；只在建会话时生效 */
 	private modelOverride?: string;
 	/** codemode 策略；建会话时定下来，会话中途不改 */
@@ -1496,6 +1523,8 @@ export class Chat {
 		codemode?: CodemodeMode;
 		/** 选中的 AgentTemplate（CARD）。已有会话从 session 里的 custom entry 恢复。 */
 		card?: AgentCardSpec;
+		/** 中枢派活：这个会话属于哪个任务（custom entry，重开后按它恢复）。 */
+		hub?: { taskId: string; parentSessionId: string; depth: number };
 		/** 首条消息前在 UI 选定的模型；新会话用它覆盖默认/模板模型。 */
 		model?: string;
 	}): Promise<Chat> {
@@ -1522,6 +1551,11 @@ export class Chat {
 		chat.worktreeId = worktree?.id;
 		chat.sessionPath = options.sessionPath;
 		if (options.card) chat.card = options.card;
+		if (options.hub) {
+			chat.hub = options.hub;
+			chat.taskId = options.hub.taskId;
+			chat.hubLocked = true;
+		}
 		if (options.model && !options.sessionPath) chat.modelOverride = options.model;
 		if (options.sessionPath) {
 			// 已有会话：策略跟着 session 走，不允许会话内改（改工具集/提示词会掉缓存）
@@ -1538,6 +1572,17 @@ export class Chat {
 			if (!templateId && !options.card) {
 				const { environmentCard } = await import('./agents.ts').catch(() => ({ environmentCard: undefined }));
 				if (environmentCard) chat.card = await environmentCard().catch(() => undefined);
+			}
+			// 班次会话：重开后仍然认领同一个任务（否则 hub_report / 续跑找不到它）。
+			// 必须核对 sessionId：fork 出来的会话会继承 hub-task entry，但它不是那个班次。
+			const snapshot = await getSessionSnapshot(options.sessionPath);
+			const hubTaskId = snapshot?.hubTaskId;
+			if (hubTaskId && snapshot?.id) {
+				const task = await getTask(hubTaskId);
+				if (task && task.sessionId === snapshot.id) {
+					chat.taskId = hubTaskId;
+					chat.hubLocked = true;
+				}
 			}
 		} else if (options.codemode) {
 			chat.codemode = options.codemode;
@@ -1559,6 +1604,7 @@ export class Chat {
 			if (!options.sessionPath) {
 				chat.persistCodemodeMode();
 				chat.persistTemplateId();
+				chat.persistHubTask();
 				chat.persistAssembly();
 			}
 			if (worktree) await bindWorktreeSession(worktree.id, chat.sessionId);
@@ -1664,7 +1710,7 @@ export class Chat {
 		});
 		return applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED },
+			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
 			this.toolSpecs,
 		).tools;
 	}
@@ -1737,6 +1783,32 @@ export class Chat {
 				`[chat ${this.id}] 写入 agent 模板绑定失败：${error instanceof Error ? error.message : String(error)}\n`,
 			);
 		}
+	}
+
+	/** 把班次归属写进 session：重开/重启后 hub_report 与续跑靠它认领。 */
+	persistHubTask(): void {
+		const manager = this.session?.sessionManager;
+		if (!manager?.appendCustomEntry || !this.hub) return;
+		try {
+			manager.appendCustomEntry(HUB_TASK_ENTRY_TYPE, { ...this.hub });
+		} catch (error) {
+			process.stderr.write(
+				`[chat ${this.id}] 写入班次归属失败：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		}
+	}
+
+	/** 任务终结 / 取消时解锁，让空闲回收重新生效。 */
+	setHubLocked(locked: boolean): void {
+		this.hubLocked = locked;
+	}
+
+	/** 记忆挂在岗位上：环境卡不是岗位，主脑不写记忆（见设计 §9.14）。 */
+	private memoryAgentId(): string | undefined {
+		const card = this.card;
+		if (!card) return undefined;
+		if (card.kind !== 'domain' && card.kind !== 'variant') return undefined;
+		return card.id;
 	}
 
 	/**
@@ -1891,6 +1963,30 @@ export class Chat {
 					},
 				};
 			});
+			// 岗位记忆：只注入自己的；内容变了才重注入（重启后同一份不重复占上下文）。
+			pi.on('before_agent_start', async () => {
+				const agentId = this.memoryAgentId();
+				if (!agentId) return;
+				const content = await readMemoryDigest(agentId).catch(() => undefined);
+				if (!content) return;
+				const signature = createHash('sha256').update(content).digest('hex');
+				if (this.memoryHash === signature) return;
+				this.memoryHash = signature;
+				const already = (this.session?.messages ?? []).some(
+					(message: any) =>
+						message?.role === 'custom' &&
+						message?.customType === 'agent-memory' &&
+						customMessageText(message.content) === content,
+				);
+				if (already) return;
+				return { message: { customType: 'agent-memory', display: false, content } };
+			});
+			// 子任务结果：资料，不是指令；只在有 inbox 内容的那一轮注入一次。
+			pi.on('before_agent_start', async () => {
+				const content = this.pendingHubContext;
+				if (!content) return;
+				return { message: { customType: 'hub-result', display: false, content } };
+			});
 		};
 
 		let skillPaths: string[] = [];
@@ -2003,7 +2099,7 @@ export class Chat {
 		}
 		const facts = applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED },
+			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
 			this.toolSpecs,
 		);
 		const omittedForAudit = [...selection.omitted, ...facts.omitted].map((item) =>
@@ -2033,6 +2129,9 @@ export class Chat {
 			emit: (event: 'credential_request' | 'presented' | 'search_sources', payload: unknown) =>
 				self.emit(event as any, payload),
 			turn: () => Number(self.session?.getSessionStats?.()?.userMessages ?? 0) || 1,
+			cardKind: self.card?.kind,
+			taskId: self.taskId,
+			workspaceId: self.workspaceId,
 		});
 
 		const created = await createAgentSession({
@@ -2303,11 +2402,15 @@ export class Chat {
 			this.pendingReferenceContext = references.length
 				? await buildSessionReferenceContext(references, this.sessionId)
 				: undefined;
+			// 子任务结果只在这里排空：打开会话不改上下文，下一次真正发话才注入。
+			const inbox = await drainInbox(this.sessionId).catch(() => []);
+			if (inbox.length) this.pendingHubContext = renderHubResults(inbox);
 			await this.session.prompt(text, images?.length ? { images } : undefined);
 		} catch (error) {
 			this.emit('error', { message: error instanceof Error ? error.message : String(error) });
 		} finally {
 			this.pendingReferenceContext = undefined;
+			this.pendingHubContext = undefined;
 			this.ignoreUserMessages = 0;
 			this.busy = false;
 			this.retry = undefined;
@@ -2956,9 +3059,14 @@ export async function renameSession(idOrPath: string, name: string) {
 
 export async function listSessions() {
 	const [snapshots, archived] = await Promise.all([listSessionSnapshots(), readArchivedSessionIds()]);
-	return snapshots
-		.sort((a, b) => b.modified - a.modified)
-		.map((snapshot) => {
+	const sorted = snapshots.sort((a, b) => b.modified - a.modified);
+	// 班次会话要带任务状态：UI 用它把输入框锁成只读，服务端在 /api/chat 里也拦一次。
+	const tasks = await Promise.all(sorted.map((snapshot) => (snapshot.hubTaskId ? getTask(snapshot.hubTaskId) : undefined)));
+	return sorted
+		.map((snapshot, index) => {
+			// fork 出来的会话会继承 hub-task entry；task.sessionId 对不上就不算班次。
+			const candidate = tasks[index];
+			const task = candidate && candidate.sessionId === snapshot.id ? candidate : undefined;
 			const worktree = worktreeForCwd(snapshot.cwd);
 			const workspace = worktree ? getWorkspace(worktree.workspaceId) : workspaceForCwd(snapshot.cwd);
 			return {
@@ -2978,6 +3086,9 @@ export async function listSessions() {
 				worktreePath: worktree?.path ?? null,
 				worktreeState: worktree?.state ?? null,
 				archived: archived.has(snapshot.id),
+				taskId: task?.id ?? null,
+				taskStatus: task?.status ?? null,
+				taskLocked: Boolean(task && !isTerminal(task.status)),
 			};
 		});
 }
@@ -3091,6 +3202,8 @@ export class ChatRegistry {
 		worktree?: { baseRef?: string };
 		codemode?: CodemodeMode;
 		card?: AgentCardSpec;
+		/** 中枢派活：班次归属。 */
+		hub?: { taskId: string; parentSessionId: string; depth: number };
 		/** 首条消息前在 UI 选定的模型；新会话用它覆盖默认/模板模型。 */
 		model?: string;
 	}): Promise<Chat> {
@@ -3102,6 +3215,7 @@ export class ChatRegistry {
 			worktree: options.worktree,
 			codemode: options.codemode,
 			card: options.card,
+			hub: options.hub,
 			model: options.model,
 		});
 		this.register(options.clientId, chat);
@@ -3145,7 +3259,7 @@ export class ChatRegistry {
 		this.sweeper = setInterval(() => {
 			const cutoff = Date.now() - 30 * 60_000;
 			for (const [key, chat] of [...this.chats.entries()]) {
-				if (chat.busy || chat.lastActiveAt > cutoff) continue;
+				if (chat.busy || chat.hubLocked || chat.lastActiveAt > cutoff) continue;
 				chat.dispose('idle');
 				for (const [k, v] of [...this.chats.entries()]) if (v === chat) this.chats.delete(k);
 				for (const [k, v] of [...this.clientIds.entries()]) if (v === chat.sessionId) this.clientIds.delete(k);

@@ -23,6 +23,7 @@ import {
 	renderContentPage,
 	storeFetchedContent,
 } from './content-store.ts';
+import { HUB_TOOL_META, createHubTools } from './hub-tools.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 自定义工具拿到的会话事实。注册表用 stub，真会话由 Chat 注入。 */
@@ -33,6 +34,12 @@ export interface CustomToolHost {
 	emit(event: 'credential_request' | 'presented' | 'search_sources', payload: unknown): void;
 	/** 当前是第几轮（报告文件卡片用）；不传按 1 算。 */
 	turn?(): number;
+	/** 会话的卡类型；hub_* 用它挡住「执行岗位也去派活」。 */
+	cardKind?: string;
+	/** 这个会话领的任务；班次工具用它校验身份。 */
+	taskId?: string;
+	/** 会话的工作区；派活时子任务继承它。 */
+	workspaceId?: string;
 }
 
 const credListMeta = {
@@ -216,6 +223,7 @@ export const CUSTOM_TOOL_META: ToolMeta[] = [
 	webSearchMeta,
 	webFetchMeta,
 	readFetchedMeta,
+	...HUB_TOOL_META,
 ];
 
 export function createCustomTools(host: CustomToolHost) {
@@ -372,5 +380,5 @@ export function createCustomTools(host: CustomToolHost) {
 		},
 	};
 
-	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched];
+	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, ...createHubTools(host)];
 }

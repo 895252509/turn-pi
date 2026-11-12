@@ -58,9 +58,25 @@ import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
-import { addWorkspace, initWorkspaces, listWorkspaces, reloadWorkspaces } from './workspaces.ts';
+import { addWorkspace, defaultWorkspace, getWorkspace, initWorkspaces, listWorkspaces, reloadWorkspaces } from './workspaces.ts';
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
+import {
+	cancelTask,
+	countInbox,
+	getTask,
+	HUB_LIMITS,
+	initHub,
+	isTerminal,
+	listTasks,
+	reconcileTasks,
+	roster,
+	sendToTask,
+	startHubTicker,
+	stopHubTicker,
+	taskView,
+} from './hub.ts';
+import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, refreshSkills, removeSkill, selectSkills, SkillError } from './skills.ts';
 import {
 	deleteMcpServer,
@@ -124,7 +140,7 @@ function fanout(chat: { id: string; sessionId?: string }, event: string, data: u
 	if (chat.sessionId && chat.sessionId !== chat.id) broadcast(chat.sessionId, event, data);
 }
 
-function wire(chat: { id: string; sessionId?: string; on: Function }) {
+function wire(chat: { id: string; sessionId?: string; taskId?: string; on: Function }) {
 	if (wired.has(chat)) return;
 	wired.add(chat);
 	chat.on('delta', (payload: unknown) => fanout(chat, 'delta', payload));
@@ -135,7 +151,11 @@ function wire(chat: { id: string; sessionId?: string; on: Function }) {
 	chat.on('error', (payload: unknown) => fanout(chat, 'error', payload));
 	chat.on('queue', (payload: unknown) => fanout(chat, 'queue', payload));
 	chat.on('user', (payload: unknown) => fanout(chat, 'user', payload));
-	chat.on('credential_request', (payload: unknown) => fanout(chat, 'credential_request', payload));
+	chat.on('credential_request', (payload: unknown) => {
+		fanout(chat, 'credential_request', payload);
+		// 中枢频道也收一份：无主班次的审批只发到会话频道时，没人看得见。
+		broadcast('hub', 'credential_request', { ...(payload as object), taskId: chat.taskId ?? null });
+	});
 	chat.on('presented', (payload: unknown) => fanout(chat, 'presented', payload));
 	chat.on('search_sources', (payload: unknown) => fanout(chat, 'search_sources', payload));
 	chat.on('settled', () => {
@@ -841,6 +861,17 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			}
 			if (body.domain && body.domain !== chat.domain) chat.domain = body.domain;
 			wire(chat);
+			// 班次会话对人只读：任务未终结前唯一写入口是 hub_send（工具/续跑）。
+			// 会话列表和输入框的只读态在 S4 接上；这里先把后门关掉。
+			if (chat.taskId) {
+				const task = await getTask(chat.taskId);
+				if (task && !isTerminal(task.status)) {
+					return json(res, 409, {
+						error: `这是 ${task.id} 的班次会话，由任务控制；要干预先在 Hub 取消任务`,
+					});
+				}
+				if (task) chat.setHubLocked(false);
+			}
 			const mode = body.mode === 'steer' || body.mode === 'followUp' ? body.mode : 'prompt';
 			process.stdout.write(`[chat ${chat.id.slice(0, 8)}] <- ${text.length} chars${images.length ? ` + ${images.length} image(s)` : ''} mode=${mode} (session ${chat.sessionId.slice(0, 8)}) busy=${chat.busy}\n`);
 			// 生成中的插话/排队很快返回；等它落进 SDK 队列再回响应，前端才能回滚失败。
@@ -1060,6 +1091,56 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			if (!requestId) return json(res, 400, { error: 'requestId required' });
 			const ok = decideCredentialRequest(requestId, String(body.decision ?? 'deny'));
 			return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '审批请求不存在或已超时' });
+		}
+
+		if (req.method === 'GET' && path === '/api/hub') {
+			const tasks = await listTasks({ limit: 50 });
+			const live = new Map(chats.all().map((chat) => [chat.sessionId, chat]));
+			const approvals: unknown[] = [];
+			for (const task of tasks) {
+				if (!task.sessionId) continue;
+				for (const event of pendingApprovalEvents(task.sessionId)) {
+					approvals.push({ ...event, taskId: task.id, agent: task.agent });
+				}
+			}
+			return json(res, 200, {
+				tasks: tasks.map((task) => ({
+					...taskView(task),
+					busy: live.get(task.sessionId ?? '')?.busy ?? false,
+					approvalPending: approvals.some((item: any) => item.sessionId === task.sessionId),
+				})),
+				agents: await roster(),
+				unread: await countInbox(),
+				approvals,
+				limits: HUB_LIMITS,
+			});
+		}
+
+		if (req.method === 'POST' && path === '/api/hub/cancel') {
+			const body = await readBody(req);
+			const id = String(body.id ?? '').trim();
+			const task = await getTask(id);
+			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
+			const next = await cancelTask(id, { sessionId: task.parent.sessionId });
+			return json(res, 200, { task: taskView(next) });
+		}
+
+		if (req.method === 'POST' && path === '/api/hub/resume') {
+			const body = await readBody(req);
+			const id = String(body.id ?? '').trim();
+			const task = await getTask(id);
+			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
+			if (isTerminal(task.status)) return json(res, 409, { error: `任务已结束（${task.status}）` });
+			try {
+				await sendToTask(
+					{ task: id, text: '继续：先检查已完成的部分，再决定下一步；如果已经做完，立即调用 hub_report 收尾。' },
+					{ sessionId: task.parent.sessionId },
+				);
+			} catch (error) {
+				return json(res, 409, { error: error instanceof Error ? error.message : String(error) });
+			}
+			const next = await getTask(id);
+			return json(res, 200, { ok: true, task: next ? taskView(next) : null });
 		}
 
 		if (req.method === 'GET' && path === '/api/sessions') {
@@ -1317,6 +1398,33 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 await initWorkspaces();
 await initWorktrees();
+
+// 中枢只拿到形状，不 import chat/agents：避免 hub ⇄ chat ⇄ agents 的环。
+const writeTools = new Set(toolNamesWithTag('write'));
+initHub({
+	registry: chats,
+	wire,
+	readCard: (id) => cardById(id),
+	listCards: () => listAgents(),
+	forkCard: async (input) => {
+		const card = await forkAgent('base', { name: input.name, domain: input.domain });
+		return saveAgent({ ...card, description: input.description, prompt: input.prompt });
+	},
+	countAgents: async () => (await listAgents()).filter((card) => card.kind !== 'environment').length,
+	workspaceInfo: (id) => {
+		const workspace = id ? getWorkspace(id) : defaultWorkspace();
+		return workspace ? { id: workspace.id, kind: workspace.kind, readonly: Boolean(workspace.readonly) } : undefined;
+	},
+	isWriteTool: (name) => writeTools.has(name),
+	isApprovalPending: (sessionId) => pendingApprovalSessionIds().includes(sessionId),
+	emit: (event, payload) => broadcast('hub', event, payload),
+});
+// 重启后先对账：在跑/还没起跑的任务标 interrupted，不猜它们有没有跑完。
+const reconciled = await reconcileTasks();
+if (reconciled.interrupted.length) {
+	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
+}
+startHubTicker();
 registerJob(
 	createWorktreeGcJob({
 		listSessions,
@@ -1361,6 +1469,7 @@ server.listen(PORT, HOST, () => {
  */
 function shutdown() {
 	stopScheduler();
+	stopHubTicker();
 	for (const set of clients.values()) {
 		for (const res of set) {
 			try {

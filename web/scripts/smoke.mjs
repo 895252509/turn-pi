@@ -1131,6 +1131,55 @@ globalThis.fetch = async (url, options = {}) => {
 			latencyMs: 12,
 		});
 	if (path === '/api/providers') return json(providerCardsMock());
+	if (path === '/api/hub')
+		return json({
+			tasks: [
+				{
+					id: 't-mock-1',
+					title: '修凭据前缀',
+					status: 'running',
+					agent: 'agent-ci',
+					sessionId: 'sess-1',
+					parent: { sessionId: 'web-main', taskId: null },
+					depth: 1,
+					createdAt: now - 60_000,
+					startedAt: now - 60_000,
+					endedAt: null,
+					usage: { tokens: 1234, calls: 3 },
+					outcome: null,
+					error: null,
+					busy: true,
+					approvalPending: true,
+				},
+			],
+			agents: [
+				{
+					id: 'agent-ci',
+					kind: 'domain',
+					domain: 'ci',
+					description: 'CI 修复',
+					maxActive: 1,
+					tools: 8,
+					spawnable: true,
+					active: 1,
+					lastMemory: { taskId: 't-old', outcome: 'done', did: '写完了', at: now - 3_600_000 },
+				},
+			],
+			unread: 1,
+			approvals: [
+				{
+					requestId: 'req-1',
+					taskId: 't-mock-1',
+					agent: 'agent-ci',
+					sessionId: 'sess-1',
+					reason: '拉取 CI 日志',
+					scopes: ['read'],
+					expiresAt: now + 60_000,
+					credential: { name: 'ci', label: 'CI token' },
+				},
+			],
+			limits: {},
+		});
 	if (path === '/api/sessions')
 		return json([
 			{ id: 'sess-1', path: '/sessions/sess-1.jsonl', name: renamedName, title: '测试会话', created: now, modified: now, messageCount: 2, busy: false, cwd: '/workspace', workspaceId: 'workspace', workspaceLabel: '工作区', workspaceRoot: '/workspace', archived: archivedIds.has('sess-1') },
@@ -2786,6 +2835,19 @@ await waitFor('fork toast', () => text('.toast').includes('fork'));
 assert(forkCalls === 1, '点击 fork 调用 /api/session/fork');
 assert(forkTurn === 1, 'fork 请求带上当前轮次');
 
+// ---------- 中枢模块：团队 / 任务 / 收件箱 ----------
+$('.rail-nav-btn[data-module="hub"]').click();
+await waitFor('切到中枢模块', () => $('#module-hub') !== null);
+await waitFor('中枢数据加载', () => $('.hub-task') !== null, 4000);
+assert(window.location.hash === '#/hub', '中枢模块写回 hash');
+assert(text('#module-hub').includes('修凭据前缀'), '任务行显示标题');
+assert(text('#module-hub').includes('agent-ci'), '任务行显示岗位');
+assert($('#module-hub .hub-approval') !== null, '收件箱显示待审批');
+assert(text('#module-hub').includes('写完了'), '团队显示最近记忆');
+$('.rail-nav-btn[data-module="chat"]').click();
+await waitFor('回到对话模块', () => $('.chat') !== null);
+assert($('#module-hub') === null, '离开后中枢卸载');
+
 // ---------- 右栏折叠 / 分隔条 ----------
 $('#toggle-panel').click();
 await waitFor('右栏折叠', () => $('.app.no-panel') !== null);
@@ -2808,7 +2870,7 @@ await waitFor('Home 恢复默认', () => $('.app').style.getPropertyValue('--pan
 
 // ---------- 最左模块 rail / 上下文列 ----------
 assert($('.rail-nav') !== null, '桌面端有最左模块导航');
-assert($$('.rail-nav-btn[data-module]').length === 5, '模块导航有 5 个模块');
+assert($$('.rail-nav-btn[data-module]').length === 6, '模块导航有 6 个模块');
 assert($('.rail-nav-btn[data-module="chat"]')?.getAttribute('aria-current') === 'page', '对话模块高亮');
 assert($('.rail-nav #rail-settings-toggle') !== null, '设置入口在 rail 底部');
 assert($('.rail-nav #conn') !== null, '连接状态在 rail 底部');
@@ -2891,7 +2953,7 @@ await waitFor('点 rail 回到对话', () => $('.chat') !== null);
 assert($('.session-row') !== null, '回到对话后会话列表还在');
 
 // ---------- rail：小字标签 / 宽条切换 ----------
-assert($$('.rail-nav-btn[data-module]').length === 5, 'rail 有 5 个模块按钮');
+assert($$('.rail-nav-btn[data-module]').length === 6, 'rail 有 6 个模块按钮');
 assert(text('.rail-nav-btn[data-module="chat"] .rail-nav-label') === '对话', '模块按钮带小字标签');
 assert(text('.rail-nav-btn[data-module="skills"] .rail-nav-label') === '技能', '技能标签文案');
 assert(text('.rail-nav-btn[data-module="jobs"] .rail-nav-label') === '定时任务', '长标签也完整渲染（靠省略号兜底）');
@@ -3480,7 +3542,7 @@ await window.happyDOM.setViewport({ width: 390, height: 844 });
 await waitFor('切到移动端', () => $('.rail-nav') === null);
 assert($('.rail-nav') === null, '移动端不渲染常驻 rail');
 assert($('#rail-mods') !== null, '移动端抽屉里有模块条');
-assert($$('#rail-mods .rail-mods-btn').length === 5, '模块条有 5 个模块');
+assert($$('#rail-mods .rail-mods-btn').length === 6, '模块条有 6 个模块');
 assert($$('#rail-settings-toggle').length === 1, '设置入口全屏只渲染一份（无重复 id）');
 assert($('.rail-foot #rail-settings-toggle') !== null, '移动端设置入口在抽屉底部');
 $('#menu').click();
@@ -3490,7 +3552,7 @@ await waitFor('移动端从模块条切到技能', () => $('#skills-view') !== n
 await waitFor('移动端技能列表加载', () => $('#skills-list .skills-source-row') !== null && $('.skill-card') !== null);
 assert($('.rail.open') === null, '切模块后抽屉自动关上');
 assert($('#skills-view #rail-mods') !== null, '移动端技能模块也有模块条（能走回去）');
-assert($$('#skills-view #rail-mods .rail-mods-btn').length === 5, '技能页模块条同样是 5 项');
+assert($$('#skills-view #rail-mods .rail-mods-btn').length === 6, '技能页模块条同样是 6 项');
 assert(window.location.hash === '#/skills', '移动端模块条也写 hash');
 assert($('#skills-view .skills-rail') === null, '移动端市场筛选在抽屉里，不占主面板');
 window.location.hash = '#/jobs';

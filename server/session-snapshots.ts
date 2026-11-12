@@ -11,7 +11,8 @@ import { basename, join } from 'node:path';
 
 const SESSION_DIR = process.env.PI_SESSION_DIR ?? '/sessions';
 const CACHE_PATH = join(SESSION_DIR, '.session-snapshots.json');
-const CACHE_VERSION = 4;
+// v5：新增 hubTaskId；旧缓存不会重读已经解析过的行，必须让缓存失效重建一次。
+const CACHE_VERSION = 5;
 
 export interface SessionUsageTotals {
 	input: number;
@@ -43,6 +44,8 @@ export interface SessionSnapshot {
 	lastTps?: number;
 	codemode?: 'auto' | 'on' | 'off';
 	templateId?: string;
+	/** 班次归属的任务 id（hub-task custom entry）。 */
+	hubTaskId?: string;
 	/** 已解析到的文件偏移；只从下一行开始继续读 */
 	offset: number;
 	size: number;
@@ -168,6 +171,8 @@ function applyEntry(snapshot: SessionSnapshot, entry: any) {
 			if (mode === 'auto' || mode === 'on' || mode === 'off') snapshot.codemode = mode;
 		} else if (entry.customType === 'agent-template') {
 			if (typeof entry.data?.id === 'string' && entry.data.id.trim()) snapshot.templateId = entry.data.id.trim();
+		} else if (entry.customType === 'hub-task') {
+			if (typeof entry.data?.taskId === 'string' && entry.data.taskId.trim()) snapshot.hubTaskId = entry.data.taskId.trim();
 		}
 		return;
 	}

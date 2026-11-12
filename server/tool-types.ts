@@ -30,6 +30,8 @@ export interface ToolMeta {
 	pinned?: boolean;
 	/** 默认卡合成时的初始值；空 = 不默认开启。 */
 	defaultOn?: boolean;
+	/** 只有领了任务的班次才有（resolver 按 facts.taskId 注入，不写进 CARD）。 */
+	requiresTask?: boolean;
 	/** 只能从 codemode 脚本调用（含 toolExposure 里单工具覆盖成 codemode 的 MCP 服务器）。 */
 	requiresCodemode?: boolean;
 	/** 来源说明（扩展路径 / MCP server / builtin:codemode）。 */

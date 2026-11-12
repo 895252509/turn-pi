@@ -1,0 +1,311 @@
+/**
+ * 主脑侧的中枢工具（S2：派活 / 发话 / 取消）。
+ *
+ * 为什么单独一个文件：`custom-tools.ts` 已经在管凭据、报告、搜索四类工具，
+ * 中枢工具的增长速度会比它们快；定义留在同一个注册表里（`CUSTOM_TOOL_META`），
+ * 执行器分开放，注册表 / Agent 页 / 预览仍然只有一份 schema。
+ *
+ * 这里只做「参数 → 中枢调用」的翻译：身份校验（是不是主脑、任务是不是它派的）
+ * 在 `server/hub.ts` 里也有一份，工具层先挡一次，错误信息更贴近模型。
+ */
+
+import { Type } from 'typebox';
+import { cancelTask, getTask, listTasks, renderRoster, renderStatus, reportTask, roster, sendToTask, spawnTask } from './hub.ts';
+import type { ToolMeta } from './tool-types.ts';
+
+/** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */
+export interface HubToolHost {
+	sessionId: string;
+	cardKind?: string;
+	taskId?: string;
+	workspaceId?: string;
+}
+
+const SPAWN_GUIDELINES = [
+	'派活前先确认现有岗位里没有更合适的（看 description / domain），没有再从 base fork；fork 太便宜，会很快长出一堆没人认识的岗位。',
+	'goal 要写清「做什么 + 验收标准」：worker 只看得到这一段，不会自动继承你脑子里的上下文。',
+	'代码类任务让 worker 在 worktree 里跑（默认有写工具就会开）；不要向 worker 转述凭据，它有自己的 cred_list / cred_use。',
+	'一个任务只做一件事。需要并行的拆成多个任务，别把三件事塞进一个 goal。',
+];
+
+const SEND_GUIDELINES = [
+	'只给自己派出的班次发话；任务结束后不能续写，要接着干就新开一个任务。',
+	'班次在生成中时消息会排队（followUp），不会打断当前轮。',
+];
+
+const CANCEL_GUIDELINES = [
+	'取消是不可逆的：任务落 cancelled，班次会话保留可看，但不能再 hub_report。',
+	'发现派错了（岗位不对、目标写错）先取消再重派，不要用 hub_send 硬掰。',
+];
+
+const hubSpawnMeta = {
+	name: 'hub_spawn',
+	label: 'Delegate a task to a worker agent',
+	description:
+		'Spawn a worker agent session for one task, or fork a new agent from base first. Returns a taskId and sessionId immediately; the worker runs in the background.',
+	promptSnippet: 'spawn a worker agent session for one task',
+	promptGuidelines: SPAWN_GUIDELINES,
+	parameters: Type.Object({
+		goal: Type.String({ description: 'What to do and how it will be judged; the worker sees only this.' }),
+		title: Type.Optional(Type.String({ description: 'One-line label for the Hub task list.' })),
+		agent: Type.Optional(Type.String({ description: 'Existing agent card id. Mutually exclusive with fork.' })),
+		fork: Type.Optional(
+			Type.Object({
+				from: Type.Optional(Type.Literal('base')),
+				name: Type.String({ description: 'Slug for the new agent id (agent-<name>).' }),
+				domain: Type.String({ description: 'Short domain label, e.g. ci, docs, frontend.' }),
+				description: Type.String({ description: 'One line shown in the roster; this is how the next task finds it.' }),
+				prompt: Type.String({ description: 'Role instructions appended to the new agent system prompt.' }),
+			}),
+		),
+		worktree: Type.Optional(
+			Type.Boolean({ description: 'Run in an isolated git worktree. Default: on when the card has write tools.' }),
+		),
+		budget: Type.Optional(
+			Type.Object({
+				maxMs: Type.Optional(Type.Number({ description: 'Wall-clock budget in milliseconds.' })),
+				maxTokens: Type.Optional(Type.Number({ description: 'Soft token budget; checked between turns.' })),
+			}),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubSendMeta = {
+	name: 'hub_send',
+	label: 'Send a message to a worker session',
+	description:
+		'Send a follow-up instruction to a task you spawned. Queues as followUp when the worker is busy; resumes blocked or interrupted tasks.',
+	promptSnippet: 'send a follow-up to a worker session',
+	promptGuidelines: SEND_GUIDELINES,
+	parameters: Type.Object({
+		task: Type.String({ description: 'Task id returned by hub_spawn (t-...).' }),
+		text: Type.String({ description: 'The instruction. Be specific; it lands in the worker conversation.' }),
+		mode: Type.Optional(
+			Type.Union([Type.Literal('prompt'), Type.Literal('steer'), Type.Literal('followUp')], {
+				description: 'Default: prompt when idle, followUp when busy.',
+			}),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubCancelMeta = {
+	name: 'hub_cancel',
+	label: 'Cancel a worker task',
+	description: 'Cancel a task you spawned. Aborts the current turn if it is running; the session file stays readable.',
+	promptSnippet: 'cancel a worker task',
+	promptGuidelines: CANCEL_GUIDELINES,
+	parameters: Type.Object({
+		task: Type.String({ description: 'Task id returned by hub_spawn (t-...).' }),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const STATUS_GUIDELINES = [
+	'查进度用 hub_status，不要在 hub_spawn 之后反复 hub_send 催。',
+	'结果到了会进你的收件箱，下一次你运行时自动带上；不用轮询等它。',
+];
+
+const ROSTER_GUIDELINES = [
+	'派活前先看目录：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多。',
+	'岗位的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
+];
+
+const hubStatusMeta = {
+	name: 'hub_status',
+	label: 'List task status',
+	description: 'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors.',
+	promptSnippet: 'list task status',
+	promptGuidelines: STATUS_GUIDELINES,
+	parameters: Type.Object({
+		task: Type.Optional(Type.String({ description: 'Task id (t-...). Omit for the 20 most recent tasks.' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubRosterMeta = {
+	name: 'hub_roster',
+	label: 'List agent roster',
+	description: 'List agent cards with domain, description, active task count and the last thing they learned.',
+	promptSnippet: 'list the agent roster and what each one has done',
+	promptGuidelines: ROSTER_GUIDELINES,
+	parameters: Type.Object({
+		query: Type.Optional(Type.String({ description: 'Substring filter over id / domain / description.' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const REPORT_GUIDELINES = [
+	'收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
+	'did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
+	'这是记忆，不是能力变更：它不会改你的工具、技能或模型，也不能替你升级权限。',
+	'不确定的事实不要写成结论；证据给文件路径、命令或链接。',
+];
+
+const hubReportMeta = {
+	name: 'hub_report',
+	label: 'Report the task result and write agent memory',
+	description:
+		'Close the task this session was given: outcome, what you delivered, how you did it, pitfalls, tools. Writes one memory line for this agent and queues the result for the orchestrator.',
+	promptSnippet: 'report the task result and write it to agent memory',
+	promptGuidelines: REPORT_GUIDELINES,
+	parameters: Type.Object({
+		outcome: Type.Union(
+			[Type.Literal('done'), Type.Literal('partial'), Type.Literal('blocked'), Type.Literal('failed')],
+			{ description: 'blocked = 需要人/主脑决定才能继续；failed = 这次没做成。' },
+		),
+		did: Type.String({ description: 'What was delivered or concluded. Required.' }),
+		how: Type.String({ description: 'The reusable approach: what worked, in what order.' }),
+		pitfalls: Type.Optional(Type.Array(Type.String(), { description: 'What went wrong or would trip the next run.' })),
+		tools: Type.Optional(Type.Array(Type.String(), { description: 'Tool names actually used (the combo worth reusing).' })),
+		evidence: Type.Optional(
+			Type.Array(
+				Type.Object({
+					kind: Type.Optional(Type.Union([Type.Literal('file'), Type.Literal('cmd'), Type.Literal('url'), Type.Literal('session')])),
+					ref: Type.String({ description: 'Path, command, URL or session id.' }),
+				}),
+			),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+	requiresTask: true,
+} satisfies ToolMeta;
+
+/** 目录顺序 = 模型看到的声明顺序；放在自定义工具末尾，默认不开启。 */
+export const HUB_TOOL_META: ToolMeta[] = [
+	hubSpawnMeta,
+	hubSendMeta,
+	hubStatusMeta,
+	hubRosterMeta,
+	hubCancelMeta,
+	hubReportMeta,
+];
+
+export const HUB_TOOL_NAMES: string[] = HUB_TOOL_META.map((tool) => tool.name);
+
+function assertOrchestrator(host: HubToolHost): void {
+	if (host.cardKind !== 'orchestrator') {
+		throw new Error('只有主脑（kind=orchestrator）能派活；执行岗位请把结果交给主脑');
+	}
+}
+
+function text(value: string) {
+	return { content: [{ type: 'text', text: value }], details: undefined };
+}
+
+export function createHubTools(host: HubToolHost) {
+	const spawn = {
+		...hubSpawnMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const result = await spawnTask(
+				{
+					goal: String(params?.goal ?? ''),
+					title: typeof params?.title === 'string' ? params.title : undefined,
+					agent: typeof params?.agent === 'string' ? params.agent.trim() || undefined : undefined,
+					fork: params?.fork && typeof params.fork === 'object' ? params.fork : undefined,
+					worktree: typeof params?.worktree === 'boolean' ? params.worktree : undefined,
+					budget:
+						params?.budget && typeof params.budget === 'object'
+							? { maxMs: Number(params.budget.maxMs) || undefined, maxTokens: Number(params.budget.maxTokens) || undefined }
+							: undefined,
+				},
+				{ sessionId: host.sessionId, taskId: host.taskId ?? null, workspaceId: host.workspaceId ?? null },
+			);
+			return text(
+				[
+					`已派活：${result.taskId}`,
+					`岗位：${result.agent}`,
+					`会话：${result.sessionId}`,
+					'worker 在后台跑；进度用 hub_status 查，别在这里等它跑完。',
+				].join('\n'),
+			);
+		},
+	};
+
+	const send = {
+		...hubSendMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const result = await sendToTask(
+				{
+					task: String(params?.task ?? '').trim(),
+					text: String(params?.text ?? ''),
+					mode:
+						params?.mode === 'steer' || params?.mode === 'followUp' || params?.mode === 'prompt'
+							? params.mode
+							: undefined,
+				},
+				{ sessionId: host.sessionId },
+			);
+			return text(`已发送到 ${result.taskId}（${result.mode}）。`);
+		},
+	};
+
+	const cancel = {
+		...hubCancelMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const task = await cancelTask(String(params?.task ?? '').trim(), { sessionId: host.sessionId });
+			return text(`任务 ${task.id} 已取消（${task.status}）。`);
+		},
+	};
+
+	const report = {
+		...hubReportMeta,
+		async execute(_toolCallId: string, params: any) {
+			if (!host.taskId) {
+				throw new Error('这个会话没有领任务；hub_report 只给班次会话用');
+			}
+			const result = await reportTask(
+				{
+					outcome: params?.outcome,
+					did: String(params?.did ?? ''),
+					how: String(params?.how ?? ''),
+					pitfalls: params?.pitfalls,
+					tools: params?.tools,
+					evidence: params?.evidence,
+				},
+				{ sessionId: host.sessionId, taskId: host.taskId },
+			);
+			return text(`已收尾：${result.taskId}（${result.status}）。记忆已写入本岗位。`);
+		},
+	};
+
+	const status = {
+		...hubStatusMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const id = typeof params?.task === 'string' ? params.task.trim() : '';
+			if (id) {
+				const task = await getTask(id);
+				if (!task) throw new Error(`任务不存在：${id}`);
+				return text(renderStatus([task]));
+			}
+			return text(renderStatus(await listTasks({ limit: 20 })));
+		},
+	};
+
+	const listRoster = {
+		...hubRosterMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			return text(renderRoster(await roster(typeof params?.query === 'string' ? params.query : '')));
+		},
+	};
+
+	return [spawn, send, status, listRoster, cancel, report];
+}

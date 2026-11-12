@@ -430,8 +430,14 @@ export function AgentsView() {
 							type="button"
 							className="ghost"
 							onClick={fork}
-							disabled={!draft || draft.kind === 'environment'}
-							title={draft?.kind === 'environment' ? '环境工具集不可 fork' : 'fork 当前模板'}
+							disabled={!draft || draft.kind === 'environment' || draft.kind === 'orchestrator'}
+							title={
+								draft?.kind === 'environment'
+									? '环境工具集不可 fork'
+									: draft?.kind === 'orchestrator'
+										? '主脑不可 fork：要分化就 fork 一个岗位'
+										: 'fork 当前模板'
+							}
 						>
 							<GitFork aria-hidden="true" />
 						</button>
