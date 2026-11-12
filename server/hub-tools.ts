@@ -19,6 +19,9 @@ export interface HubToolHost {
 	cardKind?: string;
 	taskId?: string;
 	workspaceId?: string;
+	/** 派活者身份：写进 task.parent，父会话不在内存时叫醒要用。 */
+	agentId?: string;
+	domain?: string;
 }
 
 const SPAWN_GUIDELINES = [
@@ -223,7 +226,13 @@ export function createHubTools(host: HubToolHost) {
 							? { maxMs: Number(params.budget.maxMs) || undefined, maxTokens: Number(params.budget.maxTokens) || undefined }
 							: undefined,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId ?? null, workspaceId: host.workspaceId ?? null },
+				{
+					sessionId: host.sessionId,
+					taskId: host.taskId ?? null,
+					workspaceId: host.workspaceId ?? null,
+					agent: host.agentId ?? null,
+					domain: host.domain ?? null,
+				},
 			);
 			return text(
 				[

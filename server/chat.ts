@@ -2086,6 +2086,8 @@ export class Chat {
 			cardKind: self.card?.kind,
 			taskId: self.taskId,
 			workspaceId: self.workspaceId,
+			agentId: self.agentId,
+			domain: self.domain,
 		});
 
 		const created = await createAgentSession({
