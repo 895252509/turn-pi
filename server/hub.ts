@@ -77,7 +77,8 @@ export interface Task {
 	agent: string;
 	/** 班次的 pi sessionId；起会话前是 null。 */
 	sessionId: string | null;
-	parent: { sessionId: string; taskId: string | null };
+	/** 派活者；agent/domain 用于父会话不在内存时重开它（叫醒）。 */
+	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
 	depth: number;
 	workspaceId: string | null;
 	worktreeId: string | null;
@@ -110,6 +111,8 @@ export const HUB_LIMITS = {
 	maxAgents: positiveInt(process.env.PI_HUB_MAX_AGENTS, 50),
 	taskMaxMs: positiveInt(process.env.PI_HUB_TASK_MAX_MS, 30 * 60_000),
 	taskMaxTokens: positiveInt(process.env.PI_HUB_TASK_MAX_TOKENS, 200_000),
+	/** 每个会话最多自动叫醒多少次；超过就只留 inbox，等下一次人发话。 */
+	maxWakes: positiveInt(process.env.PI_HUB_MAX_WAKES, 20),
 } as const;
 
 const STATUSES: readonly TaskStatus[] = [
@@ -221,6 +224,8 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		parent: {
 			sessionId: parentSessionId,
 			taskId: typeof parent.taskId === 'string' ? parent.taskId : null,
+			agent: typeof parent.agent === 'string' ? parent.agent : null,
+			domain: typeof parent.domain === 'string' ? parent.domain : null,
 		},
 		depth: Number.isInteger(raw.depth) ? raw.depth : 1,
 		workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : null,
@@ -299,7 +304,7 @@ export interface CreateTaskInput {
 	goal: string;
 	title?: string;
 	agent: string;
-	parent: { sessionId: string; taskId?: string | null };
+	parent: { sessionId: string; taskId?: string | null; agent?: string | null; domain?: string | null };
 	depth?: number;
 	workspaceId?: string | null;
 	worktreeId?: string | null;
@@ -328,7 +333,12 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		status: 'queued',
 		agent,
 		sessionId: null,
-		parent: { sessionId: parentSessionId, taskId: input.parent.taskId ?? null },
+		parent: {
+			sessionId: parentSessionId,
+			taskId: input.parent.taskId ?? null,
+			agent: input.parent.agent?.trim() || null,
+			domain: input.parent.domain?.trim() || null,
+		},
 		depth: Number.isInteger(input.depth) ? Number(input.depth) : 1,
 		workspaceId: input.workspaceId ?? null,
 		worktreeId: input.worktreeId ?? null,
@@ -478,6 +488,8 @@ export interface HubChat {
 	/** 用量：`usage` 是会话累计 token（数字或 SDK 的 totals 对象），不是上下文占用。 */
 	stats?(): { usage?: number | { total?: number }; toolCalls?: number };
 	on?(event: 'settled', listener: () => void): () => void;
+	/** 中枢叫醒：有子任务结果就起一轮；忙时只记 pending。 */
+	wake?(): Promise<void>;
 }
 
 export interface HubRegistry {
@@ -523,6 +535,9 @@ export interface SpawnCaller {
 	sessionId: string;
 	taskId: string | null;
 	workspaceId: string | null;
+	/** 派活者的卡 id / 领域；写进 parent，叫醒时用来重开父会话。 */
+	agent?: string | null;
+	domain?: string | null;
 }
 
 export interface SpawnInput {
@@ -548,7 +563,7 @@ export interface TaskView {
 	status: TaskStatus;
 	agent: string;
 	sessionId: string | null;
-	parent: { sessionId: string; taskId: string | null };
+	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
 	depth: number;
 	createdAt: number;
 	startedAt: number | null;
@@ -659,7 +674,12 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		goal: input.goal,
 		title: input.title,
 		agent: card.id,
-		parent: { sessionId: caller.sessionId, taskId: caller.taskId },
+		parent: {
+			sessionId: caller.sessionId,
+			taskId: caller.taskId,
+			agent: caller.agent?.trim() || null,
+			domain: caller.domain?.trim() || null,
+		},
 		depth,
 		workspaceId: workspace?.id ?? null,
 		budget: input.budget,
@@ -1206,6 +1226,14 @@ export async function reportTask(
 	);
 	chat?.setHubLocked?.(false);
 	emit('hub_task', { type: 'reported', task: taskView(next) });
+	// 叫醒是"顺手推一下"：不能阻塞 report，也不能因为父会话打不开就让收尾失败。
+	void wakeSession(task.parent.sessionId, { agent: task.parent.agent, domain: task.parent.domain }).catch(
+		(error) => {
+			process.stderr.write(
+				`[hub] 叫醒 ${task.parent.sessionId} 失败：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		},
+	);
 	return { taskId: next.id, status: next.status };
 }
 
@@ -1252,6 +1280,51 @@ export async function roster(query = ''): Promise<RosterEntry[]> {
 		});
 	}
 	return entries.sort((a, b) => Number(b.spawnable) - Number(a.spawnable) || a.id.localeCompare(b.id));
+}
+
+/** 只看有没有，不消费；叫醒前先探一下，避免为空的 inbox 起一轮。 */
+export async function hasInbox(sessionId: string): Promise<boolean> {
+	const file = inboxFile(sessionId);
+	if (!file) return false;
+	try {
+		const raw = await readFile(file, 'utf8');
+		return raw.split('\n').some((line) => line.trim().length > 0);
+	} catch {
+		return false;
+	}
+}
+
+/** 叫醒失败时把已经排空的条目原样写回；不走 appendInbox 的去重。 */
+export async function restoreInbox(sessionId: string, entries: readonly InboxEntry[]): Promise<void> {
+	if (!entries.length) return;
+	const file = inboxFile(sessionId);
+	if (!file) return;
+	await mkdir(INBOX_DIR, { recursive: true });
+	await appendFile(file, entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''), 'utf8');
+}
+
+/**
+ * 叫醒派活会话：在内存里就直接 wake；不在就按 parent.agent 重开一次再 wake。
+ * 老任务没记 agent 时放弃自动叫醒——结果仍在 inbox，下次打开会话照常注入。
+ */
+export async function wakeSession(
+	sessionId: string,
+	info: { agent?: string | null; domain?: string | null } = {},
+): Promise<void> {
+	const { registry, wire } = deps();
+	let chat = registry.find(sessionId);
+	if (!chat) {
+		const agent = info.agent?.trim();
+		if (!agent) return;
+		chat = await registry.open({
+			clientId: `hub:wake:${sessionId}`,
+			agentId: agent,
+			domain: info.domain?.trim() || 'general',
+			sessionId,
+		});
+		wire(chat);
+	}
+	await chat.wake?.();
 }
 
 /** 未读结果：inbox 里还没被父会话排空的行数（Hub 面板的小圆点）。 */

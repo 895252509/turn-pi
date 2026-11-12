@@ -433,6 +433,101 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 	await rejectionCode(() => hub.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: other.id }), 'E_FORBIDDEN');
 });
 
+await ok('收件箱：hasInbox 不消费、restoreInbox 原样写回', async () => {
+	const entry = { v: 1, taskId: 't-restore-1', agent: 'agent-ci', outcome: 'done', text: '结果', at: Date.now() };
+	assert.equal(await hub.hasInbox('web-restore'), false);
+	await hub.appendInbox('web-restore', entry);
+	assert.equal(await hub.hasInbox('web-restore'), true, '有内容');
+	const drained = await hub.drainInbox('web-restore');
+	assert.equal(drained.length, 1);
+	assert.equal(await hub.hasInbox('web-restore'), false, '排空后没有');
+	await hub.restoreInbox('web-restore', drained);
+	assert.equal((await hub.drainInbox('web-restore')).length, 1, '写回后还能再排一次');
+});
+
+await ok('收尾叫醒派活会话：记下 parent.agent，report 后 wake 一次', async () => {
+	let wakeCalls = 0;
+	let opened = null;
+	const parentChat = {
+		id: 'hub:parent',
+		sessionId: 'web-wake',
+		busy: false,
+		async prompt() {},
+		async abort() {},
+		async wake() {
+			wakeCalls += 1;
+		},
+	};
+	const workerChat = {
+		id: 'hub:worker',
+		sessionId: 's-wake',
+		busy: false,
+		async prompt() {},
+		async abort() {},
+		setHubLocked() {},
+	};
+	hub.initHub({
+		registry: {
+			start: async () => workerChat,
+			open: async (options) => {
+				opened = options;
+				return parentChat;
+			},
+			find: (key) => (key === 's-wake' ? workerChat : undefined),
+		},
+		wire() {},
+		readCard: async () => ({ id: 'agent-wake', kind: 'domain', domain: 'docs', maxActive: 1, tools: ['read'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+
+	const task = await hub.createTask({
+		goal: '叫醒测试',
+		agent: 'agent-wake',
+		parent: { sessionId: 'web-wake', agent: 'main', domain: 'general' },
+	});
+	await hub.transition(task.id, 'running', { sessionId: 's-wake' }, 1000);
+	const stored = await hub.getTask(task.id);
+	assert.equal(stored.parent.agent, 'main');
+	assert.equal(stored.parent.domain, 'general');
+
+	await hub.reportTask({ outcome: 'done', did: '做完了' }, { sessionId: 's-wake', taskId: task.id });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(wakeCalls, 1, 'report 后要叫醒父会话');
+	assert.equal(opened?.agentId, 'main', '父会话不在内存时按 parent.agent 重开');
+	assert.equal(opened?.sessionId, 'web-wake');
+	await hub.drainInbox('web-wake');
+
+	// 老任务没记 agent：不自动重开，结果仍在 inbox。
+	const legacy = await hub.createTask({ goal: '老任务', agent: 'agent-wake', parent: { sessionId: 'web-legacy' } });
+	await hub.transition(legacy.id, 'running', { sessionId: 's-legacy' }, 1000);
+	const legacyWorker = { ...workerChat, sessionId: 's-legacy' };
+	hub.initHub({
+		registry: {
+			start: async () => legacyWorker,
+			open: async () => {
+				throw new Error('不该重开没有 agent 的父会话');
+			},
+			find: (key) => (key === 's-legacy' ? legacyWorker : undefined),
+		},
+		wire() {},
+		readCard: async () => ({ id: 'agent-wake', kind: 'domain', domain: 'docs', maxActive: 1, tools: ['read'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	await hub.reportTask({ outcome: 'done', did: '也做完了' }, { sessionId: 's-legacy', taskId: legacy.id });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal((await hub.drainInbox('web-legacy')).length, 1, '结果仍要进 inbox');
+});
+
 await ok('收尾 blocked：任务停在 blocked，可被 hub_send 续跑', async () => {
 	const task = await hub.createTask({ goal: '要人决定', agent: 'agent-blocked', parent: { sessionId: 'web-parent' } });
 	await hub.transition(task.id, 'running', { sessionId: 's-blocked' }, 1000);
