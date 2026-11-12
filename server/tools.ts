@@ -131,6 +131,7 @@ export type OmitReason =
 	| 'codemode-off'
 	| 'mcp-off'
 	| 'no-task'
+	| 'no-agent-memory'
 	| 'discovery-unavailable';
 
 export interface OmittedTool {
@@ -231,6 +232,8 @@ export interface ToolFacts {
 	mcpEnabled?: boolean;
 	/** 这个会话领的任务；有任务才装 hub_report（它不是岗位能力，不写进 CARD）。 */
 	taskId?: string;
+	/** 这个会话有岗位记忆时（domain / variant）才装 hub_memory。 */
+	memoryAgentId?: string;
 }
 
 export interface EffectiveTools {
@@ -253,6 +256,15 @@ export function applyToolFacts(
 	const byName = new Map(registry.map((tool) => [tool.name, tool]));
 	const omitted: OmittedTool[] = [];
 	let tools = [...selection.tools];
+
+	// 记忆事实：hub_memory 跟着岗位走。卡里写了但没有岗位记忆 = 不装，并记原因。
+	if (byName.has('hub_memory')) {
+		if (facts.memoryAgentId && !tools.includes('hub_memory')) tools = [...tools, 'hub_memory'];
+		else if (!facts.memoryAgentId && tools.includes('hub_memory')) {
+			tools = tools.filter((name) => name !== 'hub_memory');
+			omitted.push({ name: 'hub_memory', reason: 'no-agent-memory' });
+		}
+	}
 
 	// 班次事实：hub_report 跟着任务走。卡里写了但没有任务 = 不装，并记原因。
 	if (byName.has('hub_report')) {

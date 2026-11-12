@@ -40,6 +40,9 @@ export interface CustomToolHost {
 	taskId?: string;
 	/** 会话的工作区；派活时子任务继承它。 */
 	workspaceId?: string;
+	/** 岗位身份：派活记 parent、读写自己的记忆都要它。 */
+	agentId?: string;
+	domain?: string;
 }
 
 const credListMeta = {

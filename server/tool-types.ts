@@ -32,6 +32,8 @@ export interface ToolMeta {
 	defaultOn?: boolean;
 	/** 只有领了任务的班次才有（resolver 按 facts.taskId 注入，不写进 CARD）。 */
 	requiresTask?: boolean;
+	/** 只有 domain / variant 岗位才有（resolver 按 facts.memoryAgentId 注入，不写进 CARD）。 */
+	requiresMemory?: boolean;
 	/** 只能从 codemode 脚本调用（含 toolExposure 里单工具覆盖成 codemode 的 MCP 服务器）。 */
 	requiresCodemode?: boolean;
 	/** 来源说明（扩展路径 / MCP server / builtin:codemode）。 */

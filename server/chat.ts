@@ -8,7 +8,7 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -31,7 +31,7 @@ import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
 import { createCustomTools } from './custom-tools.ts';
-import { drainInbox, getTask, isTerminal, readMemoryDigest, renderHubResults } from './hub.ts';
+import { HUB_LIMITS, drainInbox, getTask, hasInbox, isTerminal, readMemoryDigest, renderHubResults, restoreInbox } from './hub.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
@@ -1443,10 +1443,15 @@ export class Chat {
 	private session: any;
 	private unsubscribe?: () => void;
 	private emitter = new EventEmitter();
-	/** 岗位记忆摘要的签名；内容变了才重注入。 */
-	private memoryHash?: string;
+	/** 岗位记忆只注入一次：注入的是"会话开始时的快照"，不是实时同步。 */
+	private memoryInjected = false;
 	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
 	private pendingHubContext?: string;
+	/** 中枢叫醒：忙时记一笔，settle 后再来；waking 防并发重复起轮。 */
+	private wakePending = false;
+	private waking = false;
+	private wakeCount = 0;
+	private disposed = false;
 	/** 本轮 @ 会话引用生成的隐藏上下文；prompt 结束后清空 */
 	private pendingReferenceContext?: string;
 	/** 技能库组合的当前快照：loader 的 skillsOverride 用它判断 trust。 */
@@ -1703,7 +1708,13 @@ export class Chat {
 		});
 		return applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
+			{
+				readonly: this.readonlyWorkspace(),
+				codemode: this.codemode,
+				mcpEnabled: MCP_ENABLED,
+				taskId: this.taskId,
+				memoryAgentId: this.memoryAgentId(),
+			},
 			this.toolSpecs,
 		).tools;
 	}
@@ -1917,15 +1928,15 @@ export class Chat {
 					},
 				};
 			});
-			// 岗位记忆：只注入自己的；内容变了才重注入（重启后同一份不重复占上下文）。
+			// 岗位记忆：一个会话只注入一次（会话开始时的快照）；中途 hub_memory 写的内容
+			// 靠工具结果本身进上下文，不再重复注入。重开后如果内容变了，会再注入一版。
 			pi.on('before_agent_start', async () => {
+				if (this.memoryInjected) return;
+				this.memoryInjected = true;
 				const agentId = this.memoryAgentId();
 				if (!agentId) return;
 				const content = await readMemoryDigest(agentId).catch(() => undefined);
 				if (!content) return;
-				const signature = createHash('sha256').update(content).digest('hex');
-				if (this.memoryHash === signature) return;
-				this.memoryHash = signature;
 				const already = (this.session?.messages ?? []).some(
 					(message: any) =>
 						message?.role === 'custom' &&
@@ -2048,7 +2059,13 @@ export class Chat {
 		}
 		const facts = applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
+			{
+				readonly: this.readonlyWorkspace(),
+				codemode: this.codemode,
+				mcpEnabled: MCP_ENABLED,
+				taskId: this.taskId,
+				memoryAgentId: this.memoryAgentId(),
+			},
 			this.toolSpecs,
 		);
 		const omittedForAudit = [...selection.omitted, ...facts.omitted].map((item) =>
@@ -2081,6 +2098,8 @@ export class Chat {
 			cardKind: self.card?.kind,
 			taskId: self.taskId,
 			workspaceId: self.workspaceId,
+			agentId: self.agentId,
+			domain: self.domain,
 		});
 
 		const created = await createAgentSession({
@@ -2348,15 +2367,18 @@ export class Chat {
 		this.lastActiveAt = Date.now();
 		this.ignoreUserMessages += 1;
 		this.emitStats();
+		let inbox: Awaited<ReturnType<typeof drainInbox>> = [];
 		try {
 			this.pendingReferenceContext = references.length
 				? await buildSessionReferenceContext(references, this.sessionId)
 				: undefined;
 			// 子任务结果只在这里排空：打开会话不改上下文，下一次真正发话才注入。
-			const inbox = await drainInbox(this.sessionId).catch(() => []);
+			inbox = await drainInbox(this.sessionId).catch(() => []);
 			if (inbox.length) this.pendingHubContext = renderHubResults(inbox);
 			await this.session.prompt(text, images?.length ? { images } : undefined);
 		} catch (error) {
+			// 排空了却没发出去：写回 inbox，别把子任务结果弄丢。
+			if (inbox.length) await restoreInbox(this.sessionId, inbox).catch(() => undefined);
 			this.emit('error', { message: error instanceof Error ? error.message : String(error) });
 		} finally {
 			this.pendingReferenceContext = undefined;
@@ -2368,6 +2390,32 @@ export class Chat {
 			this.lastActiveAt = Date.now();
 			this.emitStats();
 			if (!this.settled) this.emit('settled', {});
+			if (this.wakePending) {
+				this.wakePending = false;
+				void this.wake();
+			}
+		}
+	}
+
+	/**
+	 * 中枢叫醒：有子任务结果就起一轮；正忙只记一笔，等这一轮 settle 再合并送。
+	 * 只读班次会话（hubLocked）不叫醒；自动叫醒有次数上限，防"叫醒→又派→又叫醒"。
+	 */
+	async wake(): Promise<void> {
+		if (this.disposed || this.hubLocked) return;
+		if (this.busy) {
+			this.wakePending = true;
+			return;
+		}
+		if (this.waking) return;
+		if (this.wakeCount >= HUB_LIMITS.maxWakes) return;
+		this.waking = true;
+		try {
+			if (!(await hasInbox(this.sessionId))) return;
+			this.wakeCount += 1;
+			void this.prompt('「中枢」有新的任务结果。', 'prompt').catch(() => undefined);
+		} finally {
+			this.waking = false;
 		}
 	}
 
@@ -2883,6 +2931,7 @@ export class Chat {
 
 	dispose(reason = 'unspecified') {
 		const wasBusy = this.busy;
+		this.disposed = true;
 		this.busy = false;
 		const sessionId = this.sessionId;
 		this.unsubscribe?.();
