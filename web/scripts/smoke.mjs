@@ -907,11 +907,14 @@ globalThis.fetch = async (url, options = {}) => {
 			system: `SDK 基线 + ${card.prompt ?? ''}`,
 			toolsText: JSON.stringify(tools.map((name) => ({ name })), null, 2),
 			tools: tools.map((name) => ({ name, tokens: 100 })),
+			// #85 起：卡选定 ≠ 实际生效，预览把两者分开列；omitted 说明被摘掉的原因
+			selectedTools: tools,
 			activeTools: tools,
+			omitted: [],
 			pinnedTools: ['record_method', 'cred_list', 'cred_use'],
-			skills: [],
+			// #85 起：预览不再下发注入正文（skills/skillsText 已移除），技能只列按需可用的名字
+			facts: { task: false },
 			compositionSkills: [],
-			skillsText: '',
 			chars: { system: 40, tools: 40, skills: 0 },
 			tokens: { system: 20, tools: 30, skills: 0, total: 50 },
 			warnings: [],
@@ -1896,7 +1899,7 @@ assert(text('.traj-context-title') === '本步上下文', '步骤行有本步上
 assert(text('.traj-context-meta').includes('系统'), '上下文入口显示分类统计');
 $('.traj-context-toggle')?.click();
 await waitFor('上下文展开', () => $$('.traj-context-section').length === 4);
-assert($$('.traj-context-section').map((section) => section.querySelector('.traj-context-section-head span')?.textContent).join(',') === '系统提示词,工具定义 · 1 个,Skills · 1 个,对话消息 · 2 条', '上下文按系统/工具/skill/消息分段');
+assert($$('.traj-context-section').map((section) => section.querySelector('.traj-context-section-head span')?.textContent).join(',') === '系统提示词,工具定义 · 1 个,Skills · 1 个（按需，不占上下文）,对话消息 · 2 条', '上下文按系统/工具/skill/消息分段');
 assert(text('.traj-context-note').includes('压缩'), '上下文提示已按压缩裁剪');
 assert($('.traj-context-more') !== null, '长上下文默认只显示预览并可展开全部');
 assert(text('.traj-raw-title') === 'API 原始 payload', '思考行有原始 payload 入口');
