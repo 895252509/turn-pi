@@ -51,8 +51,10 @@ runtime/skill-market-content.json.*.tmp
 runtime/mcp.json
 runtime/mcp.json.*.tmp
 
-# 运行态产物：环境 Agent 卡（由 PI_TOOLS 合成，base/ 才是手写资产）与工具审计流水
-runtime/agents/environment/
+# 运行态岗位/环境卡：只保留手写的 base/（原型），其余（environment、派生出来的
+# domain/variant 卡…）都是运行态，会越来越多，一律不入库
+runtime/agents/*
+!runtime/agents/base/
 runtime/tool-audit.jsonl
 runtime/tool-audit.jsonl.1
 
