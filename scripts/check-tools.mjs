@@ -47,7 +47,7 @@ ok('工具名唯一', set.size === names.length, names.join(','));
 ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify(names) === JSON.stringify([
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
 	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
-	'hub_spawn', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel', 'hub_report',
+	'hub_spawn', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel', 'hub_report', 'hub_memory',
 ]), names.join(','));
 
 const VALID_KINDS = new Set(['builtin', 'sdk', 'extension', 'mcp']);
@@ -80,6 +80,7 @@ ok(
 );
 ok('中枢工具默认全关（不随环境卡下发）', HUB_TOOL_META.every((tool) => tool.defaultOn === false && !tool.pinned), HUB_TOOL_META.map((tool) => tool.name).join(','));
 ok('hub_report 标记 requiresTask（按事实注入，不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_report')?.requiresTask === true);
+ok('hub_memory 标记 requiresMemory（按事实注入，不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_memory')?.requiresMemory === true);
 ok('其余中枢工具不带 requiresTask', HUB_TOOL_META.filter((tool) => tool.name !== 'hub_report').every((tool) => !tool.requiresTask));
 ok('中枢工具都在注册表且带 meta 标签', HUB_TOOL_META.every((tool) => names.includes(tool.name) && tool.kind === 'sdk' && tool.tags.includes('meta')));
 
@@ -130,6 +131,11 @@ const withTask = applyToolFacts(resolveToolSelection({ tools: ['read'], registry
 ok('有 taskId 时注入 hub_report', withTask.tools.includes('hub_report'), withTask.tools.join(','));
 const withoutTask = applyToolFacts(resolveToolSelection({ tools: ['read', 'hub_report'], registry: specs }), { codemode: 'auto' }, specs);
 ok('没有 taskId 时不装 hub_report，并记 no-task', !withoutTask.tools.includes('hub_report') && withoutTask.omitted.some((item) => item.name === 'hub_report' && item.reason === 'no-task'), JSON.stringify(withoutTask));
+
+const withMemory = applyToolFacts(resolveToolSelection({ tools: ['read'], registry: specs }), { codemode: 'auto', memoryAgentId: 'agent-x' }, specs);
+ok('有岗位记忆时注入 hub_memory', withMemory.tools.includes('hub_memory'), withMemory.tools.join(','));
+const withoutMemory = applyToolFacts(resolveToolSelection({ tools: ['read', 'hub_memory'], registry: specs }), { codemode: 'auto' }, specs);
+ok('没有岗位记忆时不装 hub_memory，并记 no-agent-memory', !withoutMemory.tools.includes('hub_memory') && withoutMemory.omitted.some((item) => item.name === 'hub_memory' && item.reason === 'no-agent-memory'), JSON.stringify(withoutMemory));
 
 const excluded = resolveToolSelection({ tools: ['read', 'web_search'], excludeTools: ['web_search'], registry: specs });
 ok('显式排除的名字会从 tools 去掉并记原因', excluded.omitted.some((item) => item.name === 'web_search' && item.reason === 'excluded') && !excluded.tools.includes('web_search'), JSON.stringify(excluded));

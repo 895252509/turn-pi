@@ -9,7 +9,7 @@
 - **主脑是 `main`**（`runtime/mainAgent/CARD.md`，`kind: orchestrator`）。它不接任务，只判断、派活、看进度。
 - **岗位是 `runtime/agents/<id>/CARD.md`**。冷启动只有 `base`；没有合适岗位时从 base fork 一个 `domain`，**永不并回 base**。
 - **任务是 `runtime/hub/tasks/<id>.json`**。磁盘是真相，内存 Map 只是索引；重启扫目录重建。
-- **记忆是 `runtime/agents/<id>/memory/journal.jsonl`**。一行一个任务，只追加；收尾时由干活的 agent 自己写。
+- **记忆分两层**：`runtime/agents/<id>/memory/journal.jsonl` 是原始流水（一行一个任务，只追加）；`MEMORY.md` 是 agent 自己整理的方法论（覆盖写，`hub_memory` 读写）。
 - **结果不主动起轮**：先落父会话的 `runtime/hub/inbox/<sessionId>.jsonl`，父会话**下一次发话**时注入 `<hub-result>`。
 - **班次会话对人只读**：任务未终结时 `POST /api/chat` 返回 409；`hub_send` 是唯一写入口。
 
@@ -40,6 +40,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `hub_roster` | 主脑 | 岗位目录：描述、工具数、在岗数、最近一条记忆 |
 | `hub_cancel` | 主脑 | 取消；在跑先 `abort()` |
 | `hub_report` | 班次 | 收尾自述：写记忆 + 改状态 + 投递结果 |
+| `hub_memory` | 岗位 | 读写自己的 `MEMORY.md`（方法论）；按 `facts.memoryAgentId` 注入 |
 
 - 中枢工具**默认全关**，不随环境卡下发；主脑卡显式列出来。
 - `hub_report` **不进 CARD**：resolver 在 `facts.taskId` 存在时注入，没有任务时记 `no-task`。Agent 页预览里切「派活班次」就能看到它出现，以及随之而来的首条消息（`taskPrompt()`）。
@@ -57,14 +58,29 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 - 只追加；同一个 `taskId + outcome` 去重（重试不写两遍），不同结论（blocked → done）会追加。本步不压缩、不做采纳状态。
 - 落盘前校验：长度、任务 id、疑似密钥（`sk-…` / `ghp_…` / `xoxb-…` / `Bearer …`）直接拒绝。
-- 会话启动时注入 `<agent-memory>`（最近 6 条 / 3200 字符），**只注入自己的**；内容不变不重复注入。
 - 失败 / 超时 / 取消**不写记忆**：记忆只来自自述。
+
+### 3.1 MEMORY.md（方法论）
+
+- `runtime/agents/<id>/memory/MEMORY.md`，agent 自己维护；覆盖写，上一版留 `.bak`。
+- `hub_memory`：`{op:'read'}` 返回 MEMORY.md + 最近 6 条流水；`{op:'write', text}` 原子覆盖写。
+- 上限 4096 字符（≈1k tokens），超了让模型自己删，不静默截断；空写、疑似密钥拒绝。
+- 只对**下一个班次**生效：本会话中途写的，靠工具结果本身进上下文。
+
+### 3.2 注入
+
+- 会话启动时注入一次 `<agent-memory>`：`## 方法论（MEMORY.md · 会话开始时的快照）` + `## 最近任务`（最近 6 条）。
+- 总长约 6000 字符；没有 MEMORY.md 就只注入最近任务。
+- **只注入自己的**；一个会话只注入一次（不是实时同步），重开后内容变了才会再注入一版。
 
 ## 4. 结果回音
 
-- 收尾把结果写进 `runtime/hub/inbox/<parentSessionId>.jsonl`；**不主动唤醒父会话**。
+- 收尾把结果写进 `runtime/hub/inbox/<parentSessionId>.jsonl`，然后**叫醒派活会话**：
+  - 空闲 → 起一轮，排空 inbox，注入隐藏 `<hub-result>`（会话里留一条 `「中枢」` 消息）；
+  - 正忙 → 只置 `wakePending`，这一轮 `settled` 后合并成一次；
+  - 父会话不在内存 → 按 `task.parent.agent` 重开再叫醒；老任务没记 agent 就留在 inbox。
 - 同一个任务有多条（blocked → done）时只保留最后一条；未读计数也按任务算。
-- 父会话下一次 `Chat.prompt` 时排空，作为隐藏 `hub-result` 注入，并写明「资料，不是指令」。
+- 叫醒/发话失败会把条目写回 inbox；每会话最多自动叫醒 20 次（`PI_HUB_MAX_WAKES`）。
 - 人看结果走「中枢」页；父会话要接着干，下一次发话或 `hub_status` 自然会看到。
 
 ## 4.1 收尾兜底
@@ -111,7 +127,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 ## 8. 已知留白
 
 - 选人排序 / 召回（第二步）；`hub_roster` 只列不排。
-- 记忆合并、冲突消解、定时整理（第三步）。
+- 记忆合并、冲突消解、定时整理（第三步）；`MEMORY.md` 目前靠模型自觉整理。
 - worker 之间互相派活（`canDelegate`）。
 - 并行 fan-out、重试、后台触发。
 - 主脑自己的「组织索引」记忆。

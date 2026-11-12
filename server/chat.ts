@@ -8,7 +8,7 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -1443,8 +1443,8 @@ export class Chat {
 	private session: any;
 	private unsubscribe?: () => void;
 	private emitter = new EventEmitter();
-	/** 岗位记忆摘要的签名；内容变了才重注入。 */
-	private memoryHash?: string;
+	/** 岗位记忆只注入一次：注入的是"会话开始时的快照"，不是实时同步。 */
+	private memoryInjected = false;
 	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
 	private pendingHubContext?: string;
 	/** 中枢叫醒：忙时记一笔，settle 后再来；waking 防并发重复起轮。 */
@@ -1708,7 +1708,13 @@ export class Chat {
 		});
 		return applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
+			{
+				readonly: this.readonlyWorkspace(),
+				codemode: this.codemode,
+				mcpEnabled: MCP_ENABLED,
+				taskId: this.taskId,
+				memoryAgentId: this.memoryAgentId(),
+			},
 			this.toolSpecs,
 		).tools;
 	}
@@ -1922,15 +1928,15 @@ export class Chat {
 					},
 				};
 			});
-			// 岗位记忆：只注入自己的；内容变了才重注入（重启后同一份不重复占上下文）。
+			// 岗位记忆：一个会话只注入一次（会话开始时的快照）；中途 hub_memory 写的内容
+			// 靠工具结果本身进上下文，不再重复注入。重开后如果内容变了，会再注入一版。
 			pi.on('before_agent_start', async () => {
+				if (this.memoryInjected) return;
+				this.memoryInjected = true;
 				const agentId = this.memoryAgentId();
 				if (!agentId) return;
 				const content = await readMemoryDigest(agentId).catch(() => undefined);
 				if (!content) return;
-				const signature = createHash('sha256').update(content).digest('hex');
-				if (this.memoryHash === signature) return;
-				this.memoryHash = signature;
 				const already = (this.session?.messages ?? []).some(
 					(message: any) =>
 						message?.role === 'custom' &&
@@ -2053,7 +2059,13 @@ export class Chat {
 		}
 		const facts = applyToolFacts(
 			selection,
-			{ readonly: this.readonlyWorkspace(), codemode: this.codemode, mcpEnabled: MCP_ENABLED, taskId: this.taskId },
+			{
+				readonly: this.readonlyWorkspace(),
+				codemode: this.codemode,
+				mcpEnabled: MCP_ENABLED,
+				taskId: this.taskId,
+				memoryAgentId: this.memoryAgentId(),
+			},
 			this.toolSpecs,
 		);
 		const omittedForAudit = [...selection.omitted, ...facts.omitted].map((item) =>

@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -369,6 +369,63 @@ await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、�
 	await hub.appendMemoryEntry({ ...base, taskId: 't-long-1', did: 'x'.repeat(5000) });
 	const entries = await hub.readMemoryEntries(agent);
 	assert.equal(entries.at(-1).did.length, 2000, '超长截断');
+});
+
+await ok('MEMORY.md：写读、覆盖留 .bak、空/超长/密钥拒绝', async () => {
+	const agent = 'agent-memdoc';
+	assert.equal(await hub.readMemoryDoc(agent), undefined, '还没写');
+	const first = '## 方法论\n- 改前端先跑 typecheck';
+	const r1 = await hub.writeMemoryDoc(agent, first);
+	assert.equal(r1.chars, first.length);
+	assert.equal(await hub.readMemoryDoc(agent), first);
+	assert.equal(existsSync(join(hub.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak')), false, '第一版没有 .bak');
+	const second = '## 方法论\n- 改前端先跑 typecheck\n- EADDRINUSE 先用 ss 找 PID';
+	await hub.writeMemoryDoc(agent, second);
+	assert.equal(await hub.readMemoryDoc(agent), second);
+	assert.equal(
+		readFileSync(join(hub.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak'), 'utf8').trim(),
+		first,
+		'上一版留 .bak',
+	);
+	await rejectionCode(() => hub.writeMemoryDoc(agent, '   '), 'E_EMPTY');
+	await rejectionCode(() => hub.writeMemoryDoc(agent, 'x'.repeat(hub.MEMORY_DOC_MAX + 1)), 'E_MEMORY_LONG');
+	await rejectionCode(() => hub.writeMemoryDoc(agent, 'token ghp_abcdefghijklmnopqrstuvwx'), 'E_SECRET');
+	assert.equal(await hub.readMemoryDoc(agent), second, '被拒绝的写入不改文件');
+});
+
+await ok('记忆摘要：方法论在前、最近任务在后；没有 MEMORY.md 时退回旧格式', async () => {
+	const agent = 'agent-memdoc';
+	const base = {
+		v: 1,
+		ts: Date.now(),
+		agent,
+		workspaceId: null,
+		outcome: 'done',
+		did: '结论',
+		how: '做法',
+		pitfalls: [],
+		tools: [],
+		evidence: [],
+	};
+	await hub.appendMemoryEntry({ ...base, taskId: 't-md-1' });
+	await hub.appendMemoryEntry({ ...base, taskId: 't-md-2', did: '第二条' });
+	const digest = await hub.readMemoryDigest(agent);
+	assert.ok(digest.startsWith('<agent-memory>'));
+	const docAt = digest.indexOf('## 方法论');
+	const recentAt = digest.indexOf('## 最近任务');
+	assert.ok(docAt > 0 && recentAt > docAt, '方法论在前、最近任务在后');
+	assert.ok(digest.includes('EADDRINUSE'), '带 MEMORY.md 内容');
+	assert.ok(digest.includes('t-md-2') && digest.includes('第二条'), '带最近任务');
+
+	const brief = await hub.readMemoryBrief(agent);
+	assert.ok(brief.includes('MEMORY.md（') && brief.includes('最近任务'), brief);
+
+	const onlyJournal = 'agent-memdoc-journal';
+	await hub.appendMemoryEntry({ ...base, agent: onlyJournal, taskId: 't-md-3' });
+	const fallback = await hub.readMemoryDigest(onlyJournal);
+	assert.ok(!fallback.includes('## 方法论'), '没有 MEMORY.md 时不造方法论段');
+	assert.ok(fallback.includes('t-md-3'));
+	assert.equal(await hub.readMemoryDigest('agent-no-memory'), undefined);
 });
 
 await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解锁班次', async () => {

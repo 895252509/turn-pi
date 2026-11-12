@@ -91,6 +91,7 @@ function k(value: number): string {
 function omittedLabel(reason: string): string {
 	const labels: Record<string, string> = {
 		'no-task': '任务注入 · 没领任务',
+		'no-agent-memory': '记忆注入 · 没有岗位记忆',
 		readonly: '只读工作区',
 		'codemode-off': 'codemode 关着',
 		'mcp-off': 'MCP 没接',

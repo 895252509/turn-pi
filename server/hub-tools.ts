@@ -10,7 +10,19 @@
  */
 
 import { Type } from 'typebox';
-import { cancelTask, getTask, listTasks, renderRoster, renderStatus, reportTask, roster, sendToTask, spawnTask } from './hub.ts';
+import {
+	cancelTask,
+	getTask,
+	listTasks,
+	readMemoryBrief,
+	renderRoster,
+	renderStatus,
+	reportTask,
+	roster,
+	sendToTask,
+	spawnTask,
+	writeMemoryDoc,
+} from './hub.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */
@@ -187,6 +199,30 @@ const hubReportMeta = {
 	requiresTask: true,
 } satisfies ToolMeta;
 
+const MEMORY_GUIDELINES = [
+	'MEMORY.md 是给下一个班次看的：写可复用的做法、坑、工具组合和偏好，不写这次任务的流水账。',
+	'覆盖写：先 read，再把旧内容里有用的合并进来；上限 4096 字符，超了先删过时的。',
+	'只写自己的岗位记忆；别的岗位的记忆看不到也改不了。',
+	'写完只对下一个班次生效；这一轮你刚写的内容就在工具结果里，不用重复读。',
+];
+
+const hubMemoryMeta = {
+	name: 'hub_memory',
+	label: "Read or update this agent's long-term memory",
+	description:
+		"Read this agent's MEMORY.md plus its recent task lines, or overwrite MEMORY.md with a curated version (max 4096 chars). Use it when a task taught you something reusable.",
+	promptSnippet: "read or update this agent's MEMORY.md",
+	promptGuidelines: MEMORY_GUIDELINES,
+	parameters: Type.Object({
+		op: Type.Union([Type.Literal('read'), Type.Literal('write')], { description: 'read = show current memory; write = replace MEMORY.md.' }),
+		text: Type.Optional(Type.String({ description: 'Required for write: the full new MEMORY.md body.' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+	requiresMemory: true,
+} satisfies ToolMeta;
+
 /** 目录顺序 = 模型看到的声明顺序；放在自定义工具末尾，默认不开启。 */
 export const HUB_TOOL_META: ToolMeta[] = [
 	hubSpawnMeta,
@@ -195,6 +231,7 @@ export const HUB_TOOL_META: ToolMeta[] = [
 	hubRosterMeta,
 	hubCancelMeta,
 	hubReportMeta,
+	hubMemoryMeta,
 ];
 
 export const HUB_TOOL_NAMES: string[] = HUB_TOOL_META.map((tool) => tool.name);
@@ -316,5 +353,18 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, send, status, listRoster, cancel, report];
+	const memory = {
+		...hubMemoryMeta,
+		async execute(_toolCallId: string, params: any) {
+			const agentId = host.agentId?.trim();
+			if (!agentId) throw new Error('这个会话没有岗位记忆（只有 domain / variant 岗位有）');
+			if (params?.op === 'write') {
+				const result = await writeMemoryDoc(agentId, String(params?.text ?? ''));
+				return text(`已写入 MEMORY.md（${result.chars} 字符）。下一个班次生效。`);
+			}
+			return text(await readMemoryBrief(agentId));
+		},
+	};
+
+	return [spawn, send, status, listRoster, cancel, report, memory];
 }
