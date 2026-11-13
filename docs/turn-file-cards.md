@@ -1,6 +1,8 @@
 # 轮末文件卡片（agent 主动汇报）
 
 > 状态：**P0 已落地**（`report_files` 工具 + sidecar + 轮末卡片 + `pi-resource://` 解析）；P1/P2 仍为设计。
+> 后续变更：轮末的 `edit` 汇总卡已改为点文件在右栏 diff 页打开本轮 patch，
+> 不再是“不做 diff/review tab”；见 `docs/diff-view.md` §3。
 > 范围：**只讨论“收集文件 + 卡片展示 + 点击打开”；不做自动采集、不做 git 快照、不做 diff。**
 > 统一文件资源 URL 仍然是独立需求，照旧保留（第 7 节）。
 > 参考实现：`deepseek-harness` 容器内 `/app`（dsh `0.2.1-rc.2`）

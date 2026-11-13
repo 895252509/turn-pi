@@ -431,7 +431,15 @@
 	animation: ctx-ring-breathe 1.2s ease-in-out infinite;
 }
 
-.ring-btn.compacting svg {
+.ring.compress.compacting > svg {
+	animation: ctx-ring-spin 1s linear infinite;
+}
+
+.ring.compress.compacting .ring-fill {
+	animation: ctx-ring-breathe 1.2s ease-in-out infinite;
+}
+
+.ring.compress.compacting .ring-icon svg {
 	animation: ctx-ring-spin 1.2s linear infinite;
 }
 

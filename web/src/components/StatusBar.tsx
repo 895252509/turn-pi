@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '@/lib/api';
 import { buildQuotaRingLayers, quotaRingHeadline, quotaRingHot, useQuotaRingPrefs } from '@/lib/quotaRing';
+import { compressRingVisual, useCompressReminder } from '@/lib/compressRing';
 import { useStore } from '@/lib/store';
 import type { ProviderQuota, ProviderQuotaBalance } from '@/lib/types';
 
@@ -174,9 +175,12 @@ function Ring({
 	expanded,
 	controls,
 	layers,
+	icon,
+	disabled,
+	style,
 }: {
 	id: string;
-	variant: 'cache' | 'ctx' | 'quota';
+	variant: 'cache' | 'ctx' | 'quota' | 'compress';
 	percent: number;
 	hot?: boolean;
 	compacting?: boolean;
@@ -185,6 +189,10 @@ function Ring({
 	expanded?: boolean;
 	controls?: string;
 	layers?: RingLayer[];
+	/** 用图标代替中间的数字（压缩按钮） */
+	icon?: ReactNode;
+	disabled?: boolean;
+	style?: CSSProperties;
 }) {
 	const pct = Math.max(0, Math.min(100, Math.round(percent)));
 	const className = `ring ${variant}${hot ? ' hot' : ''}${compacting ? ' compacting' : ''}`;
@@ -223,7 +231,7 @@ function Ring({
 					</>
 				)}
 			</svg>
-			<span className="ring-val">{pct}</span>
+			{icon ? <span className="ring-icon">{icon}</span> : <span className="ring-val">{pct}</span>}
 		</>
 	);
 	if (onClick) {
@@ -232,11 +240,13 @@ function Ring({
 				id={id}
 				type="button"
 				className={className}
+				style={style}
 				aria-busy={compacting || undefined}
 				aria-expanded={expanded}
 				aria-controls={controls}
 				aria-label={title}
 				title={compacting ? `${title} · 压缩中…` : title}
+				disabled={disabled}
 				onClick={onClick}
 			>
 				{content}
@@ -247,6 +257,7 @@ function Ring({
 		<div
 			id={id}
 			className={className}
+			style={style}
 			aria-busy={compacting || undefined}
 			title={compacting ? `${title} · 压缩中…` : title}
 		>
@@ -383,6 +394,8 @@ export function StatusBar() {
 	}, [busy, loadQuota]);
 
 	const ctxPct = contextWindow ? Math.min(100, Math.round((contextTokens / contextWindow) * 100)) : 0;
+	const compressReminder = useCompressReminder();
+	const compressVisual = compressRingVisual(ctxPct, compressReminder);
 	const quotaWindows = quotaData?.status === 'ok' ? quotaData.windows : [];
 	const quotaLayers = buildQuotaRingLayers(quotaWindows, ringPrefs);
 	const primaryBalance = quotaData?.status === 'ok' ? quotaData.balances[0] : undefined;
@@ -757,28 +770,38 @@ export function StatusBar() {
 							document.body,
 						)}
 				</div>
-				<button
+				<Ring
 					id="compact"
-					className={`ring-btn${compacting ? ' compacting' : ''}`}
-					type="button"
-					title={busy ? '生成中不能压缩上下文' : compacting ? '正在压缩上下文…' : '压缩上下文'}
-					aria-label={busy ? '生成中不能压缩上下文' : compacting ? '正在压缩上下文' : '压缩上下文'}
-					aria-busy={compacting || undefined}
+					variant="compress"
+					percent={ctxPct}
+					compacting={compacting}
 					disabled={compacting || busy}
+					title={
+						busy
+							? `生成中不能压缩上下文 · 当前 ${ctxPct}%`
+							: `上下文 ${ctxPct}% · 压缩提醒线 ${compressReminder}% · 点击压缩上下文`
+					}
 					onClick={() => {
 						compact().catch(() => {});
 					}}
-				>
-					<svg viewBox="0 0 24 24" aria-hidden="true">
-						<path
-							d="M4 9h16M4 15h16M9 4v4M15 16v4"
-							fill="none"
-							stroke="currentColor"
-							strokeWidth="1.8"
-							strokeLinecap="round"
-						/>
-					</svg>
-				</button>
+					icon={
+						<svg viewBox="0 0 24 24" aria-hidden="true">
+							<path
+								d="M4 9h16M4 15h16M9 4v4M15 16v4"
+								fill="none"
+								stroke="currentColor"
+								strokeWidth="1.8"
+								strokeLinecap="round"
+							/>
+						</svg>
+					}
+					style={
+						{
+							'--compress-color': compressVisual.color,
+							'--compress-shadow': compressVisual.shadow,
+						} as CSSProperties
+					}
+				/>
 			</div>
 		</div>
 	);

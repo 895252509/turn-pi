@@ -1590,16 +1590,28 @@ await waitFor('收起 edit 工具', () => editTool?.querySelector('.tool-body') 
 assert($('.msg.assistant .code-diff .diff-line.add') !== null, 'markdown diff 围栏的新增行上色');
 assert($('.msg.assistant .code-diff .diff-line.del') !== null, 'markdown diff 围栏的删除行上色');
 
-// 轮次 edit 汇总：默认收起，展开后按文件看 patch
+// 轮次 edit 汇总：默认收起，展开后点文件在右栏看 diff
 const turnEdits = $('.turn-edits');
 assert(turnEdits !== null, '轮次末尾出现 edit 汇总');
 assert(text('.turn-edits-head').includes('本轮编辑 1 个文件'), '汇总显示文件数');
 $('.turn-edits-head')?.click();
 await waitFor('展开 edit 汇总', () => $('.turn-edits-file') !== null);
 assert(text('.turn-edits-file').includes('a.ts'), '汇总按文件分组');
+assert($('.turn-edits-patches') === null, '消息里不再内联展开 patch');
 $('.turn-edits-file')?.click();
-await waitFor('展开文件 patch', () => $('.turn-edits-patches .diff-line.add') !== null);
-assert($('.turn-edits-patches .diff-file-name') !== null, '卡片里的 patch 复用同一个 diff 渲染');
+await waitFor(
+	'轮次改动打开到右栏',
+	() =>
+		$('.panel-tab.active .panel-tab-name')?.textContent === 'a.ts' &&
+		$$('.panel-page.active .turn-diff-body .diff-line.add').length > 0,
+);
+assert($('.panel-page.active .diff-view') !== null, '轮次改动复用右栏 diff 页');
+assert(text('.panel-page.active .preview-open-file').includes('打开文件内容'), 'diff 页右上角有「打开文件内容」按钮');
+assert(text('.panel-page.active .diff-file-name').includes('a.ts'), '右栏 diff 显示本轮改动文件');
+assert(text('.panel-page.active .diff-scope-badge').includes('轮改动'), '右栏标明来源是本轮改动');
+assert($('.turn-edits-patches') === null, '点文件不会在消息里展开 patch');
+// 关掉这次打开的 diff tab，避免影响后面的右栏默认态断言
+$('.panel-tab.active .panel-tab-close')?.click();
 
 assert(text('#chat-model') === 'Beam Free', '头部模型名');
 
@@ -1703,6 +1715,8 @@ assert($('#settings-notify-sound')?.disabled === true, '关闭完成提醒时提
 assert($('#settings-notify-preview') !== null, '通用设置提供试听按钮');
 assert($('#settings-approval-sound')?.checked === true, '审核提示音默认开启');
 assert($('#settings-approval-preview') !== null, '审核提示音提供试听');
+assert($('#settings-compress-reminder') !== null, '通用设置包含压缩提醒百分比');
+assert($('#settings-compress-reminder').value === '30', '压缩提醒默认 30%');
 $('#settings-approval-sound')?.click();
 await waitFor('关闭审核提示音', () => $('#settings-approval-sound')?.checked === false);
 assert(
@@ -1725,6 +1739,27 @@ assert(document.documentElement.style.colorScheme === 'light', '亮色主题同�
 $('#theme-system')?.click();
 await waitFor('切回跟随系统', () => document.documentElement.dataset.themeMode === 'system');
 assert(window.localStorage.getItem('turnpi-theme') === 'system', '跟随系统写入 localStorage');
+
+// 压缩提醒百分比：只写 localStorage；超过提醒线后环变红并出现光晕
+const reminderInput = $('#settings-compress-reminder');
+const setRangeValue = (input, value) => {
+	const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+	setter?.call(input, String(value));
+	input.dispatchEvent(new window.Event('input', { bubbles: true }));
+};
+setRangeValue(reminderInput, 70);
+await waitFor('压缩提醒写入 localStorage', () => window.localStorage.getItem('turnpi-compress-ring') === '70');
+assert(text('.settings-range output') === '70%', '压缩提醒百分比回显');
+broadcastStats({ ...baseStats, context: { tokens: 90000, contextWindow: 100000 } });
+await waitFor('上下文升到 90%', () => text('#ring-ctx .ring-val') === '90');
+const compressColor = $('#compact')?.style.getPropertyValue('--compress-color') ?? '';
+const compressShadow = $('#compact')?.style.getPropertyValue('--compress-shadow') ?? '';
+assert(compressColor.startsWith('hsl(0 '), '超过提醒线后压缩环变红');
+assert(compressShadow !== 'none' && compressShadow !== '', '超过提醒线后压缩环出现光晕');
+broadcastStats({ ...baseStats, context: { tokens: 5000, contextWindow: 100000 } });
+setRangeValue(reminderInput, 30);
+await waitFor('压缩提醒恢复 30%', () => window.localStorage.getItem('turnpi-compress-ring') === '30');
+
 $('#settings-tab-credentials')?.click();
 await waitFor('凭据 tab', () => $('#settings-panel-credentials') !== null);
 assert(text('.settings-tab.active') === '凭据', '切换到凭据 tab');
@@ -1947,6 +1982,10 @@ await waitFor('会话打开完成，发送按钮恢复', () => $('#send').disabl
 assert($('#send').disabled === false, '压缩前发送按钮可用');
 assert($('textarea#input')?.disabled === false, '历史消息加载完成后输入框恢复');
 assert($('.composer-add')?.disabled === false, '历史消息加载完成后附件按钮恢复');
+assert($('#compact')?.classList.contains('ring'), '压缩按钮和 CTX 环同尺寸');
+assert($('#compact')?.classList.contains('compress'), '压缩按钮使用压缩环样式');
+assert($('#compact')?.querySelector('.ring-icon svg') !== null, '压缩环中间保留压缩图标');
+assert($('#compact')?.querySelector('.ring-fill') !== null, '压缩环有上下文进度填充');
 $('#compact').click();
 await waitFor('发起压缩', () => compactCalls === 1 && releaseCompact);
 await waitFor('压缩中禁用发送', () => $('#send').disabled === true);
@@ -2240,7 +2279,7 @@ assert(text('.panel-page.active .diff-ln') === '1', 'diff 显示行号');
 assert(text('.panel-page.active .diff-scope-badge').includes('提交'), 'diff 页标明来源是提交');
 
 // diff 页仍能跳到当前文件内容
-$('.panel-page.active [title="在文件面板打开当前内容"]')?.click();
+$('.panel-page.active .preview-open-file')?.click();
 await waitFor(
 	'diff 页打开当前文件',
 	() => $('.panel-page.active .cm-content')?.textContent?.includes('commitFile') === true,
@@ -2322,7 +2361,7 @@ assert(
 );
 assert(text('.panel-page.active .diff-file-name').includes('demo.ts'), '工作区 diff 显示文件');
 assert(text('.panel-page.active .preview-banner').includes('HEAD'), '工作区 diff 标出比较基准');
-$('.panel-page.active [title="在文件面板打开当前内容"]')?.click();
+$('.panel-page.active .preview-open-file')?.click();
 await waitFor(
 	'工作区 diff 打开当前文件',
 	() => $('.panel-page.active .cm-content')?.textContent?.includes('export function demo') === true,

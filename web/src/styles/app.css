@@ -1647,14 +1647,25 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 	font: 8.5px/1 var(--mono); color: var(--text); font-variant-numeric: tabular-nums;
 }
 .ring.ctx.hot .ring-val { color: var(--warn); }
-.ring-btn {
-	width: 24px; height: 24px; margin-left: 2px; padding: 0; display: grid; place-items: center;
-	border: 1px solid var(--line); border-radius: 8px; background: transparent;
-	color: var(--muted); cursor: pointer; transition: color 0.15s, border-color 0.15s, opacity 0.15s;
+/* 压缩按钮：和 CTX / 缓存环同尺寸；颜色由上下文百分比和提醒线决定 */
+.ring.compress {
+	margin-left: 2px;
+	border-radius: 50%;
+	box-shadow: var(--compress-shadow, none);
+	transition: box-shadow 0.3s ease;
 }
-.ring-btn svg { width: 13px; height: 13px; display: block; }
-.ring-btn:hover { color: var(--accent); border-color: var(--accent); }
-.ring-btn:disabled { opacity: 0.45; cursor: default; }
+.ring.compress .ring-fill {
+	stroke: var(--compress-color, var(--ok));
+	transition: stroke-dashoffset 0.45s ease, stroke 0.3s ease;
+}
+.ring.compress .ring-icon {
+	position: absolute; inset: 0; display: grid; place-items: center;
+	color: var(--muted); transition: color 0.15s;
+}
+.ring.compress .ring-icon svg { width: 12px; height: 12px; display: block; transform: none; }
+.ring.compress:hover .ring-icon { color: var(--text); }
+button.ring:disabled { opacity: 0.45; cursor: default; }
+button.ring:disabled .ring-icon { color: var(--muted); }
 
 .tools-toggle { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 8px; }
 .tool-toggle {
@@ -1767,6 +1778,20 @@ body.settings-open { overflow: hidden; }
 .settings-switch input:disabled + span { opacity: 0.42; }
 .settings-switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
 .settings-preview-btn { flex: none; width: auto !important; padding: 6px 12px !important; }
+.settings-range {
+	display: flex; align-items: center; gap: 8px; flex: none;
+}
+.settings-range input[type='range'] {
+	width: 170px; accent-color: var(--accent); cursor: pointer;
+}
+.settings-range output {
+	min-width: 38px; text-align: right; color: var(--text);
+	font: 11px var(--mono); font-variant-numeric: tabular-nums;
+}
+@media (max-width: 560px) {
+	.settings-range { width: 100%; }
+	.settings-range input[type='range'] { flex: 1 1 auto; width: auto; }
+}
 .settings-note { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .settings-theme-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .settings-theme-option {

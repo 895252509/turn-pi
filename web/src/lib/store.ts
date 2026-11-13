@@ -57,6 +57,7 @@ import {
 import { loadRailExpanded, saveRailExpanded } from './rail';
 import { parseFileRef } from './fileRef';
 import { getFileRoots } from './files';
+import { rememberTurnPatches } from './turnEdits';
 import type {
 	AgentSummary,
 	ChatStats,
@@ -904,8 +905,8 @@ export interface ChatStore {
 	openFile: (path: string, options?: { root?: string; line?: number }) => void;
 	/** 按 pi-resource:// 地址打开右栏文件；跨会话时先走 /api/files/resolve */
 	openAddress: (address: string) => Promise<void>;
-	/** 打开右栏 diff tab（提交文件 / 工作区文件） */
-	openDiff: (source: DiffSource) => void;
+	/** 打开右栏 diff tab（提交文件 / 工作区文件 / 本轮 edit 改动） */
+	openDiff: (source: DiffSource, patches?: string[]) => void;
 	closePanelTab: (id: string) => void;
 	activatePanelTab: (id: string) => void;
 	bumpPanelRefresh: () => void;
@@ -2444,8 +2445,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 		}
 	},
 
-	openDiff: (source) => {
+	openDiff: (source, patches) => {
 		const tab = createDiffTab(source);
+		if (source.kind === 'turn' && patches?.length) rememberTurnPatches(tab.id, patches);
 		const tabs = [...get().panelTabs];
 		const index = tabs.findIndex((item) => item.id === tab.id);
 		if (index >= 0) {
