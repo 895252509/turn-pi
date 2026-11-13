@@ -21,7 +21,7 @@ import { createSessionLoader } from './session-config.ts';
 import { availableSkills } from './skill-blocks.ts';
 import { createCustomTools } from './custom-tools.ts';
 import { DEFAULT_CUSTOM_TOOLS } from './agent-spec.ts';
-import { resolveAgentSpec, specLoaderOptions } from './agent-spec.ts';
+import { SECTIONS, createSpecSectionsApplier, resolveAgentSpec, specLoaderOptions, specSections } from './agent-spec.ts';
 import { loadSkillComposition } from './skills.ts';
 import { MCP_ENABLED, readMcpFile } from './mcp.ts';
 import { applyToolFacts, mergeDiscoveredTools, resolveToolSelection, staticToolSpecs, type DiscoveredTool, type ToolSpec } from './tools.ts';
@@ -56,6 +56,8 @@ export interface AgentCard {
 	mcp: string[];
 	/** `id` 或 `id@sha256`；空 = 走域自动授权 */
 	skills: string[];
+	/** 提示词段名（选择 `SECTIONS` 里的注册项）；空 = 不覆盖任何段，pi 基线原样保留 */
+	sections?: string[];
 	model: string;
 	thinking: string;
 	parent: string | null;
@@ -107,6 +109,14 @@ export interface AgentPreview {
 	toolsText: string;
 	/** 实际生效的工具（含固定出口），与 `activeTools` 同源 */
 	tools: { name: string; tokens: number }[];
+	/**
+	 * 会被写进 `systemPromptOptions.sections` 的段（CARD 声明的）。
+	 *
+	 * 为什么不拼进 `system`：pi 没有公开的 renderer，dry-run 会话也拿不到 `BuildSystemPromptOptions`，
+	 * 段只能在 `before_agent_start` 时写回（见 docs/agent-spec.md §5.4）。页面单独展示它们，
+	 * 而不是在 `system` 里重建一份合并结果（拼两遍必然分叉）。
+	 */
+	sections: { name: string; text: string }[];
 	activeTools: string[];
 	/** CARD 选定的工具（第一层：与事实无关，含固定出口） */
 	selectedTools: string[];
@@ -178,6 +188,8 @@ function serializeCard(card: AgentCard): string {
 		`tools: ${yamlList(card.tools)}`,
 		`mcp: ${yamlList(card.mcp ?? [])}`,
 		`skills: ${yamlList(card.skills)}`,
+		// 空数组不写进 CARD：绝大多数卡不选段，写一行 `sections: []` 只是噪音。
+		...(card.sections?.length ? [`sections: ${yamlList(card.sections)}`] : []),
 		`model: ${yamlScalar(card.model)}`,
 		`thinking: ${yamlScalar(card.thinking)}`,
 		`description: ${yamlScalar(card.description)}`,
@@ -209,6 +221,7 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		tools: asStringList(frontmatter.tools),
 		mcp: asStringList(frontmatter.mcp),
 		skills: asStringList(frontmatter.skills),
+		sections: asStringList(frontmatter.sections),
 		model: asString(frontmatter.model),
 		thinking: asString(frontmatter.thinking),
 		parent,
@@ -553,6 +566,7 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		tools,
 		mcp,
 		skills: [...new Set(asStringList(input.skills))],
+		sections: [...new Set(asStringList(input.sections))],
 		model,
 		thinking: asString(input.thinking) || (isEnvironment ? '' : 'high'),
 		parent: isEnvironment ? null : asString(input.parent) || null,
@@ -638,7 +652,7 @@ async function extraIdExists(id: string): Promise<boolean> {
 }
 
 export interface MergeChange {
-	field: 'tools' | 'mcp' | 'skills' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain';
+	field: 'tools' | 'mcp' | 'skills' | 'sections' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain';
 	label: string;
 	from: string;
 	to: string;
@@ -665,7 +679,7 @@ export async function mergeDiff(id: string): Promise<{ parent: AgentCard; child:
 		return { parent, child, changes: [], blocked: '只有 variant（临时工）能合并回父模板；domain 是独立岗位。' };
 	}
 	const changes: MergeChange[] = [];
-	const listDiff = (field: 'tools' | 'skills', label: string, a: string[], b: string[]): MergeChange | undefined => {
+	const listDiff = (field: 'tools' | 'skills' | 'sections', label: string, a: string[], b: string[]): MergeChange | undefined => {
 		const add = b.filter((item) => !a.includes(item));
 		const remove = a.filter((item) => !b.includes(item));
 		if (!add.length && !remove.length) return undefined;
@@ -682,6 +696,8 @@ export async function mergeDiff(id: string): Promise<{ parent: AgentCard; child:
 	if (mcp) changes.push(mcp);
 	const skills = listDiff('skills', '技能', parent.skills, child.skills);
 	if (skills) changes.push(skills);
+	const sections = listDiff('sections', '提示词段', parent.sections ?? [], child.sections ?? []);
+	if (sections) changes.push(sections);
 	if (parent.prompt.trim() !== child.prompt.trim()) {
 		changes.push({ field: 'prompt', label: '岗位说明', from: parent.prompt.trim(), to: child.prompt.trim() });
 	}
@@ -709,6 +725,9 @@ export async function mergeApply(id: string, fields?: MergeChange['field'][]): P
 				break;
 			case 'skills':
 				next.skills = child.skills;
+				break;
+			case 'sections':
+				next.sections = child.sections ?? [];
 				break;
 			case 'prompt':
 				next.prompt = child.prompt;
@@ -768,6 +787,11 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	if ((Array.isArray(input.mcp) ? input.mcp : []).length) {
 		warnings.push('MCP 工具在连接后按命名空间注入，dry-run 预览未计入它们的 schema 与 token');
 	}
+	// 段名写错不静默：预览是唯一能看到"选了这个段"的地方。
+	const sectionNames = [...new Set(asStringList(input.sections))];
+	for (const name of sectionNames) {
+		if (!SECTIONS[name]) warnings.push(`提示词段 ${name} 未注册，不会生效`);
+	}
 
 	// 技能库组合：真会话把它作为 native skills 交给 loader，来源是**卡的 skills**。
 	// 预览必须用同一份 refs：否则页面写 `skills: []` 的岗位在预览里也会看到别人钉的技能。
@@ -803,6 +827,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 				prompt,
 				tools,
 				skills,
+				sections: sectionNames,
 				codemode,
 				asTask,
 				model: modelKey,
@@ -834,6 +859,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 
 	let system = '';
 	let toolsText = '';
+	let sectionTable: Record<string, string> = {};
 	let perTool: { name: string; tokens: number }[] = [];
 	let activeTools: string[] = [];
 	let contextWindow = Number(model.contextWindow ?? 0);
@@ -841,10 +867,21 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	try {
 		// 与真会话同一份映射：prompt / 技能 / codemode 都从 spec + 同一份 ctx 走。
 		const spec = resolveAgentSpec({ ...input, id });
+		// 段表与真会话同一份渲染结果（`specSections`），applier 在 dry-run 里是 no-op：
+		// 没有 run 就没有 before_agent_start。挂上是为了"装配路径只有一条"，
+		// 页面显示的是 `preview.sections` 而不是拼进 `system`（见 docs/agent-spec.md §5.4）。
+		sectionTable = specSections(spec);
 		const loader = createSessionLoader(
 			specLoaderOptions(
 				spec,
-				{ cwd: process.cwd(), agentDir: AGENT_DIR, knownTools: [], skillEntries, skillPaths },
+				{
+					cwd: process.cwd(),
+					agentDir: AGENT_DIR,
+					knownTools: [],
+					skillEntries,
+					skillPaths,
+					extraFactories: [createSpecSectionsApplier(sectionTable)],
+				},
 				{ codemode },
 			),
 		);
@@ -897,6 +934,8 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 		contextWindow,
 		system,
 		toolsText,
+		// CARD 声明的段（渲染结果）。不带 worktree：那是会话事实，预览里没有它。
+		sections: Object.entries(sectionTable).map(([name, text]) => ({ name, text })),
 		tools: perTool,
 		activeTools,
 		selectedTools: selection.tools,

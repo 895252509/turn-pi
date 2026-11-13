@@ -13,6 +13,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { SECTION_TEXT } from './prompt-sections.ts';
 import type { CodemodeMode, SessionLoaderOptions } from './session-config.ts';
 import type { AgentCard } from './agents.ts';
 
@@ -47,13 +48,18 @@ export const EXTENSIONS: Record<string, { note: string }> = {
  * 为什么文本要留在代码里：段文本要能 diff、能 review、能按会话事实逐轮填，
  * 一旦抄进每份 CARD，10 个岗位就会有 10 份会各自漂移的副本。
  *
- * 现在这张表是**空**的：worktree 提示词走的是扩展（`server/worktree-guidance.ts`），不在这张表里。
- * 空表 + 未知名字直接报错，好过留一段谁都说不清是否生效的文本。
+ * 现在注册的两段都是**纯常量**（`server/prompt-sections.ts`）：段一变就是整份提示词重投影，
+ * 所以段里不许出现会话事实。worktree 段不在表里——它是会话事实自动注入的，不由 CARD 选。
  */
-export const SECTIONS: Record<string, (facts: SpecFacts) => string> = {};
+export const SECTIONS: Record<string, (facts: SpecFacts) => string> = Object.fromEntries(
+	Object.entries(SECTION_TEXT).map(([name, text]) => [name, () => text]),
+);
 
 /** 段名字规则：SDK 强制（`preamble` 保留，写了会抛错）。 */
 export const SECTION_NAME_RE = /^[a-z][a-z0-9_-]*$/;
+
+/** 会话事实自动注入的段：CARD 写了也没用，所以直接当错误报出来。 */
+export const SESSION_FACT_SECTIONS = ['worktree'] as const;
 
 /** 逐会话事实，供 sections 渲染；不给就不填（段自己要处理 undefined）。 */
 export interface SpecFacts {
@@ -70,7 +76,7 @@ export interface AgentSpec {
 	prompt: string;
 	/** → systemPrompt（整份替换，null = 用 pi 基线） */
 	systemPrompt: string | null;
-	/** → 名字，渲染进 appendSystemPrompt[1..] */
+	/** → 段名，渲染后写回 `systemPromptOptions.sections` */
 	sections: string[];
 	/** → tools（allowlist） */
 	tools: string[];
@@ -128,10 +134,10 @@ function dedupe(list: string[] | undefined): string[] {
 export type AgentCardLike = Partial<AgentCard> & { id: string };
 
 /**
- * 装配指纹：只覆盖会影响行为的 spec 字段 + 技能内容 hash。
+ * 装配指纹：只覆盖会影响行为的 spec 字段 + 技能内容 hash + **段文本** hash。
  *
- * 不覆盖 description / appliesTo / status 这些编排字段（改一句说明不该报"配置变了"），
- * 也不覆盖会话事实（workspace / readonly / MCP 连接状态）——那些不是 CARD 定义的。
+ * 段文本进指纹的理由：改 `prompt-sections.ts` 里的一句话也是换了一个 agent，
+ * 该报「装配变了」而不是静默生效。worktree 段不在这里——它是会话事实，不由 CARD 定义。
  */
 export function specFingerprint(
 	spec: AgentSpec,
@@ -150,6 +156,7 @@ export function specFingerprint(
 				thinking: spec.thinking,
 				extensions: spec.extensions,
 				sections: spec.sections,
+				sectionText: spec.sections.map((name) => `${name}\u0000${(SECTIONS[name] ?? (() => ''))({}).trim()}`),
 				skillHashes: skillHashes.map((item) => `${item.id}@${item.sha256}`).sort(),
 			}),
 		)
@@ -162,7 +169,7 @@ export function resolveAgentSpec(card: AgentCardLike): AgentSpec {
 		description: card.description ?? '',
 		prompt: (card.prompt ?? '').trim(),
 		systemPrompt: null,
-		sections: [],
+		sections: dedupe(card.sections),
 		tools: dedupe(card.tools),
 		excludeTools: [],
 		customTools: null,
@@ -188,7 +195,8 @@ export function specProblems(spec: AgentSpec, ctx: Pick<SpecContext, 'knownTools
 		if (PINNED_CUSTOM_TOOLS.includes(name as any)) problems.push(`固定出口 ${name} 不能排除`);
 	}
 	for (const name of spec.sections) {
-		if (!SECTION_NAME_RE.test(name) || name === 'preamble') problems.push(`段名 ${name} 不合法（小写字母开头，preamble 保留）`);
+		if (SECTION_NAME_RE.test(name) === false || name === 'preamble') problems.push(`段名 ${name} 不合法（小写字母开头，preamble 保留）`);
+		else if ((SESSION_FACT_SECTIONS as readonly string[]).includes(name)) problems.push(`提示词段 ${name} 由会话事实自动注入，不要写进 CARD`);
 		else if (!SECTIONS[name]) problems.push(`提示词段 ${name} 未注册（sections）`);
 	}
 	for (const name of spec.extensions) if (!EXTENSIONS[name]) problems.push(`扩展 ${name} 未注册（extensions）`);

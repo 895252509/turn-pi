@@ -4,6 +4,7 @@ import {
 	Bot,
 	Check,
 	GitFork,
+	Layers,
 	Merge,
 	Plus,
 	RefreshCw,
@@ -28,6 +29,8 @@ interface AgentsPayload {
 	tools: AgentToolInfo[];
 	skills: AgentSkillRef[];
 	pinnedTools: string[];
+	/** 服务端注册表里的段名，前端只负责勾选 */
+	promptSections?: string[];
 }
 
 interface Draft {
@@ -38,6 +41,8 @@ interface Draft {
 	tools: string[];
 	mcp: string[];
 	skills: string[];
+	/** 提示词段名（服务端注册表）；空 = 不覆盖，pi 基线保留 */
+	sections: string[];
 	model: string;
 	thinking: string;
 	prompt: string;
@@ -52,6 +57,17 @@ interface Draft {
 
 const THINKING_LEVELS = ['off', 'low', 'medium', 'high'];
 
+/** 段名 → 页面标签。未登记的段名回落显示原名（服务端加了段，这里不改也不会崩）。 */
+const SECTION_LABELS: Record<string, string> = {
+	docs: '产品文档（替换 pi 文档指针）',
+	agent: '本产品的 agent 说明',
+};
+
+const SECTION_HINTS: Record<string, string> = {
+	docs: '把「pi 有哪些文档」换成 turn-pi 自己的文档地图：改这个产品时才需要',
+	agent: '这个 agent 在网页里怎么被使用：轨迹、文件卡、Git tab、压缩、凭据租约',
+};
+
 function toDraft(card: AgentSummary): Draft {
 	return {
 		id: card.id,
@@ -61,6 +77,7 @@ function toDraft(card: AgentSummary): Draft {
 		tools: [...card.tools],
 		mcp: [...(card.mcp ?? [])],
 		skills: [...card.skills],
+		sections: [...(card.sections ?? [])],
 		model: card.model,
 		thinking: card.thinking || 'high',
 		prompt: card.prompt ?? '',
@@ -295,6 +312,15 @@ export function AgentsView() {
 			skills: has
 				? draft.skills.filter((ref) => ref.split('@')[0] !== id)
 				: [...draft.skills, id],
+		});
+	}
+
+	function toggleSection(name: string) {
+		if (!draft) return;
+		patch({
+			sections: draft.sections.includes(name)
+				? draft.sections.filter((item) => item !== name)
+				: [...draft.sections, name],
 		});
 	}
 
@@ -661,6 +687,33 @@ export function AgentsView() {
 						</div>
 
 						<div className="agents-block">
+							<h3>
+								<Layers aria-hidden="true" />
+								提示词段
+								<span>{draft.sections.length ? `${draft.sections.length} 个生效` : '不覆盖'}</span>
+							</h3>
+							{(payload?.promptSections ?? []).length ? (
+								<div className="tools-toggle">
+									{(payload?.promptSections ?? []).map((name) => {
+										const active = draft.sections.includes(name);
+										return (
+											<label key={name} className={`tool-toggle${active ? ' on' : ''}`} title={SECTION_HINTS[name] ?? undefined}>
+												<input type="checkbox" checked={active} onChange={() => toggleSection(name)} />
+												<span>{SECTION_LABELS[name] ?? name}</span>
+											</label>
+										);
+									})}
+								</div>
+							) : (
+								<p className="agents-hint">服务端没有注册任何提示词段。</p>
+							)}
+							<p className="agents-hint">
+								一个都不选 = pi 的默认提示词原样保留（改 pi 本体的会话应该保持这样）。选中的段在建会话时渲染一次，
+								之后每轮原样写回 —— 段文本稳定，前缀缓存不掉。
+							</p>
+						</div>
+
+						<div className="agents-block">
 							<h3>系统提示词</h3>
 							<textarea
 								id="agent-prompt"
@@ -838,6 +891,21 @@ export function AgentsView() {
 								<p className="agents-hint">这张卡一个技能也没钉 —— 会话里就没有可用的 skill。</p>
 							)}
 						</details>
+
+						{preview.sections?.length ? (
+							<details className="agents-preview-block" open>
+								<summary>提示词段 {preview.sections.length} 个（建会话时写回，未合并进下面全文）</summary>
+								<p className="agents-hint">
+									pi 在 before_agent_start 里把段写回 systemPromptOptions.sections；合并位置由 pi 决定，这里只列段文本。
+								</p>
+								{preview.sections.map((section) => (
+									<div key={section.name}>
+										<h4>{SECTION_LABELS[section.name] ?? section.name}</h4>
+										<pre className="agents-pre">{section.text}</pre>
+									</div>
+								))}
+							</details>
+						) : null}
 
 						<details className="agents-preview-block">
 							<summary>系统提示词（dry-run 真实文本）</summary>

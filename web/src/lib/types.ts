@@ -851,6 +851,8 @@ export interface AgentSummary {
 	/** 选中了 codemode-exposure 的 MCP 服务器：新会话的 off 必须禁用 */
 	requiresCodemode?: boolean;
 	skills: string[];
+	/** 提示词段名：空 = 不覆盖任何段，pi 基线原样保留 */
+	sections?: string[];
 	model: string;
 	thinking: string;
 	status: string;
@@ -870,6 +872,8 @@ export interface AgentPreview {
 	thinking: string;
 	contextWindow: number;
 	system: string;
+	/** CARD 声明的段（渲染结果）：pi 在 before_agent_start 时写回，不拼进 system */
+	sections: { name: string; text: string }[];
 	toolsText: string;
 	/** 实际生效的工具（含固定出口） */
 	tools: { name: string; tokens: number }[];

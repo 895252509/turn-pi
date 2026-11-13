@@ -1,0 +1,190 @@
+# AgentSpec · 装载契约与提示词段
+
+> 状态：**已实现**（服务端 + Agent 页；worktree 段已从强制替换迁到段）。
+> 范围：CARD → spec 的字段契约；提示词段的注册/覆盖/缓存语义；`docs` / `agent` 段进 spec；worktree 段迁移。
+> 前置：`docs/superpowers/specs/2026-11-10-agent-unification-design.md`（工具入口唯一、环境卡、装配审计，已落地）、`docs/agent-templates.md`（CARD 序列化格式）。
+> 本文替换 `server/agent-spec.ts:11` 里那条指向不存在的 `docs/agent-spec.md` 的引用 —— 那份文件从来没写过，代码注释里的 §3 / §4 / §6 就是这个文档。
+
+---
+
+## 1. 意图
+
+一张 CARD 决定一个会话装什么：工具、自定义工具、MCP、技能、提示词、模型、思考。这件事必须只有**一条**翻译路径，因为「卡里写了什么」和「会话真的装了什么」分叉过两次（`PI_TOOLS` vs 设置勾选；`mainAgent/CARD.md` 声明了根本不存在的工具）。
+
+`server/agent-spec.ts` 是这条路径：**纯函数**，不读盘、不建会话、不碰模型。盘上的东西（技能路径、worktree 事实）由调用方通过 `SpecContext` 传进来，所以它能在 CI 里跑，也能被逐字节对比。
+
+第二条要求是**预览等于会话**。`previewAgent` 必须走同一个 `resolveAgentSpec` / `specLoaderOptions`，因为它存在的唯一意义就是消除分叉。
+
+## 2. 现状
+
+已接线：
+
+| 入口 | 用到的部分 |
+|---|---|
+| `server/chat.ts:1994` | `resolveAgentSpec` → `specLoaderOptions` → `createSessionLoader` |
+| `server/agents.ts:843` (`previewAgent`) | 同上 + `createAgentSession`（dry-run，`SessionManager.inMemory()`） |
+| `server/chat.ts:2049` | `specFingerprint` → `assemblyHash`，只比对、不恢复 |
+
+未接线（本文要做的）：
+
+- `SECTIONS` 注册表是**空的**（`server/agent-spec.ts:53`），`specSections()` / `createSpecSectionsApplier()` 只有 `scripts/check-agent-spec.mjs` 在调。
+- `resolveAgentSpec` 把 `sections` 写死成 `[]`（`server/agent-spec.ts:165`），CARD 没有对应字段，`parseCard` / `serializeCard` 也不认它。
+- `specLoaderOptions` 不传 `extraFactories`，`previewAgent` 那边同样没有——段只在真会话里能挂上，而真会话目前也没挂。
+
+## 3. 提示词段机制
+
+内置段由 pi 在 `dist/core/system-prompt.js` 拼出来，顺序固定：`preamble`（无标签）、`tools`、`rules`、`docs`、`addendum`、`project_context`、`skills`、`cwd`，然后是自定义段。
+
+四条必须记住的语义：
+
+1. **自定义段在内置段之后赋值**（`system-prompt.js:110`），所以同名即覆盖。`sections.docs = "…"` 会顶掉 pi 的文档指针，且**留在原位置**（JS 对象重复赋值不改键序）——这决定了前端不能自己拼段。
+2. **空串删不掉段**：`if (content)` 跳过空值，内置 `docs` 已经赋过值，所以 `sections.docs = ""` 等于没写。真要「删掉且不替换」只能整份替换 `systemPrompt`（`systemPromptOverride` / `forceSystemPrompt`），代价是 `<tools>` `<rules>` 一起没了 —— 明确不做。
+3. **段是「声明期望状态」，不是「注入事件」**。`diffSystemPromptSections` 是 pi 内部行为：它拿 transcript 里模型当前的段，和这一轮的期望段比对，变了才生成 patch；没变连 system message 都不发。扩展从来没控制过「发不发」。
+4. **写一次 ≠ 一次性生效**。`emitBeforeAgentStart` 每轮从 base 复制一份 options（`runner.js:1122`），这一轮没写 = 这个段不存在 = `patch[name] = null`，下一轮就把文本**改回 pi 的原文**。所以声明必须每轮都发生；能稳定的是**输出**，不是「跑了几次」。
+
+### 3.1 价格：段变化 = 缓存从 token 0 重投影
+
+`supportsMidConvoSystemMessages` 默认 `false`（`docs/models-configuration.md:132`），`/root/.pi/agent/models-store.json` 没有覆盖 → 段一变，补丁被折进头部，整份 leading system message 重投影：system + tools + 历史前缀全部 miss。只有显式开启这个能力的模型才是「追加一条、前缀不动」。
+
+所以不是「不能变」，而是「变要付一次全量重投影」。这把段分成三类，**按段定策略**，不要一刀切：
+
+| 类别 | 例子 | 策略 |
+|---|---|---|
+| 身份 / 环境 | `docs`、`agent`、worktree 绑定 | 冻结：建会话时算一次，之后每轮写回同一份常量 |
+| 条件出现 | 只读工作区才有的段、领了任务才有的 `task` 段 | 条件不变 → 不产生 patch；翻转时才 miss 一次 |
+| 真·逐轮 | 进度、临时状态、当前 worktree 状态 | 不进系统提示词，走尾部 custom message |
+
+### 3.2 不变量：同一个 session，每 run 的组装结果逐字节相同
+
+这是唯一需要守住的东西，也是 `createSpecSectionsApplier` 存在的原因：
+
+- 渲染（含 `facts`）只做一次，结果 `Object.freeze`；
+- 每轮只是 `target[name] = frozen[name]`，纯赋值，不读盘、不查注册表、不看时间；
+- 段渲染函数**禁止**读会变的东西（`Date.now()`、worktree 注册表、UI 状态）；`facts` 只在建表时取一次；
+- 动态段必须在 `SECTIONS` 里显式标注理由，默认路径是冻结表。
+
+断言方式：同一份冻结表连写两轮，`diffSystemPromptSections` 必须返回 `undefined`（见 §6）。
+
+`docs` 段本身约 1185 字符 / 350–450 tokens，每轮都在。它只对「改 pi 本体 / 写扩展 / 配 provider」有用；对业务改动是恒定的噪声。
+
+## 4. CARD ↔ spec 字段对照
+
+| CARD 字段 | spec 字段 | 落到哪 | 状态 |
+|---|---|---|---|
+| `tools` | `tools` | `createAgentSession({ tools })` allowlist | 已接线 |
+| — | `excludeTools` | allowlist 减法（环境限制，非岗位选择） | 未实现 |
+| — | `customTools` | `createAgentSession({ customTools })`；`null` = 现状全开 | 未实现 |
+| `skills` | `skills` | `additionalSkillPaths`（按 `id@sha256` 钉版本） | 已接线 |
+| 正文 | `prompt` | `appendSystemPrompt[0]` → `<addendum>` | 已接线 |
+| — | `systemPrompt` | 整份替换（`systemPromptOverride`） | 未实现 |
+| **`sections`** | **`sections`** | **`systemPromptOptions.sections`（同名覆盖）** | **本文** |
+| — | `extensions` | `extensionFactories` | 未实现 |
+| `model` | `model` | `createAgentSession({ model })` | 已接线 |
+| `thinking` | `thinking` | `createAgentSession({ thinkingLevel })` | 已接线 |
+
+`specFingerprint` 覆盖会影响行为的字段（含 `sections` 名单与技能内容 sha），不含 `description` / `appliesTo` / `status` 这类编排字段。指纹只比对、不恢复：改了提示词应该报「装配变了」，不该悄悄把旧配置写回卡里。
+
+## 5. 设计：`docs` / `agent` 段进 spec
+
+### 5.1 默认保持 pi 基线
+
+- CARD 加 `sections?: string[]`，默认 `[]`。
+- `[]` = 一个段都不覆盖 → 内置 `<docs>` 原样留着。**改 pi harness 的会话（没接 CARD / 用环境卡）不需要改任何东西。**
+- 只有 CARD 明确写了 `sections: [docs]` 才换成 turn-pi 自己的文本；这是唯一触发路径。
+
+### 5.2 段文本住在代码里
+
+`server/prompt-sections.ts` 里放**纯常量**（无 I/O，除了模块加载时判一次 pi 文档目录在不在），`agent-spec.ts` 把它们包成 `SECTIONS` 的渲染函数：
+
+| 段名 | 内容 | 作用 |
+|---|---|---|
+| `docs` | turn-pi 自己的文档地图：`docs/` 里每份文档管什么、代码在哪、`check:*` 是什么；pi 文档指针降级成最后一行 | 覆盖内置 pi 文档指针 |
+| `agent` | 这个 agent 在网页里怎么被使用：轨迹、文件卡、Git tab、服务端压缩、凭据租约、cwd（刻意不复述工具语义） | 新增独立段 |
+
+`worktree` **不在**这张表里：它由会话事实注入，注册进 `SECTIONS` 会让 CARD 以为可以选。`SESSION_FACT_SECTIONS = ['worktree']` 把它挡住——CARD 写了直接报错。
+
+CARD **只写名字，不带文本**。理由：文本进 CARD 就是 10 张卡 10 份副本，一定漂移；要不同文案就注册新段，宁可多一个键。`specProblems` 已经有「段名未注册 → 报错」的校验，不需要新机制。
+
+`docs` / `agent` 默认只在声明时启用，所以文本可以放心写成 turn-pi 专用的；按 §3.2 的不变量，它们必须是**纯常量**（不读任何逐 run 事实）。
+
+### 5.3 生效路径
+
+```
+CARD.sections → resolveAgentSpec → spec.sections
+             → specSections(spec, facts)          // 建会话时渲染一次（静态段，facts 不用）
+             + worktreeSections(cwd)              // 会话事实段（不在 CARD 里）
+             → createSpecSectionsApplier(table)   // 冻结表，每轮原样写回 systemPromptOptions.sections
+             → extraFactories                     // chat.ts 与 previewAgent 各接一次
+```
+
+`chat.ts` 的 `extraFactories` 现在是 `[injector, createSpecSectionsApplier(sectionTable)]`；`previewAgent` 也挂同一个 applier（dry-run 里是 no-op，因为 `before_agent_start` 不触发）——挂上是为了"装配路径只有一条"，预览文本本身来自 `preview.sections`。
+
+### 5.4 预览能看到什么（关键约束）
+
+pi 没有公开的 renderer：包的 `exports` 只有 `.` 和 `./rpc-entry`；`buildSystemPrompt` 没有导出；`emitBeforeAgentStart` 需要 `BuildSystemPromptOptions`，而 dry-run 会话里 `session_start` / `resources_discover` 都不触发，`ctx.getSystemPromptOptions()` 拿不到东西（已实测）。所以 **preview 的 `session.systemPrompt` 永远不含扩展注入的段**。
+
+采纳 **A**：`AgentPreview` 增加 `sections: { name: string; text: string }[]`（同一份冻结表），AgentsView 在 `system` 下面单独一块显示「会被注入/替换的段」，并标注「合并位置由 pi 决定，这里是段文本」。
+`system` 字段保持原义（dry-run 真实渲染结果），不拼、不改写。
+
+- 备选 **B**（不做）：绝对路径 `import` pi 的 `dist/core/system-prompt.js` 拿 `buildSystemPrompt`，让预览显示合并终稿。**已有先例**：`scripts/check-agent-spec.mjs` 就是这么拿 `buildSystemPromptSections` / `diffSystemPromptSections` 做断言的——但那在检查脚本里，运行时耦合内部路径不值。
+- 拒绝的方案：前端自己拼 `<tag>\n文本\n</tag>` 和顺序。覆盖段留在原位置，前端拼只能追加到末尾，必然与运行时不同 —— 又是一次「拼两遍」。
+
+## 6. 验收与检查脚本
+
+`scripts/check-agent-spec.mjs`（`npm run check:agent-spec`）现在 43 项离线和 4 项逐字节断言，相关的是这几组：
+
+1. **默认不动**：`sections: []` 的 spec → applier 冻结表为空、不注册钩子 → 装配出的提示词与改动前逐字节相同（含 `<docs>`）。
+2. **声明即覆盖**：`sections: [docs]` → `specSections()` 的文本等于注册表文本；`sections.docs` 与内置文本不同、与注册表逐字节相同。
+3. **空串语义**：注册表返回空白 → 不入表（`specSections` 不写空串），因此不会误删内置段。
+4. **指纹**：改 CARD 的 `sections` 名单 → 指纹变；改 `description` → 不变。
+5. **不变量**（§3.2）：同一份冻结表连写两轮 → `diffSystemPromptSections` 返回 `undefined`。真实 `docs` 段和合成段各断言一遍。
+
+段文本进指纹这条也已经在断言里：改 `prompt-sections.ts` 里的一句话 → 指纹变，所有会话报「装配变了」（这是想要的：换的是 agent 本身）。
+
+`scripts/check-assembly.mjs`（真会话，关 MCP）：把 CARD 声明段后的真会话 `systemPrompt` 与段表对比——**注意它比的是基线**，段在 run 时才进请求，所以这条断言只钉「段没被塞进 `appendSystemPrompt`」，不能钉合并结果。真实合并由 `createSpecSectionsApplier` 的单元断言 + 一次手工会话验证覆盖（在段里写一句带版本号的标记，跑一轮后从 payload 里 grep）。
+
+## 7. worktree 段迁移
+
+迁移前：`createWorktreeGuidanceExtension` 在 `before_agent_start` 里返回 `{ systemPrompt }`，SDK 直接写 `currentOptions.forceSystemPrompt`（`runner.js:1147`）→ **整份强制替换**，靠 `WORKTREE_PROMPT_MARKER` 去重。结构上退化了：没有独立段、不享受 diff、每轮读 `event.systemPrompt`（**会触发整份 prompt 渲染**）再拼字符串，也看不见 spec 的世界（预览/指纹/fork 都不认它）。
+
+迁移后：`server/worktree-guidance.ts` 导出 `worktreeSections(cwd, mode)`，返回 `{}` 或 `{ worktree: buildWorktreePrompt(...) }`；`chat.ts` 把它并进段表交给同一个 applier。`forceSystemPrompt` 返回值和 marker 去重都删了（marker 保留为段首句，检查脚本还用它断言）。
+
+段名 `worktree`，渲染函数就是 `buildWorktreePrompt`。
+
+**为什么当初没进段（留档）**：`agent-spec.ts:53` 那句注释是唯一留下的理由——「空表 + 未知名字直接报错，好过留一段谁都说不清是否生效的文本」。当时 sections 链没接线，注册进去文本也送不达 prompt；加上注入条件是逐 run 的会话事实（cwd 可能在 `init` 后被改写）、还需要幂等去重，扩展改 `systemPrompt` 是当时唯一能真送达的路。`SpecFacts` 里预留的 `worktreePath / branch / baseRef` 说明后来已经打算搬（那是推断，不是记录：git 只有一个 squash commit，没有逐文件历史）。现在可以搬的依据是 §3.2：cwd 在 `chat.ts:1865` 就定稿了，不需要逐 run 重算。
+
+归类（§3.1 的表）：**「条件出现」+ 「身份/环境」**——普通会话没有这个段；worktree 会话内它是冻结的。
+
+四件事：
+
+1. **判定与渲染都在建会话时**，不是首个 run。`Chat.init` 在 `server/chat.ts:1865` 已经把 cwd 定稿（`sessionManager.getCwd()`），之后才建 loader（`:1994`），所以 `worktreeForCwd(this.cwd)` 在那一刻就是最终值。把 `cwd: () => this.cwd` 的函数式写法收掉，直接用值。
+2. **worktree 状态变化不反映进段**。worktree 被删、状态从 `ready` 变成 `missing`，段文本不变（它描述的是「你将在这个检出里工作」，中途改会让模型前后矛盾）。需要提醒时发尾部 custom message，不改段——一次 miss 换不来这点信息。
+3. **指纹不吃会话事实**。`specFingerprint` 只看 CARD 声明的段**名**和它们的文本；worktree 段不在 `spec.sections` 里，既不参与指纹也不参与段文本 hash。
+4. **策略仍是会话事实**。`worktreeNotes` 的 `auto|off` 不进 spec；`worktreeSections` 接 mode 参数，`off` 时返回 `{}` → 段不存在 → 零成本。
+
+`scripts/check-worktree-guidance.mjs` 已改：`buildWorktreePrompt` 的纯函数断言不动；marker 那条改成"段首句"断言；新增「真 worktree 产出一个段」「两轮写回逐字节相同」「off / 普通会话不产出段」「CARD 写 worktree 报错」（28 项）。
+
+## 8. 改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `server/prompt-sections.ts` | 新建：`docs` / `agent` 段文本（纯常量） |
+| `server/agent-spec.ts` | 注册 `SECTIONS`；`SESSION_FACT_SECTIONS`；`resolveAgentSpec` 映射 `sections`；指纹并入段文本 hash |
+| `server/agents.ts` | `AgentCard.sections?`、`parseCard` / `serializeCard` / `normalizeForWrite`、`mergeDiff` / `mergeApply` 加 `sections`、`previewAgent` 挂 applier + 返回 `sections` |
+| `server/index.ts` | `GET /api/agents` 返回 `promptSections`（注册表名单） |
+| `server/chat.ts` | `extraFactories` 换成 `createSpecSectionsApplier(specSections + worktreeSections)` |
+| `web/src/lib/types.ts` | `AgentSummary.sections?`、`AgentPreview.sections` |
+| `web/src/components/AgentsView.tsx` | 段多选 + 预览里的段文本面板 |
+| `server/worktree-guidance.ts` | `worktreeSections()` 取代扩展；删 `forceSystemPrompt` 路径 |
+| `docs/agent-templates.md` | CARD 字段表补 `sections` |
+| `scripts/check-agent-spec.mjs` / `check-worktree-guidance.mjs` | 见 §6 / §7 |
+
+## 9. 不做
+
+- 不做整份 `systemPrompt` 替换（会连 `<tools>` / `<rules>` 一起丢掉）。
+- 不让 CARD 自带段文本（10 份副本必然漂移）。
+- 不把每 run 变化的内容放进段（整份重投影）；worktree 状态变化也不反射进段（见 §7 第 2 条）。
+- 不做「用段关掉 `<tools>` / `<rules>`」的开关：那不是覆盖，是拆提示词结构。
+- 第一版不深引 pi 内部 renderer（§5.4 备选 B 只是留档）。
+- 不动 `mainAgent` 与 hub 的派活逻辑：本文只改提示词的装载位置。
+- 不为了「只跑一次」而把段文本拼进 `appendSystemPrompt`：位置错、删不掉内置 `<docs>`。

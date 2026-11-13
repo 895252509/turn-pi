@@ -1,13 +1,24 @@
 /**
- * worktree 工作流程提示词 —— 以**会话级扩展**的形式注入，不是全局系统提示词。
+ * worktree 工作流程提示词 —— 以**提示词段**（`<worktree>`）的形式注入，不是全局系统提示词。
  *
- * 为什么是扩展而不是 `appendSystemPrompt`：
+ * 为什么是段而不是 `appendSystemPrompt`：
  *   - 这段规则只对「cwd 落在隔离 worktree 里」的会话成立，普通会话注入进去就是噪音；
- *   - 注入与否按 cwd 判断，不需要把 worktree 状态穿进 loader 的参数里；
- *   - `before_agent_start` 拿得到本轮最终 systemPrompt，可以逐轮追加，并能幂等去重。
+ *   - 段是有名字、能独立替换的一块，pi 只 patch 变了的段，稳定段零代价；
+ *   - 而 `appendSystemPrompt` 会挤进 `<addendum>`，和 CARD 正文抢一个位置。
+ *
+ * 为什么不再是在 `before_agent_start` 里返回 `systemPrompt`（旧实现）：
+ *   那条路会让 SDK 直接置 `forceSystemPrompt`，把整份提示词换成强制文本；
+ *   而且要每轮重新读 `event.systemPrompt`（触发整份渲染）、拼字符串、靠 marker 去重。
+ *   段是「声明期望状态」，pi 负责 diff；建会话时渲染一次、之后每轮写回同一份常量，
+ *   组装结果逐字节相同（见 docs/agent-spec.md §3.2）。
+ *
+ * 注入条件仍是**会话事实**：cwd 落在已登记 worktree 里就注入，否则完全静默。
+ * 判定只在建会话时做一次（`Chat.init` 那时 cwd 已定稿）。worktree 状态后续变化
+ * （ready → missing / 被删）**不反映进段**：提示词中途变会让模型前后矛盾，
+ * 要提醒就发尾部 custom message。
  *
  * 本轮范围：只做注入。策略值是 `auto`（worktree 会话就注入）/ `off`，
- * 由调用方在构造时给定，不落盘、不进会话配置（等 AgentSpec 落地后再说）。
+ * 由调用方在给定，不落盘、不进会话配置。
  *
  * 为什么需要这段：worktree 创建时服务端已经开好了分支（`git worktree add -b pi/<ws>/<id>`），
  * 但模型仍会习惯性 `git checkout -b` / `git switch -c` / 再嵌套一层 `git worktree add`，
@@ -25,11 +36,10 @@ import { worktreeForCwd, type Worktree } from './worktrees.ts';
 /** 注入策略：auto = 在 worktree 里就注入；off = 不注入。 */
 export type WorktreeNotesMode = 'auto' | 'off';
 
-/**
- * 幂等标记：注入块的固定首句。
- * 同一轮里可能有多个 before_agent_start 处理器（技能注入、@ 引用注入……），
- * 只要本轮 systemPrompt 里已经带这句就不再追加，避免热重载后叠成两份。
- */
+/** 段名。CARD 不能选它（`SESSION_FACT_SECTIONS`）：它由会话事实自动注入。 */
+export const WORKTREE_SECTION = 'worktree';
+
+/** 段首句：固定文本，检查脚本用它断言渲染结果。 */
 export const WORKTREE_PROMPT_MARKER = 'This session runs in an isolated git worktree';
 
 export interface WorktreePromptInfo {
@@ -113,25 +123,17 @@ export function buildWorktreePrompt(info: WorktreePromptInfo): string {
 }
 
 /**
- * 会话级扩展：在 worktree 会话里把工作流程追加到本轮 systemPrompt 末尾。
+ * 会话事实 → 段表。不在 worktree 里就返回空表（普通会话零影响）。
  *
- * `cwd` / `mode` 都传函数而不是值：Chat.init 之后 cwd 可能被 session header 改写，
- * 策略也可能在会话被认领 worktree 之后才定下来。
+ * 纯函数：不读时间、不缓存。调用方只在**建会话时**调一次，结果交给
+ * `createSpecSectionsApplier` 冻结；之后每轮写回同一份文本。
  */
-export function createWorktreeGuidanceExtension(options: {
-	cwd: () => string;
-	mode: () => WorktreeNotesMode;
-}): (pi: any) => void {
-	return (pi: any) => {
-		pi.on('before_agent_start', (event: any) => {
-			if (options.mode() === 'off') return;
-			const worktree = worktreeForCwd(options.cwd());
-			if (!shouldInjectWorktreeNotes(options.mode(), worktree) || !worktree) return;
-			const block = buildWorktreePrompt(worktreePromptInfo(worktree));
-			const current = typeof event?.systemPrompt === 'string' ? event.systemPrompt : '';
-			// 幂等：本轮提示词里已经有这段就不再追加（热重载 / 多个处理器叠加）。
-			if (current.includes(WORKTREE_PROMPT_MARKER)) return;
-			return { systemPrompt: current ? current + '\n\n' + block : block };
-		});
-	};
+export function worktreeSections(
+	cwd: string,
+	mode: WorktreeNotesMode = 'auto',
+): Record<string, string> {
+	if (mode === 'off') return {};
+	const worktree = worktreeForCwd(cwd);
+	if (!shouldInjectWorktreeNotes(mode, worktree) || !worktree) return {};
+	return { [WORKTREE_SECTION]: buildWorktreePrompt(worktreePromptInfo(worktree)) };
 }
