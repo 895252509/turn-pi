@@ -770,10 +770,11 @@ export function StatusBar() {
 							document.body,
 						)}
 				</div>
+				{/* 压缩环不显示 CTX 进度：环始终完整，只用颜色 / 光晕表示提醒 */}
 				<Ring
 					id="compact"
 					variant="compress"
-					percent={ctxPct}
+					percent={100}
 					compacting={compacting}
 					disabled={compacting || busy}
 					title={
