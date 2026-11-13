@@ -121,10 +121,25 @@
 	overflow-wrap: anywhere;
 }
 
+/*
+ * 不换行：代码行用 min-width: max-content 溢出到右边，但文件头 / 差异行头是块级
+ * 盒子，宽度只到容器宽度——横向滚动以后那两行的底色右半边就是空的。
+ * 所以让文件块自己撑到最宽一行（行头里再按 100% 铺开），底色跟着铺满整个滚动区。
+ */
+.diff-patch:not(.wrap) .diff-file {
+	min-width: max-content;
+}
+
+/* width: 0 让路径文字不参与最宽行的计算；min-width: 100% 再撑满文件块。 */
+.diff-patch:not(.wrap) .diff-file-head {
+	box-sizing: border-box;
+	width: 0;
+	min-width: 100%;
+}
+
 .diff-line.add {
 	background: color-mix(in srgb, var(--ok) 13%, transparent);
 }
-
 .diff-line.del {
 	background: color-mix(in srgb, var(--err) 13%, transparent);
 }
