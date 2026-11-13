@@ -26,9 +26,25 @@ export function TurnEditsCard({ turn }: { turn: TurnItem }) {
 	const deletions = groups.reduce((sum, group) => sum + group.deletions, 0);
 
 	const openGroup = (group: EditGroup) => {
-		const target = resolveOpenTarget(useStore.getState(), group.path);
-		if ('error' in target) {
-			showToast(target.error);
+		const state = useStore.getState();
+		// patch 头里可能是绝对路径（保留 `/`），比去前缀后的 group.path 更可靠。
+		// 绝对路径如果不在任何已注册 root 里，就不要退回去掉 `/` 的相对路径，
+		// 否则可能把同名文件开错。
+		const candidates = group.openPath.startsWith('/')
+			? [group.openPath]
+			: [group.openPath, group.path].filter(Boolean);
+		let target: ReturnType<typeof resolveOpenTarget> | null = null;
+		let error = '';
+		for (const candidate of candidates) {
+			const next = resolveOpenTarget(state, candidate);
+			if (!('error' in next)) {
+				target = next;
+				break;
+			}
+			error ||= next.error;
+		}
+		if (!target) {
+			showToast(error || '无法打开文件');
 			return;
 		}
 		// 生成中还没有 settled 统计：服务端 `turns` 已经包含当前这条用户消息。

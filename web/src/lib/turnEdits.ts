@@ -12,6 +12,8 @@ export type TurnItem = Extract<Item, { kind: 'turn' }>;
 
 export interface EditGroup {
 	path: string;
+	/** 打开文件用的原始路径：可能保留开头的 `/`（Pi 的 edit patch 常是绝对路径）。 */
+	openPath: string;
 	patches: string[];
 	additions: number;
 	deletions: number;
@@ -39,9 +41,12 @@ export function toolPathOf(tool: ToolRow): string | undefined {
  * 一个 edit patch 的解析结果按 tool 对象缓存：流式输出时正文每个 token
  * 都会重建 turn，但工具对象引用不变，没必要反复解析同一段 patch。
  */
-const editMetaCache = new WeakMap<ToolRow, { path: string; additions: number; deletions: number } | null>();
+const editMetaCache = new WeakMap<
+	ToolRow,
+	{ path: string; openPath: string; additions: number; deletions: number } | null
+>();
 
-function editMeta(tool: ToolRow): { path: string; additions: number; deletions: number } | null {
+function editMeta(tool: ToolRow): { path: string; openPath: string; additions: number; deletions: number } | null {
 	if (editMetaCache.has(tool)) return editMetaCache.get(tool) ?? null;
 	if (tool.name !== 'edit' || !tool.patch?.trim()) {
 		editMetaCache.set(tool, null);
@@ -53,7 +58,11 @@ function editMeta(tool: ToolRow): { path: string; additions: number; deletions: 
 		return null;
 	}
 	const path = diffPathKey(patchPaths(tool.patch)[0] ?? toolPathOf(tool) ?? '（未知文件）');
-	const meta = path ? { path, additions: parsed.additions, deletions: parsed.deletions } : null;
+	// diffPathKey 会去掉开头的 `/`，拿它去打开文件会把 root 前缀再拼一遍；
+	// 这里把 patch 头里的原始路径留一份，打开时优先按它解析。
+	const rawPath = parsed.files[0]?.newPath ?? parsed.files[0]?.oldPath ?? toolPathOf(tool) ?? '';
+	const openPath = rawPath.replace(/\\/g, '/') || path;
+	const meta = path ? { path, openPath, additions: parsed.additions, deletions: parsed.deletions } : null;
 	editMetaCache.set(tool, meta);
 	return meta;
 }
@@ -71,7 +80,9 @@ export function turnEditGroups(turn: TurnItem): EditGroup[] {
 		for (const tool of part.tools) {
 			const meta = editMeta(tool);
 			if (!meta || !tool.patch) continue;
-			const group = groups.get(meta.path) ?? { path: meta.path, patches: [], additions: 0, deletions: 0 };
+			const group =
+				groups.get(meta.path) ??
+				{ path: meta.path, openPath: meta.openPath, patches: [], additions: 0, deletions: 0 };
 			group.patches.push(tool.patch);
 			group.additions += meta.additions;
 			group.deletions += meta.deletions;
