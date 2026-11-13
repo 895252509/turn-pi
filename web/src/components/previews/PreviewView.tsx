@@ -8,6 +8,7 @@ import {
 	Maximize2,
 	Minimize2,
 	RefreshCw,
+	WrapText,
 } from 'lucide-react';
 import { ImagePreview } from '@/components/previews/ImagePreview';
 import { MarkdownPreview } from '@/components/previews/MarkdownPreview';
@@ -262,6 +263,7 @@ export function PreviewView({
 							aria-label={wrap ? '不换行' : '自动换行'}
 							onClick={() => setWrap((value) => !value)}
 						>
+							<WrapText aria-hidden="true" />
 							<span>换行</span>
 						</button>
 					) : null}

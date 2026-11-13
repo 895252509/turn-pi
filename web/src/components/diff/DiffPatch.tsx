@@ -14,7 +14,7 @@ const SIGN: Record<DiffLine['kind'], string> = {
  * 刻意不做语法高亮 / 词级 diff / 左右并排——先把“改了什么”看清，
  * 需要更强的对比再换 CodeMirror Merge。
  */
-export function DiffPatch({ patch }: { patch: string }) {
+export function DiffPatch({ patch, wrap = false }: { patch: string; wrap?: boolean }) {
 	const parsed = useMemo(() => parsePatch(patch), [patch]);
 
 	if (!patch.trim()) {
@@ -25,7 +25,7 @@ export function DiffPatch({ patch }: { patch: string }) {
 	}
 
 	return (
-		<div className="diff-patch" data-diff>
+		<div className={`diff-patch${wrap ? ' wrap' : ''}`} data-diff>
 			{parsed.files.map((file, fileIndex) => {
 				const name = diffFileDisplayName(file);
 				const additions = file.hunks.reduce(

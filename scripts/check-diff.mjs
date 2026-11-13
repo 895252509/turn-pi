@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const repoDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { parsePatch, patchPaths, diffPathKey } = await import(join(repoDir, 'web/src/lib/diff.ts'));
+const { pathForWorkspace } = await import(join(repoDir, 'web/src/lib/workspacePath.ts'));
 
 let failed = 0;
 let total = 0;
@@ -94,6 +95,26 @@ check(parsePatch(noNewline.replace(/\n/g, '\r\n')).additions === 1, 'CRLF 归一
 // ---------- 6. 路径比较 ----------
 check(diffPathKey('./a\\b.ts') === 'a/b.ts', '反斜杠 / ./ 归一化', diffPathKey('./a\\b.ts'));
 check(diffPathKey('/workspace/a.ts') === 'workspace/a.ts', '去掉开头的 /', diffPathKey('/workspace/a.ts'));
+
+// ---------- 7. 被去掉 `/` 的绝对路径仍能映射回 root 内相对路径 ----------
+// 回归：edit patch 头 `/workspace/repo/a.ts` 被 diffPathKey 变成
+// `workspace/repo/a.ts`，再按相对路径解析会拼成 root + `workspace/repo/a.ts`。
+const repoRoot = '/workspace/turn-pi';
+check(
+	pathForWorkspace('workspace/turn-pi/web/src/app.css', repoRoot) === 'web/src/app.css',
+	'补回 `/` 后按绝对路径解析',
+	pathForWorkspace('workspace/turn-pi/web/src/app.css', repoRoot),
+);
+check(
+	pathForWorkspace('/workspace/turn-pi/web/src/app.css', repoRoot) === 'web/src/app.css',
+	'保留 `/` 的绝对路径正常映射',
+	pathForWorkspace('/workspace/turn-pi/web/src/app.css', repoRoot),
+);
+check(
+	pathForWorkspace('web/src/app.css', repoRoot) === 'web/src/app.css',
+	'普通相对路径不受影响',
+	pathForWorkspace('web/src/app.css', repoRoot),
+);
 
 if (failed) {
 	console.error(`diff check: ${failed} 项失败`);
