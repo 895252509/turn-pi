@@ -2604,7 +2604,7 @@ assert(
 	$('.credential-request .composer-card-summary')?.lastElementChild?.classList.contains('composer-card-chevron'),
 	'展开箭头贴在卡片最右边（所有卡片共用）',
 );
-assert($('.credential-request .composer-card-content .credential-request-actions') !== null, '审批按钮属于卡片内容');
+assert($('.credential-request .composer-card-head .credential-request-actions') !== null, '审批按钮贴在头行右侧（默认卡只占两行）');
 assert($('.credential-request .credential-request-detail') === null, '审批卡默认只露头部');
 $('.credential-request-summary')?.click();
 await waitFor('展开审批详情', () => $('.credential-request .credential-request-detail') !== null);
@@ -2612,7 +2612,7 @@ assert(text('.credential-request .credential-request-detail').includes('git.exam
 assert(text('.credential-request .credential-request-detail').includes('提交 issue'), '展开后显示原因');
 $('.credential-request-summary')?.click();
 await waitFor('审批卡再点收到细条', () => $('.credential-request[data-state="peek"]') !== null);
-assert($('.credential-request .composer-card-peek') !== null, '完整形态再点一次只留 2px 细条');
+assert($('.credential-request .composer-card-peek') !== null, '完整形态再点一次只留细条');
 $('.credential-request .composer-card-peek')?.click();
 await waitFor('细条恢复默认形态', () => $('.credential-request[data-state="default"]') !== null);
 assert($('.credential-request .credential-request-actions') !== null, '细条点一下恢复默认形态和按钮');
@@ -2639,7 +2639,7 @@ for (const instance of MockEventSource.instances) {
 	});
 }
 await waitFor('审批超时收成细条', () => $('.credential-request-timeout[data-state="peek"]') !== null);
-assert($('.credential-request-timeout .composer-card-peek') !== null, '超时审批只露 2px 细条');
+assert($('.credential-request-timeout .composer-card-peek') !== null, '超时审批只留一条细边');
 await waitFor('超时后停止闪动', () => $('.session-row.approval-pending') === null);
 assert($('.session-row.approval-pending') === null, '超时后左侧会话行不再闪动');
 $('.credential-request-timeout .composer-card-peek')?.click();

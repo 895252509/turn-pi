@@ -43,7 +43,9 @@ interface ComposerCardProps {
 	summary?: ReactNode;
 	state: ComposerCardState;
 	onCycle: () => void;
-	/** 功能自己的内容：按钮、列表、详情都放这里，只在 default / expanded 显示。 */
+	/** 头行右侧的操作（审批按钮、超时提示…）：放这里按钮才能贴右，卡片也只需两行高。 */
+	actions?: ReactNode;
+	/** 功能自己的内容：列表、详情都放这里，只在 default / expanded 显示。 */
 	children?: ReactNode;
 	className?: string;
 	/** 具体功能想给摘要按钮加的类名（比如让测试/样式定位）。 */
@@ -57,6 +59,7 @@ export function ComposerCard({
 	summary,
 	state,
 	onCycle,
+	actions,
 	children,
 	className,
 	summaryClassName,
@@ -95,6 +98,7 @@ export function ComposerCard({
 					</span>
 					<ChevronUp className="composer-card-chevron" aria-hidden="true" />
 				</button>
+				{actions ? <div className="composer-card-head-actions">{actions}</div> : null}
 			</div>
 			<div className="composer-card-content">{children}</div>
 		</article>

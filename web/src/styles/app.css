@@ -2784,16 +2784,26 @@ body.drawer-open { overflow: hidden; }
 	--card-tone: var(--muted-2);
 	position: relative;
 	overflow: hidden;
-	border: 1px solid color-mix(in srgb, var(--card-tone) 28%, var(--line));
+	border: 1px solid color-mix(in srgb, var(--card-tone) 44%, var(--line));
 	border-bottom: 0;
 	border-radius: 13px 13px 0 0;
 	background: linear-gradient(
 		to bottom,
-		color-mix(in srgb, var(--card-tone) 6%, var(--panel-2)),
+		color-mix(in srgb, var(--card-tone) 11%, var(--panel-2)),
 		var(--panel-2)
 	);
 	box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.16);
 	transition: border-color 0.15s, background 0.15s;
+}
+/* 左边一条主题色竖条：审批（琥珀）/ 插话（橙）/ 排队（蓝）一眼分得清，
+   只靠背景那 11% 混色在深色底下几乎看不出来。 */
+.composer-card:not([data-state="peek"])::before {
+	content: "";
+	position: absolute;
+	inset: 0 auto 0 0;
+	width: 3px;
+	background: color-mix(in srgb, var(--card-tone) 72%, transparent);
+	pointer-events: none;
 }
 .composer-card + .composer-card { margin-top: 6px; }
 .composer-card[data-tone="neutral"] { --card-tone: var(--muted-2); }
@@ -2832,7 +2842,17 @@ body.drawer-open { overflow: hidden; }
 }
 .composer-card-peek:hover { background: color-mix(in srgb, var(--card-tone) 32%, transparent); }
 
-.composer-card-head { display: flex; align-items: center; gap: 8px; padding: 7px 8px 7px 9px; }
+/* 超时审批的细条抬高一截：它是「已经结束」的信息条，不是还等着点的卡，
+   3px 在深色底下基本看不见，也几乎点不中。 */
+.composer-card.credential-request-timeout[data-state="peek"] {
+	height: 11px;
+	border-top-width: 2px;
+	border-radius: 6px 6px 0 0;
+}
+
+.composer-card-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 11px; }
+/* 头行右侧的操作：按钮贴右、和标题同一行，卡片就只需要两行高 */
+.composer-card-head-actions { display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
 .composer-card-summary {
 	flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px;
 	padding: 0; border: 0; background: transparent; color: var(--text);
@@ -2868,7 +2888,7 @@ body.drawer-open { overflow: hidden; }
 .composer-card-actions .provider-card-btn { padding: 4px 7px; font-size: 10px; }
 .composer-card-actions .provider-card-btn svg { width: 11px; height: 11px; }
 .composer-card-detail {
-	padding: 0 10px 9px 44px;
+	padding: 0 10px 10px 11px;
 	animation: composerCardDetailIn 0.16s ease-out;
 }
 .composer-card-detail dl { display: grid; gap: 4px; margin: 0 0 6px; }
@@ -2883,8 +2903,8 @@ body.drawer-open { overflow: hidden; }
 	to { opacity: 1; transform: translateY(0); }
 }
 
-/* 凭据审批：功能自己的按钮和详情都放在卡片体内 */
-.credential-request-actions { padding: 0 10px 9px 44px; }
+/* 凭据审批：按钮在头行右侧，卡片体里只剩展开后的详情 */
+.credential-request-actions { justify-content: flex-end; padding: 0; }
 .credential-request-reason { color: var(--muted); }
 
 /* 超时审批：保留审批主题，但把色相压灰，和仍在等待的卡区分开 */
@@ -2904,12 +2924,15 @@ body.drawer-open { overflow: hidden; }
 .credential-request-timeout-label svg { width: 11px; height: 11px; flex: none; }
 
 /* 待发送队列：一张卡管整组，计数 / 全部收回 / 每条操作都在卡内 */
+/* 主题固定走蓝（--accent），和审批的琥珀（--warn）分成两套：
+   之前按内容在橙 / 蓝之间切，看着就像“没有主题”。插话 / 排队只在行内图标上区分。 */
+.composer-card.queue-card { --card-tone: var(--accent); }
 .queue-card-toolbar {
 	display: flex;
 	align-items: center;
 	gap: 8px;
 	min-width: 0;
-	padding: 0 10px 6px 44px;
+	padding: 0 10px 6px 11px;
 	color: var(--muted);
 	font-size: 10.5px;
 }
@@ -2938,7 +2961,7 @@ body.drawer-open { overflow: hidden; }
 }
 .queue-card-more {
 	margin: 0;
-	padding: 0 10px 7px 44px;
+	padding: 0 10px 7px 11px;
 	color: var(--muted);
 	font-size: 10.5px;
 }
@@ -3025,7 +3048,11 @@ body.drawer-open { overflow: hidden; }
 	background: color-mix(in srgb, var(--ok) 8%, var(--panel-2));
 }
 @media (max-width: 720px) {
-	.composer-card-stack { margin: 0 24px -1px; }
+	/* 窄屏：卡片离边更近，头行放不下按钮就整体换到第二行，靠右对齐 */
+	.composer-card-stack { margin: 0 12px -1px; }
+	.composer-card-head { flex-wrap: wrap; row-gap: 5px; padding: 6px 8px 6px 10px; }
+	.composer-card-head-actions { flex-basis: 100%; padding-left: 34px; }
+	.composer-card.credential-request-timeout[data-state="peek"] { height: 13px; }
 	.composer-card-detail { padding-left: 10px; }
 	.queue-card-toolbar { padding-left: 10px; flex-wrap: wrap; }
 	.queue-card-more { padding-left: 10px; }

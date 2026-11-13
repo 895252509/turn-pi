@@ -237,37 +237,38 @@ function CredentialRequestCard({
 			onCycle={onCycle}
 			className="credential-request"
 			summaryClassName="credential-request-summary"
+			actions={
+				<div className="composer-card-actions credential-request-actions">
+					<button
+						type="button"
+						className="provider-card-btn"
+						title="仅允许这一次使用"
+						onClick={() => onDecide('once')}
+					>
+						<Check aria-hidden="true" />
+						仅本次
+					</button>
+					<button
+						type="button"
+						className="provider-card-btn"
+						title="本会话一直允许，直到会话结束"
+						onClick={() => onDecide('session')}
+					>
+						<Layers aria-hidden="true" />
+						本会话
+					</button>
+					<button
+						type="button"
+						className="provider-card-btn danger"
+						title="拒绝这次请求"
+						onClick={() => onDecide('deny')}
+					>
+						<X aria-hidden="true" />
+						拒绝
+					</button>
+				</div>
+			}
 		>
-			<div className="composer-card-actions credential-request-actions">
-				<button
-					type="button"
-					className="provider-card-btn"
-					title="仅允许这一次使用"
-					onClick={() => onDecide('once')}
-				>
-					<Check aria-hidden="true" />
-					仅本次
-				</button>
-				<button
-					type="button"
-					className="provider-card-btn"
-					title="本会话一直允许，直到会话结束"
-					onClick={() => onDecide('session')}
-				>
-					<Layers aria-hidden="true" />
-					本会话
-				</button>
-				<button
-					type="button"
-					className="provider-card-btn danger"
-					title="拒绝这次请求"
-					onClick={() => onDecide('deny')}
-				>
-					<X aria-hidden="true" />
-					拒绝
-				</button>
-			</div>
-
 			{state === 'expanded' ? <CredentialRequestDetail request={request} /> : null}
 		</ComposerCard>
 	);
@@ -299,22 +300,24 @@ function TimedOutCredentialCard({
 			onCycle={onCycle}
 			className="credential-request credential-request-timeout"
 			summaryClassName="credential-request-summary"
+			actions={
+				<div className="composer-card-actions credential-request-actions credential-request-timeout-actions">
+					<span className="credential-request-timeout-label">
+						<Clock aria-hidden="true" />
+						已超时，自动拒绝
+					</span>
+					<button
+						type="button"
+						className="provider-card-btn"
+						title="收起这条超时记录"
+						onClick={onDismiss}
+					>
+						<X aria-hidden="true" />
+						知道了
+					</button>
+				</div>
+			}
 		>
-			<div className="composer-card-actions credential-request-actions credential-request-timeout-actions">
-				<span className="credential-request-timeout-label">
-					<Clock aria-hidden="true" />
-					已超时，自动拒绝
-				</span>
-				<button
-					type="button"
-					className="provider-card-btn"
-					title="收起这条超时记录"
-					onClick={onDismiss}
-				>
-					<X aria-hidden="true" />
-					知道了
-				</button>
-			</div>
 			{state === 'expanded' ? <CredentialRequestDetail request={request} timedOut /> : null}
 		</ComposerCard>
 	);
