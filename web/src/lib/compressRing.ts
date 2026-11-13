@@ -74,7 +74,8 @@ export interface CompressRingVisual {
 
 /**
  * 环色规则：
- * - `p <= reminder`：hue 145 → 0（绿 → 红），饱和度和明度缓慢加深；
+ * - `p <= reminder`：色相 145° → 0°，但按 (1-ratio)^1.6 往橘黄压，
+ *   半程就能到琥珀/橘黄，而不是卡在 70° 的浅黄；饱和度和明度同步加深；
  * - `p > reminder`：保持红色，继续提高饱和度、降低明度，光晕 2px → 14px。
  */
 export function compressRingVisual(percent: number, reminder: number): CompressRingVisual {
@@ -83,9 +84,9 @@ export function compressRingVisual(percent: number, reminder: number): CompressR
 
 	if (p <= line) {
 		const ratio = line > 0 ? p / line : 1;
-		const hue = 145 - 145 * ratio;
-		const saturation = 62 + 26 * ratio;
-		const lightness = 58 - 6 * ratio;
+		const hue = 145 * (1 - ratio) ** 1.6;
+		const saturation = 66 + 28 * ratio;
+		const lightness = 57 - 9 * ratio;
 		return {
 			color: `hsl(${hue.toFixed(1)} ${saturation.toFixed(1)}% ${lightness.toFixed(1)}%)`,
 			shadow: 'none',
