@@ -2820,6 +2820,9 @@ body.drawer-open { overflow: hidden; }
 .composer-card:has(+ .composer-card:not([data-state="peek"])) { padding-bottom: 10px; }
 /* 最下面那张要被输入框盖住 12px，留出高度给它 */
 .composer-card-stack > .composer-card:last-child:not([data-state="peek"]) { padding-bottom: 12px; }
+/* 万一最下面那张收成了细条（peek），就不能再压进输入框——它本身才 3–13px 高，
+   被 -12px 一盖就彻底看不见了，退回原来的 1px 贴合。 */
+.composer-card-stack:has(> .composer-card:last-child[data-state="peek"]) { margin-bottom: -1px; }
 .composer-card[data-tone="neutral"] { --card-tone: var(--muted-2); }
 .composer-card[data-tone="approval"] { --card-tone: var(--warn); }
 .composer-card[data-tone="steering"] { --card-tone: var(--tone-steer); }
