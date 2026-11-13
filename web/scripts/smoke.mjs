@@ -3332,6 +3332,16 @@ assert($('.samples button') !== null, '恢复会话不把视图切走');
 
 // ---------- 样式保真 ----------
 const current = readFileSync(`${WEB}/src/styles/app.css`, 'utf8');
+assert(
+	current.includes('.composer-card + .composer-card { margin-top: -10px; }') &&
+		!current.includes('.composer-card[data-state="peek"] + .composer-card { margin-top: 6px; }'),
+	'卡片叠压没有 peek 例外（否则两条细条之间又会出缝）',
+);
+assert(
+	/\.composer-card\[data-state="peek"\] \{\s*height: 22px/.test(current),
+	'细条高度够让输入框盖住一截（22px → 露 10px）',
+);
+assert(current.includes('.composer-card-stack > .composer-card:last-child:not([data-state="peek"]) { padding-bottom: 12px; }'), '最下面那张留出被输入框盖住的 12px');
 assert(current.includes('.panel {') && current.includes('.app.no-panel'), 'app.css 包含右栏工作台样式');
 assert(current.includes('width: min(960px, calc(100vw - 48px))'), 'PC 设置弹窗宽度加宽');
 const chatCss = readFileSync(`${WEB}/src/styles/chat.css`, 'utf8');

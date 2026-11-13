@@ -2807,18 +2807,16 @@ body.drawer-open { overflow: hidden; }
 	background: color-mix(in srgb, var(--card-tone) 72%, transparent);
 	pointer-events: none;
 }
-/* 叠层：后一张往上压进前一张的底部，两张卡之间不留缝（之前还留 6px，
-   下面那张的上圆角悬在缝上，看着割裂）。后一张在 DOM 里靠后，自然画在上面，
-   它的上圆角会盖住前一张的最后 10px——所以前一张的底部要留出这 10px，
-   不然最后一行文字会被吃掉。 */
+/* 叠层：所有卡片一律参与，包括细条（peek）。
+   后一张 margin-top: -10px 压进前一张，它 DOM 靠后、默认画在上面，上圆角盖住
+   前一张最后 10px，所以前一张留出 10px padding-bottom（否则最后一行文字被吃）。
+   细条以前留了 6px 例外，结果两张细条之间又出现缝（一蓝一琥珀两条平行线），
+   现在取消例外：细条也叠，只是它自己矮。 */
 .composer-card + .composer-card { margin-top: -10px; }
-/* 细条（peek）是 3–13px 的提示边，不能被相邻卡片盖掉，两头都退回小间距 */
-.composer-card[data-state="peek"] + .composer-card { margin-top: 6px; }
-.composer-card + .composer-card[data-state="peek"] { margin-top: 6px; }
 /* 高度抬一点：压上来的那 10px 不会挤到头行图标 */
 .composer-card:not([data-state="peek"]) { padding-top: 5px; }
-.composer-card:has(+ .composer-card:not([data-state="peek"])) { padding-bottom: 10px; }
-/* 最下面那张要被输入框盖住 12px，留出高度给它 */
+.composer-card:not([data-state="peek"]):has(+ .composer-card) { padding-bottom: 10px; }
+/* 最下面那张再被输入框盖住 12px，同样留出高度让位 */
 .composer-card-stack > .composer-card:last-child:not([data-state="peek"]) { padding-bottom: 12px; }
 .composer-card[data-tone="neutral"] { --card-tone: var(--muted-2); }
 .composer-card[data-tone="approval"] { --card-tone: var(--warn); }
@@ -2829,11 +2827,10 @@ body.drawer-open { overflow: hidden; }
 .composer-card[data-tone="danger"] { --card-tone: var(--err); }
 
 /* peek：卡片沉到输入框后面，只露一条带圆角的边。
-   高度要给够：靠前的 12px 被输入框盖住（与栈的 -12px 叠压配合），
-   剩下的 6px 才是看得见的那一条——之前 3px 高、又不压下去，
-   它和输入框的顶边就是两条平行的细线，看着就像断开了。 */
+   高度要给够：下面 12px 被输入框盖住（与栈的 -12px 叠压配合），
+   剩下的部分才是看得见的那一条。 */
 .composer-card[data-state="peek"] {
-	height: 18px;
+	height: 22px;
 	overflow: hidden;
 	border: 1px solid color-mix(in srgb, var(--card-tone) 42%, var(--line));
 	border-bottom: 0;
@@ -2862,7 +2859,7 @@ body.drawer-open { overflow: hidden; }
 /* 超时审批的细条抬高一截：它是「已经结束」的信息条，不是还等着点的卡，
    3px 在深色底下基本看不见，也几乎点不中。 */
 .composer-card.credential-request-timeout[data-state="peek"] {
-	height: 22px;
+	height: 26px;
 	border-radius: 10px 10px 0 0;
 }
 
@@ -3065,8 +3062,8 @@ body.drawer-open { overflow: hidden; }
 	.composer-card-stack > .composer-card:last-child:not([data-state="peek"]) { padding-bottom: 14px; }
 	.composer-card-head { flex-wrap: wrap; row-gap: 5px; padding: 6px 8px 6px 10px; }
 	.composer-card-head-actions { flex-basis: 100%; padding-left: 34px; }
-	.composer-card.credential-request-timeout[data-state="peek"] { height: 24px; }
-	.composer-card[data-state="peek"] { height: 20px; }
+	.composer-card.credential-request-timeout[data-state="peek"] { height: 28px; }
+	.composer-card[data-state="peek"] { height: 24px; }
 	.composer-card-detail { padding-left: 10px; }
 	.queue-card-more { padding-left: 10px; }
 	.queue-row { align-items: center; }
