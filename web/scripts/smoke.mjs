@@ -1985,7 +1985,7 @@ assert($('.composer-add')?.disabled === false, '历史消息加载完成后附�
 assert($('#compact')?.classList.contains('ring'), '压缩按钮和 CTX 环同尺寸');
 assert($('#compact')?.classList.contains('compress'), '压缩按钮使用压缩环样式');
 assert($('#compact')?.querySelector('.ring-icon svg') !== null, '压缩环中间保留压缩图标');
-assert($('#compact')?.querySelector('.ring-fill') !== null, '压缩环有上下文进度填充');
+assert($('#compact')?.querySelector('.ring-fill')?.getAttribute('stroke-dashoffset') === '0', '压缩环始终完整，不显示 CTX 进度');
 $('#compact').click();
 await waitFor('发起压缩', () => compactCalls === 1 && releaseCompact);
 await waitFor('压缩中禁用发送', () => $('#send').disabled === true);
