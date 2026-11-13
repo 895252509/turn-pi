@@ -1649,7 +1649,6 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 .ring.ctx.hot .ring-val { color: var(--warn); }
 /* 压缩按钮：和 CTX / 缓存环同尺寸；颜色由上下文百分比和提醒线决定 */
 .ring.compress {
-	margin-left: 2px;
 	border-radius: 50%;
 	box-shadow: var(--compress-shadow, none);
 	transition: box-shadow 0.3s ease;
