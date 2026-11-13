@@ -2805,7 +2805,17 @@ body.drawer-open { overflow: hidden; }
 	background: color-mix(in srgb, var(--card-tone) 72%, transparent);
 	pointer-events: none;
 }
-.composer-card + .composer-card { margin-top: 6px; }
+/* 叠层：后一张往上压进前一张的底部，两张卡之间不留缝（之前还留 6px，
+   下面那张的上圆角悬在缝上，看着割裂）。后一张在 DOM 里靠后，自然画在上面，
+   它的上圆角会盖住前一张的最后 10px——所以前一张的底部要留出这 10px，
+   不然最后一行文字会被吃掉。 */
+.composer-card + .composer-card { margin-top: -10px; }
+/* 细条（peek）是 3–13px 的提示边，不能被相邻卡片盖掉，两头都退回小间距 */
+.composer-card[data-state="peek"] + .composer-card { margin-top: 6px; }
+.composer-card + .composer-card[data-state="peek"] { margin-top: 6px; }
+/* 高度抬一点：压上来的那 10px 不会挤到头行图标 */
+.composer-card:not([data-state="peek"]) { padding-top: 5px; }
+.composer-card:has(+ .composer-card:not([data-state="peek"])) { padding-bottom: 10px; }
 .composer-card[data-tone="neutral"] { --card-tone: var(--muted-2); }
 .composer-card[data-tone="approval"] { --card-tone: var(--warn); }
 .composer-card[data-tone="steering"] { --card-tone: var(--tone-steer); }
