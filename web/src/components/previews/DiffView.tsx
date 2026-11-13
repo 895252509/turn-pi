@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ExternalLink, FileText, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ExternalLink, FileText, RefreshCw, WrapText } from 'lucide-react';
 import { DiffPatch } from '@/components/diff/DiffPatch';
 import { diffTabTitle, diffTabTooltip, type PanelTab } from '@/lib/panel';
 import { describeGitError, loadGitDiff } from '@/lib/git';
@@ -26,6 +26,7 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 	const [loading, setLoading] = useState(false);
 	const [error, setError] = useState('');
 	const [reload, setReload] = useState(0);
+	const [wrap, setWrap] = useState(false);
 
 	const seq = useRef(0);
 	const lastTick = useRef(refreshTick);
@@ -167,6 +168,16 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 				</span>
 				<div className="preview-actions">
 					<span className="diff-scope-badge">{scopeLabel}</span>
+					<button
+						type="button"
+						className={`preview-btn${wrap ? ' active' : ''}`}
+						title={wrap ? '不换行' : '自动换行'}
+						aria-label={wrap ? '不换行' : '自动换行'}
+						onClick={() => setWrap((value) => !value)}
+					>
+						<WrapText aria-hidden="true" />
+						<span>换行</span>
+					</button>
 					{stats ? (
 						<span className="diff-scope-stats">
 							<span className="diff-add-stat">+{stats.additions}</span>
@@ -183,7 +194,8 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 							onClick={openCurrentFile}
 						>
 							<FileText aria-hidden="true" />
-							<span>打开文件内容</span>
+							<span className="open-file-label-wide">打开文件内容</span>
+							<span className="open-file-label-short">打开</span>
 						</button>
 					) : null}
 					{gitSource ? (
@@ -224,7 +236,7 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 									{turnPatches.length > 1 ? (
 										<span className="turn-edit-index">第 {index + 1} 次 edit</span>
 									) : null}
-									<DiffPatch patch={patch} />
+									<DiffPatch patch={patch} wrap={wrap} />
 								</div>
 							))}
 						</div>
@@ -259,7 +271,7 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 						<div className="preview-banner subtle">比较基准：HEAD → 磁盘（含已暂存与未暂存）</div>
 					) : null}
 					<div className="preview-body diff-body">
-						{data ? <DiffPatch patch={data.patch} /> : null}
+						{data ? <DiffPatch patch={data.patch} wrap={wrap} /> : null}
 					</div>
 				</>
 			)}

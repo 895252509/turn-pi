@@ -2644,6 +2644,9 @@ body.drawer-open { overflow: hidden; }
 	.preview-path { display: none; }
 	.preview-actions { gap: 1px; }
 	.preview-btn span { display: none; }
+	/* 移动端「打开文件内容」收成小按钮：只留一个「打开」，再窄就只剩图标 */
+	.preview-open-file { padding: 4px 5px; }
+	.preview-open-file .open-file-label-short { display: inline; }
 	.only-desktop { display: none !important; }
 	.settings-backdrop { padding: 8px; }
 	.settings-dialog {
@@ -2704,6 +2707,7 @@ body.drawer-open { overflow: hidden; }
 	}
 	/* 顶部提示要让开刘海 / 状态栏 */
 	.toast.top { top: calc(10px + env(safe-area-inset-top, 0px)); }
+	.preview-open-file .open-file-label-short { display: none; }
 }
 
 /* 触屏设备不要粘住 hover 态 */
