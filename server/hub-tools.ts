@@ -37,20 +37,20 @@ export interface HubToolHost {
 }
 
 const SPAWN_GUIDELINES = [
-	'派活前先确认现有岗位里没有更合适的（看 description / domain），没有再从 base fork；fork 太便宜，会很快长出一堆没人认识的岗位。',
-	'goal 要写清「做什么 + 验收标准」：worker 只看得到这一段，不会自动继承你脑子里的上下文。',
-	'代码类任务让 worker 在 worktree 里跑（默认有写工具就会开）；不要向 worker 转述凭据，它有自己的 cred_list / cred_use。',
-	'一个任务只做一件事。需要并行的拆成多个任务，别把三件事塞进一个 goal。',
+	'hub_spawn 之前先用 hub_roster 确认现有岗位里没有更合适的（看 description / domain），没有再从 base fork；fork 太便宜，会很快长出一堆没人认识的岗位。',
+	'hub_spawn 的 goal 要写清「做什么 + 验收标准」：worker 只看得到这一段，不会自动继承你脑子里的上下文。',
+	'hub_spawn 派代码类任务时让 worker 在 worktree 里跑（默认有写工具就会开）；不要向 worker 转述凭据，它有自己的 cred_list / cred_use。',
+	'hub_spawn 一个任务只做一件事：需要并行的拆成多个任务，别把三件事塞进一个 goal。',
 ];
 
 const SEND_GUIDELINES = [
-	'只给自己派出的班次发话；任务结束后不能续写，要接着干就新开一个任务。',
-	'班次在生成中时消息会排队（followUp），不会打断当前轮。',
+	'hub_send 只给自己派出的班次发话；任务结束后不能续写，要接着干就新开一个任务（hub_spawn）。',
+	'hub_send 在班次生成中时排队（followUp），不会打断当前轮。',
 ];
 
 const CANCEL_GUIDELINES = [
-	'取消是不可逆的：任务落 cancelled，班次会话保留可看，但不能再 hub_report。',
-	'发现派错了（岗位不对、目标写错）先取消再重派，不要用 hub_send 硬掰。',
+	'hub_cancel 取消是不可逆的：任务落 cancelled，班次会话保留可看，但不能再 hub_report。',
+	'hub_cancel 用于派错了（岗位不对、目标写错）：先取消再重派，不要用 hub_send 硬掰。',
 ];
 
 const hubSpawnMeta = {
@@ -125,12 +125,12 @@ const hubCancelMeta = {
 
 const STATUS_GUIDELINES = [
 	'查进度用 hub_status，不要在 hub_spawn 之后反复 hub_send 催。',
-	'结果到了会进你的收件箱，下一次你运行时自动带上；不用轮询等它。',
+	'hub_status 不用轮询：结果到了会进你的收件箱，下一次你运行时自动带上。',
 ];
 
 const ROSTER_GUIDELINES = [
-	'派活前先看目录：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多。',
-	'岗位的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
+	'hub_roster 派活前先看：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多。',
+	'hub_roster 里的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
 ];
 
 const hubStatusMeta = {
@@ -162,10 +162,10 @@ const hubRosterMeta = {
 } satisfies ToolMeta;
 
 const REPORT_GUIDELINES = [
-	'收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
-	'did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
-	'这是记忆，不是能力变更：它不会改你的工具、技能或模型，也不能替你升级权限。',
-	'不确定的事实不要写成结论；证据给文件路径、命令或链接。',
+	'hub_report 收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
+	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
+	'hub_report 写的是记忆，不是能力变更：它不会改你的工具、技能或模型，也不能替你升级权限。',
+	'hub_report 里不确定的事实不要写成结论；证据给文件路径、命令或链接。',
 ];
 
 const hubReportMeta = {
@@ -200,10 +200,10 @@ const hubReportMeta = {
 } satisfies ToolMeta;
 
 const MEMORY_GUIDELINES = [
-	'MEMORY.md 是给下一个班次看的：写可复用的做法、坑、工具组合和偏好，不写这次任务的流水账。',
-	'覆盖写：先 read，再把旧内容里有用的合并进来；上限 4096 字符，超了先删过时的。',
-	'只写自己的岗位记忆；别的岗位的记忆看不到也改不了。',
-	'写完只对下一个班次生效；这一轮你刚写的内容就在工具结果里，不用重复读。',
+	'hub_memory 写的 MEMORY.md 是给下一个班次看的：写可复用的做法、坑、工具组合和偏好，不写这次任务的流水账。',
+	'hub_memory 的 write 是覆盖写：先 read，再把旧内容里有用的合并进来；上限 4096 字符，超了先删过时的。',
+	'hub_memory 只能写自己的岗位记忆；别的岗位的记忆看不到也改不了。',
+	'hub_memory 写完只对下一个班次生效；这一轮你刚写的内容就在工具结果里，不用重复读。',
 ];
 
 const hubMemoryMeta = {

@@ -19,9 +19,11 @@ import {
 import {
 	DEFAULT_CUSTOM_TOOLS,
 	PINNED_CUSTOM_TOOLS,
+	createSpecSectionsApplier,
 	resolveAgentSpec,
 	specFingerprint,
 	specLoaderOptions,
+	specSections,
 } from './agent-spec.ts';
 import { appendToolAudit } from './tool-audit.ts';
 import { createSessionLoader, type CodemodeMode } from './session-config.ts';
@@ -47,7 +49,7 @@ import {
 	touchWorktree,
 	worktreeForCwd,
 } from './worktrees.ts';
-import { createWorktreeGuidanceExtension } from './worktree-guidance.ts';
+import { worktreeSections } from './worktree-guidance.ts';
 export const AGENT_DIR = process.env.PI_AGENT_DIR ?? '/root/.pi/agent';
 const PROVIDER = process.env.PI_PROVIDER ?? 'opencode-go';
 const MODEL_ID = process.env.PI_MODEL ?? 'deepseek-v4.1-flash';
@@ -1990,8 +1992,11 @@ export class Chat {
 			this.toolSpecs = staticToolSpecs();
 		}
 
-		// CARD → spec 是唯一映射：prompt / 技能 / codemode 都从 spec 走，不再在这里现拼。
+		// CARD → spec 是唯一映射：prompt / 技能 / 段 / codemode 都从 spec 走，不再在这里现拼。
 		const spec = resolveAgentSpec(this.card ?? { id: this.agentId });
+		// 段表在**建会话时**渲染一次（此时 cwd 已定稿，见 init 开头），之后每轮原样写回：
+		// pi 会自己 diff，稳定段零代价；见 docs/agent-spec.md §3.2。
+		const sectionTable = { ...specSections(spec), ...worktreeSections(this.cwd) };
 		const loader = createSessionLoader(
 			specLoaderOptions(
 				spec,
@@ -2001,11 +2006,7 @@ export class Chat {
 					knownTools: this.toolSpecs.map((tool) => tool.name),
 					skillEntries: this.skillEntries,
 					skillPaths,
-					// worktree 会话额外注入工作流程提示：cwd 不在 worktree 里时它自己什么都不做。
-					extraFactories: [
-						injector,
-						createWorktreeGuidanceExtension({ cwd: () => this.cwd, mode: () => 'auto' }),
-					],
+					extraFactories: [injector, createSpecSectionsApplier(sectionTable)],
 				},
 				{
 					codemode: this.codemode,

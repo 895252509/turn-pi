@@ -46,6 +46,7 @@ appliesTo: [hr, payroll]
 tools: [read, grep, find, ls, bash, edit, write]
 mcp: [github]                # 选中的 MCP 服务器；翻译成 mcp__github__* 后进 allowlist
 skills: [pdf@sha256:9f2c…]   # 钉住的技能引用（treeHash 前缀）；空 = 没有技能
+sections: [docs, agent]      # 提示词段（注册表里的名字）；空/省略 = 不覆盖，pi 基线原样保留
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
 description: 薪酬分摊              # 新增：新对话选择器里的一行说明
@@ -67,7 +68,8 @@ status: active
    引用格式 `name` 或 `name@sha256:<treeHash 前缀>`，hash 决定「钉的是哪一份」，对不上就当没钉（不静默换成别的版本）。
    **技能正文不注入**：system prompt 里只有 name + description + 绝对路径，模型用 `read` 自己读——所以钉了技能却没有 `read` / `bash` 的卡，预览会告警。
 3. **`cred_list / cred_use` 关不掉**。它们是产品固定出口，建会话时总会被加回 allowlist（页面显示「固定」）。
-4. **中枢工具只给主脑**：`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel` 只应出现在 `kind: orchestrator` 的卡上；`hub_report` **不写进 CARD**，由 resolver 按会话的任务注入。
+4. **`sections` 是「覆盖/追加段」，不是「追加正文」**。`[]` = 一个段都不动，pi 的 `<docs>` 等基线原样保留（改 pi 本体的会话就该这样）；选了 `docs` 才把 pi 的文档指针换成 `server/prompt-sections.ts` 里那份 turn-pi 文档地图。段文本**不进 CARD**：文本在代码里，卡里只写名字，免得 10 张卡 10 份副本各自漂移。`worktree` 不是可选项——它由会话事实自动注入，写进 CARD 会报错。
+5. **中枢工具只给主脑**：`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel` 只应出现在 `kind: orchestrator` 的卡上；`hub_report` **不写进 CARD**，由 resolver 按会话的任务注入。
 
 ## 2.1 base 的正文是**岗位基线**，不是维护说明
 

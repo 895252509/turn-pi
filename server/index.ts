@@ -105,6 +105,7 @@ import {
 	saveAgent,
 	toolRegistry,
 } from './agents.ts';
+import { SECTIONS } from './agent-spec.ts';
 
 const PORT = Number(process.env.PORT ?? 44100);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -489,7 +490,14 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 					// 配置里找不到的服务器按 codemode 处理：宁可多要求脚本，也不要"选上了却调不到"。
 					requiresCodemode: (agent.mcp ?? []).some((name) => exposure.get(name) ?? true),
 				}));
-				return json(res, 200, { agents: agentsWithFlags, tools, skills, pinnedTools: PINNED_TOOLS });
+				return json(res, 200, {
+					agents: agentsWithFlags,
+					tools,
+					skills,
+					pinnedTools: PINNED_TOOLS,
+					// 注册表名单：前端只负责勾选，具体段名以服务端为准。
+					promptSections: Object.keys(SECTIONS),
+				});
 			} catch (error) {
 				return json(res, 500, { error: error instanceof Error ? error.message : String(error) });
 			}

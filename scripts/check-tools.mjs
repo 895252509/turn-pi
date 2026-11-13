@@ -16,8 +16,10 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const {
 	CUSTOM_TOOL_META,
+	CUSTOM_TOOL_META_RAW,
 	createCustomTools,
 } = await import(join(root, 'server/custom-tools.ts'));
+const { withToolName } = await import(join(root, 'server/tool-types.ts'));
 const { HUB_TOOL_META } = await import(join(root, 'server/hub-tools.ts'));
 const {
 	DEFAULT_ENV_TOOL_NAMES,
@@ -104,6 +106,41 @@ for (const [index, tool] of built.entries()) {
 	ok(`${tool.name}: description / parameters 与元数据同源`, tool.description === meta.description && tool.parameters === meta.parameters);
 	ok(`${tool.name}: promptGuidelines 与元数据同源`, JSON.stringify(tool.promptGuidelines ?? []) === JSON.stringify(meta.promptGuidelines ?? []));
 }
+
+// ── 3b. guidelines 必须点名自己的工具 ─────────────────────────────────────
+// `<rules>` 是平铺的（没有分组标题、没有工具名前缀），模型只能靠句子本身判断归属。
+// 两条要求同时成立：写的时候每句都点名（RAW）；归一化是兜底而不是主力（CUSTOM === RAW）。
+const named = (tool) =>
+	(tool.promptGuidelines ?? []).every((rule) => rule.toLowerCase().includes(tool.name.toLowerCase()));
+const unnamed = [...CUSTOM_TOOL_META_RAW, ...HUB_TOOL_META].filter((tool) => !named(tool));
+ok(
+	'每条 guideline 都点了自己的工具名（源文本，不靠兜底）',
+	unnamed.length === 0,
+	unnamed.map((tool) => tool.name).join(', '),
+);
+ok(
+	'归一化当前是 no-op（说明没有靠兜底前缀凑数）',
+	JSON.stringify(CUSTOM_TOOL_META) === JSON.stringify(CUSTOM_TOOL_META_RAW),
+);
+const guard = withToolName({ name: 'demo_tool', promptGuidelines: ['already demo_tool here', 'no name', '  '] });
+ok(
+	'兜底：未点名的 guideline 会被加上 `<name>: ` 前缀，空串被丢掉',
+	JSON.stringify(guard.promptGuidelines) === JSON.stringify(['already demo_tool here', 'demo_tool: no name']),
+	JSON.stringify(guard.promptGuidelines),
+);
+ok(
+	'兜底幂等：再过一遍不变',
+	JSON.stringify(withToolName(guard)) === JSON.stringify(guard),
+);
+ok(
+	'注册给 SDK 的工具与注册表同一份 guideline 文本',
+	createCustomTools({ chatId: 'check', sessionId: 'check', cwd: process.cwd(), emit() {}, turn: () => 1 })
+		.filter((tool) => CUSTOM_TOOL_META.some((meta) => meta.name === tool.name))
+		.every((tool) => {
+			const meta = CUSTOM_TOOL_META.find((item) => item.name === tool.name);
+			return JSON.stringify(tool.promptGuidelines) === JSON.stringify(meta.promptGuidelines);
+		}),
+);
 
 // ── 4. 目录形状 ──────────────────────────────────────────────────────────
 const specs = staticToolSpecs();

@@ -49,8 +49,12 @@ await worktrees.initWorktrees();
 const guidance = await import(join(serverDir, 'worktree-guidance.ts'));
 
 let failed = 0;
+let passed = 0;
 const check = (ok, message) => {
-	if (ok) return;
+	if (ok) {
+		passed += 1;
+		return;
+	}
 	failed += 1;
 	console.error(`FAIL: ${message}`);
 };
@@ -88,37 +92,52 @@ check(guidance.shouldInjectWorktreeNotes('auto', { id: 'wt_x' }) === true, 'auto
 check(guidance.shouldInjectWorktreeNotes('auto', undefined) === false, '非 worktree 不该注入');
 check(guidance.shouldInjectWorktreeNotes('off', { id: 'wt_x' }) === false, '策略 off 不该注入');
 
-// 4. 扩展行为：真 worktree
+// 4. 段：真 worktree
 const wt = await worktrees.createWorktree({ workspaceId: 'workspace' });
-const mounted = {};
-const pi = { on: (name, handler) => { mounted[name] = handler; } };
-guidance.createWorktreeGuidanceExtension({ cwd: () => wt.path, mode: () => 'auto' })(pi);
-check(typeof mounted.before_agent_start === 'function', '扩展应注册 before_agent_start');
-const out = await mounted.before_agent_start({ type: 'before_agent_start', systemPrompt: 'BASE PROMPT' });
-check(Boolean(out?.systemPrompt?.startsWith('BASE PROMPT')), '应保留原 systemPrompt');
-check(Boolean(out?.systemPrompt?.includes(wt.branch)), '注入块应带真实分支名');
-check(Boolean(out?.systemPrompt?.includes(wt.path)), '注入块应带真实检出路径');
-check(!out?.message, '不该额外注入可见 custom message');
+const table = guidance.worktreeSections(wt.path);
+check(Object.keys(table).length === 1 && typeof table.worktree === 'string', 'worktree 会话应产出一个 worktree 段');
+check(table.worktree.startsWith(guidance.WORKTREE_PROMPT_MARKER), '段首句应是固定标记');
+check(table.worktree.includes(wt.branch), '段应带真实分支名');
+check(table.worktree.includes(wt.path), '段应带真实检出路径');
+check(!('addendum' in table), '段不该走 appendSystemPrompt');
 
-// 幂等：本轮已经带标记就不再追加
-const again = await mounted.before_agent_start({ type: 'before_agent_start', systemPrompt: out.systemPrompt });
-check(again === undefined, '同一轮重复触发不该叠第二份');
-const doubled = await mounted.before_agent_start({ type: 'before_agent_start', systemPrompt: 'BASE ' + guidance.WORKTREE_PROMPT_MARKER });
-check(doubled === undefined, '带标记的提示词（热重载/其它处理器）不该再追加');
-
-// 空提示词也能注入
-const empty = await mounted.before_agent_start({ type: 'before_agent_start', systemPrompt: '' });
-check(empty?.systemPrompt?.startsWith(guidance.WORKTREE_PROMPT_MARKER), '空提示词应直接得到注入块');
+// 段是冻结表：同一份表写回两轮，options 逐字节相同（diff 为 undefined = 零缓存代价）
+const specModule = await import(join(serverDir, 'agent-spec.ts'));
+const written = [];
+const pi = {
+	on: (name, handler) => {
+		if (name === 'before_agent_start') written.push(handler);
+	},
+};
+specModule.createSpecSectionsApplier(Object.freeze({ ...table }))(pi);
+check(written.length === 1, 'applier 应注册一个 before_agent_start');
+const runOnce = async () => {
+	const options = { cwd: '/tmp/demo', sections: {} };
+	for (const handler of written) await handler({ systemPromptOptions: options });
+	return options;
+};
+const first = await runOnce();
+const second = await runOnce();
+check(first.sections.worktree === table.worktree, '段文本应原样写回 systemPromptOptions.sections');
+check(JSON.stringify(first) === JSON.stringify(second), '两轮写回必须逐字节相同');
 
 // 5. 逐会话开关：off 静默
-const offMounted = {};
-guidance.createWorktreeGuidanceExtension({ cwd: () => wt.path, mode: () => 'off' })({ on: (name, handler) => { offMounted[name] = handler; } });
-check((await offMounted.before_agent_start({ systemPrompt: 'BASE' })) === undefined, '策略 off 时扩展应完全静默');
+check(JSON.stringify(guidance.worktreeSections(wt.path, 'off')) === '{}', '策略 off 时不产出段');
 
 // 6. 非 worktree 工作区：默认 auto 也不注入
-const plainMounted = {};
-guidance.createWorktreeGuidanceExtension({ cwd: () => repo, mode: () => 'auto' })({ on: (name, handler) => { plainMounted[name] = handler; } });
-check((await plainMounted.before_agent_start({ systemPrompt: 'BASE' })) === undefined, '普通会话不该被注入这段提示');
+check(JSON.stringify(guidance.worktreeSections(repo)) === '{}', '普通会话不该产出 worktree 段');
+
+// 7. worktree 段由会话事实注入，CARD 不能选
+check(
+	(specModule.SESSION_FACT_SECTIONS ?? []).includes('worktree'),
+	'worktree 应被标成会话事实段（CARD 写了要报错）',
+);
+check(
+	specModule.specProblems({ ...specModule.resolveAgentSpec({ id: 'x', sections: ['worktree'] }) }, { knownTools: [] }).some((p) =>
+		p.includes('会话事实'),
+	),
+	'CARD 里写 worktree 段应被判为问题',
+);
 
 await worktrees.removeWorktree(wt.id, { force: true });
 rmSync(root, { recursive: true, force: true });
@@ -126,4 +145,4 @@ if (failed) {
 	console.error(`worktree-guidance check: ${failed} 项失败`);
 	process.exit(1);
 }
-console.log('worktree-guidance check: ok (26/26)');
+console.log(`worktree-guidance check: ok (${passed}/${passed})`);

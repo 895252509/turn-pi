@@ -37,6 +37,8 @@ const {
 	specSessionInputs,
 	specSections,
 	createSpecSectionsApplier,
+	specFingerprint,
+	SESSION_FACT_SECTIONS,
 } = await import(join(root, 'server/agent-spec.ts'));
 const { TOOLS } = await import(join(root, 'server/chat.ts'));
 
@@ -168,6 +170,52 @@ const emptyPi = fakePi();
 createSpecSectionsApplier({})(emptyPi);
 ok('空表不注册钩子', emptyPi.handlers.length === 0);
 delete SECTIONS['frozen-section'];
+
+// ── 1c. 真实注册表：默认保留 pi 基线，声明才覆盖 ─────────────────────────
+const { SECTION_TEXT } = await import(join(root, 'server/prompt-sections.ts'));
+ok('注册表里有 docs / agent 两段', Boolean(SECTIONS.docs) && Boolean(SECTIONS.agent));
+ok('默认（sections: []）不产生段表', Object.keys(specSections(spec)).length === 0);
+
+const plain = buildSystemPromptSections({ cwd: '/tmp/demo', selectedTools: [] });
+ok('基线里有 pi 的 <docs> 段', typeof plain.docs === 'string' && plain.docs.includes('Pi documentation'));
+
+const docsTable = specSections({ ...spec, sections: ['docs'] });
+ok(
+	'声明 docs → 段文本就是注册表文本（且不再提 pi 文档主题清单）',
+	docsTable.docs === SECTION_TEXT.docs && !docsTable.docs.includes('Pi documentation'),
+	JSON.stringify(Object.keys(docsTable)),
+);
+
+const docsPi = fakePi();
+createSpecSectionsApplier(docsTable)(docsPi);
+const withDocs = buildSystemPromptSections(await runHandlers(docsPi.handlers, freshOptions()));
+ok('写回后 <docs> 被替换（不是追加新段）', withDocs.docs === `<docs>\n${SECTION_TEXT.docs}\n</docs>`, String(withDocs.docs).slice(0, 80));
+ok('覆盖后不再出现 pi 文档指针', !withDocs.docs.includes('Pi documentation'));
+
+const docsRun1 = await runHandlers(docsPi.handlers, freshOptions());
+const docsRun2 = await runHandlers(docsPi.handlers, freshOptions());
+ok(
+	'真实段两轮写回一致（diff 为 undefined）',
+	diffSystemPromptSections(buildSystemPromptSections(docsRun1), buildSystemPromptSections(docsRun2)) === undefined,
+);
+
+// 指纹：段名单与段文本都要覆盖，编排字段不覆盖
+const baseSpec = resolveAgentSpec(card());
+ok('改 sections 名单 → 指纹变', specFingerprint({ ...baseSpec, sections: ['docs'] }) !== specFingerprint(baseSpec));
+ok('改 description → 指纹不变', specFingerprint({ ...baseSpec, description: '别的说明' }) === specFingerprint(baseSpec));
+SECTIONS['fingerprint-section'] = () => 'A';
+const fpA = specFingerprint(resolveAgentSpec({ ...card(), sections: ['fingerprint-section'] }));
+SECTIONS['fingerprint-section'] = () => 'B';
+const fpB = specFingerprint(resolveAgentSpec({ ...card(), sections: ['fingerprint-section'] }));
+delete SECTIONS['fingerprint-section'];
+ok('段文本变 → 指纹变（改文案不能静默生效）', fpA !== fpB);
+
+// 会话事实段：CARD 写了要报错（它是自动注入的，不是可选项）
+ok('worktree 被标成会话事实段', (SESSION_FACT_SECTIONS ?? []).includes('worktree'));
+ok(
+	'CARD 里写 worktree 段被判为问题',
+	specProblems({ ...spec, sections: ['worktree'] }, ctx).some((problem) => problem.includes('会话事实')),
+);
 
 // ── 2. 报错（不许静默跳过） ────────────────────────────────────────────────
 for (const [field, patch] of [
