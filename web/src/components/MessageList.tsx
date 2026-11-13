@@ -10,6 +10,7 @@ import { copyText } from '@/lib/clipboard';
 import { formatDuration, formatK } from '@/lib/format';
 import { fileRefRawUrl, formatFileRef } from '@/lib/fileRef';
 import { renderMarkdown } from '@/lib/markdown';
+import { patchInTurnEdits } from '@/lib/turnEdits';
 import { canOpenFile, useStore } from '@/lib/store';
 import type { CodemodeMode, Item, RetryState, ToolRow, TurnHistoryStats, TurnOverviewItem } from '@/lib/types';
 
@@ -212,7 +213,14 @@ const ToolRowView = memo(function ToolRowView({ tool }: { tool: ToolRow }) {
 					) : !args ? (
 						<div className="tool-empty">没有更多详情</div>
 					) : null}
-					{tool.patch ? (
+					{tool.patch && patchInTurnEdits(tool.name) ? (
+						<div className="tool-section tool-diff-note">
+							<div className="tool-empty">
+								diff 已收进本条回复末尾的「本轮编辑」，点文件名在右栏看
+							</div>
+						</div>
+					) : null}
+					{tool.patch && !patchInTurnEdits(tool.name) ? (
 						<div className="tool-section tool-diff">
 							<div className="tool-kicker">diff</div>
 							<DiffPatch patch={tool.patch} />

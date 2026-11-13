@@ -1576,13 +1576,16 @@ historyTool?.querySelector('.tool-expand')?.click();
 await waitFor('收起历史工具', () => historyTool?.querySelector('.tool-body') == null);
 assert(historyTool?.querySelector('.tool-expand')?.getAttribute('aria-expanded') === 'false', '再次点击收起工具');
 
-// 历史 edit 的 patch：展开工具行直接显示 diff
+// 历史 edit 的 patch：不再塞在工具行里，统一收进轮末「本轮编辑」
 const editTool = $$('.msg.assistant .tools .tool').find((node) => node.textContent.includes('edit'));
 assert(editTool !== undefined, '历史 edit 工具行存在');
 editTool?.querySelector('.tool-expand')?.click();
-await waitFor('edit 工具行显示 patch', () => editTool?.querySelector('.tool-diff .diff-line.add') != null);
-assert(text('.msg.assistant .tool-diff .diff-file-name').includes('a.ts'), 'edit patch 显示文件路径');
-assert($$('.msg.assistant .tool-diff .diff-line.del').length === 1, 'edit patch 删除行单独上色');
+await waitFor('展开 edit 工具行', () => editTool?.querySelector('.tool-body') != null);
+assert(editTool?.querySelector('.tool-diff') == null, 'edit 工具行不再画 diff（已在轮末汇总）');
+assert(
+	editTool?.querySelector('.tool-diff-note')?.textContent.includes('本轮编辑'),
+	'edit 工具行提示 diff 已收进本轮编辑',
+);
 editTool?.querySelector('.tool-expand')?.click();
 await waitFor('收起 edit 工具', () => editTool?.querySelector('.tool-body') == null);
 
@@ -2695,9 +2698,14 @@ source.emit('tool', {
 	patch: HISTORY_EDIT_PATCH,
 });
 await waitFor('实时 edit 行结束', () => liveEdit?.className === 'tool ok');
+// 实时 edit：patch 不再画在工具行里，流式时也只提示一句（收尾时轮末卡片会出来）
 liveEdit?.querySelector('.tool-expand')?.click();
-await waitFor('实时 edit 显示 patch', () => liveEdit?.querySelector('.tool-diff .diff-line.add') != null);
-assert(liveEdit?.querySelector('.tool-diff .diff-file-name')?.textContent.includes('a.ts'), '实时 edit patch 直接渲染');
+await waitFor('实时 edit 展开', () => liveEdit?.querySelector('.tool-body') != null);
+assert(liveEdit?.querySelector('.tool-diff') == null, '实时 edit 不在工具行画 diff');
+assert(
+	liveEdit?.querySelector('.tool-diff-note')?.textContent.includes('本轮编辑'),
+	'实时 edit 提示 diff 已收进本轮编辑',
+);
 liveEdit?.querySelector('.tool-expand')?.click();
 await waitFor('收起实时 edit', () => liveEdit?.querySelector('.tool-body') == null);
 

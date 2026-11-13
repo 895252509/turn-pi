@@ -10,6 +10,15 @@ import type { Item, ToolRow } from './types';
 
 export type TurnItem = Extract<Item, { kind: 'turn' }>;
 
+/**
+ * 这些工具的 patch 已经被轮末「本轮编辑」卡片收走了，工具行里不用再画一遍 diff。
+ *
+ * 只列 edit：write / bash 的改动不在汇总卡片里，所以它们的 patch 仍然留在工具行。
+ */
+export function patchInTurnEdits(name: string | undefined): boolean {
+	return name === 'edit';
+}
+
 export interface EditGroup {
 	path: string;
 	/** 打开文件用的原始路径：可能保留开头的 `/`（Pi 的 edit patch 常是绝对路径）。 */
