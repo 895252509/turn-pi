@@ -12,7 +12,8 @@ A 版回答三个问题：
 
 1. **这次提交改了什么**：Git 面板点改动文件 → 右栏 diff 页；
 2. **工作区相对 HEAD 改了什么**：点「未提交改动」里的文件 → 同一套 diff 页；
-3. **这一轮 agent 用 `edit` 改了什么**：工具行展开直接看 patch，轮末卡片按文件汇总。
+3. **这一轮 agent 用 `edit` 改了什么**：工具行展开直接看 patch，轮末卡片按文件汇总，
+   点文件在右栏 diff 页看本轮 patch。
 
 明确不做（留给 B 版）：
 
@@ -44,12 +45,18 @@ A 版回答三个问题：
 
 - `parsePatch()` 把 unified patch 拆成文件 / hunk / 行，算行号与增删数；
 - `DiffPatch` 只读渲染：行号、`+` / `−`、hunk 头、文件头、二进制提示；
-- 右栏 `diff` tab：`{ kind:'diff', source }`，来源为 `commit` 或 `worktree`；
-  tab 持久化只存描述符（不存 patch），打开时按需请求；
+- 右栏 `diff` tab：`{ kind:'diff', source }`，来源为 `commit`、`worktree` 或 `turn`；
+  `turn` 是轮末卡片点开的「本轮 edit 改动」，按 session + 轮次 + 路径识别，
+  patch 不持久化：打开时先用内存副本，刷新后从已加载的会话历史还原；
+  tab 持久化只存描述符（不存 patch）；
 - 工作区 diff 在工具写盘后（`panelRefreshTick`）自动刷新；提交 diff 不重复拉；
+- diff 页右上角有「打开文件内容」按钮（图标 + 文字），直接跳到右栏文件预览；
+  文件被删除时按钮置灰；窄屏只留图标（文字隐藏）；
 - 工具行展开时，在「结果」下面多一块「diff」；
-- 轮末 `TurnEditsCard` 把所有 `edit` patch 按文件归组，默认收起；
-  同一文件多次 edit 会保留多段调用级 patch，**不是净 diff**；
+- 轮末 `TurnEditsCard` 把所有 `edit` patch 按文件归组，默认收起文件列表；
+  点文件**不再在消息里内联展开 patch**，而是在右栏 diff 页打开该文件的本轮改动
+  （和 dsh 一样，改动详情留在文件预览区）；同一文件多次 edit 会保留多段调用级 patch，
+  **不是净 diff**；
 - Markdown 的 ` ```diff ` 围栏按行首字符上色（`add` / `del` / `hunk` / `meta`）；
 - `npm run check:diff` 覆盖 parser，`npm run check:git-panel` 覆盖服务端 diff 接口，
   `npm run smoke:web` 覆盖右栏 / 工具行 / 卡片三处渲染。

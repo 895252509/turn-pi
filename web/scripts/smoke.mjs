@@ -1590,16 +1590,28 @@ await waitFor('收起 edit 工具', () => editTool?.querySelector('.tool-body') 
 assert($('.msg.assistant .code-diff .diff-line.add') !== null, 'markdown diff 围栏的新增行上色');
 assert($('.msg.assistant .code-diff .diff-line.del') !== null, 'markdown diff 围栏的删除行上色');
 
-// 轮次 edit 汇总：默认收起，展开后按文件看 patch
+// 轮次 edit 汇总：默认收起，展开后点文件在右栏看 diff
 const turnEdits = $('.turn-edits');
 assert(turnEdits !== null, '轮次末尾出现 edit 汇总');
 assert(text('.turn-edits-head').includes('本轮编辑 1 个文件'), '汇总显示文件数');
 $('.turn-edits-head')?.click();
 await waitFor('展开 edit 汇总', () => $('.turn-edits-file') !== null);
 assert(text('.turn-edits-file').includes('a.ts'), '汇总按文件分组');
+assert($('.turn-edits-patches') === null, '消息里不再内联展开 patch');
 $('.turn-edits-file')?.click();
-await waitFor('展开文件 patch', () => $('.turn-edits-patches .diff-line.add') !== null);
-assert($('.turn-edits-patches .diff-file-name') !== null, '卡片里的 patch 复用同一个 diff 渲染');
+await waitFor(
+	'轮次改动打开到右栏',
+	() =>
+		$('.panel-tab.active .panel-tab-name')?.textContent === 'a.ts' &&
+		$$('.panel-page.active .turn-diff-body .diff-line.add').length > 0,
+);
+assert($('.panel-page.active .diff-view') !== null, '轮次改动复用右栏 diff 页');
+assert(text('.panel-page.active .preview-open-file').includes('打开文件内容'), 'diff 页右上角有「打开文件内容」按钮');
+assert(text('.panel-page.active .diff-file-name').includes('a.ts'), '右栏 diff 显示本轮改动文件');
+assert(text('.panel-page.active .diff-scope-badge').includes('轮改动'), '右栏标明来源是本轮改动');
+assert($('.turn-edits-patches') === null, '点文件不会在消息里展开 patch');
+// 关掉这次打开的 diff tab，避免影响后面的右栏默认态断言
+$('.panel-tab.active .panel-tab-close')?.click();
 
 assert(text('#chat-model') === 'Beam Free', '头部模型名');
 
@@ -2240,7 +2252,7 @@ assert(text('.panel-page.active .diff-ln') === '1', 'diff 显示行号');
 assert(text('.panel-page.active .diff-scope-badge').includes('提交'), 'diff 页标明来源是提交');
 
 // diff 页仍能跳到当前文件内容
-$('.panel-page.active [title="在文件面板打开当前内容"]')?.click();
+$('.panel-page.active .preview-open-file')?.click();
 await waitFor(
 	'diff 页打开当前文件',
 	() => $('.panel-page.active .cm-content')?.textContent?.includes('commitFile') === true,
@@ -2322,7 +2334,7 @@ assert(
 );
 assert(text('.panel-page.active .diff-file-name').includes('demo.ts'), '工作区 diff 显示文件');
 assert(text('.panel-page.active .preview-banner').includes('HEAD'), '工作区 diff 标出比较基准');
-$('.panel-page.active [title="在文件面板打开当前内容"]')?.click();
+$('.panel-page.active .preview-open-file')?.click();
 await waitFor(
 	'工作区 diff 打开当前文件',
 	() => $('.panel-page.active .cm-content')?.textContent?.includes('export function demo') === true,

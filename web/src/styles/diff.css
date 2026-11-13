@@ -159,6 +159,23 @@
 	padding: 0;
 }
 
+.preview-open-file {
+	flex: 0 0 auto;
+	border: 1px solid var(--line);
+	color: var(--text);
+}
+
+.preview-open-file:hover:not(:disabled) {
+	border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+	background: color-mix(in srgb, var(--accent) 8%, transparent);
+	color: var(--accent);
+}
+
+.preview-open-file:disabled {
+	opacity: 0.45;
+	cursor: default;
+}
+
 .diff-scope-badge {
 	padding: 1px 7px;
 	border-radius: 999px;
@@ -329,24 +346,33 @@
 	white-space: nowrap;
 }
 
-.turn-edits-patches {
-	border-top: 1px dashed var(--line);
-	background: var(--bg);
-	padding: 2px 0 8px;
+.turn-edits-open {
+	flex: 0 0 auto;
+	width: 14px;
+	color: var(--muted);
+	font-size: 12px;
+	text-align: center;
 }
 
-.turn-edit-patch + .turn-edit-patch {
+.turn-edits-file:hover .turn-edits-open {
+	color: var(--accent);
+}
+
+/* ---------- 右栏：本轮 edit 改动 ---------- */
+
+.preview-body.turn-diff-body {
+	display: block;
+	overflow: auto;
+	padding: 0;
+}
+
+.turn-diff-body .turn-edit-patch + .turn-edit-patch {
 	border-top: 1px solid var(--line);
 }
 
-.turn-edit-index {
+.turn-diff-body .turn-edit-index {
 	display: block;
-	padding: 6px 10px 0;
+	padding: 6px 12px 0;
 	color: var(--muted-2);
 	font-size: 10.5px;
-}
-
-.turn-edits-patches .diff-patch {
-	max-height: 360px;
-	overflow: auto;
 }

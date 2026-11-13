@@ -5,12 +5,14 @@ import { diffTabTitle, diffTabTooltip, type PanelTab } from '@/lib/panel';
 import { describeGitError, loadGitDiff } from '@/lib/git';
 import { parsePatch } from '@/lib/diff';
 import { useStore } from '@/lib/store';
+import { cachedTurnPatches, sameFilePath, turnEditGroups, type TurnItem } from '@/lib/turnEdits';
 import type { GitDiffPayload } from '@/lib/types';
 
 type DiffTab = Extract<PanelTab, { kind: 'diff' }>;
 
 /**
- * 右栏 diff 页：提交里的文件 / 工作区里的文件，都走 `/api/git/diff`。
+ * 右栏 diff 页：提交里的文件 / 工作区里的文件，都走 `/api/git/diff`；
+ * 轮末卡片点开的「本轮编辑」走 edit 工具自带的 patch，不请求 git。
  *
  * 提交 diff 不可变，只在打开时拉一次；工作区 diff 会在工具写盘后
  * （panelRefreshTick）自动刷新，也可以手动点刷新。
@@ -29,20 +31,48 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 	const lastTick = useRef(refreshTick);
 	const wasActive = useRef(false);
 	const source = tab.source;
-	const repoPath = source.path ? (source.rel ? `${source.rel}/${source.path}` : source.path) : '';
+	const turnSource = source.kind === 'turn' ? source : null;
+	const gitSource = source.kind === 'turn' ? null : source;
+	const repoPath = turnSource
+		? turnSource.path
+		: gitSource?.path
+			? gitSource.rel
+				? `${gitSource.rel}/${gitSource.path}`
+				: gitSource.path
+			: '';
+
+	// 本轮 patch：优先从会话历史按轮次 + 路径还原（流式期间会跟着新 edit 更新），
+	// 历史里还没有这一轮时用打开时存下的内存副本。
+	const turnPatches = useStore((s) => {
+		if (!turnSource) return null;
+		const sameSession = !turnSource.sessionId || s.sessionId === turnSource.sessionId;
+		if (sameSession && turnSource.turn > 0) {
+			const turn = s.items.find(
+				(item): item is TurnItem =>
+					item.kind === 'turn' &&
+					(item.stats?.turns ?? item.historyStats?.turns) === turnSource.turn,
+			);
+			const derived = turn
+				? turnEditGroups(turn).find((group) => sameFilePath(group.path, turnSource.path))?.patches
+				: undefined;
+			if (derived) return derived;
+		}
+		return cachedTurnPatches(tab.id) ?? null;
+	});
 
 	const load = useCallback(async () => {
+		if (!gitSource) return;
 		const current = ++seq.current;
 		setLoading(true);
 		setError('');
 		try {
 			const next = await loadGitDiff(
-				source.root,
-				source.rel,
+				gitSource.root,
+				gitSource.rel,
 				{
-					scope: source.kind,
-					...(source.kind === 'commit' ? { sha: source.sha } : {}),
-					...(source.path ? { path: source.path } : {}),
+					scope: gitSource.kind,
+					...(gitSource.kind === 'commit' ? { sha: gitSource.sha } : {}),
+					...(gitSource.path ? { path: gitSource.path } : {}),
 				},
 				undefined,
 			);
@@ -54,7 +84,7 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 		} finally {
 			if (seq.current === current) setLoading(false);
 		}
-	}, [source]);
+	}, [gitSource]);
 
 	useEffect(() => {
 		setData(null);
@@ -69,41 +99,62 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 	useEffect(() => {
 		if (refreshTick === lastTick.current) return;
 		lastTick.current = refreshTick;
-		if (source.kind === 'worktree' && active && visible) void load();
-	}, [refreshTick, source.kind, active, visible, load]);
+		if (gitSource?.kind === 'worktree' && active && visible) void load();
+	}, [refreshTick, gitSource, active, visible, load]);
 
 	// 工作区 diff 在 tab 重新激活时补一次：停用期间可能已经有工具写盘。
 	useEffect(() => {
 		const nowActive = active && visible;
-		if (nowActive && !wasActive.current && source.kind === 'worktree' && data) void load();
+		if (nowActive && !wasActive.current && gitSource?.kind === 'worktree' && data) void load();
 		wasActive.current = nowActive;
-	}, [active, visible, source.kind, data, load]);
+	}, [active, visible, gitSource, data, load]);
 
 	const stats = useMemo(() => {
+		if (turnSource) {
+			if (!turnPatches?.length) return null;
+			let additions = 0;
+			let deletions = 0;
+			for (const patch of turnPatches) {
+				const parsed = parsePatch(patch);
+				additions += parsed.additions;
+				deletions += parsed.deletions;
+			}
+			return { additions, deletions };
+		}
 		if (!data?.patch) return null;
 		const parsed = parsePatch(data.patch);
 		return { additions: parsed.additions, deletions: parsed.deletions };
-	}, [data?.patch]);
+	}, [turnSource, turnPatches, data?.patch]);
 
 	const deleted = useMemo(() => {
-		if (!data?.patch) return false;
+		if (turnSource || !data?.patch) return false;
 		const parsed = parsePatch(data.patch);
 		return parsed.files.length > 0 && parsed.files.every((file) => !file.newPath);
-	}, [data?.patch]);
+	}, [turnSource, data?.patch]);
 
 	const canOpen = Boolean(source.path) && !deleted;
 
 	const openCurrentFile = () => {
-		if (!source.path || !repoPath) return;
+		if (turnSource) {
+			openFile(turnSource.path, { root: turnSource.root });
+			return;
+		}
+		if (!gitSource?.path || !repoPath) return;
 		if (deleted) {
 			showToast('文件在这次比较里被删除，只能看 diff');
 			return;
 		}
-		openFile(repoPath, { root: source.root });
+		openFile(repoPath, { root: gitSource.root });
 	};
 
 	const title = diffTabTitle(source);
-	const scopeLabel = source.kind === 'commit' ? `提交 ${source.sha.slice(0, 7)}` : '工作区改动';
+	const scopeLabel = turnSource
+		? turnSource.turn > 0
+			? `第 ${turnSource.turn} 轮改动`
+			: '本轮改动'
+		: gitSource?.kind === 'commit'
+			? `提交 ${gitSource.sha.slice(0, 7)}`
+			: '工作区改动';
 
 	return (
 		<div className="preview diff-view">
@@ -112,7 +163,7 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 					{title}
 				</span>
 				<span className="preview-path" title={diffTabTooltip(source)}>
-					{repoPath || source.rel || '仓库根'}
+					{repoPath || (gitSource?.kind === 'commit' ? gitSource.rel || '仓库根' : '仓库根')}
 				</span>
 				<div className="preview-actions">
 					<span className="diff-scope-badge">{scopeLabel}</span>
@@ -125,28 +176,31 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 					{source.path ? (
 						<button
 							type="button"
-							className="preview-btn icon"
-							title={deleted ? '文件已删除，不能打开' : '在文件面板打开当前内容'}
-							aria-label={deleted ? '文件已删除，不能打开' : '在文件面板打开当前内容'}
+							className="preview-btn preview-open-file"
+							title={deleted ? '文件已删除，不能打开' : `打开文件内容：${repoPath}`}
+							aria-label={deleted ? '文件已删除，不能打开' : '打开文件内容'}
 							disabled={!canOpen}
 							onClick={openCurrentFile}
 						>
 							<FileText aria-hidden="true" />
+							<span>打开文件内容</span>
 						</button>
 					) : null}
-					<button
-						type="button"
-						className={`preview-btn icon${loading ? ' spinning' : ''}`}
-						title="重新读取 diff"
-						aria-label="重新读取 diff"
-						onClick={() => setReload((value) => value + 1)}
-					>
-						<RefreshCw aria-hidden="true" />
-					</button>
-					{source.kind === 'commit' && source.path && !deleted ? (
+					{gitSource ? (
+						<button
+							type="button"
+							className={`preview-btn icon${loading ? ' spinning' : ''}`}
+							title="重新读取 diff"
+							aria-label="重新读取 diff"
+							onClick={() => setReload((value) => value + 1)}
+						>
+							<RefreshCw aria-hidden="true" />
+						</button>
+					) : null}
+					{gitSource?.kind === 'commit' && gitSource.path && !deleted ? (
 						<a
 							className="preview-btn icon"
-							href={`/api/files/raw?root=${encodeURIComponent(source.root)}&path=${encodeURIComponent(repoPath)}`}
+							href={`/api/files/raw?root=${encodeURIComponent(gitSource.root)}&path=${encodeURIComponent(repoPath)}`}
 							target="_blank"
 							rel="noreferrer"
 							title="新窗口打开当前文件"
@@ -158,7 +212,31 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 				</div>
 			</div>
 
-			{error ? (
+			{turnSource ? (
+				turnPatches?.length ? (
+					<>
+						<div className="preview-banner subtle">
+							比较基准：本轮 edit 调用（write / bash 造成的改动不在这里）
+						</div>
+						<div className="preview-body diff-body turn-diff-body">
+							{turnPatches.map((patch, index) => (
+								<div className="turn-edit-patch" key={index}>
+									{turnPatches.length > 1 ? (
+										<span className="turn-edit-index">第 {index + 1} 次 edit</span>
+									) : null}
+									<DiffPatch patch={patch} />
+								</div>
+							))}
+						</div>
+					</>
+				) : (
+					<div className="preview-error panel-scroll">
+						<AlertTriangle aria-hidden="true" />
+						<strong>这一轮的改动详情不在了</strong>
+						<span>刷新后只能从已加载的会话历史里还原；回到对话里重新点一次该文件即可。</span>
+					</div>
+				)
+			) : error ? (
 				<div className="preview-error panel-scroll">
 					<AlertTriangle aria-hidden="true" />
 					<strong>无法读取 diff</strong>
@@ -177,7 +255,7 @@ export function DiffView({ tab, active, visible }: { tab: DiffTab; active: boole
 			) : (
 				<>
 					{data?.truncated ? <div className="preview-banner">diff 过大，已截断显示</div> : null}
-					{source.kind === 'worktree' ? (
+					{gitSource?.kind === 'worktree' ? (
 						<div className="preview-banner subtle">比较基准：HEAD → 磁盘（含已暂存与未暂存）</div>
 					) : null}
 					<div className="preview-body diff-body">
