@@ -689,7 +689,7 @@ body {
 }
 .composer-field { flex: 1 1 auto; min-width: 0; min-height: 0; }
 .composer-input-box {
-	position: relative; display: flex; flex-direction: column;
+	position: relative; z-index: 6; display: flex; flex-direction: column;
 	border: 1px solid var(--line); border-radius: 14px; background: var(--panel-2);
 	transition: border-color 0.15s;
 }
@@ -2774,7 +2774,9 @@ body.drawer-open { overflow: hidden; }
 	display: flex;
 	flex-direction: column;
 	/* 比输入框窄一圈：展开时不会盖住输入框两角的圆角，看起来仍是从后面插着 */
-	margin: 0 32px -1px;
+	/* 底部 -12px：最下面那张卡压进输入框底下（输入框 z-index 6，画在栈上面），
+	   那块被盖住的 12px 由卡片自己的 padding-bottom 留出来，文字不会被吃 */
+	margin: 0 32px -12px;
 }
 .composer-card-stack + .composer { padding-top: 0; }
 
@@ -2816,6 +2818,8 @@ body.drawer-open { overflow: hidden; }
 /* 高度抬一点：压上来的那 10px 不会挤到头行图标 */
 .composer-card:not([data-state="peek"]) { padding-top: 5px; }
 .composer-card:has(+ .composer-card:not([data-state="peek"])) { padding-bottom: 10px; }
+/* 最下面那张要被输入框盖住 12px，留出高度给它 */
+.composer-card-stack > .composer-card:last-child:not([data-state="peek"]) { padding-bottom: 12px; }
 .composer-card[data-tone="neutral"] { --card-tone: var(--muted-2); }
 .composer-card[data-tone="approval"] { --card-tone: var(--warn); }
 .composer-card[data-tone="steering"] { --card-tone: var(--tone-steer); }
@@ -3055,7 +3059,8 @@ body.drawer-open { overflow: hidden; }
 }
 @media (max-width: 720px) {
 	/* 窄屏：卡片离边更近，头行放不下按钮就整体换到第二行，靠右对齐 */
-	.composer-card-stack { margin: 0 12px -1px; }
+	.composer-card-stack { margin: 0 12px -14px; }
+	.composer-card-stack > .composer-card:last-child:not([data-state="peek"]) { padding-bottom: 14px; }
 	.composer-card-head { flex-wrap: wrap; row-gap: 5px; padding: 6px 8px 6px 10px; }
 	.composer-card-head-actions { flex-basis: 100%; padding-left: 34px; }
 	.composer-card.credential-request-timeout[data-state="peek"] { height: 13px; }
