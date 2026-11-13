@@ -2923,45 +2923,41 @@ body.drawer-open { overflow: hidden; }
 }
 .credential-request-timeout-label svg { width: 11px; height: 11px; flex: none; }
 
-/* 待发送队列：一张卡管整组，计数 / 全部收回 / 每条操作都在卡内 */
-/* 主题固定走蓝（--accent），和审批的琥珀（--warn）分成两套：
-   之前按内容在橙 / 蓝之间切，看着就像“没有主题”。插话 / 排队只在行内图标上区分。 */
+/* 待发送队列：一张卡里逐行追加文字，每行只有「插话 / 排队」小标 + 行尾图标按钮。
+   主题固定走蓝（--accent），和审批的琥珀（--warn）分成两套：
+   之前按内容在橙 / 蓝之间切，看着就像“没有主题”。插话 / 排队只在行内小标上区分。 */
 .composer-card.queue-card { --card-tone: var(--accent); }
-.queue-card-toolbar {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	min-width: 0;
-	padding: 0 10px 6px 11px;
-	color: var(--muted);
-	font-size: 10.5px;
-}
-.queue-card-count { flex: 1; min-width: 0; color: var(--text); font-weight: 600; }
 .queue-card-clear { flex: none; }
 .queue-row {
 	display: flex;
 	align-items: center;
-	gap: 8px;
-	flex-wrap: wrap;
-	padding: 6px 10px 6px 9px;
-	border-top: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+	gap: 6px;
+	min-width: 0;
+	padding: 3px 8px 3px 11px;
+	font-size: 11.5px;
+	line-height: 1.45;
 }
+.queue-row + .queue-row { border-top: 1px solid color-mix(in srgb, var(--line) 62%, transparent); }
 .queue-row[data-tone="steering"] { --row-tone: var(--tone-steer); }
 .queue-row[data-tone="followUp"] { --row-tone: var(--accent); }
-.queue-row .queue-row-icon {
-	border-color: color-mix(in srgb, var(--row-tone) 36%, var(--line));
-	background: color-mix(in srgb, var(--row-tone) 10%, var(--panel));
-	color: var(--row-tone);
+.queue-row-tag { flex: none; color: var(--row-tone); font-size: 10px; }
+.queue-row-text {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--text);
 }
-.queue-row-actions { margin-left: auto; }
-.queue-row-fulltext {
-	flex-basis: 100%;
-	margin: 2px 0 0;
-	padding-left: 34px;
-}
+/* 展开时同一行直接折行显示全文，不再另起一个段落 */
+.queue-card[data-state="expanded"] .queue-row { align-items: flex-start; }
+.queue-card[data-state="expanded"] .queue-row-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.queue-row-actions { flex: none; display: flex; gap: 2px; }
+.queue-row-actions .provider-card-btn { padding: 1px 4px; font-size: 10px; }
+.queue-row-actions .provider-card-btn svg { width: 11px; height: 11px; }
 .queue-card-more {
 	margin: 0;
-	padding: 0 10px 7px 11px;
+	padding: 2px 10px 6px 11px;
 	color: var(--muted);
 	font-size: 10.5px;
 }
@@ -3054,11 +3050,9 @@ body.drawer-open { overflow: hidden; }
 	.composer-card-head-actions { flex-basis: 100%; padding-left: 34px; }
 	.composer-card.credential-request-timeout[data-state="peek"] { height: 13px; }
 	.composer-card-detail { padding-left: 10px; }
-	.queue-card-toolbar { padding-left: 10px; flex-wrap: wrap; }
 	.queue-card-more { padding-left: 10px; }
-	.queue-row { align-items: flex-start; }
-	.queue-row-copy { flex-basis: calc(100% - 34px); }
-	.queue-row-actions { width: 100%; justify-content: flex-end; padding-left: 34px; }
+	.queue-row { align-items: center; }
+	.queue-row-actions { padding-left: 0; }
 	.credential-form-row { grid-template-columns: 1fr; }
 	.credential-card-head { flex-direction: column; }
 	.credential-card-actions { justify-content: flex-start; width: 100%; }

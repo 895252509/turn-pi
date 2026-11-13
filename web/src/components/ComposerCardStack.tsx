@@ -103,18 +103,12 @@ export function ComposerCardStack() {
 					tone={queueTone}
 					icon={<Layers aria-hidden="true" />}
 					title={`待发送 ${queueItems.length} 条`}
-					summary={
-						running ? 'Enter 插话 · Ctrl/Cmd+Enter 排队' : '本轮已停止，可收回后重新发送'
-					}
+					summary={`插话 ${queue.steering.length} · 排队 ${queue.followUp.length}${running ? ' · Enter 插话' : ''}`}
 					state={queueState}
 					onCycle={() => cycle('queue')}
 					className={`queue-card ${queueTone}`}
 					summaryClassName="queue-card-summary"
-				>
-					<div className="queue-card-toolbar">
-						<span className="queue-card-count">
-							插话 {queue.steering.length} · 排队 {queue.followUp.length}
-						</span>
+					actions={
 						<button
 							type="button"
 							className="provider-card-btn queue-card-clear"
@@ -127,8 +121,9 @@ export function ComposerCardStack() {
 						>
 							全部收回
 						</button>
-					</div>
-
+					}
+				>
+					{/* 一张卡里逐行追加待发送文字，不再给每条套一个带图标的小框 */}
 					{visibleQueue.map((item) => {
 						const key = `${item.placement}-${item.index}-${item.text}`;
 						const steering = item.placement === 'steering';
@@ -141,14 +136,11 @@ export function ComposerCardStack() {
 								data-queue-index={item.index}
 								aria-live="polite"
 							>
-								<span className="composer-card-icon queue-row-icon">
-									{steering ? <MessageSquare aria-hidden="true" /> : <Clock aria-hidden="true" />}
+								<span className="queue-row-tag">{steering ? '插话' : '排队'}</span>
+								<span className="queue-row-text" title={item.text}>
+									{item.text}
 								</span>
-								<span className="composer-card-copy queue-row-copy">
-									<strong>{steering ? '插话中' : '排队中'}</strong>
-									<small title={item.text}>{item.text}</small>
-								</span>
-								<div className="composer-card-actions queue-row-actions">
+								<div className="queue-row-actions">
 									{!steering ? (
 										<button
 											type="button"
@@ -158,7 +150,6 @@ export function ComposerCardStack() {
 											onClick={() => void act(key, item.placement, item.index, item.text, 'steer')}
 										>
 											<MessageSquare aria-hidden="true" />
-											插话
 										</button>
 									) : null}
 									<button
@@ -169,12 +160,8 @@ export function ComposerCardStack() {
 										onClick={() => void act(key, item.placement, item.index, item.text, 'remove')}
 									>
 										<X aria-hidden="true" />
-										{steering ? '撤回' : '移除'}
 									</button>
 								</div>
-								{queueState === 'expanded' ? (
-									<p className="composer-card-fulltext queue-row-fulltext">{item.text}</p>
-								) : null}
 							</div>
 						);
 					})}
