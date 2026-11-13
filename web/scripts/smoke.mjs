@@ -1715,6 +1715,8 @@ assert($('#settings-notify-sound')?.disabled === true, '关闭完成提醒时提
 assert($('#settings-notify-preview') !== null, '通用设置提供试听按钮');
 assert($('#settings-approval-sound')?.checked === true, '审核提示音默认开启');
 assert($('#settings-approval-preview') !== null, '审核提示音提供试听');
+assert($('#settings-compress-reminder') !== null, '通用设置包含压缩提醒百分比');
+assert($('#settings-compress-reminder').value === '30', '压缩提醒默认 30%');
 $('#settings-approval-sound')?.click();
 await waitFor('关闭审核提示音', () => $('#settings-approval-sound')?.checked === false);
 assert(
@@ -1737,6 +1739,27 @@ assert(document.documentElement.style.colorScheme === 'light', '亮色主题同�
 $('#theme-system')?.click();
 await waitFor('切回跟随系统', () => document.documentElement.dataset.themeMode === 'system');
 assert(window.localStorage.getItem('turnpi-theme') === 'system', '跟随系统写入 localStorage');
+
+// 压缩提醒百分比：只写 localStorage；超过提醒线后环变红并出现光晕
+const reminderInput = $('#settings-compress-reminder');
+const setRangeValue = (input, value) => {
+	const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+	setter?.call(input, String(value));
+	input.dispatchEvent(new window.Event('input', { bubbles: true }));
+};
+setRangeValue(reminderInput, 70);
+await waitFor('压缩提醒写入 localStorage', () => window.localStorage.getItem('turnpi-compress-ring') === '70');
+assert(text('.settings-range output') === '70%', '压缩提醒百分比回显');
+broadcastStats({ ...baseStats, context: { tokens: 90000, contextWindow: 100000 } });
+await waitFor('上下文升到 90%', () => text('#ring-ctx .ring-val') === '90');
+const compressColor = $('#compact')?.style.getPropertyValue('--compress-color') ?? '';
+const compressShadow = $('#compact')?.style.getPropertyValue('--compress-shadow') ?? '';
+assert(compressColor.startsWith('hsl(0 '), '超过提醒线后压缩环变红');
+assert(compressShadow !== 'none' && compressShadow !== '', '超过提醒线后压缩环出现光晕');
+broadcastStats({ ...baseStats, context: { tokens: 5000, contextWindow: 100000 } });
+setRangeValue(reminderInput, 30);
+await waitFor('压缩提醒恢复 30%', () => window.localStorage.getItem('turnpi-compress-ring') === '30');
+
 $('#settings-tab-credentials')?.click();
 await waitFor('凭据 tab', () => $('#settings-panel-credentials') !== null);
 assert(text('.settings-tab.active') === '凭据', '切换到凭据 tab');
@@ -1959,6 +1982,10 @@ await waitFor('会话打开完成，发送按钮恢复', () => $('#send').disabl
 assert($('#send').disabled === false, '压缩前发送按钮可用');
 assert($('textarea#input')?.disabled === false, '历史消息加载完成后输入框恢复');
 assert($('.composer-add')?.disabled === false, '历史消息加载完成后附件按钮恢复');
+assert($('#compact')?.classList.contains('ring'), '压缩按钮和 CTX 环同尺寸');
+assert($('#compact')?.classList.contains('compress'), '压缩按钮使用压缩环样式');
+assert($('#compact')?.querySelector('.ring-icon svg') !== null, '压缩环中间保留压缩图标');
+assert($('#compact')?.querySelector('.ring-fill') !== null, '压缩环有上下文进度填充');
 $('#compact').click();
 await waitFor('发起压缩', () => compactCalls === 1 && releaseCompact);
 await waitFor('压缩中禁用发送', () => $('#send').disabled === true);

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Info, KeyRound, Monitor, Moon, Server, SlidersHorizontal, Sun, X } from 'lucide-react';
 import { ProviderSettings } from '@/components/ProviderSettings';
 import { CredentialSettings } from '@/components/CredentialSettings';
+import { useCompressReminder, writeCompressReminder } from '@/lib/compressRing';
 import { useStore } from '@/lib/store';
 
 type SettingsTab = 'general' | 'providers' | 'credentials' | 'about';
@@ -30,6 +31,8 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 
 	const theme = useStore((s) => s.theme);
 	const setTheme = useStore((s) => s.setTheme);
+
+	const compressReminder = useCompressReminder();
 
 	const fileCardsEnabled = useStore((s) => s.fileCardsEnabled);
 	const fileCardsMinImportance = useStore((s) => s.fileCardsMinImportance);
@@ -320,6 +323,34 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 									</div>
 								</div>
 								<p className="settings-note">卡片只展示 agent 主动汇报的文件，不自动扫描工作区，也不做 diff。</p>
+							</div>
+
+							<div className="settings-section">
+								<h3>上下文压缩</h3>
+								<div className="settings-card">
+									<div className="settings-row">
+										<span className="settings-row-copy">
+											<strong>压缩提醒百分比</strong>
+											<small>上下文用到这个比例后，压缩按钮变红并出现光晕；默认 30%</small>
+										</span>
+										<div className="settings-range">
+											<input
+												id="settings-compress-reminder"
+												type="range"
+												min={1}
+												max={100}
+												step={1}
+												value={compressReminder}
+												aria-label="压缩提醒百分比"
+												onChange={(event) => writeCompressReminder(Number(event.target.value))}
+											/>
+											<output htmlFor="settings-compress-reminder">{compressReminder}%</output>
+										</div>
+									</div>
+								</div>
+								<p className="settings-note">
+									只改变压缩按钮的颜色和光晕，不改变压缩时机，也不发给后端。
+								</p>
 							</div>
 						</section>
 					) : null}
