@@ -247,6 +247,29 @@ if (offline) {
 		const reference = await previewAgent({ ...card(), skills: [] });
 		const modelKey = reference.model;
 
+		// 预览必须把声明的段合并进全文：否则页面上「选了 docs」和「全文仍是 pi 文档」
+		// 自相矛盾（§5.4）。段表与 pi 的渲染结果要同时对上：docs 原位覆盖、agent 追加。
+		const docsPreview = await previewAgent({ ...card(), skills: [], sections: ['docs', 'agent'] });
+		const expectedDocs = `<docs>\n${SECTION_TEXT.docs}\n</docs>`;
+		const expectedAgent = `<agent>\n${SECTION_TEXT.agent}\n</agent>`;
+		ok('预览把 docs 段合并进全文（原位覆盖）', docsPreview.system.includes(expectedDocs));
+		ok('预览合并后不再出现 pi 文档指针', !docsPreview.system.includes('Pi documentation'));
+		ok('预览把 agent 段追加在全文里', docsPreview.system.includes(expectedAgent));
+		ok(
+			'预览段顺序：docs 在内置 docs 的位置，agent 在 cwd 之后',
+			docsPreview.system.indexOf(expectedDocs) < docsPreview.system.indexOf('<cwd>') &&
+				docsPreview.system.indexOf('<cwd>') < docsPreview.system.indexOf(expectedAgent),
+		);
+		ok(
+			'预览仍单独返回冻结段表',
+			JSON.stringify(docsPreview.sections) ===
+				JSON.stringify([
+					{ name: 'docs', text: SECTION_TEXT.docs },
+					{ name: 'agent', text: SECTION_TEXT.agent },
+				]),
+			JSON.stringify(docsPreview.sections?.map((section) => section.name)),
+		);
+
 		// spec 侧：完全按 specLoaderOptions / specSessionInputs 给的东西建会话。
 		const { getRuntime } = await import(join(root, 'server/chat.ts'));
 		const { createCustomTools } = await import(join(root, 'server/custom-tools.ts'));

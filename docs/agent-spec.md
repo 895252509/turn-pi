@@ -117,17 +117,25 @@ CARD.sections → resolveAgentSpec → spec.sections
              → extraFactories                     // chat.ts 与 previewAgent 各接一次
 ```
 
-`chat.ts` 的 `extraFactories` 现在是 `[injector, createSpecSectionsApplier(sectionTable)]`；`previewAgent` 也挂同一个 applier（dry-run 里是 no-op，因为 `before_agent_start` 不触发）——挂上是为了"装配路径只有一条"，预览文本本身来自 `preview.sections`。
+`chat.ts` 的 `extraFactories` 现在是 `[injector, createSpecSectionsApplier(sectionTable)]`；`previewAgent` 也挂同一个 applier（dry-run 里不触发 `before_agent_start`），并在 `setActiveToolsByName` 之后把同一份冻结表写进 dry-run 的 base options、用 `session.systemPrompt` 重算一次全文（见 §5.4）。挂同一个 applier 是为了"装配路径只有一条"。
 
-### 5.4 预览能看到什么（关键约束）
+### 5.4 预览能看到什么
 
-pi 没有公开的 renderer：包的 `exports` 只有 `.` 和 `./rpc-entry`；`buildSystemPrompt` 没有导出；`emitBeforeAgentStart` 需要 `BuildSystemPromptOptions`，而 dry-run 会话里 `session_start` / `resources_discover` 都不触发，`ctx.getSystemPromptOptions()` 拿不到东西（已实测）。所以 **preview 的 `session.systemPrompt` 永远不含扩展注入的段**。
+约束：pi 没有公开的 renderer。包的 `exports` 只有 `.` 和 `./rpc-entry`，`buildSystemPrompt` 没有导出；`emitBeforeAgentStart` 需要 `BuildSystemPromptOptions`，而 dry-run 会话里 `session_start` / `resources_discover` 都不触发，`ctx.getSystemPromptOptions()` 拿不到东西（已实测）。所以 dry-run 的 `session.systemPrompt` 天然不含扩展在 run 里注入的段 —— 页面上「选了 `docs`」而「全文还是 pi 文档」就这么来的。
 
-采纳 **A**：`AgentPreview` 增加 `sections: { name: string; text: string }[]`（同一份冻结表），AgentsView 在 `system` 下面单独一块显示「会被注入/替换的段」，并标注「合并位置由 pi 决定，这里是段文本」。
-`system` 字段保持原义（dry-run 真实渲染结果），不拼、不改写。
+现在的做法：dry-run 建完会话、`setActiveToolsByName` 之后，把同一份冻结表 `Object.assign` 进会话内部的 `_baseSystemPromptOptions.sections`，再读公开 getter `session.systemPrompt`（内部就是 `buildSystemPrompt`）。得到的是 pi 自己渲染的合并结果：
 
-- 备选 **B**（不做）：绝对路径 `import` pi 的 `dist/core/system-prompt.js` 拿 `buildSystemPrompt`，让预览显示合并终稿。**已有先例**：`scripts/check-agent-spec.mjs` 就是这么拿 `buildSystemPromptSections` / `diffSystemPromptSections` 做断言的——但那在检查脚本里，运行时耦合内部路径不值。
-- 拒绝的方案：前端自己拼 `<tag>\n文本\n</tag>` 和顺序。覆盖段留在原位置，前端拼只能追加到末尾，必然与运行时不同 —— 又是一次「拼两遍」。
+- 同名段**原位覆盖**（`<docs>` 留在原来的位置，不挪到末尾）；
+- 新段（`agent`）追加在内置段之后，与 `buildSystemPromptSections` 里「custom sections 最后赋值」的顺序一致。
+
+这和真会话在 `before_agent_start` 里写 `systemPromptOptions.sections` 之后的渲染，是同一个函数、同一份段表 —— 唯一的差别是写入时机（预览写在 base options，运行时写进每轮复制出来的 options）。
+
+代价：读了 pi 的一个内部字段 `_baseSystemPromptOptions`。SDK 改了形状时自动退回旧行为（`system` 不含段）并加一条 warning，不装作已合并；pi 在 `package.json` 里是精确版本，升级时先跑 `check:agent-spec`。
+
+`AgentPreview` 仍然返回 `sections: { name: string; text: string }[]`（同一份冻结表），AgentsView 在 `system` 下面单独一块列段文本（方便 diff），并标注「已合并进全文」。
+
+- 备选 **B**（仍不做）：绝对路径 `import` pi 的 `dist/core/system-prompt.js` 拿 `buildSystemPrompt` 自己渲染。现在不需要——会话 getter 已经调的是同一个渲染器。
+- 仍然拒绝：前端自己拼 `<tag>\n文本\n</tag>` 和顺序。覆盖段留在原位置，前端拼只能追加到末尾，必然与运行时不同 —— 又是一次「拼两遍」。
 
 ## 6. 验收与检查脚本
 
@@ -142,6 +150,8 @@ pi 没有公开的 renderer：包的 `exports` 只有 `.` 和 `./rpc-entry`；`b
 段文本进指纹这条也已经在断言里：改 `prompt-sections.ts` 里的一句话 → 指纹变，所有会话报「装配变了」（这是想要的：换的是 agent 本身）。
 
 `scripts/check-assembly.mjs`（真会话，关 MCP）：把 CARD 声明段后的真会话 `systemPrompt` 与段表对比——**注意它比的是基线**，段在 run 时才进请求，所以这条断言只钉「段没被塞进 `appendSystemPrompt`」，不能钉合并结果。真实合并由 `createSpecSectionsApplier` 的单元断言 + 一次手工会话验证覆盖（在段里写一句带版本号的标记，跑一轮后从 payload 里 grep）。
+
+预览侧的合并也在 `check:agent-spec` 里钉住（5 项）：`docs` 原位覆盖、全文不再出现 pi 文档指针、`agent` 追加、顺序（`docs` 在 `<cwd>` 前、`agent` 在 `<cwd>` 后）、冻结段表仍然单独返回。
 
 ## 7. worktree 段迁移
 

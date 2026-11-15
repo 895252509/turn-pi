@@ -894,9 +894,9 @@ export function AgentsView() {
 
 						{preview.sections?.length ? (
 							<details className="agents-preview-block" open>
-								<summary>提示词段 {preview.sections.length} 个（建会话时写回，未合并进下面全文）</summary>
+								<summary>提示词段 {preview.sections.length} 个（已合并进下面的全文）</summary>
 								<p className="agents-hint">
-									pi 在 before_agent_start 里把段写回 systemPromptOptions.sections；合并位置由 pi 决定，这里只列段文本。
+									段在建会话时渲染一次，由 pi 合并进系统提示词：同名段原位替换（docs 段不会挪位置），新段追加在内置段之后。这里单独列出来方便 diff。
 								</p>
 								{preview.sections.map((section) => (
 									<div key={section.name}>

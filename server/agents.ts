@@ -902,6 +902,17 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 		const session = created.session;
 		try {
 			session.setActiveToolsByName(effectiveTools);
+			// dry-run 不跑 run，`before_agent_start` 不会触发，段文本不会自己进提示词；
+			// 把同一份冻结表写进 base options，再用 pi 的 `systemPrompt` getter 重算一次
+			// （它内部调 buildSystemPrompt）—— 这样预览全文 = 真会话跑起来拿到的全文。
+			// 只用公开 getter；唯一碰到的是 `_baseSystemPromptOptions` 这个内部字段，
+			// SDK 改了形状就退回「段单独列出」的老行为，并明确告警，不装作已合并。
+			const baseOptions = (
+				session as unknown as { _baseSystemPromptOptions?: { sections?: Record<string, string> } }
+			)._baseSystemPromptOptions;
+			if (baseOptions?.sections) Object.assign(baseOptions.sections, sectionTable);
+			else if (Object.keys(sectionTable).length)
+				warnings.push('预览未把提示词段合并进全文（pi 会话内部结构变了），段文本见单独一块');
 			system = String(session.systemPrompt ?? '');
 			activeTools = session.getActiveToolNames?.() ?? [];
 			contextWindow = Number(session.model?.contextWindow ?? contextWindow);
