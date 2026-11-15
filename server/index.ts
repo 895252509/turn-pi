@@ -4,7 +4,7 @@
  * 没有 WebSocket 依赖：服务端 → 浏览器走 SSE，浏览器 → 服务端走普通 POST。
  */
 
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
@@ -113,6 +113,17 @@ const HOST = process.env.HOST ?? '0.0.0.0';
 const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 // 前端是 Vite 构建产物：npm run build:web → web/dist
 const WEB_DIR = resolve(process.env.PI_WEB_DIR ?? join(import.meta.dirname ?? '.', '..', 'web', 'dist'));
+/** Turn Pi 自己的版本：读仓库根的 package.json，改版本号重启即生效；读不到就当未知。 */
+const APP_VERSION = readAppVersion();
+function readAppVersion(): string | null {
+	try {
+		const raw = readFileSync(join(import.meta.dirname ?? '.', '..', 'package.json'), 'utf8');
+		const version = (JSON.parse(raw) as { version?: unknown }).version;
+		return typeof version === 'string' && version ? version : null;
+	} catch {
+		return null;
+	}
+}
 
 const chats = new ChatRegistry();
 const clients = new Map<string, Set<ServerResponse>>();
@@ -365,6 +376,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			return json(res, 200, {
 				ok: true,
 				port: PORT,
+				appVersion: APP_VERSION,
 				piVersion: PI_VERSION,
 				workspaces: listWorkspaces().length,
 				worktrees: listWorktrees().length,

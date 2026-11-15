@@ -953,6 +953,8 @@ export interface SearchSourceGroup {
 export interface HealthResponse {
 	ok: boolean;
 	port: number;
+	/** Turn Pi 自身版本（读仓库 package.json） */
+	appVersion?: string;
 	piVersion?: string;
 }
 

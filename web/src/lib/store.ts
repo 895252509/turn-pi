@@ -787,6 +787,8 @@ export interface ChatStore {
 	contextEstimated: boolean;
 
 	piVersion: string | null;
+	/** Turn Pi 自身版本，和 Pi SDK 版本分开显示 */
+	appVersion: string | null;
 	compacting: boolean;
 
 	// UI
@@ -1050,6 +1052,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 	contextEstimated: false,
 
 	piVersion: null,
+	appVersion: null,
 	compacting: false,
 
 	view: initialView,
@@ -2085,6 +2088,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 			.then((r) => r.json() as Promise<HealthResponse>)
 			.catch(() => null);
 		if (health?.piVersion) set({ piVersion: health.piVersion });
+		if (health?.appVersion) set({ appVersion: health.appVersion });
 	},
 
 	setWorkspace: (workspaceId) => {

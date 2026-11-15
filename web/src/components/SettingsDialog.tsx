@@ -49,6 +49,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 
 	const agentId = useStore((s) => s.agentId);
 	const piVersion = useStore((s) => s.piVersion);
+	const appVersion = useStore((s) => s.appVersion);
 
 	const dialogRef = useRef<HTMLDivElement | null>(null);
 	const closeRef = useRef<HTMLButtonElement | null>(null);
@@ -385,6 +386,10 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 								<div className="settings-kv-row">
 									<span>会话</span>
 									<code id="agent-id">{agentId ?? '—'}</code>
+								</div>
+								<div className="settings-kv-row">
+									<span>Turn Pi 版本</span>
+									<code id="app-version">{appVersion ? `v${appVersion}` : '—'}</code>
 								</div>
 								<div className="settings-kv-row">
 									<span>Pi 版本</span>

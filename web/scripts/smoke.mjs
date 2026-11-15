@@ -863,7 +863,8 @@ globalThis.fetch = async (url, options = {}) => {
 	const method = options.method ?? 'GET';
 	const body = options.body ? JSON.parse(options.body) : undefined;
 
-	if (path === '/api/health') return json({ ok: true, port: 44100, engineVersion: 7, piVersion: '1.4.0', workspaces: 2 });
+	if (path === '/api/health')
+		return json({ ok: true, port: 44100, engineVersion: 7, appVersion: '0.2.0', piVersion: '1.4.0', workspaces: 2 });
 	if (path === '/api/workspaces' && method === 'POST') {
 		workspaceCreateCalls.push(body);
 		const root = String(body?.path ?? '');
@@ -1860,6 +1861,7 @@ assert(text('#agent-id') === 'web-test', '关于页显示会话 agentId');
 assert($$('.settings-about-brand img.settings-about-mark').length === 1, '关于页品牌位是 128px 图标而不是蓝点');
 assert($$('.dot').length === 0, '界面上不再有任何蓝色圆点');
 assert(text('#pi-version') === 'v1.4.0', '关于页显示 Pi 版本');
+assert(text('#app-version') === 'v0.2.0', '关于页显示 Turn Pi 版本');
 $('#settings-close')?.click();
 await waitFor('关闭设置弹窗', () => $('#settings-dialog') === null);
 assert(settingsToggle?.getAttribute('aria-expanded') === 'false', '关闭后设置按钮恢复');
