@@ -812,10 +812,6 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 		for (const ref of skills) {
 			if (!resolved.has(ref.split('@')[0])) warnings.push(`技能 ${ref} 不存在或 hash 对不上，不会生效`);
 		}
-		// 技能正文靠模型自己 read SKILL.md：没有 read / bash 的卡，清单看得见、正文读不到。
-		if (composition.entries.length && !effectiveTools.includes('read') && !effectiveTools.includes('bash')) {
-			warnings.push('钉了技能但没有 read / bash：模型能看到技能清单，却读不到 SKILL.md 正文');
-		}
 	} catch (error) {
 		warnings.push(`技能库加载失败，预览未计入技能库组合：${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -856,6 +852,12 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	);
 	const effectiveTools = effective.tools;
 	const omitted = [...selection.omitted, ...effective.omitted];
+	// 技能正文靠模型自己 read SKILL.md：没有 read / bash 的卡，清单看得见、正文读不到。
+	// 必须等 effectiveTools 解析完再判：放在上面那段 try 里会撞上 TDZ（const 还没初始化），
+	// 报错又会被同一个 catch 错归成「技能库加载失败」。
+	if (skillEntries.length && !effectiveTools.includes('read') && !effectiveTools.includes('bash')) {
+		warnings.push('钉了技能但没有 read / bash：模型能看到技能清单，却读不到 SKILL.md 正文');
+	}
 
 	let system = '';
 	let toolsText = '';
