@@ -10,6 +10,7 @@
  */
 
 import { storage } from './api';
+import { clearTitleUnread, markTitleUnread } from './title';
 
 export type NotifyPermission = NotificationPermission | 'unsupported';
 
@@ -29,7 +30,6 @@ export interface TurnDoneNotice {
 }
 
 const SETTINGS_KEY = 'turnpi-notify';
-const BASE_TITLE = typeof document !== 'undefined' && document.title ? document.title : 'pi · webchat';
 const NOTIFICATION_TAG = 'turnpi-turn-done';
 
 const DEFAULT_SETTINGS: NotifySettings = { enabled: false, sound: true, approvalSound: true };
@@ -80,19 +80,14 @@ export function isPageBackground(): boolean {
 }
 
 // ---------- 标题未读标记 ----------
-let unreadTurns = 0;
-
+// 标题的拼装全在 lib/title.ts，这里只表达「后台多了一轮没看」这件事，
+// 免得会话名 / 正在生成标记被这段覆盖掉。
 export function markDoneTitle() {
-	if (typeof document === 'undefined') return;
-	unreadTurns += 1;
-	document.title = `(${unreadTurns}) ✓ 本轮完成 · ${BASE_TITLE}`;
+	markTitleUnread();
 }
 
 export function clearDoneTitle() {
-	if (typeof document === 'undefined') return;
-	if (unreadTurns === 0 && document.title === BASE_TITLE) return;
-	unreadTurns = 0;
-	document.title = BASE_TITLE;
+	clearTitleUnread();
 }
 
 // ---------- 提示音（不依赖音频文件） ----------
