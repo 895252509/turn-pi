@@ -2894,6 +2894,7 @@ $('.rail-nav-btn[data-module="hub"]').click();
 await waitFor('切到中枢模块', () => $('#module-hub') !== null);
 await waitFor('中枢数据加载', () => $('.hub-task') !== null, 4000);
 assert(window.document.title === '中枢 · Turn Pi', '中枢模块标题显示模块名');
+assert($('#module-hub.module-view .hub-view') !== null, '中枢模块套 module-view 外壳（顶部模块条 + 可滚动内容）');
 assert(window.location.hash === '#/hub', '中枢模块写回 hash');
 assert(text('#module-hub').includes('修凭据前缀'), '任务行显示标题');
 assert(text('#module-hub').includes('agent-ci'), '任务行显示岗位');

@@ -1,12 +1,22 @@
 /* 中枢面板：只读看板 + 三个动作（打开 / 取消 / 续跑）。 */
 
+/* 窄屏多一层 .module-view 外壳（顶部模块条 + 可滚动内容），这里只负责滚动区 */
 .hub-view {
 	display: flex;
 	flex-direction: column;
 	gap: 18px;
-	height: 100%;
+	flex: 1 1 auto;
+	min-height: 0;
 	overflow: auto;
+	overscroll-behavior: contain;
 	padding: 20px 24px 40px;
+}
+
+/* 移动端：与其它模块视图的头部/内边距对齐，底部给安全区 */
+@media (max-width: 980px) {
+	.hub-view { gap: 16px; padding: 14px 16px calc(28px + env(safe-area-inset-bottom)); }
+	.hub-head h1 { font-size: 17px; }
+	.hub-head p { font-size: 12px; }
 }
 
 .hub-head {
@@ -15,6 +25,9 @@
 	justify-content: space-between;
 	gap: 16px;
 }
+
+/* 窄屏标题会占满一行并把按钮挤到只剩最小宽度，「刷新」两字就被折成两行 */
+.hub-head > button { flex: none; white-space: nowrap; }
 
 .hub-head h1 {
 	margin: 0;
