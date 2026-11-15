@@ -812,10 +812,6 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 		for (const ref of skills) {
 			if (!resolved.has(ref.split('@')[0])) warnings.push(`技能 ${ref} 不存在或 hash 对不上，不会生效`);
 		}
-		// 技能正文靠模型自己 read SKILL.md：没有 read / bash 的卡，清单看得见、正文读不到。
-		if (composition.entries.length && !effectiveTools.includes('read') && !effectiveTools.includes('bash')) {
-			warnings.push('钉了技能但没有 read / bash：模型能看到技能清单，却读不到 SKILL.md 正文');
-		}
 	} catch (error) {
 		warnings.push(`技能库加载失败，预览未计入技能库组合：${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -856,6 +852,12 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	);
 	const effectiveTools = effective.tools;
 	const omitted = [...selection.omitted, ...effective.omitted];
+	// 技能正文靠模型自己 read SKILL.md：没有 read / bash 的卡，清单看得见、正文读不到。
+	// 必须等 effectiveTools 解析完再判：放在上面那段 try 里会撞上 TDZ（const 还没初始化），
+	// 报错又会被同一个 catch 错归成「技能库加载失败」。
+	if (skillEntries.length && !effectiveTools.includes('read') && !effectiveTools.includes('bash')) {
+		warnings.push('钉了技能但没有 read / bash：模型能看到技能清单，却读不到 SKILL.md 正文');
+	}
 
 	let system = '';
 	let toolsText = '';
@@ -900,6 +902,17 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 		const session = created.session;
 		try {
 			session.setActiveToolsByName(effectiveTools);
+			// dry-run 不跑 run，`before_agent_start` 不会触发，段文本不会自己进提示词；
+			// 把同一份冻结表写进 base options，再用 pi 的 `systemPrompt` getter 重算一次
+			// （它内部调 buildSystemPrompt）—— 这样预览全文 = 真会话跑起来拿到的全文。
+			// 只用公开 getter；唯一碰到的是 `_baseSystemPromptOptions` 这个内部字段，
+			// SDK 改了形状就退回「段单独列出」的老行为，并明确告警，不装作已合并。
+			const baseOptions = (
+				session as unknown as { _baseSystemPromptOptions?: { sections?: Record<string, string> } }
+			)._baseSystemPromptOptions;
+			if (baseOptions?.sections) Object.assign(baseOptions.sections, sectionTable);
+			else if (Object.keys(sectionTable).length)
+				warnings.push('预览未把提示词段合并进全文（pi 会话内部结构变了），段文本见单独一块');
 			system = String(session.systemPrompt ?? '');
 			activeTools = session.getActiveToolNames?.() ?? [];
 			contextWindow = Number(session.model?.contextWindow ?? contextWindow);

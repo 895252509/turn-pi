@@ -14,7 +14,9 @@ import { Toast } from '@/components/Toast';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { clearDoneTitle, primeAudio } from '@/lib/notify';
 import { applyTheme } from '@/lib/theme';
+import { setTitleContext, setTitleGenerating } from '@/lib/title';
 import { useContextHidden, useStore } from '@/lib/store';
+import { VIEW_LABELS } from '@/lib/view';
 
 function syncHeight() {
 	const viewport = window.visualViewport;
@@ -31,6 +33,8 @@ export default function App() {
 	const isMobile = useIsMobile();
 	const theme = useStore((s) => s.theme);
 	const view = useStore((s) => s.view);
+	const sessionName = useStore((s) => s.sessionName);
+	const busy = useStore((s) => s.busy);
 	const syncViewFromHash = useStore((s) => s.syncViewFromHash);
 	const contextWidth = useStore((s) => s.contextWidth);
 	const layoutWidth = useStore((s) => s.layoutWidth);
@@ -59,6 +63,17 @@ export default function App() {
 	useEffect(() => {
 		boot().catch((error) => console.error('boot failed', error));
 	}, [boot]);
+
+	// 标签页标题：对话模块用会话名（没有就用模块名「对话」），其它模块用模块名，
+	// 同时开多个标签时能区分
+	useEffect(() => {
+		setTitleContext(view === 'chat' ? sessionName || VIEW_LABELS.chat : VIEW_LABELS[view]);
+	}, [view, sessionName]);
+
+	// 正在生成时标签页带 ●，切到别的标签也能看出它还在跑
+	useEffect(() => {
+		setTitleGenerating(busy);
+	}, [busy]);
 
 	useEffect(() => {
 		applyTheme(theme);

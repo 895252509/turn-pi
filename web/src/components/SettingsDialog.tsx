@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { Info, KeyRound, Monitor, Moon, Server, SlidersHorizontal, Sun, X } from 'lucide-react';
 import { ProviderSettings } from '@/components/ProviderSettings';
@@ -49,6 +49,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 
 	const agentId = useStore((s) => s.agentId);
 	const piVersion = useStore((s) => s.piVersion);
+	const appVersion = useStore((s) => s.appVersion);
 
 	const dialogRef = useRef<HTMLDivElement | null>(null);
 	const closeRef = useRef<HTMLButtonElement | null>(null);
@@ -328,7 +329,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 							<div className="settings-section">
 								<h3>上下文压缩</h3>
 								<div className="settings-card">
-									<div className="settings-row">
+									<div className="settings-row settings-range-row">
 										<span className="settings-row-copy">
 											<strong>压缩提醒百分比</strong>
 											<small>上下文用到这个比例后，压缩按钮变红并出现光晕；默认 30%</small>
@@ -342,6 +343,7 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 												step={1}
 												value={compressReminder}
 												aria-label="压缩提醒百分比"
+												style={{ '--range-fill': `${compressReminder}%` } as CSSProperties}
 												onChange={(event) => writeCompressReminder(Number(event.target.value))}
 											/>
 											<output htmlFor="settings-compress-reminder">{compressReminder}%</output>
@@ -384,6 +386,10 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 								<div className="settings-kv-row">
 									<span>会话</span>
 									<code id="agent-id">{agentId ?? '—'}</code>
+								</div>
+								<div className="settings-kv-row">
+									<span>Turn Pi 版本</span>
+									<code id="app-version">{appVersion ? `v${appVersion}` : '—'}</code>
 								</div>
 								<div className="settings-kv-row">
 									<span>Pi 版本</span>

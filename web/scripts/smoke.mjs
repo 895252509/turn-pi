@@ -863,7 +863,8 @@ globalThis.fetch = async (url, options = {}) => {
 	const method = options.method ?? 'GET';
 	const body = options.body ? JSON.parse(options.body) : undefined;
 
-	if (path === '/api/health') return json({ ok: true, port: 44100, engineVersion: 7, piVersion: '1.4.0', workspaces: 2 });
+	if (path === '/api/health')
+		return json({ ok: true, port: 44100, engineVersion: 7, appVersion: '0.2.0', piVersion: '1.4.0', workspaces: 2 });
 	if (path === '/api/workspaces' && method === 'POST') {
 		workspaceCreateCalls.push(body);
 		const root = String(body?.path ?? '');
@@ -1860,6 +1861,7 @@ assert(text('#agent-id') === 'web-test', '关于页显示会话 agentId');
 assert($$('.settings-about-brand img.settings-about-mark').length === 1, '关于页品牌位是 128px 图标而不是蓝点');
 assert($$('.dot').length === 0, '界面上不再有任何蓝色圆点');
 assert(text('#pi-version') === 'v1.4.0', '关于页显示 Pi 版本');
+assert(text('#app-version') === 'v0.2.0', '关于页显示 Turn Pi 版本');
 $('#settings-close')?.click();
 await waitFor('关闭设置弹窗', () => $('#settings-dialog') === null);
 assert(settingsToggle?.getAttribute('aria-expanded') === 'false', '关闭后设置按钮恢复');
@@ -2129,6 +2131,8 @@ titleInput.dispatchEvent(new window.FocusEvent('focusout', { bubbles: true }));
 await waitFor('标题更新', () => text('#chat-title') === '重命名后的会话');
 assert(text('#chat-title') === '重命名后的会话', '标题显示新名称');
 assert(renamedName === '重命名后的会话', 'rename API 收到名称');
+await waitFor('标题跟随会话名', () => window.document.title === '重命名后的会话 · Turn Pi', 2000);
+assert(window.document.title === '重命名后的会话 · Turn Pi', '标签页标题显示当前会话名');
 await waitFor('会话列表同步名称', () => text('#sessions').includes('重命名后的会话'));
 assert(text('#sessions').includes('重命名后的会话'), '左侧会话列表显示自定义名');
 
@@ -2889,6 +2893,8 @@ assert(forkTurn === 1, 'fork 请求带上当前轮次');
 $('.rail-nav-btn[data-module="hub"]').click();
 await waitFor('切到中枢模块', () => $('#module-hub') !== null);
 await waitFor('中枢数据加载', () => $('.hub-task') !== null, 4000);
+assert(window.document.title === '中枢 · Turn Pi', '中枢模块标题显示模块名');
+assert($('#module-hub.module-view .hub-view') !== null, '中枢模块套 module-view 外壳（顶部模块条 + 可滚动内容）');
 assert(window.location.hash === '#/hub', '中枢模块写回 hash');
 assert(text('#module-hub').includes('修凭据前缀'), '任务行显示标题');
 assert(text('#module-hub').includes('agent-ci'), '任务行显示岗位');
@@ -3168,6 +3174,8 @@ delete shortBox.scrollHeight;
 // ---------- 完成提醒：授权、后台通知、标题标记 ----------
 $('#new-chat').click();
 await waitFor('提醒测试的新对话', () => $('.samples button') !== null);
+await waitFor('新对话标题回落到模块名', () => window.document.title === '对话 · Turn Pi', 2000);
+assert(window.document.title === '对话 · Turn Pi', '新对话没有会话名时标题回落到模块名');
 assert($('#notify-toggle')?.getAttribute('aria-pressed') === 'false', '完成提醒默认关闭');
 $('#notify-toggle')?.click();
 await waitFor('完成提醒授权', () => MockNotification.permission === 'granted' && $('#notify-toggle')?.getAttribute('aria-pressed') === 'true');
@@ -3182,6 +3190,7 @@ $('.samples button')?.click();
 await waitFor('提醒测试输入框', () => $('textarea#input')?.value.length > 0);
 $('#composer').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
 await waitFor('提醒测试发送', () => $$('.msg.user').length === 1);
+assert(window.document.title.startsWith('●'), '生成中标签页标题带 ●');
 const notifySource = MockEventSource.instances[MockEventSource.instances.length - 1];
 notifySource.emit('settled', {});
 await waitFor('后台完成通知', () => notifications.length === 1);
@@ -3194,8 +3203,11 @@ Object.defineProperty(window.document, 'hidden', { configurable: true, value: fa
 Object.defineProperty(window.document, 'visibilityState', { configurable: true, value: 'visible' });
 window.dispatchEvent(new window.Event('focus'));
 window.document.dispatchEvent(new window.Event('visibilitychange'));
-await waitFor('回前台清除标题标记', () => window.document.title === 'pi · webchat');
-assert(window.document.title === 'pi · webchat', '回到前台后标题恢复');
+await waitFor('回前台清除标题标记', () => !window.document.title.startsWith('('));
+assert(
+	!window.document.title.startsWith('(') && window.document.title.endsWith('Turn Pi'),
+	'回到前台后标题清掉未读标记、保留会话名',
+);
 $('#notify-toggle')?.click();
 await waitFor('完成提醒关闭', () => $('#notify-toggle')?.getAttribute('aria-pressed') === 'false');
 assert($('#notify-toggle')?.getAttribute('aria-pressed') === 'false', '再次点击关闭完成提醒');

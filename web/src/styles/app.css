@@ -1780,16 +1780,71 @@ body.settings-open { overflow: hidden; }
 .settings-range {
 	display: flex; align-items: center; gap: 8px; flex: none;
 }
+/* 自定义滑杆：--range-fill 由组件按当前值写入，轨道左侧按比例填色 */
 .settings-range input[type='range'] {
-	width: 170px; accent-color: var(--accent); cursor: pointer;
+	--range-fill: 0%;
+	width: 170px; height: 20px; margin: 0; padding: 0;
+	background: transparent; cursor: pointer;
+	-webkit-appearance: none; appearance: none;
 }
+.settings-range input[type='range']::-webkit-slider-runnable-track {
+	-webkit-appearance: none; appearance: none;
+	height: 6px; border-radius: 999px;
+	background: linear-gradient(
+		to right,
+		var(--accent) 0 var(--range-fill),
+		var(--line) var(--range-fill) 100%
+	);
+}
+.settings-range input[type='range']::-moz-range-track {
+	height: 6px; border-radius: 999px; background: var(--line);
+}
+.settings-range input[type='range']::-moz-range-progress {
+	height: 6px; border-radius: 999px; background: var(--accent);
+}
+.settings-range input[type='range']::-webkit-slider-thumb {
+	-webkit-appearance: none; appearance: none;
+	width: 14px; height: 14px; margin-top: -4px;
+	border-radius: 50%; border: 2px solid var(--accent); background: var(--panel);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+	transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.settings-range input[type='range']::-moz-range-thumb {
+	width: 14px; height: 14px; border-radius: 50%;
+	border: 2px solid var(--accent); background: var(--panel);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+@media (hover: hover) {
+	.settings-range input[type='range']:hover::-webkit-slider-thumb,
+	.settings-range input[type='range']:active::-webkit-slider-thumb { transform: scale(1.15); border-color: var(--text); }
+	.settings-range input[type='range']:hover::-moz-range-thumb,
+	.settings-range input[type='range']:active::-moz-range-thumb { border-color: var(--text); }
+}
+.settings-range input[type='range']:active::-webkit-slider-thumb { transform: scale(1.15); border-color: var(--text); }
+.settings-range input[type='range']:focus-visible { outline-offset: 4px; border-radius: 999px; }
 .settings-range output {
 	min-width: 38px; text-align: right; color: var(--text);
 	font: 11px var(--mono); font-variant-numeric: tabular-nums;
 }
-@media (max-width: 560px) {
-	.settings-range { width: 100%; }
-	.settings-range input[type='range'] { flex: 1 1 auto; width: auto; }
+/* 窄屏：文案占一行、滑杆单独占满一行，滑杆和拇指都加大方便按 */
+@media (max-width: 640px) {
+	.settings-range-row { flex-direction: column; align-items: stretch; gap: 10px; cursor: default; }
+	.settings-range { width: 100%; gap: 10px; }
+	.settings-range input[type='range'] { flex: 1 1 auto; width: auto; height: 30px; }
+	.settings-range input[type='range']::-webkit-slider-runnable-track { height: 7px; }
+	.settings-range input[type='range']::-moz-range-track,
+	.settings-range input[type='range']::-moz-range-progress { height: 7px; }
+	.settings-range input[type='range']::-webkit-slider-thumb { width: 18px; height: 18px; margin-top: -5.5px; }
+	.settings-range input[type='range']::-moz-range-thumb { width: 18px; height: 18px; }
+	.settings-range output {
+		min-width: 48px; padding: 3px 0; border: 1px solid var(--line); border-radius: 7px;
+		background: var(--panel); color: var(--accent); text-align: center; font-size: 12px;
+	}
+}
+/* 触屏（含横屏平板）：拇指再大一圈，避免 14px 拇指不好拖 */
+@media (hover: none) and (min-width: 641px) {
+	.settings-range input[type='range']::-webkit-slider-thumb { width: 18px; height: 18px; margin-top: -6px; }
+	.settings-range input[type='range']::-moz-range-thumb { width: 18px; height: 18px; }
 }
 .settings-note { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .settings-theme-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
