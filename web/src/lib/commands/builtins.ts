@@ -1,6 +1,8 @@
 /** 内置应用命令；第三方模块通过 registerCommand() 注册自己的 / 行为。 */
 import type { CommandDefinition } from './registry';
 import type { ThemeMode } from '@/lib/theme';
+import { effectiveThinkingLevels } from '@/lib/thinking';
+import type { ModelInfo } from '@/lib/types';
 
 const THINKING_ALIASES: Record<string, string> = {
 	关: 'off',
@@ -137,18 +139,27 @@ export const BUILTIN_COMMANDS: readonly CommandDefinition[] = [
 		group: '模型',
 		order: 20,
 		argumentHint: '[level]',
-		available: (state) => state.thinkingLevels.length > 1,
+		available: (state) =>
+			effectiveThinkingLevels(
+				state.thinkingLevels,
+				state.models.find((item: ModelInfo) => item.key === state.model),
+			).length > 1,
 		run: async (ctx, args) => {
 			const state = ctx.getState();
-			if (state.thinkingLevels.length <= 1) return usage('当前模型只有一档思考等级');
+			// 和选择器同一份档位：快照/新对话阶段退到模型声明的集合
+			const levels = effectiveThinkingLevels(
+				state.thinkingLevels,
+				state.models.find((item: ModelInfo) => item.key === state.model),
+			);
+			if (levels.length <= 1) return usage('当前模型只有一档思考等级');
 			const raw = args.trim().toLowerCase();
 			if (!raw) {
 				ctx.openThinkingMenu();
 				return { kind: 'none' };
 			}
 			const level = THINKING_ALIASES[raw] ?? raw;
-			if (!state.thinkingLevels.includes(level)) {
-				return usage(`未知思考等级：${args}；可选：${state.thinkingLevels.join(' / ')}`);
+			if (!levels.includes(level)) {
+				return usage(`未知思考等级：${args}；可选：${levels.join(' / ')}`);
 			}
 			await state.setThinking(level);
 			return { kind: 'done', toast: `思考等级：${level}` };

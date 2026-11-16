@@ -1074,9 +1074,9 @@ globalThis.fetch = async (url, options = {}) => {
 	if (path === '/api/credentials/decision') return json({ ok: true });
 	if (path === '/api/models')
 		return json([
-			{ key: 'opencode/beam-free', provider: 'opencode', id: 'beam-free', name: 'Beam Free', contextWindow: 100000, reasoning: true, supportsImages: false },
-			{ key: 'opencode/basic', provider: 'opencode', id: 'basic', name: 'Basic', contextWindow: 8000, reasoning: false, supportsImages: true },
-			{ key: 'opencode-go/claude-haiku-5-5', provider: 'opencode-go', id: 'claude-haiku-5-5', name: 'Go Haiku', contextWindow: 200000, reasoning: true, supportsImages: false },
+			{ key: 'opencode/beam-free', provider: 'opencode', id: 'beam-free', name: 'Beam Free', contextWindow: 100000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'], defaultThinking: 'medium' },
+			{ key: 'opencode/basic', provider: 'opencode', id: 'basic', name: 'Basic', contextWindow: 8000, reasoning: false, supportsImages: true, thinkingLevels: ['off'], defaultThinking: 'off' },
+			{ key: 'opencode-go/claude-haiku-5-5', provider: 'opencode-go', id: 'claude-haiku-5-5', name: 'Go Haiku', contextWindow: 200000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'low', 'medium', 'high'], defaultThinking: 'medium' },
 		]);
 	if (path === '/api/providers' && method === 'POST') {
 		providerSaveBody = body;
@@ -2038,6 +2038,12 @@ liveSource.emit('stats', {
 await waitFor('实时统计刷新上下文/缓存环', () => text('#ring-ctx .ring-val') === '12' && text('#ring-cache .ring-val') === '75');
 assert(text('#step-n') === '3', '实时统计更新步数');
 assert(text('#in-miss') === '1.0' && text('#u-miss') === 'k', '实时统计更新输入 token');
+// 实时 stats 帧不带 thinkingLevel / model：不能用空值把按钮打回「思考」/「模型」
+liveSource.emit('stats', { stats: { sessionId: 'sess-1', turns: 3, busy: true } });
+await waitFor('缺字段的实时统计不清空模型/思考标签', () => text('#turn-n') === '3');
+assert(!text('#thinking-switch').includes('思考'), '实时统计不带 thinkingLevel 时保留当前等级');
+assert(text('#model-switch').includes('Beam Free'), '实时统计不带 model 时保留当前模型');
+assert($('#thinking-switch')?.disabled === false, '缺字段的统计不会把思考选择器禁用');
 
 // ---------- 右栏：默认 Guide → 文件树 → 预览 ----------
 const guideCard = (title) => $$('.guide-card').find((card) => card.textContent.includes(title));

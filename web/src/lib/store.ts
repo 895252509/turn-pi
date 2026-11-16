@@ -10,6 +10,7 @@
 import { create } from 'zustand';
 import { api, newId, sessionStore, storage } from './api';
 import { applyTheme, loadThemeMode, saveThemeMode, type ThemeMode } from './theme';
+import { defaultThinkingLevel, effectiveThinkingLevels, thinkingLabel } from './thinking';
 import { formatDuration } from './format';
 import {
 	clearDoneTitle,
@@ -987,6 +988,28 @@ export function canOpenFile(state: FileRootState, path: string): boolean {
 	return !('error' in resolveOpenTarget(state, path));
 }
 
+type PendingThinkingState = Pick<
+	ChatStore,
+	'models' | 'model' | 'thinking' | 'thinkingLevels' | 'agents' | 'agentTemplateId'
+>;
+
+/**
+ * 还没建会话时的思考档位：模型决定可选集合，CARD 决定默认值。
+ *
+ * 之所以要在前端算一遍：`thinkingLevels` 只有打开会话后才由 stats 给出，
+ * 新对话（或快照阶段）如果直接用它，选择器会显示「思考」并被误禁用。
+ * 真会话仍以服务端 `stats.thinkingLevel` 为准，这里只是首条消息前的期望状态。
+ */
+function pendingThinking(state: PendingThinkingState): { levels: string[]; level: string } {
+	const info = state.models.find((item) => item.key === state.model);
+	const levels = effectiveThinkingLevels(state.thinkingLevels, info);
+	const card = state.agents.find((agent) => agent.id === (state.agentTemplateId ?? 'environment'));
+	const wanted = state.thinking || card?.thinking?.trim() || '';
+	const level =
+		wanted && (!levels.length || levels.includes(wanted)) ? wanted : defaultThinkingLevel(info) || levels[0] || '';
+	return { levels, level };
+}
+
 export const useStore = create<ChatStore>((set, get) => ({
 	sessionId: storage.get(SESSION_KEY),
 	sessionName: null,
@@ -1542,10 +1565,11 @@ export const useStore = create<ChatStore>((set, get) => ({
 			sessionId: stats.sessionId ?? previous.sessionId,
 			sessionName: stats.sessionName ?? null,
 			agentId: stats.agentId ?? previous.agentId,
-			model: stats.model ?? '',
-			modelName: stats.modelName ?? '',
-			thinking: stats.thinkingLevel ?? '',
-			thinkingLevels: stats.thinkingLevels?.length ? stats.thinkingLevels : ['off'],
+			// 实时 `stats` 帧不带模型/思考字段；缺字段时保留上一份，别把标签打成「模型 / 思考」
+			model: stats.model ?? previous.model,
+			modelName: stats.modelName ?? previous.modelName,
+			thinking: stats.thinkingLevel ?? previous.thinking,
+			thinkingLevels: stats.thinkingLevels?.length ? stats.thinkingLevels : previous.thinkingLevels,
 			tools: stats.tools ?? [],
 			// 服务端会话的策略：只读展示（会话内不允许改，否则掉缓存）
 			...(stats.codemode ? { sessionCodemode: stats.codemode } : {}),
@@ -1658,8 +1682,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 				workspaceId: state.workspaceId,
 				// 选了 Agent 模板就把它带进建会话；续聊不传（工具集跟着会话走）
 				agentId: state.sessionId ? undefined : state.agentTemplateId ?? undefined,
-				// 新会话还没建 Chat：把用户在首条消息前选的模型一起带过去
+				// 新会话还没建 Chat：把用户在首条消息前选的模型 / 思考等级一起带过去
 				model: state.sessionId ? undefined : state.model || undefined,
+				thinking: state.sessionId ? undefined : state.thinking || undefined,
 				worktree: !state.sessionId && state.worktreeEnabled ? { enabled: true } : undefined,
 				// codemode 策略只在建会话时生效；续聊沿用已有会话的工具集
 				codemode: !state.sessionId ? state.codemodeMode : undefined,
@@ -1843,6 +1868,11 @@ export const useStore = create<ChatStore>((set, get) => ({
 			focusSeq: get().focusSeq + 1,
 			...emptyStats(),
 			compacting: false,
+			// 新对话沿用上一个选择；还没有选择时用所选模型/模板的默认档位
+			...(() => {
+				const { levels, level } = pendingThinking(get());
+				return { thinkingLevels: levels.length ? levels : get().thinkingLevels, thinking: level || get().thinking };
+			})(),
 		});
 		get().connect();
 		get().loadSessions();
@@ -1864,6 +1894,12 @@ export const useStore = create<ChatStore>((set, get) => ({
 	loadModels: async () => {
 		const models = await api<ModelInfo[]>('/api/models').catch(() => []);
 		set({ models });
+		// 还没建会话：用所选模型的支持集合补上可用档位与默认值，别让选择器停在「思考」
+		if (!get().sessionId) {
+			const { levels, level } = pendingThinking(get());
+			if (levels.length) set({ thinkingLevels: levels });
+			if (level) set({ thinking: level });
+		}
 	},
 
 	loadWorkspaces: async () => {
@@ -2035,6 +2071,11 @@ export const useStore = create<ChatStore>((set, get) => ({
 		if (id) storage.set(AGENT_KEY, id);
 		else storage.remove(AGENT_KEY);
 		set({ agentTemplateId: id });
+		// 新会话的思考等级由 CARD 决定：先把标题栏切过去，免得首条消息前后显示不一致
+		if (!get().sessionId) {
+			const { levels, level } = pendingThinking(get());
+			set({ thinkingLevels: levels, thinking: level });
+		}
 	},
 
 	setWorktreeEnabled: (enabled) => {
@@ -2135,6 +2176,8 @@ export const useStore = create<ChatStore>((set, get) => ({
 		// 随 /api/chat 的 model 字段一起提交，避免 /api/session/settings 报 404。
 		if (!get().sessionId) {
 			set({ model: key, modelName: info?.name ?? key });
+			const { levels, level } = pendingThinking({ ...get(), model: key });
+			set({ thinkingLevels: levels, thinking: level || get().thinking });
 			get().showToast(`模型：${label}`);
 			return;
 		}
@@ -2155,6 +2198,12 @@ export const useStore = create<ChatStore>((set, get) => ({
 	},
 
 	setThinking: async (level) => {
+		// 新会话还没建 Chat：先记在本地，随首条消息一起提交（和模型选择同一套语义）。
+		if (!get().sessionId) {
+			set({ thinking: level });
+			get().showToast(`思考等级：${thinkingLabel(level)}`);
+			return;
+		}
 		const updated = await api<ChatStats>('/api/session/settings', {
 			sessionId: get().sessionId ?? streamKey(get().sessionId, get().clientId),
 			thinking: level,
