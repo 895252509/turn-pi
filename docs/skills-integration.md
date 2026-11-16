@@ -294,6 +294,8 @@ fetch → 校验目录结构（必须有 SKILL.md 且 frontmatter 有 name/descr
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/skills` | 已安装列表（trust/hash/source/hasScripts）+ 当前组合 + 冲突 + token 估算 + 诊断 |
+| GET | `/api/skills/content?name=` | 已安装技能的 `SKILL.md` 原文（Agent 页技能弹窗用；只读，不参与组合） |
+| POST | `/api/skills/translate` | `{ name }` → 本地技能的中文对照（按文件 hash 缓存，和市场翻译共用缓存文件） |
 | GET | `/api/skills/market?refresh=1` | GitHub 市场目录：来源 star/fork、技能卡片、分类、本地安装数 |
 | GET | `/api/skills/market/item?source=&path=` | 单个技能的 SKILL.md 原文 |
 | POST | `/api/skills/market/translate` | `{ source, path }` → 默认大模型中文翻译（按内容 hash 缓存） |

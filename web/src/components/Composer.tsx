@@ -8,6 +8,7 @@ import { useIsMobile, useTouchOnly } from '@/hooks/use-mobile';
 import { StatusBar } from '@/components/StatusBar';
 import { TurnVerse } from '@/components/TurnVerse';
 import { useStore } from '@/lib/store';
+import { defaultThinkingLevel, effectiveThinkingLevels, thinkingLabel } from '@/lib/thinking';
 import { BUILTIN_COMMANDS } from '@/lib/commands/builtins';
 import { commandRegistry, executeCommand, type CommandContext } from '@/lib/commands/registry';
 import { createSlashCommandSource } from '@/lib/commands/source';
@@ -18,17 +19,6 @@ import type { ImageAttachment, SendMode } from '@/lib/types';
 
 const MAX_IMAGES = 8;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
-const THINKING_LABELS: Record<string, string> = {
-	off: '关闭',
-	minimal: '极简',
-	low: '低',
-	medium: '中',
-	high: '高',
-	max: '最高',
-};
-
-const thinkingLabel = (level: string) => (level ? THINKING_LABELS[level] ?? level : '思考');
-
 function autosize(el: HTMLTextAreaElement | null) {
 	if (!el) return;
 	const wrap = el.closest<HTMLElement>('.composer-wrap');
@@ -418,8 +408,13 @@ export function Composer() {
 	const providerLabel =
 		models.find((item) => item.key === model)?.provider ||
 		(model.includes('/') ? model.split('/')[0] : '');
-	const thinkingText = thinkingLabel(thinking);
-	const thinkingDisabled = thinkingLevels.length <= 1;
+	const modelInfo = models.find((item) => item.key === model);
+	// 会话 stats 的档位可能是快照占位（只有 off）；没建会话时更拿不到，退到模型声明的集合。
+	const levels = effectiveThinkingLevels(thinkingLevels, modelInfo);
+	// 标签永远给具体档位：空值先用模型默认值兜底，实在没有才显示「思考」。
+	const thinkingValue = thinking || defaultThinkingLevel(modelInfo) || levels[0] || '';
+	const thinkingText = thinkingLabel(thinkingValue);
+	const thinkingDisabled = levels.length <= 1;
 	const supportsImages = models.find((item) => item.key === model)?.supportsImages !== false;
 	const canSend = draft.trim().length > 0 || images.length > 0;
 	const stopButton = busy && !canSend;
@@ -578,7 +573,16 @@ export function Composer() {
 							aria-haspopup="listbox"
 							aria-expanded={thinkingMenuOpen}
 							aria-controls="thinking-switch-menu"
-							title={lockedReason ?? (thinkingDisabled ? '当前模型只有一档思考等级' : `思考等级 · 当前：${thinkingText}`)}
+							title={
+								lockedReason ??
+								(levels.length === 0
+									? models.length
+										? '先选一个模型，再选思考等级'
+										: '思考等级加载中…'
+									: thinkingDisabled
+										? '当前模型只有一档思考等级'
+										: `思考等级 · 当前：${thinkingText}`)
+							}
 							disabled={thinkingDisabled || locked}
 							onClick={() => {
 								dismissTriggers();
@@ -599,7 +603,14 @@ export function Composer() {
 							aria-haspopup="listbox"
 							aria-expanded={modelMenuOpen}
 							aria-controls="model-switch-menu"
-							title={lockedReason ?? `切换模型 · 当前：${modelLabel}${providerLabel ? `（${providerLabel}）` : ''}`}
+							title={
+								lockedReason ??
+								(models.length === 0
+									? '模型列表加载中…'
+									: models.length < 2
+										? '当前只有一个可用模型'
+										: `切换模型 · 当前：${modelLabel}${providerLabel ? `（${providerLabel}）` : ''}`)
+							}
 							disabled={models.length < 2 || locked}
 							onClick={() => {
 								dismissTriggers();
@@ -653,8 +664,8 @@ export function Composer() {
 							aria-label="选择思考等级"
 						>
 							<div className="composer-model-group-label">思考等级</div>
-							{thinkingLevels.map((level) => {
-								const selected = level === thinking;
+							{levels.map((level) => {
+								const selected = level === thinkingValue;
 								return (
 									<button
 										key={level}
