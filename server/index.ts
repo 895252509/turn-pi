@@ -77,7 +77,7 @@ import {
 	taskView,
 } from './hub.ts';
 import { toolNamesWithTag } from './tools.ts';
-import { auditSkill, installSkill, listSkills, refreshSkills, removeSkill, SkillError } from './skills.ts';
+import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
 	deleteMcpServer,
 	MCP_ENABLED,
@@ -88,7 +88,13 @@ import {
 	setMcpServerEnabled,
 	validateServer,
 } from './mcp.ts';
-import { getMarketCatalog, getMarketSkill, translateMarketSkill, MarketError } from './skill-market.ts';
+import {
+	getMarketCatalog,
+	getMarketSkill,
+	translateInstalledSkill,
+	translateMarketSkill,
+	MarketError,
+} from './skill-market.ts';
 import { createWorktreeGcJob } from './worktree-gc.ts';
 import { searchStatus, testSearch } from './search.ts';
 import {
@@ -587,6 +593,26 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				return json(res, 200, await listSkills());
 			} catch (error) {
 				const status = error instanceof SkillError ? error.status : 500;
+				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		// 已安装技能的正文 + 中文对照（Agent 页技能弹窗用）：只读，不改变任何组合。
+		if (req.method === 'GET' && path === '/api/skills/content') {
+			try {
+				return json(res, 200, { ok: true, ...(await readInstalledSkill(url.searchParams.get('name') ?? '')) });
+			} catch (error) {
+				const status = error instanceof SkillError ? error.status : 500;
+				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/skills/translate') {
+			const body = await readBody(req);
+			try {
+				return json(res, 200, { ok: true, ...(await translateInstalledSkill(String(body.name ?? ''))) });
+			} catch (error) {
+				const status = error instanceof SkillError ? error.status : 502;
 				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
 			}
 		}

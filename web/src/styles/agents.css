@@ -211,6 +211,40 @@
 }
 .agents-badge.missing { background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err); }
 
+/* ---------- 技能：一行一个名字，右侧「查看」打开正文对照 ---------- */
+/* 之前把 description 直接铺在胶囊里，一列技能就变成一大段英文；列表只留可勾选的标识。 */
+.agents-skill-list {
+	border: 1px solid var(--line);
+	border-radius: 10px;
+	background: var(--panel);
+	overflow: hidden;
+}
+.agents-skill-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px 10px;
+}
+.agents-skill-row + .agents-skill-row { border-top: 1px solid var(--line); }
+.agents-skill-row.on { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.agents-skill-main {
+	display: flex; align-items: center; gap: 7px;
+	min-width: 0; flex: 1 1 auto; cursor: pointer;
+}
+.agents-skill-main input { flex: none; accent-color: var(--accent); }
+.agents-skill-name {
+	min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	font-size: 11.5px; line-height: 1.4;
+}
+.agents-skill-open {
+	display: inline-flex; align-items: center; gap: 4px; flex: none;
+	padding: 3px 7px; border: 1px solid var(--line); border-radius: 7px;
+	background: transparent; color: var(--muted); cursor: pointer;
+	font: 10.5px/1.3 var(--sans);
+}
+.agents-skill-open:hover { color: var(--accent); border-color: rgba(122, 162, 247, 0.4); background: rgba(122, 162, 247, 0.08); }
+.agents-skill-open svg { width: 12px; height: 12px; }
+
 .agents-merge {
 	margin-top: 16px;
 	padding: 10px 12px;
@@ -416,6 +450,7 @@
 	.agents-input, .agents-textarea, .agent-option select, .agents-view .select { font-size: 16px; }
 	.agents-textarea { min-height: 220px; font-size: 13.5px; }
 	.agents-view .tool-toggle { min-height: 32px; padding: 5px 10px; font-size: 11.5px; }
+	.agents-skill-open { min-height: 30px; padding: 4px 9px; }
 	.agents-preview-block > summary { padding: 10px; }
 	.agents-merge-actions button { flex: 1 1 0; justify-content: center; padding: 9px 10px; }
 }

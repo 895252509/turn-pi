@@ -1189,6 +1189,11 @@ globalThis.fetch = async (url, options = {}) => {
 			{ id: 'sess-1', path: '/sessions/sess-1.jsonl', name: renamedName, title: '测试会话', created: now, modified: now, messageCount: 2, busy: false, cwd: '/workspace', workspaceId: 'workspace', workspaceLabel: '工作区', workspaceRoot: '/workspace', archived: archivedIds.has('sess-1') },
 			{ id: 'sess-arch', path: '/sessions/sess-arch.jsonl', title: '归档会话', created: now - 60_000, modified: now - 60_000, messageCount: 1, busy: false, cwd: '/workspace', workspaceId: 'workspace', workspaceLabel: '工作区', workspaceRoot: '/workspace', archived: archivedIds.has('sess-arch') },
 		]);
+	if (path === '/api/skills/content' && method === 'GET') {
+		const name = new URL(raw, 'http://localhost').searchParams.get('name') ?? '';
+		return json({ ok: true, name, dir: `/workspace/skills/${name}`, content: `# ${name}\n\nSKILL 正文：先读 diff，再按清单检查。` });
+	}
+	if (path === '/api/skills/translate') return json({ ok: true, translation: '技能正文翻译：先读 diff，再按清单检查。', cached: false, model: 'mock-model' });
 	if (path === '/api/skills/market' && method === 'GET') return json(marketCatalog);
 	if (path === '/api/skills/market/item' && method === 'GET') return json(marketItem);
 	if (path === '/api/skills/market/translate') return json(marketTranslation);
@@ -3035,6 +3040,18 @@ await waitFor('dry-run 预览返回', () => $('.agents-budget p') !== null, 4000
 assert(agentPreviewCalls > 0, '打开 Agent 页就会请求 dry-run 预览');
 assert(text('.agents-budget p').includes('tokens'), '预览给出首轮 token 预算');
 assert($$('.agents-preview-block').length >= 3, '预览分块展示工具/技能/提示词');
+// 技能只列名字（不再铺 description），一行一个、右侧「查看」打开原文 + 中文对照
+const skillRowCount = $$('.agents-skill-row').length;
+assert(skillRowCount === 1, `技能列表一行一个（实际 ${skillRowCount}）`);
+assert(text('.agents-skill-name') === 'bundle-a', '技能行只显示名字');
+assert(!text('.agents-skill-row').includes('read → report'), '技能行不再铺 description 正文');
+$('.agents-skill-open')?.click();
+await waitFor('技能正文弹窗', () => $('.skill-detail') !== null);
+await waitFor('技能原文加载', () => text('.skill-detail-pane').includes('SKILL 正文'), 3000);
+await waitFor('技能翻译加载', () => text('.skill-detail-pane.translated').includes('技能正文翻译'), 3000);
+assert($$('.agents-view .skill-detail-pane').length === 2, '技能弹窗左右两栏：原文 + 中文对照');
+$('.skill-detail-close')?.click();
+await waitFor('关闭技能弹窗', () => $('.skill-detail') === null);
 assert(text('.agents-kind') === '岗位', '选中模板的 kind 显示在标题上');
 const previewsBefore = agentPreviewCalls;
 // React 受控 textarea：必须走原生 setter + input 事件，直接赋 value 不会进入 state

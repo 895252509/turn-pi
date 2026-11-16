@@ -14,7 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { getRuntime } from './chat.ts';
 import { resolveSecret } from './credentials.ts';
-import { listSkills, type SkillEntry, type SkillTrust } from './skills.ts';
+import { listSkills, readInstalledSkill, type SkillEntry, type SkillTrust } from './skills.ts';
 
 const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? 'runtime');
 const CATALOG_FILE = resolve(process.env.PI_SKILL_MARKET_FILE ?? join(RUNTIME_DIR, 'skill-market.json'));
@@ -842,6 +842,25 @@ export async function translateMarketSkill(sourceId: string, path: string): Prom
 	const hit = cache.entries[key];
 	if (hit?.text) return { translation: hit.text, cached: true, model: hit.model };
 	const result = await translateBody(split.body || content, `${skill.sourceLabel}/${skill.name}`);
+	cache.entries[key] = { at: Date.now(), text: result.text, model: result.model };
+	await writeTranslationCache(cache).catch(() => {});
+	return { translation: result.text, cached: false, model: result.model };
+}
+
+/**
+ * 已安装技能的中文对照：按 SKILL.md 内容 hash 缓存，和市场的翻译共用一份缓存文件。
+ *
+ * 为什么不复用 translateMarketSkill：那条路要按 source/path 回 GitHub 拉原文；
+ * 本地技能正文就在磁盘上，离线也应该能打开详情。
+ */
+export async function translateInstalledSkill(name: string): Promise<{ translation: string; cached: boolean; model: string }> {
+	const { content } = await readInstalledSkill(name);
+	const split = splitFrontmatter(content);
+	const key = `local:${name}:${sha256(content).slice(0, 16)}`;
+	const cache = await translationCache();
+	const hit = cache.entries[key];
+	if (hit?.text) return { translation: hit.text, cached: true, model: hit.model };
+	const result = await translateBody(split.body || content, `skill/${name}`);
 	cache.entries[key] = { at: Date.now(), text: result.text, model: result.model };
 	await writeTranslationCache(cache).catch(() => {});
 	return { translation: result.text, cached: false, model: result.model };

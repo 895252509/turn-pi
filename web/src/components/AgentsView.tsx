@@ -3,6 +3,7 @@ import {
 	AlertTriangle,
 	Bot,
 	Check,
+	FileText,
 	GitFork,
 	Layers,
 	Merge,
@@ -13,6 +14,7 @@ import {
 	Wrench,
 } from 'lucide-react';
 import { MobileModuleStrip } from '@/components/MobileModuleStrip';
+import { SkillDocDialog } from '@/components/SkillDocDialog';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { api } from '@/lib/api';
 import { useStore } from '@/lib/store';
@@ -135,6 +137,8 @@ export function AgentsView() {
 	const [draft, setDraft] = useState<Draft | null>(null);
 	const [saved, setSaved] = useState<Draft | null>(null);
 	const [preview, setPreview] = useState<AgentPreview | null>(null);
+	// 技能正文弹窗：只存技能名，内容由 SkillDocDialog 自己拉
+	const [skillDoc, setSkillDoc] = useState<string | null>(null);
 	const [previewError, setPreviewError] = useState<string | null>(null);
 	const [previewCodemode, setPreviewCodemode] = useState(false);
 	/** 预览的是哪种跑法：false = 人开的会话（默认，也是绝大多数情况），true = 主脑派活的班次。 */
@@ -666,15 +670,26 @@ export function AgentsView() {
 								<span>{skills.length} 个可用</span>
 							</h3>
 							{skills.length ? (
-								<div className="tools-toggle">
+								<div className="agents-skill-list">
 									{skills.map((skill) => {
 										const active = draft.skills.some((ref) => ref.split('@')[0] === skill.id);
 										return (
-											<label key={skill.id} className={`tool-toggle${active ? ' on' : ''}`}>
-												<input type="checkbox" checked={active} onChange={() => toggleSkill(skill.id)} />
-												<span>{skill.main || skill.id}</span>
-												<small className="agents-badge">{skill.state}</small>
-											</label>
+											<div key={skill.id} className={`agents-skill-row${active ? ' on' : ''}`}>
+												<label className="agents-skill-main">
+													<input type="checkbox" checked={active} onChange={() => toggleSkill(skill.id)} />
+													<span className="agents-skill-name">{skill.id}</span>
+													<small className="agents-badge">{skill.state}</small>
+												</label>
+												<button
+													type="button"
+													className="agents-skill-open"
+													onClick={() => setSkillDoc(skill.id)}
+													title="查看 SKILL.md 原文与中文对照"
+												>
+													<FileText aria-hidden="true" />
+													查看
+												</button>
+											</div>
 										);
 									})}
 								</div>
@@ -930,6 +945,7 @@ export function AgentsView() {
 					</>
 				) : null}
 			</aside>
+			{skillDoc ? <SkillDocDialog name={skillDoc} onClose={() => setSkillDoc(null)} /> : null}
 		</main>
 	);
 }

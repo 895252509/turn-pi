@@ -595,6 +595,22 @@ export async function listSkills(): Promise<SkillSnapshot> {
 }
 
 /**
+ * 已安装技能的 SKILL.md 原文（Agent 页技能详情弹窗用）。
+ *
+ * 只读、不参与组合：看正文 ≠ 让模型看到正文。正文仍然只靠模型自己 `read`，
+ * 这里只是让人能在页面上核对内容与翻译。
+ */
+export async function readInstalledSkill(name: string): Promise<{ name: string; dir: string; content: string }> {
+	const key = name.trim();
+	if (!key) throw new SkillError('技能名不能为空', 400);
+	const snapshot = await listSkills();
+	const entry = snapshot.entries.find((item) => item.name === key);
+	if (!entry) throw new SkillError(`技能 ${key} 不在技能库里`, 404);
+	const content = await readFile(join(entry.dir, 'SKILL.md'), 'utf8');
+	return { name: entry.name, dir: entry.dir, content };
+}
+
+/**
  * 会话的技能组合：**refs 只来自 CARD**（`CARD.skills`），别处没有任何来源。
  *
  * 为什么是参数而不是读库：库级 `selection.refs` 是 v1 的临时替身（见 `docs/skills-integration.md`
