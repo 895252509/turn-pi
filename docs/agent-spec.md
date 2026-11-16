@@ -137,6 +137,21 @@ CARD.sections → resolveAgentSpec → spec.sections
 - 备选 **B**（仍不做）：绝对路径 `import` pi 的 `dist/core/system-prompt.js` 拿 `buildSystemPrompt` 自己渲染。现在不需要——会话 getter 已经调的是同一个渲染器。
 - 仍然拒绝：前端自己拼 `<tag>\n文本\n</tag>` 和顺序。覆盖段留在原位置，前端拼只能追加到末尾，必然与运行时不同 —— 又是一次「拼两遍」。
 
+### 5.5 段的边界：能覆盖什么、不能覆盖什么
+
+| | `docs` | `agent` |
+|---|---|---|
+| pi 有内置段吗 | 有（`<docs>`） | 没有 |
+| 写入后的位置 | 原位替换，不挪位置 | 追加在内置段之后 |
+| 按卡可配的 | 选不选它（CARD `sections`） | 选不选它 |
+| 文本来源 | `server/prompt-sections.ts` 里的一份常量 | 同左 |
+
+两条硬边界（不是实现偷懒，是 pi 的渲染语义）：
+
+- **段文本是全局的**。CARD 只带段名不带正文（§5.2 的反漂移约束），所以所有勾了 `docs` 的卡拿到的是同一份文本。想「A 卡用完整文档地图、B 卡只留一句话」需要另加一个 spec 字段来选渲染器（例如 `docs: full|brief`），当前不做。
+- **删不掉内置 `<docs>`**。`buildSystemPromptSections` 在非 `customPrompt` 分支里无条件写 `promptSections.docs`；自定义段只是「同名赋值」，`''` 和纯空白都会被 `if (content)` 跳过，等于没写（实测 `sections: { docs: '' }` 仍然是 pi 原文）。要彻底没有 `<docs>`，只有 `customPrompt` / `forceSystemPrompt` 整份替换——代价是 `<tools>` / `<rules>` 一起丢——或者等 pi 上游提供「删除内置段」的语义。
+- **首句 `preamble` 不可覆盖**。`preamble` 是 SDK 保留段名，写进 `sections` 直接抛 `Invalid system prompt section name: preamble`；`You are a coding assistant running inside pi…` 这句只能随整份替换一起换。`AgentSpec.systemPrompt` 字段是为整份替换预留的，但 `specLoaderOptions` 还没接线（见 §2 未接线表）。
+
 ## 6. 验收与检查脚本
 
 `scripts/check-agent-spec.mjs`（`npm run check:agent-spec`）现在 43 项离线和 4 项逐字节断言，相关的是这几组：
