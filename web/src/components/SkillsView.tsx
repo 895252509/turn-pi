@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
 	AlertTriangle,
 	Check,
+	ChevronDown,
+	ChevronUp,
 	Download,
 	ExternalLink,
 	GitFork,
@@ -323,11 +325,28 @@ export function SkillsView() {
 
 	const [pendingInstall, setPendingInstall] = useState<string | null>(null);
 	const [toast, setToast] = useState<string | null>(null);
+	// 移动端分类 chips 默认只露两行，超出才给「展开」；桌面端不动
+	const [filtersOpen, setFiltersOpen] = useState(false);
+	const [chipsOverflow, setChipsOverflow] = useState(false);
+	const chipsRef = useRef<HTMLDivElement | null>(null);
 
 	useEffect(() => {
 		void load();
 		void loadSkills();
 	}, [load, loadSkills]);
+
+	// 只在收起状态测量：展开后 max-height 被解除，scrollHeight === clientHeight，会把按钮自己抹掉
+	useEffect(() => {
+		if (!isMobile || filtersOpen) return;
+		const measure = () => {
+			const node = chipsRef.current;
+			if (node) setChipsOverflow(node.scrollHeight > node.clientHeight + 1);
+		};
+		measure();
+		// 转屏 / 改窗口宽度都会改变换行结果
+		window.addEventListener('resize', measure);
+		return () => window.removeEventListener('resize', measure);
+	}, [isMobile, filtersOpen, catalog?.categories.length]);
 
 	const skills = catalog?.skills ?? [];
 	const sources = catalog?.sources ?? [];
@@ -448,8 +467,8 @@ export function SkillsView() {
 				</div>
 			</div>
 
-			<div className="skills-market-toolbar">
-				<div className="skills-category-chips" role="group" aria-label="分类">
+			<div className={`skills-market-toolbar${filtersOpen ? ' expanded' : ''}`}>
+				<div className="skills-category-chips" role="group" aria-label="分类" id="skills-category-chips" ref={chipsRef}>
 					<button type="button" className={category === 'all' ? 'active' : ''} onClick={() => setCategory('all')}>
 						全部 <small>{skills.length}</small>
 					</button>
@@ -467,6 +486,18 @@ export function SkillsView() {
 				>
 					<Download aria-hidden="true" /> 只看已安装
 				</button>
+				{isMobile && chipsOverflow ? (
+					<button
+						type="button"
+						className="skills-chip-toggle skills-filter-more"
+						aria-expanded={filtersOpen}
+						aria-controls="skills-category-chips"
+						onClick={() => setFiltersOpen(!filtersOpen)}
+					>
+						{filtersOpen ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
+						{filtersOpen ? '收起分类' : '更多分类'}
+					</button>
+				) : null}
 			</div>
 
 			<div className="skills-card-scroll">
