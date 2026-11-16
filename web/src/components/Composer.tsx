@@ -576,7 +576,9 @@ export function Composer() {
 							title={
 								lockedReason ??
 								(levels.length === 0
-									? '思考等级加载中…'
+									? models.length
+										? '先选一个模型，再选思考等级'
+										: '思考等级加载中…'
 									: thinkingDisabled
 										? '当前模型只有一档思考等级'
 										: `思考等级 · 当前：${thinkingText}`)
