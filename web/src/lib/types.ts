@@ -645,6 +645,10 @@ export interface ModelInfo {
 	reasoning: boolean;
 	/** 模型是否声明支持图片输入 */
 	supportsImages?: boolean;
+	/** 这个模型支持的思考等级（非 reasoning 模型只有 off）；没建会话时选择器靠它判断可用状态 */
+	thinkingLevels?: string[];
+	/** 没显式选择时会话会用的等级 */
+	defaultThinking?: string;
 }
 
 /** 设置 → 模型供应商。密钥只保存环境变量名，不保存值。 */

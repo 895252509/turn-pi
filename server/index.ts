@@ -873,8 +873,9 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 								? body.codemode
 								: undefined,
 						card,
-						// 首条消息前在 UI 选的模型：和建会话同一次请求带过来
+						// 首条消息前在 UI 选的模型 / 思考等级：和建会话同一次请求带过来
 						model: typeof body.model === 'string' ? body.model.trim() || undefined : undefined,
+						thinking: typeof body.thinking === 'string' ? body.thinking.trim() || undefined : undefined,
 					});
 				} catch (error) {
 					return json(res, 400, { error: error instanceof Error ? error.message : String(error) });

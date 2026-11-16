@@ -16,6 +16,7 @@ import {
 	ModelRuntime,
 	SessionManager,
 } from '@earendil-works/pi-coding-agent';
+import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai/compat';
 import {
 	DEFAULT_CUSTOM_TOOLS,
 	PINNED_CUSTOM_TOOLS,
@@ -257,6 +258,10 @@ export interface ModelInfo {
 	contextWindow: number;
 	reasoning: boolean;
 	supportsImages: boolean;
+	/** 这个模型支持的思考等级（非 reasoning 模型只有 off）。前端在还没建会话时靠它决定选择器可用状态。 */
+	thinkingLevels: string[];
+	/** 没显式选择时会话会用的等级（模型钳制后的 SDK 默认值）。 */
+	defaultThinking: string;
 }
 
 export async function listModels(): Promise<ModelInfo[]> {
@@ -271,6 +276,9 @@ export async function listModels(): Promise<ModelInfo[]> {
 			contextWindow: m.contextWindow ?? 0,
 			reasoning: Boolean(m.reasoning),
 			supportsImages: Array.isArray(m.input) && m.input.includes('image'),
+			thinkingLevels: getSupportedThinkingLevels(m),
+			// 和 SDK 的 DEFAULT_THINKING_LEVEL 对齐；模型不支持时 getSupportedThinkingLevels 会把它钳到可用档。
+			defaultThinking: clampThinkingLevel(m, 'medium'),
 		}))
 		.sort((a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
 }
@@ -1474,6 +1482,8 @@ export class Chat {
 	private hub?: { taskId: string; parentSessionId: string; depth: number };
 	/** 首条消息前在 UI 选定的模型（优先于模板默认值）；只在建会话时生效 */
 	private modelOverride?: string;
+	/** 首条消息前在 UI 选的思考等级；优先于 CARD。 */
+	private thinkingOverride?: string;
 	/** codemode 策略；建会话时定下来，会话中途不改 */
 	codemode: CodemodeMode = 'auto';
 
@@ -1527,6 +1537,8 @@ export class Chat {
 		hub?: { taskId: string; parentSessionId: string; depth: number };
 		/** 首条消息前在 UI 选定的模型；新会话用它覆盖默认/模板模型。 */
 		model?: string;
+		/** 首条消息前在 UI 选定的思考等级；新会话用它覆盖模板默认。 */
+		thinking?: string;
 	}): Promise<Chat> {
 		const requested = options.workspaceId ? getWorkspace(options.workspaceId) : undefined;
 		if (options.workspaceId && !requested) throw new Error(`未知工作区：${options.workspaceId}`);
@@ -1557,6 +1569,7 @@ export class Chat {
 			chat.hubLocked = true;
 		}
 		if (options.model && !options.sessionPath) chat.modelOverride = options.model;
+		if (options.thinking && !options.sessionPath) chat.thinkingOverride = options.thinking;
 		if (options.sessionPath) {
 			// 已有会话：策略跟着 session 走，不允许会话内改（改工具集/提示词会掉缓存）
 			const saved = await readCodemodeMode(options.sessionPath);
@@ -2129,12 +2142,21 @@ export class Chat {
 		});
 		if (MCP_ENABLED) reportMcpFileState();
 
-		// CARD 里的思考级别：只在建会话时设一次，会话内不允许改（spec 是唯一映射）。
-		const thinking = spec.thinking?.trim();
+		// 思考等级只在建会话时设一次（会话内改会掉前缀缓存）：UI 首条消息前选的 > CARD > SDK 默认。
+		const thinking = this.thinkingOverride?.trim() || spec.thinking?.trim();
 		if (thinking) {
 			const levels: string[] = this.session.getAvailableThinkingLevels?.() ?? [];
-			if (!levels.length || levels.includes(thinking)) this.session.setThinkingLevel(thinking);
-			else process.stderr.write(`[chat ${this.id}] 模板 ${this.card?.id} 的思考级别不可用：${thinking}\n`);
+			if (!levels.length || levels.includes(thinking)) {
+				this.session.setThinkingLevel(thinking);
+			} else {
+				// 选中的等级超出这个模型支持范围：钳到最近的可用档，别让会话起不来。
+				const clamped = clampThinkingLevel(this.session.model, thinking);
+				this.session.setThinkingLevel(clamped);
+				process.stderr.write(
+					`[chat ${this.id}] 思考等级 ${thinking} 当前模型不支持，已钳到 ${clamped}` +
+						`${this.thinkingOverride ? '（来自 UI 选择）' : `（来自模板 ${this.card?.id}）`}\n`,
+				);
+			}
 		}
 
 		this.unsubscribe = this.session.subscribe((event: any) => this.forward(event));
@@ -3114,9 +3136,8 @@ export async function sessionSnapshotStats(idOrPath: string): Promise<any | unde
 	const snapshot = await findSessionInfo(idOrPath);
 	if (!snapshot) return undefined;
 	const models = await listModels().catch(() => []);
-	const contextWindow = snapshot.model
-		? Number(models.find((model) => model.key === snapshot.model)?.contextWindow ?? 0)
-		: 0;
+	const modelInfo = snapshot.model ? models.find((model) => model.key === snapshot.model) : undefined;
+	const contextWindow = Number(modelInfo?.contextWindow ?? 0);
 	const tokens = snapshot.contextTokens;
 	const favorites = await readFavorites(snapshot.id).catch(() => []);
 	return {
@@ -3128,9 +3149,10 @@ export async function sessionSnapshotStats(idOrPath: string): Promise<any | unde
 		model: snapshot.model ?? '?',
 		modelName: snapshot.modelName ?? snapshot.model ?? '加载中…',
 		contextWindow,
-		thinkingLevel: snapshot.thinkingLevel ?? 'off',
-		thinkingLevels: ['off'],
-		supportsThinking: false,
+		// 快照阶段也要给出真实的可用档位：否则思考选择器会被 ['off'] 误判成“只有一档”而禁用。
+		thinkingLevel: snapshot.thinkingLevel ?? modelInfo?.defaultThinking ?? 'off',
+		thinkingLevels: modelInfo?.thinkingLevels ?? ['off'],
+		supportsThinking: Boolean(modelInfo?.thinkingLevels.some((level) => level !== 'off')),
 		tools: [],
 		toolCatalog: [],
 		codemode: snapshot.codemode,
@@ -3200,6 +3222,8 @@ export class ChatRegistry {
 		hub?: { taskId: string; parentSessionId: string; depth: number };
 		/** 首条消息前在 UI 选定的模型；新会话用它覆盖默认/模板模型。 */
 		model?: string;
+		/** 首条消息前在 UI 选定的思考等级；新会话用它覆盖模板默认。 */
+		thinking?: string;
 	}): Promise<Chat> {
 		const chat = await Chat.create({
 			id: options.clientId,
@@ -3211,6 +3235,7 @@ export class ChatRegistry {
 			card: options.card,
 			hub: options.hub,
 			model: options.model,
+			thinking: options.thinking,
 		});
 		this.register(options.clientId, chat);
 		return chat;
