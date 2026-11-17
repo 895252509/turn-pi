@@ -375,10 +375,15 @@ export function ProviderSettings() {
 		setNotice(null);
 	};
 
-	/** 远程列表 + 已选列表合并：编辑旧供应商时，已保存但远程未返回的模型也不会消失。 */
+	/** 远程默认值 + 已保存/已编辑值合并；显式 false 也必须覆盖远程默认值。 */
 	const availableModels = useMemo(() => {
+		const selected = new Map(draft.models.map((model) => [model.id, model]));
 		const map = new Map<string, ProviderModelOption>();
-		for (const model of remoteModels) map.set(model.id, model);
+		for (const model of remoteModels) {
+			const saved = selected.get(model.id);
+			map.set(model.id, saved ? { ...model, ...saved } : model);
+		}
+		// 已保存但远程未返回的模型也不能消失。
 		for (const model of draft.models) if (!map.has(model.id)) map.set(model.id, model);
 		return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
 	}, [remoteModels, draft.models]);
@@ -516,6 +521,12 @@ export function ProviderSettings() {
 		} finally {
 			setBusy(null);
 		}
+	};
+
+	const updateModelCapability = (id: string, key: 'reasoning' | 'supportsImages', value: boolean) => {
+		patchDraft({
+			models: draft.models.map((model) => (model.id === id ? { ...model, [key]: value } : model)),
+		});
 	};
 
 	const addManualModel = () => {
@@ -771,6 +782,7 @@ export function ProviderSettings() {
 							)}
 						</span>
 					</header>
+					<p className="provider-models-note">思考 / 视觉默认取 /models 返回的能力；勾选模型后可手动修改。</p>
 
 					{availableModels.length ? (
 						<>
@@ -806,30 +818,53 @@ export function ProviderSettings() {
 									const checked = selectedIds.has(model.id);
 									const context = contextLabel(model);
 									return (
-										<label key={model.id} className={`provider-model-row${checked ? ' selected' : ''}`}>
-											<input
-												type="checkbox"
-												checked={checked}
-												onChange={() => {
-													patchDraft({
-														models: checked
-															? draft.models.filter((item) => item.id !== model.id)
-															: [...draft.models, model],
-													});
-												}}
-											/>
-											<span className="provider-model-check" aria-hidden="true">
-												{checked ? <Check /> : null}
-											</span>
-											<span className="provider-model-copy">
-												<strong>{model.name !== model.id ? model.name : model.id}</strong>
-												<small>
-													{model.name !== model.id ? `${model.id} · ` : ''}
-													{context || '上下文未声明'}
-													{model.reasoning ? ' · reasoning' : ''}
-												</small>
-											</span>
-										</label>
+										<div key={model.id} className={`provider-model-row${checked ? ' selected' : ''}`}>
+											<label className="provider-model-select">
+												<input
+													type="checkbox"
+													checked={checked}
+													onChange={() => {
+														patchDraft({
+															models: checked
+																? draft.models.filter((item) => item.id !== model.id)
+																: [...draft.models, model],
+														});
+													}}
+												/>
+												<span className="provider-model-check" aria-hidden="true">
+													{checked ? <Check /> : null}
+												</span>
+												<span className="provider-model-copy">
+													<strong>{model.name !== model.id ? model.name : model.id}</strong>
+													<small>
+														{model.name !== model.id ? `${model.id} · ` : ''}
+														{context || '上下文未声明'}
+													</small>
+												</span>
+											</label>
+											<div className="provider-model-flags" aria-label={`${model.id} 模型能力`}>
+												<button
+													type="button"
+													className={`provider-model-flag${model.reasoning === true ? ' active' : ''}`}
+													aria-pressed={model.reasoning === true}
+													disabled={!checked}
+													title={checked ? '是否支持思考等级；保存后以这里为准' : '先勾选模型，再修改思考能力'}
+													onClick={() => updateModelCapability(model.id, 'reasoning', model.reasoning !== true)}
+												>
+													思考
+												</button>
+												<button
+													type="button"
+													className={`provider-model-flag${model.supportsImages === true ? ' active' : ''}`}
+													aria-pressed={model.supportsImages === true}
+													disabled={!checked}
+													title={checked ? '是否支持图片输入；保存后以这里为准' : '先勾选模型，再修改视觉能力'}
+													onClick={() => updateModelCapability(model.id, 'supportsImages', model.supportsImages !== true)}
+												>
+													视觉
+												</button>
+											</div>
+										</div>
 									);
 								})}
 								{!filteredModels.length ? <p className="provider-model-empty">没有匹配的模型</p> : null}

@@ -26,7 +26,9 @@ export interface ProviderModelRecord {
 	name?: string;
 	contextWindow?: number;
 	maxTokens?: number;
+	/** 显式保留 false：用户在设置页关掉的能力不能被下次 /models 拉取覆盖。 */
 	reasoning?: boolean;
+	supportsImages?: boolean;
 }
 
 export interface CustomProviderRecord {
@@ -142,6 +144,33 @@ function toNumber(value: unknown): number | undefined {
 	return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
 }
 
+function toBoolean(value: unknown): boolean | undefined {
+	return typeof value === 'boolean' ? value : undefined;
+}
+/** 尽量识别各家 /models 的能力字段；没有声明就留给用户在设置页手动指定。 */
+function remoteCapabilities(item: any): Pick<ProviderModelRecord, 'reasoning' | 'supportsImages'> {
+	const reasoning =
+		toBoolean(item?.reasoning) ??
+		toBoolean(item?.supports_reasoning) ??
+		toBoolean(item?.capabilities?.reasoning) ??
+		toBoolean(item?.capabilities?.thinking);
+	const inputs =
+		item?.input ??
+		item?.inputs ??
+		item?.input_modalities ??
+		item?.modalities?.input ??
+		item?.architecture?.input_modalities;
+	const supportsImages =
+		toBoolean(item?.supportsImages) ??
+		toBoolean(item?.supports_images) ??
+		toBoolean(item?.supportsVision) ??
+		toBoolean(item?.supports_vision) ??
+		toBoolean(item?.vision) ??
+		toBoolean(item?.capabilities?.vision) ??
+		(Array.isArray(inputs) && inputs.some((input) => String(input).toLowerCase() === 'image') ? true : undefined);
+	return { ...(reasoning !== undefined ? { reasoning } : {}), ...(supportsImages !== undefined ? { supportsImages } : {}) };
+}
+
 function normalizeModels(value: unknown): ProviderModelRecord[] {
 	if (!Array.isArray(value)) return [];
 	const seen = new Set<string>();
@@ -161,7 +190,7 @@ function normalizeModels(value: unknown): ProviderModelRecord[] {
 		if (contextWindow) model.contextWindow = contextWindow;
 		const maxTokens = toNumber(item.maxTokens ?? item.max_output_tokens ?? item.output_token_limit);
 		if (maxTokens) model.maxTokens = maxTokens;
-		if (item.reasoning === true || item.supports_reasoning === true) model.reasoning = true;
+		Object.assign(model, remoteCapabilities(item));
 		models.push(model);
 	}
 	return models;
@@ -237,7 +266,7 @@ function toRuntimeConfig(record: CustomProviderRecord) {
 					models: record.models.map((model) => ({
 						id: model.id,
 						name: model.name ?? model.id,
-						input: ['text'] as ('text' | 'image')[],
+						input: model.supportsImages ? (['text', 'image'] as ('text' | 'image')[]) : (['text'] as ('text' | 'image')[]),
 						contextWindow: model.contextWindow ?? 128_000,
 						maxTokens: model.maxTokens ?? 16_384,
 						reasoning: Boolean(model.reasoning),
@@ -551,7 +580,7 @@ function normalizeRemoteModels(items: any[], api: ProviderApi): ProviderModelOpt
 		const option: ProviderModelOption = { id, name };
 		if (contextWindow) option.contextWindow = contextWindow;
 		if (maxTokens) option.maxTokens = maxTokens;
-		if (item?.reasoning === true || item?.supports_reasoning === true) option.reasoning = true;
+		Object.assign(option, remoteCapabilities(item));
 		out.set(id, option);
 	}
 	return [...out.values()].sort((a, b) => a.id.localeCompare(b.id));
