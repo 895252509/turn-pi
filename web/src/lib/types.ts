@@ -714,7 +714,9 @@ export interface ProviderModelOption {
 	name: string;
 	contextWindow?: number;
 	maxTokens?: number;
+	/** false 也是有效值：表示用户明确关闭了该能力。 */
 	reasoning?: boolean;
+	supportsImages?: boolean;
 }
 
 export interface ProviderConnectionResult {

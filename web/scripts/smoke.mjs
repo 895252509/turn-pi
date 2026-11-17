@@ -1128,7 +1128,7 @@ globalThis.fetch = async (url, options = {}) => {
 			ok: true,
 			models: [
 				{ id: 'mock-a', name: 'Mock A', contextWindow: 128000 },
-				{ id: 'mock-b', name: 'Mock B', reasoning: true },
+				{ id: 'mock-b', name: 'Mock B', reasoning: true, supportsImages: true },
 			],
 			endpoint: 'https://mock.example/v1/models',
 			envVar: 'MOCK_API_KEY',
@@ -1823,11 +1823,26 @@ await waitFor('供应商连接测试', () => text('#provider-notice').includes('
 $('#provider-fetch-models')?.click();
 await waitFor('供应商模型列表', () => $$('#provider-model-list .provider-model-row').length === 2);
 assert($$('.provider-model-row.selected').length === 2, '小模型列表默认全选');
+const modelRow = (id) => $$('.provider-model-row').find((row) => row.textContent?.includes(id));
+assert($$('.provider-model-flag').length === 4, '每个模型展示思考和视觉开关');
+assert(modelRow('mock-b')?.querySelectorAll('.provider-model-flag.active').length === 2, '模型能力默认采用 /models 返回值');
+const capabilityButton = (id, label) => [...(modelRow(id)?.querySelectorAll('.provider-model-flag') ?? [])].find((button) => button.textContent === label);
+capabilityButton('mock-a', '思考')?.click();
+await waitFor('手动开启思考能力', () => capabilityButton('mock-a', '思考')?.getAttribute('aria-pressed') === 'true');
+capabilityButton('mock-a', '视觉')?.click();
+await waitFor('手动开启视觉能力', () => capabilityButton('mock-a', '视觉')?.getAttribute('aria-pressed') === 'true');
+capabilityButton('mock-b', '思考')?.click();
+await waitFor('手动关闭思考能力', () => capabilityButton('mock-b', '思考')?.getAttribute('aria-pressed') === 'false');
+assert(modelRow('mock-a')?.querySelectorAll('.provider-model-flag.active').length === 2, '两个能力开关可以分别修改');
 $('#provider-save')?.click();
 await waitFor('保存供应商', () => $('#provider-editor') === null);
 assert(providerSaveBody?.apiKeyEnv === 'MOCK_API_KEY', '保存时只提交 API Key 环境变量名');
 assert(!('apiKey' in (providerSaveBody ?? {})), '保存请求不包含真实 API Key');
 assert(providerSaveBody?.models.length === 2, '保存请求包含勾选的模型');
+assert(providerSaveBody?.models.find((model) => model.id === 'mock-a')?.reasoning === true, '手动开启的思考能力随供应商保存');
+assert(providerSaveBody?.models.find((model) => model.id === 'mock-a')?.supportsImages === true, '手动开启的视觉能力随供应商保存');
+assert(providerSaveBody?.models.find((model) => model.id === 'mock-b')?.reasoning === false, '显式 false 也会保存，不被远程默认值覆盖');
+assert(providerSaveBody?.models.find((model) => model.id === 'mock-b')?.supportsImages === true, '未修改的视觉能力保留远程默认值');
 assert($$('.provider-card.custom').length === 1, '保存后出现自定义供应商卡片');
 assert(text('.provider-card.custom').includes('Mock Gateway'), '自定义供应商卡片显示名称');
 await waitFor(
