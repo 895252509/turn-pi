@@ -187,8 +187,10 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 - `hub_spawn` 返回值必须自证：`worktree: null（工作区不是 git：workspace）`。
 - `hub_spawn` 需支持 `workspaceId`；否则建了 git 也派不进去。
 - 会话 cwd 创建后固定（`chat.ts:1518/1880`）→ 原 worker 进不了新 worktree；并行只对新派任务生效。
-- 用户批准 `repo_init` 后：**允许 → 并行 worktree；拒绝 → 单步串行**。初始化建议做成确定性 job（检查 `.gitignore` 覆盖 `.env`、无嵌套仓库、`git status` 预览、初始 commit message），决策卡展示该预览。
-- 有写工具 + 无隔离 + 同父并发 > 1 时，应拒绝派活或要求显式 `allowShared: true`。
+- **非 git 工作区：先问用户，再由执行者初始化**（平台不写 `git init` 代码）。主脑看到 `hub_spawn` 返回 `isolation.mode='shared'` 时，用 `hub_ask` 问用户「要不要在该工作区建 git 仓库以开启 worktree 并行」；同意 → 主脑**派一个执行者任务**（带 git 提示词）去 `git init` + 补 `.gitignore` + 初始 commit，完成后 `hub_report` 回主脑，主脑知道后就以 worktree 派活；拒绝或超时（`defaultOptionId: 'serial'`）→ 串行。流程只活在提示词与工具链里，代码里没有 `repo_init` 这个 job / 状态机。
+- 提示词层**优先 worktree**：主脑派写任务前先看 `isolation.mode`，能隔离就隔离，隔离不了才走上面的问答。
+- 有写工具 + 无隔离 + 同父并发 > 1 时：后来的写任务**排队**（`queued` + `isolation.blockedBy`），前一个 settle 后自动续跑；只有显式 `allowShared: true` 才允许真并发。队列是**兜底**：正常路径是主脑先问（上一条），队列只防主脑忘了问或并发竞态。
+- 隔离判定必须**实时**查 `gitRoot`，不用缓存的 `kind`，否则执行者刚建好仓库、下一轮还会被判成非 git。
 
 ## 9. 现有代码必须动的点
 
@@ -282,10 +284,11 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 
 | 编号 | 场景 | 期望 |
 |---|---|---|
-| R1 | 非 git 工作区并行派两个写任务 | 第二个被拒或返回值明示无隔离 |
+| R1 | 非 git 工作区并行派两个写任务 | 主脑先 ask；同意 → 执行者初始化并 report，随后 worktree 并行；拒绝/超时 → 第二个排队、第一个结束后自动起 |
 | R2 | 任务超时 | 用户收到决策卡，不再静默失败 |
 | R3 | 两个 worker 同时报告 | 两条消息都可见，不再按 task 去重 |
 | R4 | `ask` 交棒 | 本轮结束、任务 `waiting`、答案回来开新轮 |
+| R7 | 非 git 建仓库 | 同意后由执行者任务完成初始化并 report，主脑下一轮即用 worktree；全程无平台侧 `git init` 代码 |
 | R5 | `defer` + `forward` | 用户答后 origin 被唤醒，`path` 留痕 |
 | R6 | 进程重启 | pending 决策可答、`closing` 续做、`activeMs` 不丢 |
 
@@ -294,3 +297,43 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 - late report 的有效窗口（建议 7 天）。
 - `closing` 的 verify 是否允许派活者自定义验收脚本。
 - 多用户：等「项目」概念落地后再设计 principal 与权限模型；当前 schema 已预留 `to: 'session:<id>'` 与 `scope`。
+
+## 附录 A · 决策来源（讨论记录 `01a1e834-9ec1-71c0-91ab-674e296c59b4`）
+
+> 这份文档只留结论，代价是「谁定的、为什么、有没有被否决过」全部丢失。此后改任何一条，先在这里查出处；找不到出处的，就是没人定过。
+> 记录：`runtime/sessions/2026-11-17T06-32-05-058Z_01a1e834-….jsonl`（U = 用户轮，A = 助手轮）。
+
+| 结论（本文位置） | 出处 | 备注 |
+|---|---|---|
+| 起点：并行派活出问题（§0、R1） | U1 + A1 | 两个任务同毫秒创建、`worktreeId: null`、双超时、0 结果 |
+| worktree 没开是继承 + 无法改派（§8） | U2 + A2 | `SpawnInput` 无 `workspaceId`；`workspace.kind === 'dir'` |
+| 主脑**没有** `bash/edit/write`（§8） | A3（代码事实） | `runtime/mainAgent/CARD.md` 工具表；它只能派活，不能自己 `git init` |
+| 非 git 的处置：主脑问用户 → 派执行者建仓 → report → worktree；拒绝/超时串行 | **U5 + U6（否决 A3/A6）** | A3 主张「所有权决策不该由主脑/worker 做」，A6 主张 `kind: repo_init` 权限审核式设计；均被否 |
+| ask 是交棒，不是阻塞（§0.1） | U6（纠正 A5 用词） | 执行者是重资源、允许多轮，不是一轮即死的 subagent |
+| `awaitingDecision` 工具闸门（§9） | A5（用户未反对，U6 采纳） | 防「边问边干」 |
+| 超时不能是硬终态 → 决策页问加时（§6） | U6 | 「timeout 不能完全死」 |
+| 终态 = 验收 + 回收 + 记忆 + merge + 删 worktree 之后（§6） | U6 | 因此有 `reported` / `closing` |
+| 决策链路：允许 → 并行；拒绝 → 串行（§8） | U6 | 效率优先 |
+| 决策 schema 通用化：一问多选 + 自由输入，不做 action 枚举（§3.1） | U8（否决 A6 的 `kind`） | 平台不专属 git 工作区 |
+| 批量 = 信封 + 每题一条 request（§3.2） | U9 提问 → A8 方案 → U9/U10 采纳 | 一次交棒 = 一轮，省上下文 |
+| 自由输入永远可用，删 `allowOther`（§3.2） | U10 | 单选也要能自己写 |
+| `text` 永不丢、永不改写；`textBy` 保留出处（§3.2） | A9（U10 同意） | |
+| 不上浮只看内容，没有「多久没答自动上浮」（§3.3） | U12 | |
+| 加时无上限、每次都要用户同意（§6） | U12 | |
+| merge 冲突归派活者（或其另派的执行者）（§6） | U12 | |
+| `hub_say` 可带 evidence（§5） | U12 | |
+| 多用户暂不做，schema 预留 `session:<id>`（§11） | U12 | 等「项目」概念 |
+| aging 30 分钟、`maxWakes` 30/h、`nowQuota` 5/task（§4.2） | U13 定参数 → A13 | |
+| `now` 前导节流 2 分钟（§4.2） | U14 定 → A13 给机制 | 首条立即醒，窗口内合并，窗口末补一次 |
+| `expiresAt` 是可选参数、不填即无限等（§3.2） | A11（U12 之后推导） | 「不自动上浮」的必然结果 |
+
+**分歧记录（改设计前必看）**
+
+- **A3 vs U5/U6（建仓库）**：A3 认为「该不该成为仓库」是所有权决策，不该交给主脑或 worker；U5/U6 给出第三种做法——**主脑问用户，用户授权后派执行者去建，完成后 report 回主脑**。最终采用 U5/U6。落地的关键约束：流程只活在提示词与工具链里，代码里没有 `repo_init` job、没有状态机、没有枚举。
+- **A6 vs U8（决策分类）**：A6 想用 `DecisionRequest.kind: repo_init | install_dep | …` 决定默认拒绝/允许；U8 指出这会把「决策」偷换成「权限审核」，换领域即失效。最终删除该枚举。
+
+**本文之后新增、不在上述记录里的**（来源是本会话，不是那次讨论）
+
+- R7（唤醒用尽后静默）、R8（worker 未 report 落 `blocked`）——从代码现状补的同类故障。
+- 零号原则「每沉默一次都要能解释停在哪/为什么/该谁动」及其字段 `waitingOn`（`docs/hub-lead-model.md` §0）。
+- P4 收尾默认自动 merge + 自动清理 worktree、「并行对用户无感」的四条验收口径。

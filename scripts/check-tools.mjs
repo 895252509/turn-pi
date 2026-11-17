@@ -49,7 +49,8 @@ ok('工具名唯一', set.size === names.length, names.join(','));
 ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify(names) === JSON.stringify([
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
 	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
-	'hub_spawn', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel', 'hub_report', 'hub_memory',
+	'hub_spawn', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel', 'hub_report', 'hub_say',
+	'hub_ask', 'hub_answer', 'hub_forward', 'hub_memory',
 ]), names.join(','));
 
 const VALID_KINDS = new Set(['builtin', 'sdk', 'extension', 'mcp']);
@@ -83,7 +84,8 @@ ok(
 ok('中枢工具默认全关（不随环境卡下发）', HUB_TOOL_META.every((tool) => tool.defaultOn === false && !tool.pinned), HUB_TOOL_META.map((tool) => tool.name).join(','));
 ok('hub_report 标记 requiresTask（按事实注入，不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_report')?.requiresTask === true);
 ok('hub_memory 标记 requiresMemory（按事实注入，不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_memory')?.requiresMemory === true);
-ok('其余中枢工具不带 requiresTask', HUB_TOOL_META.filter((tool) => tool.name !== 'hub_report').every((tool) => !tool.requiresTask));
+ok('hub_say 标记 requiresTask（班次事实，同样不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_say')?.requiresTask === true);
+ok('其余中枢工具不带 requiresTask', HUB_TOOL_META.filter((tool) => !['hub_report', 'hub_say'].includes(tool.name)).every((tool) => !tool.requiresTask));
 ok('中枢工具都在注册表且带 meta 标签', HUB_TOOL_META.every((tool) => names.includes(tool.name) && tool.kind === 'sdk' && tool.tags.includes('meta')));
 
 const envBase = [...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_TOOL_NAMES];

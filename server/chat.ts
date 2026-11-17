@@ -34,7 +34,17 @@ import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
 import { createCustomTools } from './custom-tools.ts';
-import { HUB_LIMITS, drainInbox, getTask, hasInbox, isTerminal, readMemoryDigest, renderHubResults, restoreInbox } from './hub.ts';
+import {
+	HUB_LIMITS,
+	drainInbox,
+	getTask,
+	isTerminal,
+	peekInbox,
+	readMemoryDigest,
+	renderHubResults,
+	renderInboxSummary,
+	restoreInbox,
+} from './hub.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
@@ -1460,7 +1470,12 @@ export class Chat {
 	/** 中枢叫醒：忙时记一笔，settle 后再来；waking 防并发重复起轮。 */
 	private wakePending = false;
 	private waking = false;
-	private wakeCount = 0;
+	/** hub_ask 之后本轮的工具闸门：true = 后续工具调用一律拒绝（见 docs/hub-decisions.md §9）。 */
+	private awaitingDecision = false;
+	/** 叫醒节流：首条立即醒，之后 minWakeInterval 内合并；窗口内计次数，不再终身封顶。 */
+	private wakeTimes: number[] = [];
+	private lastWakeAt = 0;
+	private wakeTimer?: NodeJS.Timeout;
 	private disposed = false;
 	/** 本轮 @ 会话引用生成的隐藏上下文；prompt 结束后清空 */
 	private pendingReferenceContext?: string;
@@ -1728,6 +1743,7 @@ export class Chat {
 				codemode: this.codemode,
 				mcpEnabled: MCP_ENABLED,
 				taskId: this.taskId,
+				cardKind: this.card?.kind,
 				memoryAgentId: this.memoryAgentId(),
 			},
 			this.toolSpecs,
@@ -1901,6 +1917,13 @@ export class Chat {
 		const injector = (pi: any) => {
 			// worktree 共享主工作区依赖：在这里安装会写穿到主工作区，先拦住（见 docs/worktree-deps.md）。
 			pi.on('tool_call', async (event: any) => {
+				// 交棒之后本轮不该再动手：模型习惯「边问边干」，那会让 ask 失去意义。
+				if (self.awaitingDecision) {
+					return {
+						block: true,
+						reason: '已经提交决策请求（hub_ask），本轮请结束；答案回来后会开新一轮。不要再调用工具。',
+					};
+				}
 				if (event?.toolName !== 'bash') return;
 				const command = String(event?.input?.command ?? '');
 				const reason = await sharedDepsInstallBlock(this.cwd, command);
@@ -2078,6 +2101,7 @@ export class Chat {
 				codemode: this.codemode,
 				mcpEnabled: MCP_ENABLED,
 				taskId: this.taskId,
+				cardKind: this.card?.kind,
 				memoryAgentId: this.memoryAgentId(),
 			},
 			this.toolSpecs,
@@ -2381,6 +2405,8 @@ export class Chat {
 			return;
 		}
 		if (this.busy) throw new Error('这一轮还没结束');
+		// 新的一轮：上一轮的「等答案」状态作废（答案就是这一轮的输入）。
+		this.awaitingDecision = false;
 		// 上一轮之后工作区可能变成只读（reload/add）；趁没在生成时先对齐白名单。
 		if (this.session) this.applyToolAllowlist();
 		this.busy = true;
@@ -2420,26 +2446,69 @@ export class Chat {
 		}
 	}
 
+	/** `hub_ask` 之后关闸门；答案到达、投递前打开。 */
+	setAwaitingDecision(value: boolean): void {
+		this.awaitingDecision = Boolean(value);
+	}
+
 	/**
-	 * 中枢叫醒：有子任务结果就起一轮；正忙只记一笔，等这一轮 settle 再合并送。
-	 * 只读班次会话（hubLocked）不叫醒；自动叫醒有次数上限，防"叫醒→又派→又叫醒"。
+	 * 决策投递：worker 是 hubLocked，`wake()` 唤不醒它，必须显式送达。
+	 * 忙就走 steer（本轮结束前插入），闲就 prompt 开新轮。
 	 */
-	async wake(): Promise<void> {
+	async deliver(text: string): Promise<void> {
+		if (this.disposed) return;
+		this.awaitingDecision = false;
+		await this.prompt(text, this.busy ? 'steer' : 'prompt');
+	}
+
+	/**
+	 * 中枢叫醒：有未读消息就起一轮。
+	 *
+	 * 三条规则（见 docs/hub-decisions.md §4.2）：
+	 * - 前导节流：首条立即醒，之后 minWakeInterval 内只累积，窗口末补醒一次；
+	 * - 窗口计数：每小时最多 maxWakesPerHour 次，超了只留 inbox + 角标，不再静默「永久失效」；
+	 * - 文案只做摘要（谁、几条），完整内容仍由下次 prompt 排空时注入。
+	 * 只读班次会话（hubLocked）不叫醒。
+	 */
+	async wake(options: { urgent?: boolean } = {}): Promise<void> {
 		if (this.disposed || this.hubLocked) return;
-		if (this.busy) {
+		if (this.busy || this.waking) {
 			this.wakePending = true;
+			this.scheduleTrailingWake();
 			return;
 		}
-		if (this.waking) return;
-		if (this.wakeCount >= HUB_LIMITS.maxWakes) return;
+		const now = Date.now();
+		// 决策请求是交棒，不能等节流窗口：urgent 跳过 2 分钟合并，但仍受每小时上限约束。
+		if (!options.urgent && this.lastWakeAt && now - this.lastWakeAt < HUB_LIMITS.minWakeInterval) {
+			this.wakePending = true;
+			this.scheduleTrailingWake();
+			return;
+		}
+		this.wakeTimes = this.wakeTimes.filter((at) => now - at < HUB_LIMITS.wakeWindowMs);
+		if (this.wakeTimes.length >= HUB_LIMITS.maxWakesPerHour) return;
 		this.waking = true;
 		try {
-			if (!(await hasInbox(this.sessionId))) return;
-			this.wakeCount += 1;
-			void this.prompt('「中枢」有新的任务结果。', 'prompt').catch(() => undefined);
+			const entries = await peekInbox(this.sessionId, 50);
+			if (!entries.length) return;
+			this.wakeTimes.push(Date.now());
+			this.lastWakeAt = Date.now();
+			void this.prompt(renderInboxSummary(entries.slice(-3), entries.length), 'prompt').catch(() => undefined);
 		} finally {
 			this.waking = false;
 		}
+	}
+
+	/** 节流窗口结束再补醒一次：窗口内的消息合一次，不丢最后一条。 */
+	private scheduleTrailingWake(): void {
+		if (this.wakeTimer || this.disposed) return;
+		const wait = Math.max(1_000, HUB_LIMITS.minWakeInterval - (Date.now() - this.lastWakeAt));
+		this.wakeTimer = setTimeout(() => {
+			this.wakeTimer = undefined;
+			if (!this.wakePending || this.disposed) return;
+			this.wakePending = false;
+			void this.wake();
+		}, wait);
+		this.wakeTimer.unref?.();
 	}
 
 	/** 当前待发送队列快照 */
@@ -2959,6 +3028,8 @@ export class Chat {
 		const sessionId = this.sessionId;
 		this.unsubscribe?.();
 		this.session?.dispose();
+		if (this.wakeTimer) clearTimeout(this.wakeTimer);
+		this.wakeTimer = undefined;
 		unregisterLiveCwd(sessionId);
 		revokeSessionCredentials(sessionId);
 		forgetSearchSession(sessionId);

@@ -11,7 +11,10 @@
 
 import { Type } from 'typebox';
 import {
+	answerDecisions,
+	askDecisions,
 	cancelTask,
+	forwardDecisions,
 	getTask,
 	listTasks,
 	readMemoryBrief,
@@ -19,6 +22,7 @@ import {
 	renderStatus,
 	reportTask,
 	roster,
+	sayToTask,
 	sendToTask,
 	spawnTask,
 	writeMemoryDoc,
@@ -41,6 +45,37 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的 goal 要写清「做什么 + 验收标准」：worker 只看得到这一段，不会自动继承你脑子里的上下文。',
 	'hub_spawn 派代码类任务时让 worker 在 worktree 里跑（默认有写工具就会开）；不要向 worker 转述凭据，它有自己的 cred_list / cred_use。',
 	'hub_spawn 一个任务只做一件事：需要并行的拆成多个任务，别把三件事塞进一个 goal。',
+	'hub_spawn 的返回里带 isolation：mode=worktree 才是真隔离；mode=shared 表示这个工作区不是 git，写任务只能一个一个来（后到的会排队，不会报错）。',
+	'hub_spawn 返回 isolation.mode=shared 而你想并行时：先 hub_ask 问用户要不要把这个目录纳入 git，同意了再派一个执行者去建仓库，收到它的 hub_report 之后再派并行任务；不要自己 git init。',
+	'hub_spawn 的 allowShared 不要用来绕过隔离：两个写任务改同一棵树，后收尾的会覆盖前一个，而且两份 report 都会写成功。',
+];
+
+const SAY_GUIDELINES = [
+	'hub_say 是给派活者的非阻塞进度：发现、结论、踩到的坑。它不改任务状态、不写记忆；收尾还是要 hub_report。',
+	'hub_say 默认不叫醒派活者（notify=later）：消息进收件箱，等它下一次说话时一起带上。只有真的需要它现在就知道才用 notify=now，每个任务最多 5 次。',
+	'hub_say 每 2 分钟最多一条：窗口内的新内容会合并进同一条（保留最新 + 计数），不要为了绕过限频反复调用。',
+	'hub_say 的 text 控制在 500 字内；要指路就带 evidence（file / cmd / url / session），别把整段输出粘进来。',
+];
+
+const ASK_GUIDELINES = [
+	'hub_ask 是交棒，不是阻塞：发出去本轮就结束（后续工具一律被拒），答案回来会开新一轮。一次把要问的问清楚。',
+	'hub_ask 一次最多 4 题，且每题必须互相独立；有依赖的（先选 A/B，再定 A 的细节）要分两次问，否则答案会互相矛盾。',
+	'hub_ask 能自己决定的技术细节自己定，不要问；只有「需要授权」或「用户偏好」才上行。问的时候给出你倾向的默认选项。',
+	'hub_ask 不填 expiresAt 就一直等（等待期间不计时）；填了就必须同时给 defaultOptionId，否则过期只会标 stale，等于白问。',
+	'hub_ask 的 details 是给人和派活者看的背景（可选），不要把密钥或整段日志塞进去。',
+];
+
+const ANSWER_GUIDELINES = [
+	'hub_answer 只能答 to 指向你的决策；问用户的那类只能 hub_forward，不能代答。',
+	'hub_answer 的 text 是补充约束（和选项一起用时以文字为准），不是装饰：写清范围、例外、验收标准。',
+	'hub_answer 要么选一个选项、要么写一句话；两个都不给就等于空回答，要跳过请显式 defer:true。',
+	'hub_answer 答完就是最终答案：同一批只 resume 一次，之后不能再改；不确定就 defer，不要猜。',
+];
+
+const FORWARD_GUIDELINES = [
+	'hub_forward 用于「我答不了」：原样上浮给派活者或用户，保留 requestId，不换 id、不改写问题。',
+	'hub_forward 可以用 note 补充上下文、可以收窄选项（去掉明显不可行的），但绝不能新增选项。',
+	'hub_forward 之前先确认自己是不是真答不了：技术细节、命名、实现取舍由你决定，不要把球踢给用户。',
 ];
 
 const SEND_GUIDELINES = [
@@ -76,12 +111,143 @@ const hubSpawnMeta = {
 		worktree: Type.Optional(
 			Type.Boolean({ description: 'Run in an isolated git worktree. Default: on when the card has write tools.' }),
 		),
+		workspaceId: Type.Optional(
+			Type.String({ description: 'Target workspace id. Default: same workspace as you. Must be a git workspace (not read-only).' }),
+		),
+		allowShared: Type.Optional(
+			Type.Boolean({
+				description:
+					'Allow a write task to run without isolation while another writer runs in the same directory. Off by default; only with explicit user consent.',
+			}),
+		),
 		budget: Type.Optional(
 			Type.Object({
 				maxMs: Type.Optional(Type.Number({ description: 'Wall-clock budget in milliseconds.' })),
 				maxTokens: Type.Optional(Type.Number({ description: 'Soft token budget; checked between turns.' })),
 			}),
 		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubSayMeta = {
+	name: 'hub_say',
+	label: 'Send a non-blocking progress note to the orchestrator',
+	description:
+		'Send a short progress note or finding to the session that spawned you. Does not change task state and does not close the task; by default it does not wake the orchestrator.',
+	promptSnippet: 'send a short progress note to the orchestrator',
+	promptGuidelines: SAY_GUIDELINES,
+	parameters: Type.Object({
+		text: Type.String({ description: 'What to say. ≤500 chars; the current state or finding, not a full log.' }),
+		notify: Type.Optional(
+			Type.Union([Type.Literal('later'), Type.Literal('now')], {
+				description: 'later (default) = inbox only; now = wake the orchestrator (max 5 per task).',
+			}),
+		),
+		evidence: Type.Optional(
+			Type.Array(
+				Type.Object({
+					kind: Type.Union([Type.Literal('file'), Type.Literal('cmd'), Type.Literal('url'), Type.Literal('session')]),
+					ref: Type.String({ description: 'Path, command, URL or session id.' }),
+					note: Type.Optional(Type.String({ description: 'One line on why it matters.' })),
+				}),
+				{ description: 'At most 8 items.' },
+			),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+	requiresTask: true,
+} satisfies ToolMeta;
+
+const hubAskMeta = {
+	name: 'hub_ask',
+	label: 'Ask the orchestrator (or user) for a decision, ending this turn',
+	description:
+		'Ask 1–4 independent questions and end this turn. The task goes to waiting; when the answers come back a new turn starts. Use only for authorisation or user preference, not for things you can decide yourself.',
+	promptSnippet: 'ask for a decision and end this turn',
+	promptGuidelines: ASK_GUIDELINES,
+	parameters: Type.Object({
+		to: Type.Optional(
+			Type.Union([Type.Literal('parent'), Type.Literal('user')], {
+				description: 'parent (default) = whoever spawned you; user = the human decision page. No parent means user.',
+			}),
+		),
+		questions: Type.Array(
+			Type.Object({
+				question: Type.String({ description: 'One sentence question. ≤300 chars.' }),
+				details: Type.Optional(Type.String({ description: 'Background for the reader (untrusted model text). ≤2000 chars.' })),
+				options: Type.Optional(
+					Type.Array(
+						Type.Object({
+							id: Type.Optional(Type.String({ description: 'Stable id, e.g. "ff" / "merge". Auto o1..o6 if omitted.' })),
+							label: Type.String({ description: 'What this option does.' }),
+							hint: Type.Optional(Type.String({ description: 'Trade-off or consequence.' })),
+						}),
+						{ description: '0–6 options. Empty = open question.' },
+					),
+				),
+				multi: Type.Optional(Type.Boolean({ description: 'Allow several options (default false).' })),
+				defaultOptionId: Type.Optional(
+					Type.String({ description: 'Option answered automatically when expiresAt passes. Silence is never consent without this.' }),
+				),
+			}),
+			{ description: '1–4 questions. Each must be independent of the others.' },
+		),
+		expiresAt: Type.Optional(
+			Type.Number({ description: 'Optional epoch ms. Without it the request waits forever (the clock pauses).' }),
+		),
+		evidence: Type.Optional(
+			Type.Array(
+				Type.Object({
+					kind: Type.Union([Type.Literal('file'), Type.Literal('cmd'), Type.Literal('url'), Type.Literal('session')]),
+					ref: Type.String({ description: 'Path, command, URL or session id.' }),
+					note: Type.Optional(Type.String({ description: 'One line on why it matters.' })),
+				}),
+				{ description: 'At most 8 items.' },
+			),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubAnswerMeta = {
+	name: 'hub_answer',
+	label: 'Answer a decision request addressed to you',
+	description:
+		'Answer one or more pending decision requests that are addressed to this session. Pick options and/or write text; text overrides options where they conflict. defer = deliberately do not decide.',
+	promptSnippet: 'answer a decision request addressed to me',
+	promptGuidelines: ANSWER_GUIDELINES,
+	parameters: Type.Object({
+		ids: Type.Array(Type.String(), { description: 'Decision request ids (req-...), usually one batch.' }),
+		optionIds: Type.Optional(Type.Array(Type.String(), { description: 'Chosen option ids. Single-choice questions take at most one.' })),
+		text: Type.Optional(Type.String({ description: 'Extra constraint or free-form answer. ≤2000 chars.' })),
+		defer: Type.Optional(Type.Boolean({ description: 'Deliberately not deciding now (task stays waiting).' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubForwardMeta = {
+	name: 'hub_forward',
+	label: 'Forward a decision to my parent or the user',
+	description:
+		'Pass a decision request upward unchanged (same id, recorded path). Use when you cannot answer it. You may add a note and narrow the options, never add new ones.',
+	promptSnippet: 'forward a decision I cannot answer',
+	promptGuidelines: FORWARD_GUIDELINES,
+	parameters: Type.Object({
+		ids: Type.Array(Type.String(), { description: 'Decision request ids to forward (keep the same ids).' }),
+		to: Type.Optional(
+			Type.Union([Type.Literal('parent'), Type.Literal('user')], { description: 'parent (default, or user when you have no parent)' }),
+		),
+		note: Type.Optional(Type.String({ description: 'Context for the next reader. ≤500 chars. Do not restate the question.' })),
+		optionIds: Type.Optional(Type.Array(Type.String(), { description: 'Optional: narrow to these existing option ids (never add).' })),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -231,6 +397,10 @@ export const HUB_TOOL_META: ToolMeta[] = [
 	hubRosterMeta,
 	hubCancelMeta,
 	hubReportMeta,
+	hubSayMeta,
+	hubAskMeta,
+	hubAnswerMeta,
+	hubForwardMeta,
 	hubMemoryMeta,
 ];
 
@@ -258,6 +428,8 @@ export function createHubTools(host: HubToolHost) {
 					agent: typeof params?.agent === 'string' ? params.agent.trim() || undefined : undefined,
 					fork: params?.fork && typeof params.fork === 'object' ? params.fork : undefined,
 					worktree: typeof params?.worktree === 'boolean' ? params.worktree : undefined,
+					workspaceId: typeof params?.workspaceId === 'string' ? params.workspaceId.trim() || undefined : undefined,
+					allowShared: params?.allowShared === true,
 					budget:
 						params?.budget && typeof params.budget === 'object'
 							? { maxMs: Number(params.budget.maxMs) || undefined, maxTokens: Number(params.budget.maxTokens) || undefined }
@@ -271,14 +443,104 @@ export function createHubTools(host: HubToolHost) {
 					domain: host.domain ?? null,
 				},
 			);
+			if (result.queued) {
+				return text(
+					[
+						`已排队：${result.taskId}`,
+						`岗位：${result.agent}`,
+						`为什么排队：${result.isolation.reason}；前面还有 ${result.isolation.blockedBy} 在跑。`,
+						'前一个写任务收尾后会自动起这个；进度用 hub_status 查。不要重复派同一个任务。',
+					].join('\n'),
+				);
+			}
+			const isolation =
+				result.isolation.mode === 'worktree'
+					? `隔离：worktree（${result.worktreeId ?? '创建中'}）—— 可以并行派下一个`
+					: `隔离：shared（${result.isolation.reason}）—— 写任务一次只能一个，下一个会排队；要并行先问用户是否把这个目录纳入 git`;
 			return text(
 				[
 					`已派活：${result.taskId}`,
 					`岗位：${result.agent}`,
 					`会话：${result.sessionId}`,
+					isolation,
 					'worker 在后台跑；进度用 hub_status 查，别在这里等它跑完。',
 				].join('\n'),
 			);
+		},
+	};
+
+	const say = {
+		...hubSayMeta,
+		async execute(_toolCallId: string, params: any) {
+			if (!host.taskId) throw new Error('这个会话没有领任务；hub_say 只给班次会话用');
+			const result = await sayToTask(
+				{
+					text: String(params?.text ?? ''),
+					notify: params?.notify === 'now' ? 'now' : 'later',
+					evidence: params?.evidence,
+				},
+				{ sessionId: host.sessionId, taskId: host.taskId },
+			);
+			const tail =
+				result.notify === 'now'
+					? '已通知派活者。'
+					: '已进派活者收件箱，它下次说话时会看到（没有叫醒它）。';
+			const merged = result.merged ? '（合并进窗口内的上一条）' : '';
+			return text(`已记录 ${result.id}${merged}。${tail}`);
+		},
+	};
+
+	const ask = {
+		...hubAskMeta,
+		async execute(_toolCallId: string, params: any) {
+			const result = await askDecisions(
+				{
+					to: params?.to === 'user' ? 'user' : 'parent',
+					questions: Array.isArray(params?.questions) ? params.questions : [],
+					expiresAt: typeof params?.expiresAt === 'number' ? params.expiresAt : undefined,
+					evidence: params?.evidence,
+				},
+				{ sessionId: host.sessionId, taskId: host.taskId ?? null },
+			);
+			return text(
+				[
+					`已交棒：${result.batchId}（${result.ids.length} 题，问 ${result.to === 'user' ? '用户' : '派活者'}）`,
+					`${result.ids.join('、')}`,
+					'本轮到此结束：不要再调用工具。答案回来后会开新一轮。',
+				].join('\n'),
+			);
+		},
+	};
+
+	const answer = {
+		...hubAnswerMeta,
+		async execute(_toolCallId: string, params: any) {
+			const result = await answerDecisions(
+				{
+					ids: Array.isArray(params?.ids) ? params.ids.map(String) : [],
+					optionIds: Array.isArray(params?.optionIds) ? params.optionIds.map(String) : undefined,
+					text: typeof params?.text === 'string' ? params.text : undefined,
+					defer: params?.defer === true,
+				},
+				{ sessionId: host.sessionId, kind: 'agent' },
+			);
+			return text(`已记录回答：${result.ids.join('、')}。对应的班次会收到答复。`);
+		},
+	};
+
+	const forward = {
+		...hubForwardMeta,
+		async execute(_toolCallId: string, params: any) {
+			const result = await forwardDecisions(
+				{
+					ids: Array.isArray(params?.ids) ? params.ids.map(String) : [],
+					to: params?.to === 'user' ? 'user' : params?.to === 'parent' ? 'parent' : undefined,
+					note: typeof params?.note === 'string' ? params.note : undefined,
+					optionIds: Array.isArray(params?.optionIds) ? params.optionIds.map(String) : undefined,
+				},
+				{ sessionId: host.sessionId, taskId: host.taskId ?? null, agent: host.agentId ?? null },
+			);
+			return text(`已转发：${result.ids.join('、')} → ${result.to === 'user' ? '用户' : '派活者'}。`);
 		},
 	};
 
@@ -366,5 +628,5 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, send, status, listRoster, cancel, report, memory];
+	return [spawn, send, status, listRoster, cancel, report, say, ask, answer, forward, memory];
 }

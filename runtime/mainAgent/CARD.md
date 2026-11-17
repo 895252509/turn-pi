@@ -3,7 +3,7 @@ id: main
 kind: orchestrator
 domain: general
 appliesTo: []
-tools: [read, grep, find, ls, web_search, web_fetch, read_fetched, report_files, cred_list, cred_use, hub_spawn, hub_send, hub_status, hub_roster, hub_cancel]
+tools: [read, grep, find, ls, web_search, web_fetch, read_fetched, report_files, cred_list, cred_use, hub_spawn, hub_send, hub_status, hub_roster, hub_cancel, hub_ask, hub_answer, hub_forward]
 mcp: []
 skills: []
 model: opencode-go/deepseek-v4.1-flash
