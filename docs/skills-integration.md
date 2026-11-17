@@ -6,8 +6,9 @@
 > 模型用 `read` 自己读 SKILL.md。CARD 只钉引用（`name` 或 `name@sha256:<treeHash>`）。
 > 「把 SKILL.md 全文注入一条 custom message」那条通道已删（见 §12.8）。
 > 范围：v1（外部 skill 来源接入 + 内容寻址 store + 有序组合）。**生效只看 `CARD.skills`**：
-> v1 期间用全局 `selection.refs` 临时承载“所有会话装什么”，模板落地后已拆（启动时先迁到
-> `environment` 卡再清空，见 `migrateLegacySelectionRefs`）。库里的 `refs` 现在不决定任何会话。
+> v1 期间用全局 `selection.refs` 临时承载“所有会话装什么”，模板落地后已拆（一次性迁移把
+> refs 搬进 `environment` 卡后清空，迁移函数与启动调用已删）。库里的 `refs` 是历史字段，
+> 不决定任何会话。
 > 目标读者：接手实现的工程师
 > 依据：pi SDK 1.5.0（skill / loader 接口与 1.4.0 一致；本仓库已升到 1.5.0）的 `dist/core/resource-loader.js`、`dist/core/skills.d.ts` + 本仓库现状（`server/chat.ts`、`server/skill-blocks.ts`）
 > 关联：`docs/agent-templates.md`（AgentTemplate 的 `skills` 字段）

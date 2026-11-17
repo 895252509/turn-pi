@@ -1391,8 +1391,17 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		if (req.method === 'POST' && path === '/api/session/settings') {
 			const body = await readBody(req);
-			const chat = chats.find(body.sessionId ?? body.sid);
+			const key = String(body.sessionId ?? body.sid ?? '');
+			if (!key) return json(res, 400, { error: 'sessionId required' });
+			// 空闲会话会被 sweeper 回收（重启后内存也是空的）：切模型/改思考等级前先把 Chat
+			// 按磁盘会话捞回来，否则 UI 上明明开着的会话会收到 "session not found"。
+			const chat = await chats.resume({
+				sessionId: key,
+				agentId: typeof body.agentId === 'string' ? body.agentId : undefined,
+				domain: typeof body.domain === 'string' ? body.domain : undefined,
+			});
 			if (!chat) return json(res, 404, { error: 'session not found' });
+			wire(chat);
 			if (body.model) await chat.setModel(body.model);
 			if (body.thinking) chat.setThinking(body.thinking);
 			return json(res, 200, chat.stats());
@@ -1400,8 +1409,15 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		if (req.method === 'POST' && path === '/api/session/compact') {
 			const body = await readBody(req);
-			const chat = chats.find(body.sessionId ?? body.sid);
+			const key = String(body.sessionId ?? body.sid ?? '');
+			if (!key) return json(res, 400, { error: 'sessionId required' });
+			// 同上：压缩也是会话级操作，别因为 Chat 被回收就报找不到。
+			const chat = await chats.resume({
+				sessionId: key,
+				domain: typeof body.domain === 'string' ? body.domain : undefined,
+			});
 			if (!chat) return json(res, 404, { error: 'session not found' });
+			wire(chat);
 			const out = await chat.compact(body.instructions);
 			return json(res, 200, out.stats);
 		}
@@ -1446,16 +1462,8 @@ const reconciled = await reconcileTasks();
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
 }
-// 技能生效的唯一来源是 CARD.skills：旧版的全局 selection.refs 先迁到环境卡再清空。
-try {
-	const migrated = await migrateLegacySelectionRefs();
-	if (migrated.moved.length) {
-		process.stdout.write(`[skills] 全局组合迁到 environment 卡：${migrated.moved.join(', ')}\n`);
-	}
-	if (migrated.cleared) process.stdout.write('[skills] 旧全局组合已清空（现在按 CARD.skills 装配）\n');
-} catch (error) {
-	process.stderr.write(`[skills] 旧组合迁移失败：${error instanceof Error ? error.message : String(error)}\n`);
-}
+// 技能生效的唯一来源是 CARD.skills；旧版的全局 selection.refs 已在 v1 迁移里搬空，
+// 迁移函数随清理删除，这里不再有启动动作。
 startHubTicker();
 registerJob(
 	createWorktreeGcJob({

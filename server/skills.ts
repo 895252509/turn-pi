@@ -8,7 +8,7 @@
  *   - 升级看 reload：换组合只改 loader.additionalSkillPaths + session.reload()
  *
  * **没有任何全局组合**：v1 曾用 `selection.refs` 承载"所有会话装什么"，那是模板落地前的
- * 临时替身。现在 refs 只存在旧文件里、不参与判定（`dropLegacySelectionRefs` 会清掉它）。
+ * 临时替身。现在 refs 只是旧文件里的历史字段、不参与判定（一次性迁移函数已删）。
  * 这里只负责磁盘和纯函数；拆包 / HTTP / session.reload 分别在 install 与 server/chat.ts 里。
  * store 绝不能落在自动发现目录（~/.pi/agent/skills、<ws>/.pi/skills、.agents/skills），
  * 否则所有会话会立刻全量可见，模板组合失效。
@@ -856,49 +856,6 @@ async function pinnedSkillCards(): Promise<string[]> {
 	const cards = await listAgents();
 	return cards.flatMap((card) => (Array.isArray(card.skills) ? card.skills : []));
 }
-
-/**
- * 丢弃旧文件里的 `selection.refs`：它曾经决定所有会话装什么，现在没有这个权力了。
- * 留着就是陷阱：下一个看代码的人会以为改它能生效。
- */
-export async function dropLegacySelectionRefs(): Promise<SkillSnapshot> {
-	await withIndexLock(async () => {
-		const index = await readIndex();
-		if (!index.selection.refs.length) return;
-		await writeIndex({ ...index, selection: { ...index.selection, refs: [] }, updatedAt: Date.now() });
-	});
-	return listSkills();
-}
-
-/**
- * 启动迁移：v1 的全局 `selection.refs` → environment 卡的 `skills`，然后清空 refs。
- *
- * 为什么迁而不直接删：refs 曾经对所有会话生效，其中**默认会话（环境卡）本来就该继续
- * 拿到这些技能**，直接删会让默认会话静默少一段能力。岗位卡不动 —— 它们本来就只该有
- * 自己 `skills` 里写的东西，而这正是这次要修的 bug（`skills: []` 却看到全局那份）。
- */
-export async function migrateLegacySelectionRefs(): Promise<{ moved: string[]; cleared: boolean }> {
-	const index = await readIndex();
-	const refs = index.selection.refs;
-	if (!refs.length) return { moved: [], cleared: false };
-	let moved: string[] = [];
-	try {
-		const { environmentCard, saveAgent } = await import('./agents.ts');
-		const env = await environmentCard();
-		const have = new Set((env.skills ?? []).map((ref) => parseRef(ref).name));
-		const add = refs.filter((ref) => !have.has(parseRef(ref).name));
-		if (add.length) {
-			await saveAgent({ ...env, skills: [...(env.skills ?? []), ...add] });
-			moved = add;
-		}
-	} catch (error) {
-		// 环境卡写不进去也不能拦启动：refs 照清，技能只是回到"谁也没钉"的状态。
-		process.stderr.write(`[skills] 迁移全局组合到环境卡失败：${error instanceof Error ? error.message : String(error)}\n`);
-	}
-	await dropLegacySelectionRefs();
-	return { moved, cleared: true };
-}
-
 
 export async function refreshSkills(input: any = {}): Promise<SkillSnapshot> {
 	const name = String(input?.name ?? '').trim();
