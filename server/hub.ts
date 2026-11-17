@@ -67,6 +67,19 @@ export interface TaskResult {
 	cost?: { tokens?: number; ms?: number };
 }
 
+export type IsolationMode = 'worktree' | 'shared';
+
+/** 这个任务到底在哪儿跑、为什么；`hub_spawn` 的返回值、UI 与串行队列都读它。 */
+export interface TaskIsolation {
+	mode: IsolationMode;
+	/** 自证：为什么开到了 worktree / 为什么只能 shared。 */
+	reason: string;
+	/** 岗位有写工具：决定要不要进同工作区的串行队列。 */
+	write: boolean;
+	/** shared + write 且前面还有写任务时，排队等它结束。 */
+	blockedBy?: string | null;
+}
+
 export interface Task {
 	v: 1;
 	id: string;
@@ -82,6 +95,8 @@ export interface Task {
 	depth: number;
 	workspaceId: string | null;
 	worktreeId: string | null;
+	/** 隔离实况：派活当时算出来的，不靠猜。 */
+	isolation: TaskIsolation;
 	createdAt: number;
 	startedAt: number | null;
 	endedAt: number | null;
@@ -153,6 +168,11 @@ export function isActive(status: TaskStatus): boolean {
 	return ACTIVE.includes(status);
 }
 
+/** 真在跑的（有会话、占并发额度）；`queued` 只是排队，不该挤掉别人。 */
+export function isLive(status: TaskStatus): boolean {
+	return status === 'running' || status === 'blocked';
+}
+
 const TASK_ID_RE = /^t-[a-z0-9-]{4,40}$/;
 
 /** 任务 id 会直接拼进文件路径，必须先过这道门。 */
@@ -206,6 +226,21 @@ function warnOnce(key: string, error: unknown): void {
 	process.stderr.write(`[hub] ${key}：${error instanceof Error ? error.message : String(error)}\n`);
 }
 
+function normalizeIsolation(raw: any): TaskIsolation {
+	const got = raw?.isolation && typeof raw.isolation === 'object' ? raw.isolation : undefined;
+	if (got && (got.mode === 'worktree' || got.mode === 'shared')) {
+		return {
+			mode: got.mode,
+			reason: clip(String(got.reason ?? ''), 200) || 'legacy',
+			write: Boolean(got.write),
+			blockedBy: typeof got.blockedBy === 'string' ? got.blockedBy : null,
+		};
+	}
+	// 旧任务文件没有这个字段：按 worktreeId 反推，别在 UI 上留空白。
+	const mode: IsolationMode = typeof raw?.worktreeId === 'string' && raw.worktreeId ? 'worktree' : 'shared';
+	return { mode, reason: 'legacy：这个任务没有隔离记录', write: false, blockedBy: null };
+}
+
 function normalizeTask(raw: any, expectedId: string): Task | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	if (raw.id !== expectedId || !isTaskId(raw.id)) return undefined;
@@ -230,6 +265,7 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		depth: Number.isInteger(raw.depth) ? raw.depth : 1,
 		workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : null,
 		worktreeId: typeof raw.worktreeId === 'string' ? raw.worktreeId : null,
+		isolation: normalizeIsolation(raw),
 		createdAt: Number(raw.createdAt) || Date.now(),
 		startedAt: Number(raw.startedAt) || null,
 		endedAt: Number(raw.endedAt) || null,
@@ -308,6 +344,7 @@ export interface CreateTaskInput {
 	depth?: number;
 	workspaceId?: string | null;
 	worktreeId?: string | null;
+	isolation?: TaskIsolation;
 	budget?: Partial<TaskBudget>;
 	now?: number;
 }
@@ -342,6 +379,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		depth: Number.isInteger(input.depth) ? Number(input.depth) : 1,
 		workspaceId: input.workspaceId ?? null,
 		worktreeId: input.worktreeId ?? null,
+		isolation: input.isolation ?? { mode: 'shared', reason: '未指定隔离', write: false, blockedBy: null },
 		createdAt: now,
 		startedAt: null,
 		endedAt: null,
@@ -411,6 +449,8 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 	const interrupted: string[] = [];
 	for (const task of [...index!.values()]) {
 		if (task.status !== 'running' && task.status !== 'queued') continue;
+		// 串行队列里排着的任务从没起过会话，重启后仍然有效：留着，等前一个跑完再提上来。
+		if (task.status === 'queued' && task.isolation.blockedBy) continue;
 		await transition(task.id, 'interrupted', { error: 'process-restart' }, now);
 		interrupted.push(task.id);
 	}
@@ -426,6 +466,8 @@ export interface SpawnFacts {
 	/** 目标卡自己的 maxActive；本步第一次真正执行它。 */
 	agentMaxActive: number;
 	depth: number;
+	/** 这个任务只会排队、不起会话：不占并发额度，也不该撞岗位 maxActive。 */
+	queueing?: boolean;
 }
 
 export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children' | 'agent-busy'; message: string };
@@ -435,17 +477,20 @@ export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: 
 	if (facts.depth > limits.maxDepth) {
 		return { ok: false, code: 'depth', message: `派活深度超过上限（${limits.maxDepth} 层）` };
 	}
-	const active = facts.tasks.filter((task) => isActive(task.status));
-	if (active.length >= limits.maxLive) {
+	const live = facts.tasks.filter((task) => isLive(task.status));
+	if (!facts.queueing && live.length >= limits.maxLive) {
 		return { ok: false, code: 'live', message: `同时在跑的班次已达上限（${limits.maxLive}）` };
 	}
-	const children = active.filter((task) => task.parent.sessionId === facts.parentSessionId).length;
+	// 排队的也算「派出去了」：挡住无限堆积，但不像 running 那样占并发额度。
+	const children = facts.tasks.filter(
+		(task) => task.parent.sessionId === facts.parentSessionId && isActive(task.status),
+	).length;
 	if (children >= limits.maxChildren) {
 		return { ok: false, code: 'children', message: `这个会话派出的班次已达上限（${limits.maxChildren}）` };
 	}
-	const sameAgent = active.filter((task) => task.agent === facts.agent).length;
+	const sameAgent = live.filter((task) => task.agent === facts.agent).length;
 	const cap = Math.max(1, Math.floor(facts.agentMaxActive || 1));
-	if (sameAgent >= cap) {
+	if (!facts.queueing && sameAgent >= cap) {
 		return { ok: false, code: 'agent-busy', message: `岗位 ${facts.agent} 已有 ${sameAgent} 个班次（maxActive=${cap}）` };
 	}
 	return { ok: true };
@@ -515,6 +560,8 @@ export interface HubDeps {
 	countAgents(): Promise<number>;
 	/** 不给 id = 默认工作区。 */
 	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean } | undefined;
+	/** 实时判定：工作区此刻是不是 git。缓存里的 `kind` 会过期（用户刚初始化过仓库）。 */
+	isGitWorkspace?(id?: string): Promise<boolean>;
 	isWriteTool(name: string): boolean;
 	isApprovalPending(sessionId: string): boolean;
 	emit(event: 'hub_task', payload: unknown): void;
@@ -546,14 +593,22 @@ export interface SpawnInput {
 	agent?: string;
 	fork?: { from?: string; name: string; domain: string; description: string; prompt: string };
 	worktree?: boolean;
+	/** 目标工作区；不给 = 跟派活者一样。给了就必须是 git 且非只读。 */
+	workspaceId?: string;
+	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
+	allowShared?: boolean;
 	budget?: Partial<TaskBudget>;
 }
 
 export interface SpawnResult {
 	taskId: string;
+	/** 排队时还没有会话，给空串。 */
 	sessionId: string;
 	agent: string;
 	status: TaskStatus;
+	worktreeId: string | null;
+	isolation: TaskIsolation;
+	queued: boolean;
 }
 
 /** 紧凑视图：SSE / `/api/hub` / `hub_status` 共用，不把 goal 和 result 整段带出去。 */
@@ -565,6 +620,9 @@ export interface TaskView {
 	sessionId: string | null;
 	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
 	depth: number;
+	workspaceId: string | null;
+	worktreeId: string | null;
+	isolation: TaskIsolation;
 	createdAt: number;
 	startedAt: number | null;
 	endedAt: number | null;
@@ -582,6 +640,9 @@ export function taskView(task: Task): TaskView {
 		sessionId: task.sessionId,
 		parent: { ...task.parent },
 		depth: task.depth,
+		workspaceId: task.workspaceId,
+		worktreeId: task.worktreeId,
+		isolation: { ...task.isolation },
 		createdAt: task.createdAt,
 		startedAt: task.startedAt,
 		endedAt: task.endedAt,
@@ -614,102 +675,109 @@ function clipError(error: unknown): string {
  * 第一步消息**不 await**：一轮可能跑几分钟，工具调用不该把主脑卡在那里。
  * 起会话失败会把任务标 failed，不留「有个任务但没人跑」的半截。
  */
-export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise<SpawnResult> {
-	const { registry, wire, readCard, forkCard, countAgents, workspaceInfo, isWriteTool, emit } = deps();
+/** 实时判定：工作区此刻是不是 git。缓存里的 `kind` 会过期（用户刚初始化过仓库）。 */
+async function workspaceIsGit(workspace: { id: string; kind: string } | undefined): Promise<boolean> {
+	if (!workspace) return false;
+	const probe = deps().isGitWorkspace;
+	if (!probe) return workspace.kind === 'git';
+	return probe(workspace.id).catch(() => workspace.kind === 'git');
+}
 
-	let card: HubCard | undefined;
-	if (input.fork) {
-		if (input.agent) throw hubError('E_ARGS', 'agent 和 fork 只能二选一');
-		const from = input.fork.from ?? 'base';
-		if (from !== 'base') throw hubError('E_FORK', '本步只允许从 base fork 新岗位');
-		if ((await countAgents()) >= HUB_LIMITS.maxAgents) {
-			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先合并或退役再 fork`);
-		}
-		card = await forkCard({
-			from: 'base',
-			name: input.fork.name,
-			domain: input.fork.domain,
-			description: input.fork.description,
-			prompt: input.fork.prompt,
-		});
-	} else {
-		if (!input.agent) throw hubError('E_ARGS', '要么指定 agent，要么 fork 一个新岗位');
-		card = await readCard(input.agent);
-		if (!card) throw hubError('E_CARD', `未知岗位：${input.agent}`);
-	}
+function isolationReason(workspace: { id: string; kind: string } | undefined, git: boolean): string {
+	if (!workspace) return '没有工作区：会话 cwd 不属于任何已登记工作区';
+	if (git) return `git 工作区 ${workspace.id}：每个班次一个 worktree`;
+	return `工作区 ${workspace.id} 不是 git 仓库（kind=${workspace.kind}），只能共享目录`;
+}
 
-	if (card.kind !== 'domain' && card.kind !== 'variant') {
-		throw hubError('E_CARD', `${card.id} 是 ${card.kind}，不接任务（只有 domain / variant 能开班）`);
-	}
-	if (!(card.maxActive > 0)) throw hubError('E_CARD', `${card.id} 的 maxActive=0，不能开班`);
+/** 同工作区里正在跑的写任务：有它，就不能再并一个写任务进来。 */
+async function serialWriter(workspaceId: string | null): Promise<Task | undefined> {
+	return (await listTasks({ limit: 1000 }))
+		.filter(
+			(task) =>
+				(task.workspaceId ?? null) === workspaceId && task.isolation.write && task.isolation.mode === 'shared',
+		)
+		.filter((task) => isLive(task.status))
+		.sort((a, b) => a.createdAt - b.createdAt)[0];
+}
 
-	const callerTask = caller.taskId ? await getTask(caller.taskId) : undefined;
-	const depth = callerTask ? callerTask.depth + 1 : 1;
-	const limit = checkSpawnLimits({
-		tasks: await listTasks({ limit: 1000 }),
-		parentSessionId: caller.sessionId,
-		agent: card.id,
-		agentMaxActive: card.maxActive,
-		depth,
+/**
+ * 按工作区串行的闸门：只保护「检查写者 → 建任务/起会话」这一段，不是给 spawn 加锁。
+ *
+ * 谁需要它：共享目录里的写任务（串行语义本身就要求一次一个）。
+ * 谁不需要：worktree 任务（各自一棵树）、只读任务（不写盘）——它们走原路，并行不受影响。
+ */
+const workspaceGates = new Map<string, Promise<unknown>>();
+
+function gateKey(workspaceId: string | null): string {
+	return workspaceId ?? '__no_workspace__';
+}
+
+function withWorkspaceGate<T>(workspaceId: string | null, fn: () => Promise<T>): Promise<T> {
+	const key = gateKey(workspaceId);
+	const previous = workspaceGates.get(key) ?? Promise.resolve();
+	const run = previous.then(fn);
+	const tail = run.catch(() => undefined);
+	workspaceGates.set(key, tail);
+	void tail.then(() => {
+		// 队列空了就把键删掉，别为一次性工作区留垃圾。
+		if (workspaceGates.get(key) === tail) workspaceGates.delete(key);
 	});
-	if (!limit.ok) throw hubError(`E_LIMIT_${limit.code.toUpperCase()}`, limit.message);
+	return run;
+}
 
-	const workspace = workspaceInfo(caller.workspaceId ?? undefined);
-	if (workspace?.readonly && input.worktree) {
-		throw hubError('E_READONLY', `只读工作区不能开 worktree：${workspace.id}`);
-	}
-	if (workspace?.readonly && card.tools.some((name) => isWriteTool(name))) {
-		throw hubError('E_READONLY', `只读工作区不能派写任务：${workspace.id} 里的写工具会被摘掉，worker 做不完`);
-	}
-	// 有写工具的岗位默认隔离：两个班次改同一棵工作树是最容易踩的坑。
-	// 非 git 工作区开不了 worktree，如实退回并在返回文本里说明。
-	const wantsWrite = card.tools.some((name) => isWriteTool(name));
-	const gitWorkspace = Boolean(workspace && workspace.kind === 'git' && !workspace.readonly);
-	if (input.worktree === false && wantsWrite && gitWorkspace) {
-		throw hubError('E_WORKTREE', '有写工具的岗位必须在 worktree 里跑：去掉 worktree:false，或换只读岗位');
-	}
-	const wantsWorktree = Boolean(input.worktree) || wantsWrite;
-	const worktree = wantsWorktree && gitWorkspace ? {} : undefined;
+/**
+ * 串行队列：手里没在跑的写任务了，就把最早的排队任务提上来。返回被提上来的 taskId。
+ *
+ * report / 取消 / 超时 / ticker / 新派活都可能同时来推，全部走同一个工作区闸门，
+ * 所以「同一个排队任务起两个会话」和「新任务插队」都不会发生。
+ */
+export function pumpSerialWorkspace(workspaceId: string | null): Promise<string | null> {
+	return withWorkspaceGate(workspaceId, () => pumpOne(workspaceId)).catch(() => null);
+}
 
-	const task = await createTask({
-		goal: input.goal,
-		title: input.title,
-		agent: card.id,
-		parent: {
-			sessionId: caller.sessionId,
-			taskId: caller.taskId,
-			agent: caller.agent?.trim() || null,
-			domain: caller.domain?.trim() || null,
-		},
-		depth,
-		workspaceId: workspace?.id ?? null,
-		budget: input.budget,
-	});
+/** 谁占着这个工作区的写权：在跑的写任务优先；没有的话，排队的第一个也算（FIFO，别插队）。 */
+async function serialHolder(workspaceId: string | null): Promise<Task | undefined> {
+	const scoped = (await listTasks({ limit: 1000 }))
+		.filter(
+			(task) =>
+				(task.workspaceId ?? null) === workspaceId && task.isolation.write && task.isolation.mode === 'shared',
+		)
+		.sort((a, b) => a.createdAt - b.createdAt);
+	return scoped.find((task) => isLive(task.status)) ?? scoped.find((task) => task.status === 'queued');
+}
 
-	let chat: HubChat;
+async function pumpOne(workspaceId: string | null): Promise<string | null> {
+	if (await serialWriter(workspaceId)) return null;
+	const next = (await listTasks({ limit: 1000 }))
+		.filter(
+			(task) =>
+				(task.workspaceId ?? null) === workspaceId && task.isolation.write && task.isolation.mode === 'shared',
+		)
+		.filter((task) => task.status === 'queued')
+		.sort((a, b) => a.createdAt - b.createdAt)[0];
+	if (!next) return null;
 	try {
-		chat = await registry.start({
-			clientId: `hub:${task.id}`,
-			agentId: card.id,
-			domain: card.domain || 'general',
-			workspaceId: workspace?.id,
-			worktree,
-			card,
-			hub: { taskId: task.id, parentSessionId: caller.sessionId, depth },
-		});
-		wire(chat);
+		await launchTask(next.id);
+		// 队列里剩下的人的 blockedBy 还指向上一个（可能已被取消）：改成真正的新队首，
+		// 否则 UI/状态里会一直显示「等一个已经结束的任务」。
+		await refreshQueueHeads(workspaceId, next.id).catch(() => undefined);
+		return next.id;
 	} catch (error) {
-		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
-		throw error;
+		// 只收拾还停在 queued 的那个：起班失败可能是「别人已经把它提上来了」，
+		// 那时任务正在跑，标 failed 等于把健康任务杀掉。
+		const current = await getTask(next.id);
+		if (current?.status === 'queued') {
+			await transition(next.id, 'failed', { error: clipError(error) }).catch(() => undefined);
+		}
+		process.stderr.write(
+			`[hub] 串行队列起班失败 ${next.id}：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+		return null;
 	}
+}
 
-	const running = await transition(task.id, 'running', {
-		sessionId: chat.sessionId,
-		worktreeId: chat.worktreeId ?? null,
-	});
-	emit('hub_task', { type: 'spawned', task: taskView(running) });
-
-	// 用量按会话累计 token 记，供 hub_status 与预算检查读；不是上下文占用。
+/** 用量与收尾兜底：spawn 和串行队列提上来的任务共用。 */
+function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	const syncUsage = () => {
 		const stats = chat.stats?.();
 		if (!stats) return;
@@ -741,20 +809,213 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 				const blocked = await transition(task.id, 'blocked', { error: 'worker 未调用 hub_report' }).catch(
 					() => undefined,
 				);
-				if (blocked) emit('hub_task', { type: 'blocked', task: taskView(blocked) });
+				if (blocked) {
+					emitTask(blocked, 'blocked');
+					await pumpSerialWorkspace(blocked.workspaceId ?? null).catch(() => undefined);
+				}
 			} finally {
 				settling = false;
 			}
 		})();
 	});
 	syncUsage();
+}
+
+function emitTask(task: Task, type: string): void {
+	deps().emit('hub_task', { type, task: taskView(task) });
+}
+
+/** 把任务真正跑起来：建会话（必要时 worktree）、转 running、挂钩子、发首条消息。 */
+async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult> {
+	const { registry, wire, readCard, workspaceInfo, isWriteTool } = deps();
+	const task = await getTask(taskId);
+	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
+	const card = known ?? (await readCard(task.agent));
+	if (!card) {
+		await transition(task.id, 'failed', { error: `岗位不存在：${task.agent}` }).catch(() => undefined);
+		throw hubError('E_CARD', `未知岗位：${task.agent}`);
+	}
+
+	const workspace = task.workspaceId ? workspaceInfo(task.workspaceId) : undefined;
+	const git = await workspaceIsGit(workspace);
+	const wantsWrite = card.tools.some((name) => isWriteTool(name));
+	// 排队期间工作区可能被用户初始化成 git 了：这里实时重算，排队任务也能升级成 worktree。
+	const mode: IsolationMode = git && (wantsWrite || task.isolation.mode === 'worktree') ? 'worktree' : 'shared';
+	const isolation: TaskIsolation = { mode, reason: isolationReason(workspace, git), write: wantsWrite, blockedBy: null };
+
+	let chat: HubChat;
+	try {
+		chat = await registry.start({
+			clientId: `hub:${task.id}`,
+			agentId: card.id,
+			domain: card.domain || 'general',
+			workspaceId: workspace?.id,
+			worktree: mode === 'worktree' ? {} : undefined,
+			card,
+			hub: { taskId: task.id, parentSessionId: task.parent.sessionId, depth: task.depth },
+		});
+		wire(chat);
+	} catch (error) {
+		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
+		throw error;
+	}
+
+	const running = await transition(task.id, 'running', {
+		sessionId: chat.sessionId,
+		worktreeId: chat.worktreeId ?? null,
+		isolation,
+	});
+	emitTask(running, 'spawned');
+	attachTaskLifecycle(running, chat);
 
 	chat.prompt(taskPrompt(running), 'prompt').catch(async (error) => {
 		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
-		emit('hub_task', { type: 'failed', task: taskView((await getTask(task.id)) ?? running) });
+		emitTask((await getTask(task.id)) ?? running, 'failed');
 	});
 
-	return { taskId: task.id, sessionId: chat.sessionId, agent: card.id, status: 'running' };
+	return {
+		taskId: task.id,
+		sessionId: chat.sessionId,
+		agent: card.id,
+		status: 'running',
+		worktreeId: chat.worktreeId ?? null,
+		isolation,
+		queued: false,
+	};
+}
+
+/**
+ * 派活：建任务 → 起班次 → 把目标发过去。
+ *
+ * 第一步消息**不 await**：一轮可能跑几分钟，工具调用不该把主脑卡在那里。
+ * 起会话失败会把任务标 failed，不留「有个任务但没人跑」的半截。
+ *
+ * 隔离是**自证**的：`gitWorkspace` 实时查，返回值带 `isolation`。
+ * 共享目录里的第二个写任务不报错，排队等前一个（串行），
+ * 因为报错会逼主脑自己重试，而用户看不到原因。
+ */
+export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise<SpawnResult> {
+	const { readCard, forkCard, countAgents, workspaceInfo, isWriteTool, emit } = deps();
+
+	let card: HubCard | undefined;
+	if (input.fork) {
+		if (input.agent) throw hubError('E_ARGS', 'agent 和 fork 只能二选一');
+		const from = input.fork.from ?? 'base';
+		if (from !== 'base') throw hubError('E_FORK', '本步只允许从 base fork 新岗位');
+		if ((await countAgents()) >= HUB_LIMITS.maxAgents) {
+			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先合并或退役再 fork`);
+		}
+		card = await forkCard({
+			from: 'base',
+			name: input.fork.name,
+			domain: input.fork.domain,
+			description: input.fork.description,
+			prompt: input.fork.prompt,
+		});
+	} else {
+		if (!input.agent) throw hubError('E_ARGS', '要么指定 agent，要么 fork 一个新岗位');
+		card = await readCard(input.agent);
+		if (!card) throw hubError('E_CARD', `未知岗位：${input.agent}`);
+	}
+
+	if (card.kind !== 'domain' && card.kind !== 'variant') {
+		throw hubError('E_CARD', `${card.id} 是 ${card.kind}，不接任务（只有 domain / variant 能开班）`);
+	}
+	if (!(card.maxActive > 0)) throw hubError('E_CARD', `${card.id} 的 maxActive=0，不能开班`);
+
+	const callerTask = caller.taskId ? await getTask(caller.taskId) : undefined;
+	const depth = callerTask ? callerTask.depth + 1 : 1;
+
+	// 目标工作区：显式指定的必须存在、可写、是 git（不是就给 E_NO_WORKTREE，别静默退化）。
+	const workspace = input.workspaceId
+		? workspaceInfo(input.workspaceId)
+		: workspaceInfo(caller.workspaceId ?? undefined);
+	if (input.workspaceId && !workspace) throw hubError('E_WORKSPACE', `未知工作区：${input.workspaceId}`);
+
+	const wantsWrite = card.tools.some((name) => isWriteTool(name));
+	const git = await workspaceIsGit(workspace);
+
+	if (workspace?.readonly && wantsWrite) {
+		throw hubError('E_READONLY', `只读工作区不能派写任务：${workspace.id} 里的写工具会被摘掉，worker 做不完`);
+	}
+	if (input.workspaceId && workspace?.readonly) {
+		throw hubError('E_READONLY', `只读工作区不能作为派活目标：${workspace.id}`);
+	}
+	if (input.workspaceId && !git) {
+		throw hubError(
+			'E_NO_WORKTREE',
+			`工作区 ${workspace?.id} 不是 git 仓库，派不进去：先跟用户确认要不要把它纳入 git，再派任务`,
+		);
+	}
+	if (input.worktree === true && !git) {
+		throw hubError(
+			'E_NO_WORKTREE',
+			`${workspace ? `工作区 ${workspace.id}` : '当前目录'}不是 git 仓库，开不了 worktree：去掉 worktree，或先跟用户确认要不要建仓库`,
+		);
+	}
+	if (input.worktree === false && wantsWrite && git) {
+		throw hubError('E_WORKTREE', '有写工具的岗位必须在 worktree 里跑：去掉 worktree:false，或换只读岗位');
+	}
+
+	// 有写工具的岗位默认隔离；非 git 工作区开不了 worktree，如实退回成 shared。
+	const mode: IsolationMode = git && (wantsWrite || input.worktree === true) ? 'worktree' : 'shared';
+
+	const runSpawn = async (): Promise<SpawnResult> => {
+		// 共享目录的写权是独占的：在跑的写任务、或者还排着队的写任务，都算「有人占着」。
+		// 后者是为了 FIFO —— 否则新任务会插到早就排队的任务前面。
+		const holder = mode === 'shared' && wantsWrite && !input.allowShared ? await serialHolder(workspace?.id ?? null) : undefined;
+		const blockedBy = holder ? holder.id : null;
+
+		// 排队任务只占「每会话子数」，不占并发额度、也不撞岗位 maxActive——它还没起会话。
+		const limit = checkSpawnLimits({
+			tasks: await listTasks({ limit: 1000 }),
+			parentSessionId: caller.sessionId,
+			agent: card.id,
+			agentMaxActive: card.maxActive,
+			depth,
+			queueing: Boolean(blockedBy),
+		});
+		if (!limit.ok) throw hubError(`E_LIMIT_${limit.code.toUpperCase()}`, limit.message);
+
+		const task = await createTask({
+			goal: input.goal,
+			title: input.title,
+			agent: card.id,
+			parent: {
+				sessionId: caller.sessionId,
+				taskId: caller.taskId,
+				agent: caller.agent?.trim() || null,
+				domain: caller.domain?.trim() || null,
+			},
+			depth,
+			workspaceId: workspace?.id ?? null,
+			isolation: {
+				mode,
+				reason: isolationReason(workspace, git),
+				write: wantsWrite,
+				blockedBy,
+			},
+			budget: input.budget,
+		});
+
+		if (blockedBy) {
+			emit('hub_task', { type: 'queued', task: taskView(task) });
+			return {
+				taskId: task.id,
+				sessionId: '',
+				agent: card.id,
+				status: 'queued',
+				worktreeId: null,
+				isolation: task.isolation,
+				queued: true,
+			};
+		}
+		return launchTask(task.id, card);
+	};
+
+	// 只有「共享目录 + 写任务」需要闸门；worktree 与只读任务直接跑，并行面一点不缩。
+	const needsGate = mode === 'shared' && wantsWrite && !input.allowShared;
+	return needsGate ? withWorkspaceGate(workspace?.id ?? null, runSpawn) : runSpawn();
 }
 
 export interface SendInput {
@@ -810,6 +1071,7 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
 	chat?.setHubLocked?.(false);
+	void pumpSerialWorkspace(cancelled.workspaceId ?? null).catch(() => undefined);
 	return cancelled;
 }
 
@@ -832,9 +1094,34 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 		if (chat?.busy) await chat.abort().catch(() => undefined);
 		await transition(task.id, 'failed', { error: 'timeout' }).catch(() => undefined);
 		chat?.setHubLocked?.(false);
+		void pumpSerialWorkspace(task.workspaceId ?? null).catch(() => undefined);
 		timedOut.push(task.id);
 	}
 	return timedOut;
+}
+
+/** 队首换人后，把后面排队任务指向的「在等谁」更新掉。 */
+async function refreshQueueHeads(workspaceId: string | null, holderId: string): Promise<void> {
+	for (const task of await listTasks({ limit: 1000 })) {
+		if (task.status !== 'queued') continue;
+		if ((task.workspaceId ?? null) !== workspaceId) continue;
+		if (!task.isolation.write || task.isolation.mode !== 'shared') continue;
+		if (task.isolation.blockedBy === holderId) continue;
+		await saveTask({ ...task, isolation: { ...task.isolation, blockedBy: holderId } });
+	}
+}
+
+/** 兜底：排队任务该起却没起（重启、前一个被外部收掉）时，把每个工作区各推一次。 */
+export async function pumpQueuedSerial(): Promise<string[]> {
+	const queued = (await listTasks({ limit: 1000 })).filter(
+		(task) => task.status === 'queued' && task.isolation.write && task.isolation.mode === 'shared',
+	);
+	const started: string[] = [];
+	for (const workspaceId of new Set(queued.map((task) => task.workspaceId ?? null))) {
+		const id = await pumpSerialWorkspace(workspaceId).catch(() => null);
+		if (id) started.push(id);
+	}
+	return started;
 }
 
 let ticker: NodeJS.Timeout | undefined;
@@ -844,6 +1131,9 @@ export function startHubTicker(intervalMs = 60_000): void {
 	ticker = setInterval(() => {
 		void sweepHubTimeouts().catch((error) => {
 			process.stderr.write(`[hub] 超时扫除失败：${error instanceof Error ? error.message : String(error)}\n`);
+		});
+		void pumpQueuedSerial().catch((error) => {
+			process.stderr.write(`[hub] 串行队列补跑失败：${error instanceof Error ? error.message : String(error)}\n`);
 		});
 	}, intervalMs);
 	ticker.unref?.();
@@ -1292,6 +1582,8 @@ export async function reportTask(
 	);
 	chat?.setHubLocked?.(false);
 	emit('hub_task', { type: 'reported', task: taskView(next) });
+	// 串行队列：这个写任务结束了，把同工作区排队最久的那个提上来。
+	void pumpSerialWorkspace(next.workspaceId ?? null).catch(() => undefined);
 	// 叫醒是"顺手推一下"：不能阻塞 report，也不能因为父会话打不开就让收尾失败。
 	void wakeSession(task.parent.sessionId, { agent: task.parent.agent, domain: task.parent.domain }).catch(
 		(error) => {
@@ -1431,6 +1723,9 @@ export function renderStatus(tasks: readonly Task[]): string {
 		.slice(0, 20)
 		.map((task) => {
 			const parts = [`${task.id} · ${task.status} · ${task.agent}`];
+			// 隔离实况 + 在等谁：状态是「等的」却看不出在等什么，就是零号原则要防的那种静默。
+			parts.push(task.isolation.mode === 'worktree' ? 'worktree' : 'shared');
+			if (task.status === 'queued' && task.isolation.blockedBy) parts.push(`等 ${task.isolation.blockedBy} 收尾`);
 			if (task.startedAt) parts.push(`${Math.round((Date.now() - task.startedAt) / 60000)}m`);
 			if (task.usage.tokens != null) parts.push(`${task.usage.tokens} tokens`);
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);

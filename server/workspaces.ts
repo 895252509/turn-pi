@@ -83,6 +83,12 @@ async function gitRoot(root: string): Promise<boolean> {
 	}
 }
 
+/** 实时判定：这个工作区现在是不是 git（不看缓存）。用户刚 `git init` 过也能立刻生效。 */
+export async function workspaceIsGit(id?: string | null): Promise<boolean> {
+	const workspace = id ? getWorkspace(id) : defaultWorkspace();
+	return workspace ? await gitRoot(workspace.root) : false;
+}
+
 /** 只接受 P0 支持的形状；非法值当未设置，避免出现"看似生效实则没实现"的配置。 */
 function normalizeWorktreeDeps(raw: any): WorktreeDeps | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;

@@ -41,6 +41,9 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的 goal 要写清「做什么 + 验收标准」：worker 只看得到这一段，不会自动继承你脑子里的上下文。',
 	'hub_spawn 派代码类任务时让 worker 在 worktree 里跑（默认有写工具就会开）；不要向 worker 转述凭据，它有自己的 cred_list / cred_use。',
 	'hub_spawn 一个任务只做一件事：需要并行的拆成多个任务，别把三件事塞进一个 goal。',
+	'hub_spawn 的返回里带 isolation：mode=worktree 才是真隔离；mode=shared 表示这个工作区不是 git，写任务只能一个一个来（后到的会排队，不会报错）。',
+	'hub_spawn 返回 isolation.mode=shared 而你想并行时：先 hub_ask 问用户要不要把这个目录纳入 git，同意了再派一个执行者去建仓库，收到它的 hub_report 之后再派并行任务；不要自己 git init。',
+	'hub_spawn 的 allowShared 不要用来绕过隔离：两个写任务改同一棵树，后收尾的会覆盖前一个，而且两份 report 都会写成功。',
 ];
 
 const SEND_GUIDELINES = [
@@ -75,6 +78,15 @@ const hubSpawnMeta = {
 		),
 		worktree: Type.Optional(
 			Type.Boolean({ description: 'Run in an isolated git worktree. Default: on when the card has write tools.' }),
+		),
+		workspaceId: Type.Optional(
+			Type.String({ description: 'Target workspace id. Default: same workspace as you. Must be a git workspace (not read-only).' }),
+		),
+		allowShared: Type.Optional(
+			Type.Boolean({
+				description:
+					'Allow a write task to run without isolation while another writer runs in the same directory. Off by default; only with explicit user consent.',
+			}),
 		),
 		budget: Type.Optional(
 			Type.Object({
@@ -258,6 +270,8 @@ export function createHubTools(host: HubToolHost) {
 					agent: typeof params?.agent === 'string' ? params.agent.trim() || undefined : undefined,
 					fork: params?.fork && typeof params.fork === 'object' ? params.fork : undefined,
 					worktree: typeof params?.worktree === 'boolean' ? params.worktree : undefined,
+					workspaceId: typeof params?.workspaceId === 'string' ? params.workspaceId.trim() || undefined : undefined,
+					allowShared: params?.allowShared === true,
 					budget:
 						params?.budget && typeof params.budget === 'object'
 							? { maxMs: Number(params.budget.maxMs) || undefined, maxTokens: Number(params.budget.maxTokens) || undefined }
@@ -271,11 +285,26 @@ export function createHubTools(host: HubToolHost) {
 					domain: host.domain ?? null,
 				},
 			);
+			if (result.queued) {
+				return text(
+					[
+						`已排队：${result.taskId}`,
+						`岗位：${result.agent}`,
+						`为什么排队：${result.isolation.reason}；前面还有 ${result.isolation.blockedBy} 在跑。`,
+						'前一个写任务收尾后会自动起这个；进度用 hub_status 查。不要重复派同一个任务。',
+					].join('\n'),
+				);
+			}
+			const isolation =
+				result.isolation.mode === 'worktree'
+					? `隔离：worktree（${result.worktreeId ?? '创建中'}）—— 可以并行派下一个`
+					: `隔离：shared（${result.isolation.reason}）—— 写任务一次只能一个，下一个会排队；要并行先问用户是否把这个目录纳入 git`;
 			return text(
 				[
 					`已派活：${result.taskId}`,
 					`岗位：${result.agent}`,
 					`会话：${result.sessionId}`,
+					isolation,
 					'worker 在后台跑；进度用 hub_status 查，别在这里等它跑完。',
 				].join('\n'),
 			);

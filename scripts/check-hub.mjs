@@ -761,6 +761,234 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 	assert.equal(task.error, 'worker 未调用 hub_report');
 });
 
+/* ------------------- P0：隔离自证 / 串行队列 / 目标工作区 ------------------- */
+
+function isolationHub(options = {}) {
+	const chats = [];
+	const state = { git: options.git ?? false, kind: options.kind ?? 'dir' };
+	const cards = {
+		'agent-p0rw': { id: 'agent-p0rw', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash'] },
+		'agent-p0ro': { id: 'agent-p0ro', kind: 'domain', domain: 'docs', maxActive: 2, tools: ['read'] },
+	};
+	const makeChat = (taskId) => {
+		const sent = [];
+		const listeners = [];
+		const chat = {
+			id: `hub:${taskId}`,
+			sessionId: `s-${chats.length + 1}`,
+			busy: false,
+			worktreeId: state.git ? 'wt-1' : undefined,
+			sent,
+			listeners,
+			async prompt(text, mode) {
+				sent.push({ text, mode });
+			},
+			async abort() {},
+			setHubLocked() {},
+			on(event, fn) {
+				if (event === 'settled') listeners.push(fn);
+				return () => {};
+			},
+		};
+		return chat;
+	};
+	const registry = {
+		starts: [],
+		async start(opts) {
+			const chat = makeChat(opts.hub?.taskId ?? 'x');
+			registry.starts.push({ opts, chat });
+			chats.push(chat);
+			return chat;
+		},
+		async open() {
+			return chats.at(-1) ?? makeChat('x');
+		},
+		find(sessionId) {
+			return chats.find((chat) => chat.sessionId === sessionId);
+		},
+	};
+	hub.initHub({
+		registry,
+		wire() {},
+		readCard: async (id) => cards[id],
+		listCards: async () => Object.values(cards),
+		forkCard: async (input) => ({ id: `agent-${input.name}`, kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 2,
+		workspaceInfo: (id) => {
+			// 每个 P0 用例用自己的工作区，别让上一个用例跑着的任务把串行队列堵住。
+			if (id && !id.startsWith('ws')) return undefined;
+			return { id: id ?? 'ws', kind: state.kind, readonly: Boolean(options.readonly) };
+		},
+		isGitWorkspace: async () => state.git,
+		isWriteTool: (name) => ['bash', 'edit', 'write'].includes(name),
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	return { registry, state };
+}
+
+await ok('P0 隔离自证：非 git 工作区如实报 shared，git 工作区报 worktree', async () => {
+	const { registry, state } = isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0', taskId: null, workspaceId: 'ws' };
+
+	const shared = await hub.spawnTask({ goal: '改代码', agent: 'agent-p0rw' }, caller);
+	assert.equal(shared.queued, false);
+	assert.equal(shared.isolation.mode, 'shared');
+	assert.ok(shared.isolation.reason.includes('不是 git'), shared.isolation.reason);
+	assert.equal(shared.worktreeId, null);
+	assert.equal(registry.starts[0].opts.worktree, undefined, '非 git 不该传 worktree');
+	assert.equal((await hub.getTask(shared.taskId)).isolation.mode, 'shared', '落盘也要带隔离实况');
+	await hub.cancelTask(shared.taskId, { sessionId: caller.sessionId });
+
+	// 用户中途把目录变成 git：实时判定要让下一次派活立刻拿到 worktree，不需要重启/刷新缓存。
+	state.git = true;
+	const isolated = await hub.spawnTask({ goal: '改另一个文件', agent: 'agent-p0rw' }, caller);
+	assert.equal(isolated.isolation.mode, 'worktree');
+	assert.deepEqual(registry.starts.at(-1).opts.worktree, {}, 'git 工作区要给 worktree');
+	await hub.cancelTask(isolated.taskId, { sessionId: caller.sessionId });
+});
+
+await ok('P0 非 git 工作区显式 worktree:true 不再静默 no-op', async () => {
+	isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0b', taskId: null, workspaceId: 'ws' };
+	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'agent-p0rw', worktree: true }, caller), 'E_NO_WORKTREE');
+});
+
+await ok('P0 串行队列：第二个写任务排队，前一个收尾后自动起，不报错', async () => {
+	const { registry } = isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0c', taskId: null, workspaceId: 'ws' };
+
+	const first = await hub.spawnTask({ goal: '第一个写任务', agent: 'agent-p0rw' }, caller);
+	assert.equal(first.isolation.mode, 'shared');
+
+	const second = await hub.spawnTask({ goal: '第二个写任务', agent: 'agent-p0rw' }, caller);
+	assert.equal(second.queued, true, '同工作区的第二个写任务要排队而不是报错');
+	assert.equal(second.isolation.blockedBy, first.taskId);
+	const queued = await hub.getTask(second.taskId);
+	assert.equal(queued.status, 'queued');
+	assert.equal(queued.sessionId, null, '排队任务还没起会话');
+	const startsBefore = registry.starts.length;
+
+	// 第一个收尾 → 队列自动提上来。
+	await hub.reportTask(
+		{ outcome: 'done', did: '改完', how: 'edit', pitfalls: [], tools: ['bash'] },
+		{ sessionId: first.sessionId, taskId: first.taskId },
+	);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	const promoted = await hub.getTask(second.taskId);
+	assert.equal(promoted.status, 'running', '前一个收尾后，排队的要自动起');
+	assert.ok(promoted.sessionId, '提上来的任务要有自己的会话');
+	assert.equal(promoted.isolation.blockedBy, null);
+	assert.equal(registry.starts.length, startsBefore + 1);
+});
+
+await ok('P0 队列兜底不影响读任务：只读岗位可以并发', async () => {
+	isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0d', taskId: null, workspaceId: 'ws' };
+	const a = await hub.spawnTask({ goal: '读一读', agent: 'agent-p0ro' }, caller);
+	const b = await hub.spawnTask({ goal: '再读一读', agent: 'agent-p0ro' }, caller);
+	assert.equal(a.queued, false);
+	assert.equal(b.queued, false, '只读任务不写盘，不该排队');
+	assert.equal((await hub.getTask(b.taskId)).status, 'running');
+	await hub.cancelTask(a.taskId, { sessionId: caller.sessionId });
+	await hub.cancelTask(b.taskId, { sessionId: caller.sessionId });
+});
+
+await ok('P0 allowShared 绕过串行（显式授权才真并发）', async () => {
+	isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0e', taskId: null, workspaceId: 'ws' };
+	const first = await hub.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
+	const forced = await hub.spawnTask({ goal: '写 B', agent: 'agent-p0rw', allowShared: true }, caller);
+	assert.equal(forced.queued, false);
+	assert.equal(forced.status, 'running');
+	await hub.cancelTask(first.taskId, { sessionId: caller.sessionId });
+	await hub.cancelTask(forced.taskId, { sessionId: caller.sessionId });
+});
+
+await ok('P0 目标工作区：未知 / 非 git / 只读都拒绝，git 才放行', async () => {
+	const { state } = isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0f', taskId: null, workspaceId: 'ws' };
+	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'nope' }, caller), 'E_WORKSPACE');
+	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller), 'E_NO_WORKTREE');
+
+	state.git = true;
+	state.kind = 'git';
+	const okTask = await hub.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller);
+	assert.equal(okTask.status, 'running');
+	await hub.cancelTask(okTask.taskId, { sessionId: caller.sessionId });
+});
+
+await ok('P0 串行队列不会把同一个排队任务起两个会话', async () => {
+	const { registry } = isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0g', taskId: null, workspaceId: 'ws-race' };
+	const first = await hub.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
+	const second = await hub.spawnTask({ goal: '写 B', agent: 'agent-p0rw' }, caller);
+	assert.equal(second.queued, true);
+	const before = registry.starts.length;
+	// 取消、ticker、显式补跑同时来推队列：只能起一个。
+	await hub.cancelTask(first.taskId, { sessionId: caller.sessionId });
+	const [, , ] = await Promise.all([
+		hub.pumpSerialWorkspace('ws-race'),
+		hub.pumpSerialWorkspace('ws-race'),
+		hub.pumpSerialWorkspace('ws-race'),
+	]);
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	const promoted = await hub.getTask(second.taskId);
+	assert.equal(promoted.status, 'running');
+	assert.equal(registry.starts.length, before + 1, '三个并发 pump 只该起一个会话');
+	await hub.cancelTask(second.taskId, { sessionId: caller.sessionId });
+});
+
+await ok('P0 取消与新派活并发：队列 FIFO，新任务不插队、不多起会话', async () => {
+	const { registry } = isolationHub({ git: false });
+	const caller = { sessionId: 'web-p0h', taskId: null, workspaceId: 'ws-fifo' };
+	const running = await hub.spawnTask({ goal: '写 1', agent: 'agent-p0rw' }, caller);
+	const queued = await hub.spawnTask({ goal: '写 2', agent: 'agent-p0rw' }, caller);
+	assert.equal(queued.queued, true);
+
+	const before = registry.starts.length;
+	// 同一瞬间：取消第一个（会推队列）+ 新派第三个（也可能抢到闸门）。
+	const [, third] = await Promise.all([
+		hub.cancelTask(running.taskId, { sessionId: caller.sessionId }),
+		hub.spawnTask({ goal: '写 3', agent: 'agent-p0rw' }, caller),
+	]);
+	await new Promise((resolve) => setTimeout(resolve, 40));
+
+	assert.equal((await hub.getTask(queued.taskId)).status, 'running', '本来排队的要先起');
+	assert.equal(third.queued, true, '后来的写任务要排在已有队列后面');
+	// 队首换人后，排队任务的「在等谁」要跟着改，不能指向已取消的任务。
+	assert.equal((await hub.getTask(third.taskId)).isolation.blockedBy, queued.taskId, '新任务不能插队');
+	assert.equal(registry.starts.length, before + 1, '这一刻只该多起一个会话');
+	await hub.cancelTask(queued.taskId, { sessionId: caller.sessionId });
+	await hub.cancelTask(third.taskId, { sessionId: caller.sessionId });
+});
+
+await ok('旧任务文件没有 isolation：读出来有默认值，不当成 worktree', async () => {
+	writeFileSync(
+		join(hub.TASKS_DIR, 't-legacy-0001.json'),
+		JSON.stringify({
+			v: 1,
+			id: 't-legacy-0001',
+			title: '老任务',
+			goal: '老任务',
+			status: 'done',
+			agent: 'agent-ci',
+			sessionId: 's-old',
+			parent: { sessionId: 'web-main', taskId: null },
+			depth: 1,
+			workspaceId: 'ws',
+			worktreeId: null,
+			createdAt: 1,
+		}),
+		'utf8',
+	);
+	await hub.loadTasks();
+	const legacy = await hub.getTask('t-legacy-0001');
+	assert.equal(legacy.isolation.mode, 'shared');
+	assert.equal(legacy.isolation.write, false);
+	assert.equal(hub.taskView(legacy).isolation.mode, 'shared', 'taskView 也要带出去，UI 不用猜');
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 
 if (failures.length) {

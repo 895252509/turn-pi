@@ -58,7 +58,15 @@ import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
-import { addWorkspace, defaultWorkspace, getWorkspace, initWorkspaces, listWorkspaces, reloadWorkspaces } from './workspaces.ts';
+import {
+	addWorkspace,
+	defaultWorkspace,
+	getWorkspace,
+	initWorkspaces,
+	listWorkspaces,
+	reloadWorkspaces,
+	workspaceIsGit,
+} from './workspaces.ts';
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import {
@@ -1453,6 +1461,7 @@ initHub({
 		const workspace = id ? getWorkspace(id) : defaultWorkspace();
 		return workspace ? { id: workspace.id, kind: workspace.kind, readonly: Boolean(workspace.readonly) } : undefined;
 	},
+	isGitWorkspace: (id) => workspaceIsGit(id),
 	isWriteTool: (name) => writeTools.has(name),
 	isApprovalPending: (sessionId) => pendingApprovalSessionIds().includes(sessionId),
 	emit: (event, payload) => broadcast('hub', event, payload),
