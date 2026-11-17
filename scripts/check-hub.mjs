@@ -1025,6 +1025,206 @@ await ok('旧任务文件没有 isolation：读出来有默认值，不当成 wo
 	assert.equal(hub.taskView(legacy).isolation.mode, 'shared', 'taskView 也要带出去，UI 不用猜');
 });
 
+/* ------------------------------ P2：决策 ------------------------------ */
+
+function decisionHub() {
+	const chats = new Map();
+	const makeChat = (sessionId) => {
+		const chat = {
+			id: `chat:${sessionId}`,
+			sessionId,
+			busy: false,
+			delivered: [],
+			gate: null,
+			wakes: [],
+			async prompt(text, mode) {
+				chat.delivered.push({ text, mode });
+			},
+			async abort() {},
+			setHubLocked() {},
+			setAwaitingDecision(value) {
+				chat.gate = value;
+			},
+			async deliver(text) {
+				chat.delivered.push({ text, mode: 'deliver' });
+			},
+			async wake(options) {
+				chat.wakes.push(options ?? {});
+			},
+		};
+		chats.set(sessionId, chat);
+		return chat;
+	};
+	hub.initHub({
+		registry: {
+			async start() {
+				throw new Error('not used');
+			},
+			async open() {
+				throw new Error('not used');
+			},
+			find(sessionId) {
+				return chats.get(sessionId);
+			},
+		},
+		wire() {},
+		readCard: async () => undefined,
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isGitWorkspace: async () => true,
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	return { chats, makeChat };
+}
+
+async function runningTask(parentSessionId = 's-lead') {
+	const task = await hub.createTask({
+		goal: '需要授权的活',
+		agent: 'agent-ci',
+		parent: { sessionId: parentSessionId, agent: 'main' },
+	});
+	await hub.transition(task.id, 'running', { sessionId: 's-worker' });
+	return hub.getTask(task.id);
+}
+
+await ok('P2 ask：任务转 waiting、闸门关闭、派活者收到 ask 消息并被立刻叫醒', async () => {
+	const { makeChat } = decisionHub();
+	const worker = makeChat('s-worker');
+	const lead = makeChat('s-lead');
+	const task = await runningTask();
+	const result = await hub.askDecisions(
+		{ questions: [{ question: '用 main 还是 dev？', options: [{ id: 'main', label: 'main' }, { id: 'dev', label: 'dev' }] }] },
+		{ sessionId: 's-worker', taskId: task.id },
+	);
+	const after = await hub.getTask(task.id);
+	assert.equal(after.status, 'waiting');
+	assert.equal(after.waitingOn.kind, 'decision', '零号原则：要说得出在等什么');
+	assert.equal(after.waitingOn.owner, 'main');
+	assert.equal(worker.gate, true, 'hub_ask 之后本轮闸门要关');
+	assert.ok(lead.wakes.length >= 1, '派活者要被叫醒');
+	assert.equal(lead.wakes[0].urgent, true, '交棒不受前导节流');
+	const inbox = await hub.peekInbox('s-lead', 10);
+	assert.equal(inbox.at(-1).kind, 'ask');
+	assert.ok(inbox.at(-1).text.includes(result.batchId) === false, '文案不塞整个 batchId');
+	assert.ok(inbox.at(-1).text.includes('用 main 还是 dev？'), inbox.at(-1).text);
+});
+
+await ok('P2 answer：一批落定后投递回 origin，只 resume 一次', async () => {
+	const { makeChat } = decisionHub();
+	const worker = makeChat('s-worker');
+	makeChat('s-lead');
+	const task = await runningTask();
+	const asked = await hub.askDecisions({ questions: [{ question: '走哪条？' }] }, { sessionId: 's-worker', taskId: task.id });
+	await hub.answerDecisions({ ids: asked.ids, text: '走 main，别动别的项目' }, { sessionId: 's-lead', kind: 'agent' });
+	const after = await hub.getTask(task.id);
+	assert.equal(after.status, 'running');
+	assert.equal(after.waitingOn, null);
+	assert.equal(worker.gate, false, '答案到了要把闸门打开');
+	const delivered = worker.delivered.at(-1);
+	assert.ok(delivered.text.startsWith('<decision>') && delivered.text.includes('不是新任务'), delivered.text);
+	assert.ok(delivered.text.includes('别动别的项目'), 'text 必须原样回传');
+	await rejectionCode(
+		() => hub.answerDecisions({ ids: asked.ids, text: '再改一次' }, { sessionId: 's-lead', kind: 'agent' }),
+		'E_DECISION_STATE',
+	);
+});
+
+await ok('P2 ACL：不是 to 指向的会话不能答，agent 不能替用户答', async () => {
+	decisionHub();
+	const task = await runningTask();
+	const asked = await hub.askDecisions({ questions: [{ question: 'q' }] }, { sessionId: 's-worker', taskId: task.id });
+	await rejectionCode(
+		() => hub.answerDecisions({ ids: asked.ids, text: '越权' }, { sessionId: 's-other', kind: 'agent' }),
+		'E_FORBIDDEN',
+	);
+	const toUser = await hub.askDecisions(
+		{ to: 'user', questions: [{ question: '问用户' }] },
+		{ sessionId: 'web-main', taskId: null },
+	);
+	await rejectionCode(
+		() => hub.answerDecisions({ ids: toUser.ids, text: '代理答' }, { sessionId: 's-lead', kind: 'agent' }),
+		'E_FORBIDDEN',
+	);
+});
+
+await ok('P2 defer：显式不决定，批次仍能落定并 resume', async () => {
+	const { makeChat } = decisionHub();
+	const worker = makeChat('s-worker');
+	makeChat('s-lead');
+	const task = await runningTask();
+	const asked = await hub.askDecisions({ questions: [{ question: '要不要动生产库？' }] }, { sessionId: 's-worker', taskId: task.id });
+	await hub.answerDecisions({ ids: asked.ids, defer: true }, { sessionId: 's-lead', kind: 'agent' });
+	assert.equal((await hub.getTask(task.id)).status, 'running', 'defer 也把球交回去');
+	assert.ok(worker.delivered.at(-1).text.includes('暂不决定'), worker.delivered.at(-1).text);
+});
+
+await ok('P2 forward：主脑没有派活者时直接上浮给用户，path 留痕', async () => {
+	const { makeChat } = decisionHub();
+	const worker = makeChat('s-worker');
+	makeChat('s-lead');
+	const task = await runningTask();
+	const asked = await hub.askDecisions({ questions: [{ question: '要合并吗？' }] }, { sessionId: 's-worker', taskId: task.id });
+	// 派活者（main）没有 task，也没有父会话 → 上浮给用户
+	const forwarded = await hub.forwardDecisions(
+		{ ids: asked.ids, note: '这条得你拍板' },
+		{ sessionId: 's-lead', taskId: null, agent: 'main' },
+	);
+	assert.equal(forwarded.to, 'user');
+	// 用户从非模型通道回答
+	await hub.answerDecisions({ ids: asked.ids, optionIds: [], text: '合并，但先跑测试' }, { sessionId: 'web', kind: 'user' });
+	assert.equal((await hub.getTask(task.id)).status, 'running');
+	assert.ok(worker.delivered.at(-1).text.includes('合并，但先跑测试'));
+});
+
+await ok('P2 过期：有默认值自动答并 resume；没默认标 stale 但不 resume', async () => {
+	const { makeChat } = decisionHub();
+	const worker = makeChat('s-worker');
+	makeChat('s-lead');
+	const withDefault = await runningTask();
+	const asked = await hub.askDecisions(
+		{
+			questions: [{ question: '超时用哪个？', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], defaultOptionId: 'b' }],
+			expiresAt: Date.now() + 50,
+		},
+		{ sessionId: 's-worker', taskId: withDefault.id },
+	);
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	const expiredIds = await hub.expireDecisions(Date.now() + 200);
+	assert.ok(expiredIds.includes(asked.ids[0]));
+	assert.equal((await hub.getTask(withDefault.id)).status, 'running', '有默认值就自动答并继续');
+	assert.ok(worker.delivered.at(-1).text.includes('自动回答'), worker.delivered.at(-1).text);
+
+	const noDefault = await hub.createTask({ goal: '另一件事', agent: 'agent-ci', parent: { sessionId: 's-lead', agent: 'main' } });
+	await hub.transition(noDefault.id, 'running', { sessionId: 's-worker-2' });
+	const askedNoDefault = await hub.askDecisions(
+		{ questions: [{ question: '没人答怎么办' }], expiresAt: Date.now() + 50 },
+		{ sessionId: 's-worker-2', taskId: noDefault.id },
+	);
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	await hub.expireDecisions(Date.now() + 200);
+	assert.equal((await hub.getTask(noDefault.id)).status, 'waiting', '沉默不等于同意：没有默认值就继续等');
+	const stale = (await hub.listDecisionViews({ status: 'stale' })).map((item) => item.id);
+	assert.ok(stale.includes(askedNoDefault.ids[0]), '要标 stale 让人看见');
+});
+
+await ok('P2 主脑直接问用户：用户答完开它新一轮（不依赖任务）', async () => {
+	const { makeChat } = decisionHub();
+	const main = makeChat('s-main');
+	const asked = await hub.askDecisions(
+		{ to: 'user', questions: [{ question: '这个目录要不要纳入 git？', options: [{ id: 'yes', label: '要' }, { id: 'no', label: '不要' }] }] },
+		{ sessionId: 's-main', taskId: null },
+	);
+	assert.equal(asked.to, 'user');
+	await hub.answerDecisions({ ids: asked.ids, optionIds: ['yes'] }, { sessionId: 'web', kind: 'user' });
+	const delivered = main.delivered.at(-1);
+	assert.ok(delivered, '主脑要收到答复');
+	assert.ok(delivered.text.includes('<decision>') && delivered.text.includes('要'), delivered.text);
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 
 if (failures.length) {

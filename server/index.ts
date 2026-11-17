@@ -70,9 +70,12 @@ import {
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import {
+	answerDecisions,
 	cancelTask,
 	countInbox,
+	forwardDecisions,
 	inboxCounts,
+	listDecisionViews,
 	getTask,
 	HUB_LIMITS,
 	initHub,
@@ -1144,9 +1147,42 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				unread: await countInbox(),
 				// 任务行上的小角标：消息是按父会话排空的，所以按会话给。
 				unreadBySession: await inboxCounts(),
+				decisions: await listDecisionViews({ status: 'pending', limit: 50 }),
 				approvals,
 				limits: HUB_LIMITS,
 			});
+		}
+
+		if (req.method === 'GET' && path === '/api/hub/decisions') {
+			const status = url.searchParams.get('status');
+			const allowed = ['pending', 'answered', 'deferred', 'expired', 'stale'] as const;
+			const filter = allowed.find((item) => item === status);
+			return json(res, 200, { decisions: await listDecisionViews({ status: filter, limit: 100 }) });
+		}
+
+		// 用户侧非模型通道：不走会话 ACL（kind:'user'），但仍然是唯一答案入口。
+		if (req.method === 'POST' && path === '/api/hub/decision') {
+			const body = await readBody(req);
+			const ids = Array.isArray(body.ids) ? body.ids.map(String) : body.id ? [String(body.id)] : [];
+			try {
+				const result = body.forward
+					? await forwardDecisions(
+							{ ids, to: 'user', note: typeof body.note === 'string' ? body.note : undefined },
+							{ sessionId: 'web', taskId: null },
+						)
+					: await answerDecisions(
+							{
+								ids,
+								optionIds: Array.isArray(body.optionIds) ? body.optionIds.map(String) : undefined,
+								text: typeof body.text === 'string' ? body.text : undefined,
+								defer: body.defer === true,
+							},
+							{ sessionId: 'web', kind: 'user' },
+						);
+				return json(res, 200, { ok: true, ...result });
+			} catch (error) {
+				return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+			}
 		}
 
 		if (req.method === 'POST' && path === '/api/hub/cancel') {

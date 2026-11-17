@@ -232,6 +232,8 @@ export interface ToolFacts {
 	mcpEnabled?: boolean;
 	/** 这个会话领的任务；有任务才装 hub_report（它不是岗位能力，不写进 CARD）。 */
 	taskId?: string;
+	/** 卡类型：主脑即使没领任务也要能提问/回答（它没有父会话，直接问用户）。 */
+	cardKind?: string;
 	/** 这个会话有岗位记忆时（domain / variant）才装 hub_memory。 */
 	memoryAgentId?: string;
 }
@@ -266,11 +268,20 @@ export function applyToolFacts(
 		}
 	}
 
-	// 班次事实：hub_report / hub_say 跟着任务走。卡里写了但没有任务 = 不装，并记原因。
-	for (const name of ['hub_report', 'hub_say']) {
+	// 班次事实：hub_report / hub_say 跟着任务走；hub_ask / hub_answer / hub_forward 除了领了
+	// 任务的班次，主脑也要有（它没有父会话，提问直接对用户）。卡里写了但不满足条件 = 不装。
+	const isOrchestrator = facts.cardKind === 'orchestrator';
+	const taskFacts: { name: string; allow: boolean }[] = [
+		{ name: 'hub_report', allow: Boolean(facts.taskId) },
+		{ name: 'hub_say', allow: Boolean(facts.taskId) },
+		{ name: 'hub_ask', allow: Boolean(facts.taskId) || isOrchestrator },
+		{ name: 'hub_answer', allow: Boolean(facts.taskId) || isOrchestrator },
+		{ name: 'hub_forward', allow: Boolean(facts.taskId) || isOrchestrator },
+	];
+	for (const { name, allow } of taskFacts) {
 		if (!byName.has(name)) continue;
-		if (facts.taskId && !tools.includes(name)) tools = [...tools, name];
-		else if (!facts.taskId && tools.includes(name)) {
+		if (allow && !tools.includes(name)) tools = [...tools, name];
+		else if (!allow && tools.includes(name)) {
 			tools = tools.filter((tool) => tool !== name);
 			omitted.push({ name, reason: 'no-task' });
 		}

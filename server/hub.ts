@@ -16,6 +16,17 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import {
+	answerRequest,
+	askBatch,
+	batchRequests,
+	expireDue,
+	forwardRequest,
+	listRequests,
+	renderDecisionResume,
+	type DecisionRequest,
+	type DecisionStatus,
+} from './hub-decisions.ts';
 import { appendFile, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
@@ -32,6 +43,7 @@ export const INBOX_DIR = join(HUB_DIR, 'inbox');
 export type TaskStatus =
 	| 'queued'
 	| 'running'
+	| 'waiting'
 	| 'blocked'
 	| 'done'
 	| 'failed'
@@ -80,6 +92,14 @@ export interface TaskIsolation {
 	blockedBy?: string | null;
 }
 
+/** 零号原则（docs/hub-lead-model.md §0）：非终态任务必须答得出「在等谁」。 */
+export interface TaskWaitingOn {
+	kind: 'decision' | 'approval' | 'user' | 'worker' | 'queue' | 'budget';
+	ref?: string | null;
+	owner: 'main' | 'user' | 'worker' | 'hub';
+	since: number;
+}
+
 export interface Task {
 	v: 1;
 	id: string;
@@ -97,6 +117,8 @@ export interface Task {
 	worktreeId: string | null;
 	/** 隔离实况：派活当时算出来的，不靠猜。 */
 	isolation: TaskIsolation;
+	/** 停在哪、为什么停、该谁动；null = 没在等。 */
+	waitingOn: TaskWaitingOn | null;
 	createdAt: number;
 	startedAt: number | null;
 	endedAt: number | null;
@@ -138,6 +160,7 @@ export const HUB_LIMITS = {
 const STATUSES: readonly TaskStatus[] = [
 	'queued',
 	'running',
+	'waiting',
 	'blocked',
 	'done',
 	'failed',
@@ -148,12 +171,14 @@ const STATUSES: readonly TaskStatus[] = [
 /** 终态：不可再变；任务文件保留，会话文件也保留。 */
 const TERMINAL: readonly TaskStatus[] = ['done', 'failed', 'cancelled'];
 /** 活班次：占并发额度。interrupted 不算 —— 进程已经没了。 */
-const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'blocked'];
+const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked'];
 
 /** 只允许这些边；其余一律 E_TRANSITION（状态机写死，避免「顺手」跳状态）。 */
 const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	queued: ['running', 'cancelled', 'interrupted'],
-	running: ['done', 'blocked', 'failed', 'cancelled', 'interrupted'],
+	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted'],
+	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
+	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
 	blocked: ['running', 'cancelled', 'failed'],
 	interrupted: ['running', 'cancelled'],
 	done: [],
@@ -246,6 +271,20 @@ function normalizeIsolation(raw: any): TaskIsolation {
 	return { mode, reason: 'legacy：这个任务没有隔离记录', write: false, blockedBy: null };
 }
 
+function normalizeWaitingOn(raw: any): TaskWaitingOn | null {
+	const got = raw?.waitingOn;
+	if (!got || typeof got !== 'object') return null;
+	const kinds: TaskWaitingOn['kind'][] = ['decision', 'approval', 'user', 'worker', 'queue', 'budget'];
+	const owners: TaskWaitingOn['owner'][] = ['main', 'user', 'worker', 'hub'];
+	if (!kinds.includes(got.kind) || !owners.includes(got.owner)) return null;
+	return {
+		kind: got.kind,
+		ref: typeof got.ref === 'string' ? got.ref : null,
+		owner: got.owner,
+		since: Number(got.since) || Date.now(),
+	};
+}
+
 function normalizeTask(raw: any, expectedId: string): Task | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	if (raw.id !== expectedId || !isTaskId(raw.id)) return undefined;
@@ -271,6 +310,7 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : null,
 		worktreeId: typeof raw.worktreeId === 'string' ? raw.worktreeId : null,
 		isolation: normalizeIsolation(raw),
+		waitingOn: normalizeWaitingOn(raw),
 		createdAt: Number(raw.createdAt) || Date.now(),
 		startedAt: Number(raw.startedAt) || null,
 		endedAt: Number(raw.endedAt) || null,
@@ -385,6 +425,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		workspaceId: input.workspaceId ?? null,
 		worktreeId: input.worktreeId ?? null,
 		isolation: input.isolation ?? { mode: 'shared', reason: '未指定隔离', write: false, blockedBy: null },
+		waitingOn: null,
 		createdAt: now,
 		startedAt: null,
 		endedAt: null,
@@ -448,6 +489,17 @@ export async function transition(
 	return saveTask(task);
 }
 
+/** 只改字段、不动状态；给 waitingOn 这类「不是状态迁移」的补齐用。 */
+async function patchTask(
+	id: string,
+	patch: Partial<Omit<Task, 'id' | 'status' | 'createdAt'>>,
+): Promise<Task> {
+	await ensureLoaded();
+	const current = index!.get(id);
+	if (!current) throw hubError('E_NOT_FOUND', `任务不存在：${id}`);
+	return saveTask({ ...current, ...patch });
+}
+
 /** 进程退出/重启后对账：在跑的和还没起跑的都变成 interrupted，不猜它们有没有跑完。 */
 export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: string[] }> {
 	await ensureLoaded();
@@ -456,6 +508,8 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 		if (task.status !== 'running' && task.status !== 'queued') continue;
 		// 串行队列里排着的任务从没起过会话，重启后仍然有效：留着，等前一个跑完再提上来。
 		if (task.status === 'queued' && task.isolation.blockedBy) continue;
+		// waiting 是「等答案」，答案在盘上，重启后照样能答 —— 不能判成中断。
+		if (task.status === 'waiting') continue;
 		await transition(task.id, 'interrupted', { error: 'process-restart' }, now);
 		interrupted.push(task.id);
 	}
@@ -538,8 +592,12 @@ export interface HubChat {
 	/** 用量：`usage` 是会话累计 token（数字或 SDK 的 totals 对象），不是上下文占用。 */
 	stats?(): { usage?: number | { total?: number }; toolCalls?: number };
 	on?(event: 'settled', listener: () => void): () => void;
-	/** 中枢叫醒：有子任务结果就起一轮；忙时只记 pending。 */
-	wake?(): Promise<void>;
+	/** 中枢叫醒：有子任务结果就起一轮；忙时只记 pending。urgent = 跳过前导节流。 */
+	wake?(options?: { urgent?: boolean }): Promise<void>;
+	/** 决策交棒后的投递：不走 HTTP 的 hubLocked 限制；忙就 steer，闲就 prompt。 */
+	deliver?(text: string): Promise<void>;
+	/** `hub_ask` 之后本轮工具闸门：true = 后续工具调用一律拒绝。 */
+	setAwaitingDecision?(value: boolean): void;
 }
 
 export interface HubRegistry {
@@ -569,7 +627,7 @@ export interface HubDeps {
 	isGitWorkspace?(id?: string): Promise<boolean>;
 	isWriteTool(name: string): boolean;
 	isApprovalPending(sessionId: string): boolean;
-	emit(event: 'hub_task' | 'hub_message', payload: unknown): void;
+	emit(event: 'hub_task' | 'hub_message' | 'hub_decision', payload: unknown): void;
 }
 
 let hubDeps: HubDeps | null = null;
@@ -628,6 +686,7 @@ export interface TaskView {
 	workspaceId: string | null;
 	worktreeId: string | null;
 	isolation: TaskIsolation;
+	waitingOn: TaskWaitingOn | null;
 	createdAt: number;
 	startedAt: number | null;
 	endedAt: number | null;
@@ -648,6 +707,7 @@ export function taskView(task: Task): TaskView {
 		workspaceId: task.workspaceId,
 		worktreeId: task.worktreeId,
 		isolation: { ...task.isolation },
+		waitingOn: task.waitingOn ? { ...task.waitingOn } : null,
 		createdAt: task.createdAt,
 		startedAt: task.startedAt,
 		endedAt: task.endedAt,
@@ -701,7 +761,7 @@ async function serialWriter(workspaceId: string | null): Promise<Task | undefine
 			(task) =>
 				(task.workspaceId ?? null) === workspaceId && task.isolation.write && task.isolation.mode === 'shared',
 		)
-		.filter((task) => isLive(task.status))
+		.filter((task) => isLive(task.status) || task.status === 'waiting')
 		.sort((a, b) => a.createdAt - b.createdAt)[0];
 }
 
@@ -1004,7 +1064,10 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		});
 
 		if (blockedBy) {
-			emit('hub_task', { type: 'queued', task: taskView(task) });
+			await patchTask(task.id, {
+				waitingOn: { kind: 'queue', ref: blockedBy, owner: 'worker', since: Date.now() },
+			}).catch(() => undefined);
+			emit('hub_task', { type: 'queued', task: taskView((await getTask(task.id)) ?? task) });
 			return {
 				taskId: task.id,
 				sessionId: '',
@@ -1139,6 +1202,9 @@ export function startHubTicker(intervalMs = 60_000): void {
 		});
 		void pumpQueuedSerial().catch((error) => {
 			process.stderr.write(`[hub] 串行队列补跑失败：${error instanceof Error ? error.message : String(error)}\n`);
+		});
+		void expireDecisions().catch((error) => {
+			process.stderr.write(`[hub] 决策过期扫描失败：${error instanceof Error ? error.message : String(error)}\n`);
 		});
 	}, intervalMs);
 	ticker.unref?.();
@@ -1470,7 +1536,7 @@ async function readInboxFile(sessionId: string): Promise<InboxEntry[]> {
 	return entries.sort((a, b) => a.seq - b.seq || a.at - b.at);
 }
 
-function emitHub(event: 'hub_task' | 'hub_message', payload: unknown): void {
+function emitHub(event: 'hub_task' | 'hub_message' | 'hub_decision', payload: unknown): void {
 	try {
 		deps().emit(event, payload);
 	} catch {
@@ -1891,7 +1957,7 @@ export async function restoreInbox(sessionId: string, entries: readonly InboxEnt
  */
 export async function wakeSession(
 	sessionId: string,
-	info: { agent?: string | null; domain?: string | null } = {},
+	info: { agent?: string | null; domain?: string | null; urgent?: boolean } = {},
 ): Promise<void> {
 	const { registry, wire } = deps();
 	let chat = registry.find(sessionId);
@@ -1906,7 +1972,7 @@ export async function wakeSession(
 		});
 		wire(chat);
 	}
-	await chat.wake?.();
+	await chat.wake?.(info.urgent ? { urgent: true } : undefined);
 }
 
 /** 每个会话还剩几条没被排空的消息。消息是流：同一任务的两条 say 要算两条。 */
@@ -1938,6 +2004,328 @@ export async function countInbox(): Promise<number> {
 	return Object.values(counts).reduce((sum, value) => sum + value, 0);
 }
 
+/* ------------------------------ 决策（P2） ------------------------------ */
+
+export interface DecisionView {
+	id: string;
+	batchId: string;
+	to: string;
+	question: string;
+	details?: string;
+	options: { id: string; label: string; hint?: string }[];
+	multi: boolean;
+	defaultOptionId?: string;
+	expiresAt?: number;
+	status: DecisionStatus;
+	from: { taskId: string | null; agent: string | null; sessionId: string };
+	path: { sessionId: string; agent?: string | null; at: number; note?: string }[];
+	answer?: { optionIds: string[]; text?: string; textBy?: string };
+	createdAt: number;
+}
+
+export function decisionView(request: DecisionRequest): DecisionView {
+	return {
+		id: request.id,
+		batchId: request.batchId,
+		to: request.to,
+		question: request.question,
+		...(request.details ? { details: request.details } : {}),
+		options: request.options.map((option) => ({ ...option })),
+		multi: request.multi,
+		...(request.defaultOptionId ? { defaultOptionId: request.defaultOptionId } : {}),
+		...(request.expiresAt ? { expiresAt: request.expiresAt } : {}),
+		status: request.status,
+		from: { taskId: request.from.taskId, agent: request.from.agent, sessionId: request.from.sessionId },
+		path: request.path.map((step) => ({ ...step })),
+		...(request.answer ? { answer: { ...request.answer } } : {}),
+		createdAt: request.createdAt,
+	};
+}
+
+export async function listDecisionViews(options: { status?: DecisionStatus; limit?: number } = {}): Promise<DecisionView[]> {
+	return (await listRequests({ status: options.status, limit: options.limit ?? 50 })).map(decisionView);
+}
+
+async function openTaskChat(task: Task): Promise<HubChat | undefined> {
+	const { registry, wire } = deps();
+	if (!task.sessionId) return undefined;
+	let chat = registry.find(task.sessionId);
+	if (!chat) {
+		try {
+			chat = await registry.open({
+				clientId: `hub:${task.id}`,
+				agentId: task.agent,
+				domain: 'general',
+				sessionId: task.sessionId,
+			});
+			wire(chat);
+		} catch (error) {
+			process.stderr.write(
+				`[hub] 打不开班次会话 ${task.sessionId}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+			return undefined;
+		}
+	}
+	return chat;
+}
+
+/**
+ * 能不能把球交回去：每一条都必须是 answered / deferred。
+ * `stale` 不行——过期且没有默认值就是「没人答」，沉默不等于同意，任务继续等。
+ */
+function batchReadyToResume(requests: readonly DecisionRequest[]): boolean {
+	return requests.length > 0 && requests.every((request) => request.status === 'answered' || request.status === 'deferred');
+}
+
+/** 一批都能交回去了才投递；只 resume 一次（状态守卫在 waiting → running）。 */
+async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void> {
+	const taskId = requests[0]?.from.taskId;
+	if (!taskId) return;
+	const task = await getTask(taskId);
+	if (!task) return;
+	// path 上每一层收一份副本：不转述、不改写。
+	for (const request of requests) {
+		for (const step of request.path) {
+			if (step.sessionId === task.sessionId) continue;
+			await appendInbox(step.sessionId, {
+				v: 2,
+				id: `msg-answer-${request.id}`,
+				kind: 'answer',
+				seq: 0,
+				at: Date.now(),
+				taskId: task.id,
+				agent: task.agent,
+				text: `决策已回：${request.question}`,
+			}).catch(() => undefined);
+		}
+	}
+	if (task.status !== 'waiting') return;
+	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null });
+	emitTask(resumed, 'resumed');
+	const chat = await openTaskChat(task);
+	chat?.setAwaitingDecision?.(false);
+	const text = renderDecisionResume(requests);
+	if (!chat) {
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-resume-failed-${requests[0].batchId}`,
+			kind: 'system',
+			seq: 0,
+			at: Date.now(),
+			taskId: task.id,
+			text: `决策已回，但班次会话打不开，任务停在 running 等续跑：${clip(text, 400)}`,
+		}).catch(() => undefined);
+		return;
+	}
+	if (chat.deliver) {
+		await chat.deliver(text).catch((error) => {
+			process.stderr.write(`[hub] 投递决策失败：${error instanceof Error ? error.message : String(error)}\n`);
+		});
+	} else {
+		await chat.prompt(text, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
+	}
+}
+
+/** 把一段话送到某个会话：内存里没有就按 agent 重开（主脑就是这样被唤醒的）。 */
+async function deliverToSession(sessionId: string, agent: string | null, text: string): Promise<void> {
+	const { registry, wire } = deps();
+	let chat = registry.find(sessionId);
+	if (!chat) {
+		if (!agent) {
+			process.stderr.write(`[hub] 决策答复送不到 ${sessionId}：会话不在内存，也没记 agent\n`);
+			return;
+		}
+		try {
+			chat = await registry.open({
+				clientId: `hub:decision:${sessionId}`,
+				agentId: agent,
+				domain: 'general',
+				sessionId,
+			});
+			wire(chat);
+		} catch (error) {
+			process.stderr.write(
+				`[hub] 决策答复送不到 ${sessionId}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+			return;
+		}
+	}
+	chat.setAwaitingDecision?.(false);
+	if (chat.deliver) await chat.deliver(text);
+	else await chat.prompt(text, chat.busy ? 'steer' : 'prompt');
+}
+
+export interface AskInput {
+	to?: 'parent' | 'user';
+	questions: {
+		question: string;
+		details?: string;
+		options?: { id?: string; label: string; hint?: string }[];
+		multi?: boolean;
+		defaultOptionId?: string;
+	}[];
+	expiresAt?: number;
+	evidence?: unknown;
+}
+
+/**
+ * 交棒：建决策 → 任务 waiting → 本轮工具闸门关闭。
+ * 有派活者的会话默认问派活者（`to:'parent'`）；没有派活者（主脑）直接问用户。
+ */
+export async function askDecisions(
+	input: AskInput,
+	caller: { sessionId: string; taskId: string | null },
+): Promise<{ batchId: string; ids: string[]; to: string }> {
+	const { registry } = deps();
+	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
+	if (caller.taskId && !task) throw hubError('E_NOT_FOUND', `任务不存在：${caller.taskId}`);
+	if (task && task.sessionId && task.sessionId !== caller.sessionId) {
+		throw hubError('E_FORBIDDEN', '只能替自己的班次提问');
+	}
+	if (task && task.status !== 'running') {
+		throw hubError('E_STATE', `任务在 ${task.status}，现在不能提问（只有 running 能交棒）`);
+	}
+	const to = task ? (input.to ?? 'parent') : 'user';
+	const { batchId, requests } = await askBatch(
+		{ to, questions: input.questions, expiresAt: input.expiresAt, evidence: input.evidence },
+		{
+			sessionId: caller.sessionId,
+			taskId: caller.taskId,
+			agent: task?.agent ?? null,
+			depth: task?.depth ?? 1,
+			parentSessionId: task?.parent.sessionId ?? null,
+		},
+	);
+	if (task) {
+		const waiting = await transition(task.id, 'waiting', {
+			waitingOn: {
+				kind: 'decision',
+				ref: batchId,
+				owner: requests[0].toSessionId ? 'main' : 'user',
+				since: Date.now(),
+			},
+		});
+		emitTask(waiting, 'waiting');
+		registry.find(caller.sessionId)?.setAwaitingDecision?.(true);
+	}
+	const target = requests[0].toSessionId;
+	const head = requests[0].question;
+	if (target) {
+		await appendInbox(target, {
+			v: 2,
+			id: `msg-ask-${batchId}`,
+			kind: 'ask',
+			seq: 0,
+			at: Date.now(),
+			taskId: task?.id,
+			agent: task?.agent,
+			text:
+				requests.length === 1
+					? `「${task?.agent ?? '执行者'}」等你决定：${head}（用 hub_answer 回答，答不了就 hub_forward）`
+					: `「${task?.agent ?? '执行者'}」等你决定 ${requests.length} 题：${head} 等（用 hub_answer 回答）`,
+		}).catch(() => undefined);
+		void wakeSession(target, {
+			agent: task?.parent.agent ?? null,
+			domain: task?.parent.domain ?? null,
+			urgent: true,
+		}).catch(() => undefined);
+	}
+	emitHub('hub_decision', { type: 'asked', batchId, to: requests[0].to, requests: requests.map(decisionView) });
+	return { batchId, ids: requests.map((request) => request.id), to: requests[0].to };
+}
+
+export interface AnswerInput {
+	ids: string[];
+	optionIds?: string[];
+	text?: string;
+	defer?: boolean;
+	/** 'user' = 用户通道（非模型），不受会话 ACL 限制。 */
+	kind?: 'user' | 'agent';
+}
+
+/** 回答：逐题 ACLL 校验 → 落定 → 一批全落定才投递回 origin。 */
+export async function answerDecisions(
+	input: AnswerInput,
+	caller: { sessionId: string; kind?: 'user' | 'agent' },
+): Promise<{ ids: string[]; batches: string[] }> {
+	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要回答的决策 id');
+	const kind = caller.kind ?? 'agent';
+	const answered: DecisionRequest[] = [];
+	for (const id of input.ids) {
+		answered.push(
+			await answerRequest(
+				id,
+				{ optionIds: input.optionIds, text: input.text, defer: input.defer },
+				{ sessionId: caller.sessionId, kind },
+			),
+		);
+	}
+	const batches = new Set(answered.map((request) => request.batchId));
+	for (const batchId of batches) {
+		const requests = await batchRequests(batchId);
+		if (!batchReadyToResume(requests)) continue;
+		if (requests[0].from.taskId) {
+			await deliverBatch(requests);
+		} else {
+			// 没有任务的会话（主脑）问的问题：答案直接开它新一轮。
+			await deliverToSession(requests[0].from.sessionId, requests[0].from.agent, renderDecisionResume(requests));
+		}
+	}
+	return { ids: answered.map((request) => request.id), batches: [...batches] };
+}
+
+/** 转发：原样上浮（不换 id、记 path、可收窄）；没派活者的会话（主脑）直接给用户。 */
+export async function forwardDecisions(
+	input: { ids: string[]; to?: 'parent' | 'user'; note?: string; optionIds?: string[] },
+	caller: { sessionId: string; taskId: string | null; agent?: string | null },
+): Promise<{ ids: string[]; to: string }> {
+	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要转发的决策 id');
+	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
+	const parentSessionId = task?.parent.sessionId ?? null;
+	const to = input.to ?? (parentSessionId ? 'parent' : 'user');
+	const forwarded: DecisionRequest[] = [];
+	for (const id of input.ids) {
+		forwarded.push(
+			await forwardRequest(
+				id,
+				{ to, note: input.note, optionIds: input.optionIds },
+				{ sessionId: caller.sessionId, kind: 'agent', agent: caller.agent ?? null, parentSessionId },
+			),
+		);
+	}
+	const target = forwarded[0].toSessionId;
+	if (target) {
+		await appendInbox(target, {
+			v: 2,
+			id: `msg-forward-${forwarded[0].batchId}-${target}`,
+			kind: 'ask',
+			seq: 0,
+			at: Date.now(),
+			agent: caller.agent ?? null,
+			text: `转上来一个决策：${forwarded[0].question}（用 hub_answer 回答，答不了就 hub_forward）`,
+		}).catch(() => undefined);
+		void wakeSession(target, { agent: null, domain: null, urgent: true }).catch(() => undefined);
+	}
+	emitHub('hub_decision', { type: 'forwarded', ids: forwarded.map((request) => request.id), to });
+	return { ids: forwarded.map((request) => request.id), to };
+}
+
+/** 过期扫描（ticker）：有默认值自动答，没有标 stale；落定的批次投递回 origin。 */
+export async function expireDecisions(now = Date.now()): Promise<string[]> {
+	const changed = await expireDue(now);
+	if (!changed.length) return [];
+	const delivered = new Set<string>();
+	for (const request of changed) {
+		if (delivered.has(request.batchId)) continue;
+		const requests = await batchRequests(request.batchId);
+		if (!batchReadyToResume(requests)) continue;
+		delivered.add(request.batchId);
+		if (requests[0].from.taskId) await deliverBatch(requests);
+		else await deliverToSession(requests[0].from.sessionId, requests[0].from.agent, renderDecisionResume(requests));
+	}
+	return changed.map((request) => request.id);
+}
+
 /** `hub_status` 的文字视图：任务多的时候只回最近 20 条。 */
 export function renderStatus(tasks: readonly Task[]): string {
 	if (!tasks.length) return '还没有任务。';
@@ -1948,6 +2336,9 @@ export function renderStatus(tasks: readonly Task[]): string {
 			// 隔离实况 + 在等谁：状态是「等的」却看不出在等什么，就是零号原则要防的那种静默。
 			parts.push(task.isolation.mode === 'worktree' ? 'worktree' : 'shared');
 			if (task.status === 'queued' && task.isolation.blockedBy) parts.push(`等 ${task.isolation.blockedBy} 收尾`);
+			if (task.status === 'waiting' && task.waitingOn) {
+				parts.push(`等${task.waitingOn.owner === 'user' ? '用户' : task.waitingOn.owner === 'main' ? '派活者' : task.waitingOn.kind === 'decision' ? '决策' : task.waitingOn.kind}`);
+			}
 			if (task.startedAt) parts.push(`${Math.round((Date.now() - task.startedAt) / 60000)}m`);
 			if (task.usage.tokens != null) parts.push(`${task.usage.tokens} tokens`);
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);

@@ -50,8 +50,25 @@ interface HubApproval {
 	credential?: { name: string; label: string };
 }
 
+interface HubDecision {
+	id: string;
+	batchId: string;
+	to: string;
+	question: string;
+	details?: string;
+	options: { id: string; label: string; hint?: string }[];
+	multi: boolean;
+	defaultOptionId?: string;
+	expiresAt?: number;
+	status: string;
+	from: { taskId: string | null; agent: string | null; sessionId: string };
+	path: { sessionId: string; note?: string }[];
+	createdAt: number;
+}
+
 interface HubSnapshot {
 	tasks: HubTask[];
+	decisions?: HubDecision[];
 	agents: HubAgent[];
 	unread: number;
 	unreadBySession?: Record<string, number>;
@@ -62,6 +79,7 @@ interface HubSnapshot {
 const STATUS_LABELS: Record<string, string> = {
 	queued: '排队',
 	running: '在跑',
+	waiting: '等决策',
 	blocked: '等决定',
 	done: '完成',
 	failed: '失败',
@@ -104,6 +122,8 @@ export function HubView() {
 	const [snapshot, setSnapshot] = useState<HubSnapshot | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [busyId, setBusyId] = useState<string | null>(null);
+	/** 决策卡上每题当前的选择与补充输入：reqId -> { optionIds, text }。 */
+	const [draft, setDraft] = useState<Record<string, { optionIds: string[]; text: string }>>({});
 	const mounted = useRef(true);
 	const showToast = useStore((s) => s.showToast);
 	const openSession = useStore((s) => s.openSession);
@@ -130,6 +150,7 @@ export function HubView() {
 			const onEvent = () => void refresh();
 			stream.addEventListener('hub_task', onEvent);
 			stream.addEventListener('hub_message', onEvent);
+			stream.addEventListener('hub_decision', onEvent);
 			stream.addEventListener('credential_request', onEvent);
 		} catch {
 			/* 没有 EventSource 时靠轮询 */
@@ -160,6 +181,11 @@ export function HubView() {
 	const approvals = snapshot?.approvals ?? [];
 	const reported = tasks.filter((task) => task.outcome);
 	const unread = snapshot?.unread ?? 0;
+	const decisions = snapshot?.decisions ?? [];
+	const decisionBatches = decisions.reduce<Record<string, HubDecision[]>>((groups, decision) => {
+		(groups[decision.batchId] ??= []).push(decision);
+		return groups;
+	}, {});
 
 	return (
 		<main className="module-view" id="module-hub">
@@ -255,6 +281,120 @@ export function HubView() {
 					) : !approvals.length ? (
 						<div className="hub-empty">子任务的结果会先落在这里；父会话下次发话时会自动带上。</div>
 					) : null}
+				</section>
+
+				<section className="hub-section" aria-labelledby="hub-decide-title">
+					<div className="hub-section-head">
+						<h2 id="hub-decide-title">等你决定</h2>
+						{decisions.length ? (
+							<span className="hub-badge">{decisions.length}</span>
+						) : (
+							<span className="hub-muted">没有待答的决策</span>
+						)}
+					</div>
+					{Object.entries(decisionBatches).map(([batchId, batch]) => (
+						<div className="hub-row hub-decision" key={batchId}>
+							<div className="hub-row-main">
+								<strong>
+									{batch[0].from.agent || '执行者'} 问了 {batch.length} 题
+								</strong>
+								<span className="hub-muted">
+									{batch[0].from.taskId ?? '无任务'} · {batch[0].to === 'user' ? '问你' : '问派活者'}
+									{batch.length > 1 ? ` · ${batch.filter((item) => item.status !== 'pending').length}/${batch.length} 已答` : ''}
+								</span>
+								{batch.map((decision) => {
+									const current = draft[decision.id] ?? { optionIds: [], text: '' };
+									return (
+										<div className="hub-decision-item" key={decision.id}>
+											<div>{decision.question}</div>
+											{decision.details ? <div className="hub-muted">{decision.details}</div> : null}
+											<div className="hub-actions">
+												{decision.options.map((option) => {
+													const picked = current.optionIds.includes(option.id);
+													return (
+														<button
+															type="button"
+															key={option.id}
+															className={picked ? 'primary' : 'ghost'}
+															title={option.hint ?? ''}
+															onClick={() =>
+																setDraft((previous) => {
+																	const base = previous[decision.id] ?? { optionIds: [], text: '' };
+																	const optionIds = decision.multi
+																		? base.optionIds.includes(option.id)
+																			? base.optionIds.filter((id) => id !== option.id)
+																			: [...base.optionIds, option.id]
+																		: [option.id];
+																	return { ...previous, [decision.id]: { ...base, optionIds } };
+																})
+															}
+														>
+															{option.label}
+														</button>
+													);
+												})}
+											</div>
+											<input
+												type="text"
+												placeholder="补充一句（可留空；和选项冲突时以文字为准）"
+												value={current.text}
+												onChange={(event) =>
+													setDraft((previous) => ({
+														...previous,
+														[decision.id]: { ...(previous[decision.id] ?? { optionIds: [] }), text: event.target.value },
+													}))
+												}
+											/>
+										</div>
+									);
+								})}
+							</div>
+							<div className="hub-actions">
+								<button
+									type="button"
+									className="primary"
+									disabled={busyId === batchId}
+									onClick={() => {
+										const answers = batch.map((decision) => ({
+											id: decision.id,
+											optionIds: draft[decision.id]?.optionIds ?? [],
+											text: draft[decision.id]?.text ?? '',
+										}));
+										// 一批一起答：每题独立提交，但只触发一次投递。
+										void act(
+											batchId,
+											async () => {
+												for (const answer of answers) {
+													await api('/api/hub/decision', answer);
+												}
+											},
+											'已提交',
+										);
+									}}
+								>
+									提交
+								</button>
+								<button
+									type="button"
+									className="ghost"
+									disabled={busyId === batchId}
+									onClick={() =>
+										void act(
+											batchId,
+											async () => {
+												for (const decision of batch) {
+													await api('/api/hub/decision', { id: decision.id, defer: true });
+												}
+											},
+											'已标记暂不决定',
+										)
+									}
+								>
+									暂不决定
+								</button>
+							</div>
+						</div>
+					))}
 				</section>
 
 				<section className="hub-section" aria-labelledby="hub-tasks-title">

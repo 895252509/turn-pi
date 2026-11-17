@@ -72,7 +72,9 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 
 兼容：`PI_HUB_WAKE_POLICY=legacy|v2` 开关，默认 `v2`，P5 后删。
 
-### P2 决策（L，4–6d，整条链路最重）
+### P2 决策（L，4–6d，整条链路最重）· 已实现
+
+> 状态：代码已落地（`server/hub-decisions.ts` 存储/状态机/校验；`hub_ask` / `hub_answer` / `hub_forward`；`waiting` 状态与 `waitingOn`；`awaitingDecision` 闸门；`deliver()`；过期扫描；最小决策页 + `POST /api/hub/decision`）。断言：`check-hub-decisions.mjs`（10 项）+ `check-hub.mjs`（49 项，含 7 项决策链路）。
 
 | # | 改动点 | 内容 |
 |---|---|---|
