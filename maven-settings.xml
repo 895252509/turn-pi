@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  turn-pi 容器内使用的 Maven settings（与 deepseek-harness 容器共用同一套约定）。
+  本地仓库指向容器内 /root/.m2/repository，该目录由 docker-compose.yml
+  从宿主机 /data/maven-repo bind mount 而来（宿主机 ~/.m2/settings.xml 的
+  localRepository 也是 /data/maven-repo），因此 turn-pi / dsh / 宿主机
+  共用同一份构件缓存与镜像配置。
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0
+                              https://maven.apache.org/xsd/settings-1.2.0.xsd">
+
+    <localRepository>/root/.m2/repository</localRepository>
+
+    <mirrors>
+        <!-- 阿里云 Maven 公共仓库镜像 -->
+        <mirror>
+            <id>aliyunmaven</id>
+            <name>Aliyun Maven Public Repository</name>
+            <mirrorOf>central</mirrorOf>
+            <url>https://maven.aliyun.com/repository/public</url>
+        </mirror>
+
+        <!-- 阿里云 Spring 仓库镜像 -->
+        <mirror>
+            <id>aliyun-spring</id>
+            <name>Aliyun Maven Spring Repository</name>
+            <mirrorOf>spring</mirrorOf>
+            <url>https://maven.aliyun.com/repository/spring</url>
+        </mirror>
+    </mirrors>
+
+</settings>

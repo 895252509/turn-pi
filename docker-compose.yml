@@ -42,6 +42,19 @@ services:
       # Vite 构建产物（compose 只挂 dist，不挂源码）
       PI_WEB_DIR: /app/web/dist
       PI_RUNTIME_DIR: /runtime
+      # --- Java 环境（方案与 deepseek-harness 容器一致：宿主机 /data/jdk 挂载）---
+      # 默认版本由 JAVA_VERSION 决定（8/17/21），recreate 后生效。
+      # 单条命令临时切换：eval "$(use-java 21)"。
+      JAVA_VERSION: "${JAVA_VERSION:-8}"
+      JAVA_HOME: "/opt/jdk${JAVA_VERSION:-8}"
+      JRE_HOME: "/opt/jdk${JAVA_VERSION:-8}/jre"
+      JAVA_TOOL_OPTIONS: "-Dfile.encoding=UTF-8 -Djava.security.egd=file:/dev/urandom"
+      # 显式带上 JDK 的 bin：pi 的 bash 工具不走登录 shell，profile.d 不生效。
+      PATH: "/opt/jdk${JAVA_VERSION:-8}/bin:/opt/maven/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      # Maven：宿主机 /data/maven 挂到 /opt/maven（挂载法，不重建镜像）
+      MAVEN_HOME: /opt/maven
+      M2_HOME: /opt/maven
+      M2_REPO: /root/.m2/repository
     volumes:
       # agent 的工作区。默认 ./data/workspace：不碰宿主别的目录也能先跑起来。
       # 想让它直接改你的代码：PI_WORKSPACE_PATH=/path/to/projects
@@ -54,6 +67,23 @@ services:
       - ./runtime:/runtime
       # 对话历史（持久化，容器重建不丢）
       - ./runtime/sessions:/sessions
+      # --- Java 环境：宿主机 /data/jdk/temurin{8,17,21}（Adoptium Temurin，自包含完整 JDK）---
+      # 必须用 Temurin：宿主机是 Ubuntu 24.04(glibc 2.39)，本镜像是 Debian 12(glibc 2.36)，
+      # 宿主机自带的 /usr/lib/jvm 挂进来会报 GLIBC_2.38 not found；且 java-21 只有 JRE 无 javac。
+      # 默认版本见上面的 JAVA_VERSION（当前 8）。
+      - /data/jdk/temurin8:/opt/jdk8:ro
+      - /data/jdk/temurin17:/opt/jdk17:ro
+      - /data/jdk/temurin21:/opt/jdk21:ro
+      # 登录 shell 的 Java 环境变量（非登录 shell 由上面的 environment 兜底）
+      - ./java-env.sh:/etc/profile.d/java-env.sh:ro
+      # JDK 版本切换脚本
+      - ./use-java.sh:/usr/local/bin/use-java:ro
+      # --- Maven：宿主机 /data/maven（Apache Maven 3.9.9，挂载法，不重建镜像）---
+      - /data/maven:/opt/maven:ro
+      # 本地仓库：与 deepseek-harness 共用宿主机 /data/maven-repo，避免重复下载几百 MB 依赖
+      - /data/maven-repo:/root/.m2/repository
+      # 阿里云镜像 + localRepository 配置
+      - ./maven-settings.xml:/root/.m2/settings.xml:ro
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:44100/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
