@@ -19,6 +19,7 @@ import {
 	renderStatus,
 	reportTask,
 	roster,
+	sayToTask,
 	sendToTask,
 	spawnTask,
 	writeMemoryDoc,
@@ -44,6 +45,13 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的返回里带 isolation：mode=worktree 才是真隔离；mode=shared 表示这个工作区不是 git，写任务只能一个一个来（后到的会排队，不会报错）。',
 	'hub_spawn 返回 isolation.mode=shared 而你想并行时：先 hub_ask 问用户要不要把这个目录纳入 git，同意了再派一个执行者去建仓库，收到它的 hub_report 之后再派并行任务；不要自己 git init。',
 	'hub_spawn 的 allowShared 不要用来绕过隔离：两个写任务改同一棵树，后收尾的会覆盖前一个，而且两份 report 都会写成功。',
+];
+
+const SAY_GUIDELINES = [
+	'hub_say 是给派活者的非阻塞进度：发现、结论、踩到的坑。它不改任务状态、不写记忆；收尾还是要 hub_report。',
+	'hub_say 默认不叫醒派活者（notify=later）：消息进收件箱，等它下一次说话时一起带上。只有真的需要它现在就知道才用 notify=now，每个任务最多 5 次。',
+	'hub_say 每 2 分钟最多一条：窗口内的新内容会合并进同一条（保留最新 + 计数），不要为了绕过限频反复调用。',
+	'hub_say 的 text 控制在 500 字内；要指路就带 evidence（file / cmd / url / session），别把整段输出粘进来。',
 ];
 
 const SEND_GUIDELINES = [
@@ -98,6 +106,37 @@ const hubSpawnMeta = {
 	kind: 'sdk',
 	tags: ['meta'],
 	defaultOn: false,
+} satisfies ToolMeta;
+
+const hubSayMeta = {
+	name: 'hub_say',
+	label: 'Send a non-blocking progress note to the orchestrator',
+	description:
+		'Send a short progress note or finding to the session that spawned you. Does not change task state and does not close the task; by default it does not wake the orchestrator.',
+	promptSnippet: 'send a short progress note to the orchestrator',
+	promptGuidelines: SAY_GUIDELINES,
+	parameters: Type.Object({
+		text: Type.String({ description: 'What to say. ≤500 chars; the current state or finding, not a full log.' }),
+		notify: Type.Optional(
+			Type.Union([Type.Literal('later'), Type.Literal('now')], {
+				description: 'later (default) = inbox only; now = wake the orchestrator (max 5 per task).',
+			}),
+		),
+		evidence: Type.Optional(
+			Type.Array(
+				Type.Object({
+					kind: Type.Union([Type.Literal('file'), Type.Literal('cmd'), Type.Literal('url'), Type.Literal('session')]),
+					ref: Type.String({ description: 'Path, command, URL or session id.' }),
+					note: Type.Optional(Type.String({ description: 'One line on why it matters.' })),
+				}),
+				{ description: 'At most 8 items.' },
+			),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+	requiresTask: true,
 } satisfies ToolMeta;
 
 const hubSendMeta = {
@@ -243,6 +282,7 @@ export const HUB_TOOL_META: ToolMeta[] = [
 	hubRosterMeta,
 	hubCancelMeta,
 	hubReportMeta,
+	hubSayMeta,
 	hubMemoryMeta,
 ];
 
@@ -308,6 +348,27 @@ export function createHubTools(host: HubToolHost) {
 					'worker 在后台跑；进度用 hub_status 查，别在这里等它跑完。',
 				].join('\n'),
 			);
+		},
+	};
+
+	const say = {
+		...hubSayMeta,
+		async execute(_toolCallId: string, params: any) {
+			if (!host.taskId) throw new Error('这个会话没有领任务；hub_say 只给班次会话用');
+			const result = await sayToTask(
+				{
+					text: String(params?.text ?? ''),
+					notify: params?.notify === 'now' ? 'now' : 'later',
+					evidence: params?.evidence,
+				},
+				{ sessionId: host.sessionId, taskId: host.taskId },
+			);
+			const tail =
+				result.notify === 'now'
+					? '已通知派活者。'
+					: '已进派活者收件箱，它下次说话时会看到（没有叫醒它）。';
+			const merged = result.merged ? '（合并进窗口内的上一条）' : '';
+			return text(`已记录 ${result.id}${merged}。${tail}`);
 		},
 	};
 
@@ -395,5 +456,5 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, send, status, listRoster, cancel, report, memory];
+	return [spawn, send, status, listRoster, cancel, report, say, memory];
 }

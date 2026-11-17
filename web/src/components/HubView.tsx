@@ -22,6 +22,9 @@ interface HubTask {
 	error: string | null;
 	busy: boolean;
 	approvalPending: boolean;
+	workspaceId?: string | null;
+	worktreeId?: string | null;
+	isolation?: { mode: 'worktree' | 'shared'; reason: string; write: boolean; blockedBy?: string | null };
 }
 
 interface HubAgent {
@@ -51,6 +54,7 @@ interface HubSnapshot {
 	tasks: HubTask[];
 	agents: HubAgent[];
 	unread: number;
+	unreadBySession?: Record<string, number>;
 	approvals: HubApproval[];
 	limits: Record<string, number>;
 }
@@ -125,6 +129,7 @@ export function HubView() {
 			stream = new EventSource('/api/events?sessionId=hub');
 			const onEvent = () => void refresh();
 			stream.addEventListener('hub_task', onEvent);
+			stream.addEventListener('hub_message', onEvent);
 			stream.addEventListener('credential_request', onEvent);
 		} catch {
 			/* 没有 EventSource 时靠轮询 */
@@ -150,6 +155,7 @@ export function HubView() {
 	};
 
 	const tasks = snapshot?.tasks ?? [];
+	const unreadBySession = snapshot?.unreadBySession ?? {};
 	const agents = snapshot?.agents ?? [];
 	const approvals = snapshot?.approvals ?? [];
 	const reported = tasks.filter((task) => task.outcome);
@@ -225,7 +231,14 @@ export function HubView() {
 						reported.map((task) => (
 							<div className="hub-row" key={`result-${task.id}`}>
 								<div className="hub-row-main">
-									<strong>{task.title}</strong>
+									<strong>
+										{task.title}
+										{unreadBySession[task.parent.sessionId] ? (
+											<span className="hub-badge" title="父会话还没读的消息">
+												{unreadBySession[task.parent.sessionId]}
+											</span>
+										) : null}
+									</strong>
 									<span className="hub-muted">
 										{task.agent} · {OUTCOME_LABELS[task.outcome ?? ''] ?? task.outcome} · {when(task.endedAt ?? task.createdAt)}
 									</span>
@@ -253,14 +266,28 @@ export function HubView() {
 						tasks.map((task) => (
 							<div className={`hub-row hub-task status-${task.status}`} key={task.id}>
 								<div className="hub-row-main">
-									<strong>{task.title}</strong>
+									<strong>
+										{task.title}
+										{unreadBySession[task.parent.sessionId] ? (
+											<span className="hub-badge" title="父会话还没读的消息">
+												{unreadBySession[task.parent.sessionId]}
+											</span>
+										) : null}
+									</strong>
 									<span className="hub-muted">
 										<span className={`hub-status status-${task.status}`}>{STATUS_LABELS[task.status] ?? task.status}</span>
 										{task.agent} · {elapsed(task)}
 										{task.usage.tokens != null ? ` · ${task.usage.tokens} tokens` : ''}
 										{task.busy ? ' · 生成中' : ''}
 										{task.approvalPending ? ' · 等审批' : ''}
+										{task.isolation?.mode === 'shared' ? ' · 共享目录' : ''}
 									</span>
+									{task.status === 'queued' && task.isolation?.blockedBy ? (
+										<span className="hub-muted">排队：等 {task.isolation.blockedBy} 收尾</span>
+									) : null}
+									{task.isolation?.mode === 'shared' ? (
+										<span className="hub-muted">非 git 工作区：写任务一次一个（{task.isolation.reason}）</span>
+									) : null}
 									{task.error ? <span className="hub-error-text">{task.error}</span> : null}
 								</div>
 								<div className="hub-actions">

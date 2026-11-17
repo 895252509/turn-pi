@@ -266,12 +266,13 @@ export function applyToolFacts(
 		}
 	}
 
-	// 班次事实：hub_report 跟着任务走。卡里写了但没有任务 = 不装，并记原因。
-	if (byName.has('hub_report')) {
-		if (facts.taskId && !tools.includes('hub_report')) tools = [...tools, 'hub_report'];
-		else if (!facts.taskId && tools.includes('hub_report')) {
-			tools = tools.filter((name) => name !== 'hub_report');
-			omitted.push({ name: 'hub_report', reason: 'no-task' });
+	// 班次事实：hub_report / hub_say 跟着任务走。卡里写了但没有任务 = 不装，并记原因。
+	for (const name of ['hub_report', 'hub_say']) {
+		if (!byName.has(name)) continue;
+		if (facts.taskId && !tools.includes(name)) tools = [...tools, name];
+		else if (!facts.taskId && tools.includes(name)) {
+			tools = tools.filter((tool) => tool !== name);
+			omitted.push({ name, reason: 'no-task' });
 		}
 	}
 

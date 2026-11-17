@@ -56,7 +56,9 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 
 > 非 git 工作区的完整路径见 §6：主脑先问，再由**执行者任务**建仓库并 `hub_report`。P0 只做「如实报告 + 串行兜底」，不写任何 `git init` 代码。
 
-### P1 inbox 消息化 + `hub_say`（M，2–3d）
+### P1 inbox 消息化 + `hub_say`（M，2–3d）· 已实现
+
+> 状态：代码已落地（inbox v2 / `peekInbox` / `inboxCounts` / `sayToTask` / 唤醒节流与窗口计数 / SSE `hub_message` / 任务行未读角标）。断言在 `scripts/check-hub-inbox.mjs`（10 项）与 `check-hub.mjs`（42 项）。
 
 | # | 改动点 | 内容 |
 |---|---|---|

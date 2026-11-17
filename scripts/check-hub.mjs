@@ -641,26 +641,62 @@ await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的�
 	assert.ok(hub.renderRoster(all).includes('agent-ci'));
 });
 
-await ok('未读计数：inbox 行数，排空后归零', async () => {
-	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-1', agent: 'agent-ci', outcome: 'done', text: '结果', at: Date.now() });
-	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-2', agent: 'agent-ci', outcome: 'done', text: '结果 2', at: Date.now() });
-	await hub.appendInbox('web-unread', { v: 1, taskId: 't-unread-1', agent: 'agent-ci', outcome: 'blocked', text: '更新', at: Date.now() });
-	assert.equal(await hub.countInbox(), 2, '同一任务只算一条');
-	assert.equal((await hub.drainInbox('web-unread')).length, 2);
+const inboxEntry = (id, text, overrides = {}) => ({
+	v: 2,
+	id,
+	kind: 'say',
+	seq: 0,
+	at: Date.now(),
+	taskId: 't-unread-1',
+	agent: 'agent-ci',
+	text,
+	...overrides,
+});
+
+await ok('未读计数：按消息条数算，不是按任务去重', async () => {
+	await hub.appendInbox('web-unread', inboxEntry('msg-a', '进度一', { taskId: 't-unread-1' }));
+	await hub.appendInbox('web-unread', inboxEntry('msg-b', '进度二', { taskId: 't-unread-2' }));
+	await hub.appendInbox('web-unread', inboxEntry('msg-c', '进度三', { taskId: 't-unread-1' }));
+	assert.equal(await hub.countInbox(), 3, '同一任务的两条 say 要算两条');
+	const counts = await hub.inboxCounts();
+	assert.equal(counts['web-unread'], 3);
+	assert.equal((await hub.drainInbox('web-unread')).length, 3, 'say 一条都不许合并');
 	assert.equal(await hub.countInbox(), 0);
 });
 
-await ok('inbox 按 taskId 去重：收尾重试不会投两遍', async () => {
-	const entry = { v: 1, taskId: 't-dup-1', agent: 'agent-ci', outcome: 'done', text: '结果', at: Date.now() };
-	await hub.appendInbox('web-dup', entry);
-	await hub.appendInbox('web-dup', entry);
-	assert.equal((await hub.drainInbox('web-dup')).length, 1);
-	await hub.appendInbox('web-dup', { ...entry, outcome: 'blocked', text: '卡住了' });
-	await hub.appendInbox('web-dup', { ...entry, outcome: 'done', text: '最终结果' });
+await ok('inbox 按消息 id 去重：report 重投幂等，say 不被吞', async () => {
+	const report = { v: 2, id: 'msg-report-t-dup-1-done', kind: 'report', seq: 0, at: Date.now(), taskId: 't-dup-1', agent: 'agent-ci', outcome: 'done', text: '结果' };
+	await hub.appendInbox('web-dup', report);
+	await hub.appendInbox('web-dup', report);
+	await hub.appendInbox('web-dup', inboxEntry('msg-say-1', '还在跑', { taskId: 't-dup-1' }));
+	await hub.appendInbox('web-dup', {
+		v: 2,
+		id: 'msg-report-t-dup-1-blocked',
+		kind: 'report',
+		seq: 0,
+		at: Date.now(),
+		taskId: 't-dup-1',
+		agent: 'agent-ci',
+		outcome: 'blocked',
+		text: '卡住了',
+	});
+	const before = await hub.peekInbox('web-dup', 10);
+	assert.equal(before.filter((entry) => entry.kind === 'report').length, 2, '同 id 重投只留一条（done 重投被吞，blocked 是新消息）');
 	const drained = await hub.drainInbox('web-dup');
-	assert.equal(drained.length, 1, '同一任务只留最后一条');
-	assert.equal(drained[0].outcome, 'done');
-	assert.equal(drained[0].text, '最终结果');
+	assert.equal(drained.length, 2, 'report 按任务合并成一条，say 保留');
+	assert.equal(drained.filter((entry) => entry.kind === 'report').length, 1);
+	assert.equal(drained.find((entry) => entry.kind === 'report').outcome, 'blocked', 'report 合并取最新结论');
+	assert.equal(drained.filter((entry) => entry.kind === 'say').length, 1, 'say 不能被 report 合并掉');
+});
+
+await ok('inbox v1 旧行仍然可读：补 legacy id，当 report', async () => {
+	await hub.appendInbox('web-legacy-inbox', { v: 1, taskId: 't-old-1', agent: 'agent-ci', outcome: 'done', text: '老结果', at: 1 });
+	const peeked = await hub.peekInbox('web-legacy-inbox', 5);
+	assert.equal(peeked.length, 1);
+	assert.equal(peeked[0].kind, 'report');
+	assert.ok(peeked[0].id, '要补出 id');
+	assert.equal(await hub.countInbox() > 0, true, '旧行也要算未读');
+	await hub.drainInbox('web-legacy-inbox');
 });
 
 await ok('用量：按累计 token 记录，终态也能补记（settled 可能晚于 report）', async () => {

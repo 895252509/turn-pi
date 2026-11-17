@@ -72,6 +72,7 @@ import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, up
 import {
 	cancelTask,
 	countInbox,
+	inboxCounts,
 	getTask,
 	HUB_LIMITS,
 	initHub,
@@ -1141,6 +1142,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				})),
 				agents: await roster(),
 				unread: await countInbox(),
+				// 任务行上的小角标：消息是按父会话排空的，所以按会话给。
+				unreadBySession: await inboxCounts(),
 				approvals,
 				limits: HUB_LIMITS,
 			});
