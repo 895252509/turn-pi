@@ -3207,6 +3207,8 @@ export class ChatRegistry {
 	/** 键是 pi sessionId：同一段对话无论谁在看都只有一份，切走不销毁。 */
 	private chats = new Map<string, Chat>();
 	private clientIds = new Map<string, string>();
+	/** 正在按磁盘会话捞回来的 Chat：并发请求共用同一个 Promise，别建两份。 */
+	private resuming = new Map<string, Promise<Chat | undefined>>();
 	private sweeper?: NodeJS.Timeout;
 
 	/** 新建对话：还没有 sessionId，先建再用 chat.sessionId 登记 */
@@ -3259,6 +3261,33 @@ export class ChatRegistry {
 		});
 		this.register(options.clientId, chat);
 		return chat;
+	}
+
+	/**
+	 * 需要 Chat 的接口（切模型 / 改思考等级 / 压上下文）走这个：会话可能已被空闲 sweeper 回收，
+	 * 或者服务重启后内存里根本没建过。这两件事用户都看不见，所以按磁盘会话把 Chat 捞回来，
+	 * 而不是把 "session not found" 抛给 UI（rename 早就是这么兜的，这里补齐）。
+	 */
+	async resume(options: { sessionId: string; agentId?: string; domain?: string }): Promise<Chat | undefined> {
+		const existing = this.chats.get(options.sessionId);
+		if (existing) return existing;
+		const inflight = this.resuming.get(options.sessionId);
+		if (inflight) return inflight;
+		const task = (async () => {
+			const entry = await findSessionInfo(options.sessionId);
+			if (!entry) return undefined;
+			// 用独立 id 注册：别覆盖当前标签页 clientId → chat 的映射（那是 /api/session/open 的活）。
+			return await this.open({
+				clientId: `resume-${entry.id.slice(0, 8)}`,
+				agentId: options.agentId ?? `web-${entry.id.slice(0, 8)}`,
+				domain: options.domain ?? 'general',
+				sessionId: entry.id,
+			});
+		})().finally(() => {
+			this.resuming.delete(options.sessionId);
+		});
+		this.resuming.set(options.sessionId, task);
+		return task;
 	}
 
 	private register(clientId: string, chat: Chat) {
