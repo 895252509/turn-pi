@@ -11,7 +11,8 @@
  *   1. 组合只认传进来的 refs：库里旧 refs 不再影响任何装配；
  *   2. 会话与预览两条装配路径都从卡取 refs（静态扫描，防"忘了传参数"）；
  *   3. 快照不再暴露 composition，`/api/skills/select` 路由与前端 `select` 已删除；
- *   4. 删除技能按"哪个岗位钉着它"判 409，不再按旧 refs 判。
+ *   4. 删除技能按"哪个岗位钉着它"判 409，不再按旧 refs 判；
+ *   5. 旧全局组合的迁移函数（连同启动调用）已删除，不会有人再接回去。
  *
  * 全程只读临时目录（PI_RUNTIME_DIR），不碰仓库与线上 runtime/。
  * 退出码：任何不一致 → 1。
@@ -152,19 +153,15 @@ ok(
 	'删除技能前按 CARD 引用判 409',
 	/pinnedSkillCards/.test(skillsSrc) && /还有岗位钉着这个技能/.test(skillsSrc),
 );
-await mkdir(join(sandbox, 'agents'), { recursive: true });
-
-// ── 5. 旧全局组合的迁移 ────────────────────────────────────────────────
-// refs 曾经对所有会话生效：其中默认会话（环境卡）本来就该继续拿到，所以迁而不直接删。
-const migrated = await skills.migrateLegacySelectionRefs();
-ok('迁移：旧 refs 搬进 environment 卡', migrated.moved.includes('legacy-skill@sha256:abcdef1234567890'), JSON.stringify(migrated.moved));
-ok('迁移：旧 refs 清空', migrated.cleared === true);
-const afterMigration = JSON.parse(await readFile(join(sandbox, 'skills.json'), 'utf8'));
-ok('迁移后索引里不再有 refs', (afterMigration.selection?.refs ?? []).length === 0, JSON.stringify(afterMigration.selection?.refs));
-const envCard = await readFile(join(sandbox, 'agents', 'environment', 'CARD.md'), 'utf8');
-ok('迁移后环境卡捡到这些技能', /^skills: .*legacy-skill/m.test(envCard), envCard.slice(0, 400));
-const again = await skills.migrateLegacySelectionRefs();
-ok('迁移可重入（第二次什么都不做）', again.moved.length === 0 && again.cleared === false, JSON.stringify(again));
+// ── 5. 旧全局组合的迁移入口已删除 ──────────────────────────────────────────
+// 迁移是一次性的启动动作，做完连同函数一起删了：环境卡现在靠自己的 skills 吃饭。
+// 旧文件里可能还留着 refs，那是历史字段，不影响任何装配（见第 1 组断言）。
+ok(
+	'迁移函数已删除',
+	!/migrateLegacySelectionRefs|dropLegacySelectionRefs/.test(skillsSrc),
+	'migrateLegacySelectionRefs / dropLegacySelectionRefs 还在 skills.ts 里',
+);
+ok('启动不再做旧组合迁移', !/migrateLegacySelectionRefs/.test(indexSrc), 'server/index.ts 还在调迁移');
 
 await rm(sandbox, { recursive: true, force: true });
 
