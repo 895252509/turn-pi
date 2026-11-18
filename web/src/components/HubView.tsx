@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { MobileModuleStrip } from '@/components/MobileModuleStrip';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { api } from '@/lib/api';
 import { useStore } from '@/lib/store';
 
@@ -196,10 +198,10 @@ export function HubView() {
 						<h1>中枢</h1>
 						<p>团队、任务和收件箱。派活由主脑发起，这里负责看住它。</p>
 					</div>
-					<button type="button" className="ghost" onClick={() => void refresh()} disabled={busyId === 'refresh'}>
+					<Button variant="unstyled" className="ghost" onClick={() => void refresh()} disabled={busyId === 'refresh'}>
 						<RefreshCw aria-hidden="true" />
 						刷新
-					</button>
+					</Button>
 				</header>
 
 				{error ? <div className="hub-error">{error}</div> : null}
@@ -222,8 +224,8 @@ export function HubView() {
 								</span>
 							</div>
 							<div className="hub-actions">
-								<button
-									type="button"
+								<Button
+									variant="unstyled"
 									className="primary"
 									disabled={busyId === approval.requestId}
 									onClick={() =>
@@ -235,10 +237,10 @@ export function HubView() {
 									}
 								>
 									批准
-								</button>
-								<button
-									type="button"
-									className="ghost"
+								</Button>
+								<Button
+									variant="unstyled"
+									className="ghost danger"
 									disabled={busyId === approval.requestId}
 									onClick={() =>
 										void act(
@@ -249,7 +251,7 @@ export function HubView() {
 									}
 								>
 									拒绝
-								</button>
+								</Button>
 							</div>
 						</div>
 					))}
@@ -271,9 +273,9 @@ export function HubView() {
 								</div>
 								<div className="hub-actions">
 									{task.sessionId ? (
-										<button type="button" className="ghost" onClick={() => void openSession(task.sessionId!)}>
+										<Button variant="unstyled" className="ghost" onClick={() => void openSession(task.sessionId!)}>
 											打开会话
-										</button>
+										</Button>
 									) : null}
 								</div>
 							</div>
@@ -292,109 +294,133 @@ export function HubView() {
 							<span className="hub-muted">没有待答的决策</span>
 						)}
 					</div>
-					{Object.entries(decisionBatches).map(([batchId, batch]) => (
-						<div className="hub-row hub-decision" key={batchId}>
-							<div className="hub-row-main">
-								<strong>
-									{batch[0].from.agent || '执行者'} 问了 {batch.length} 题
-								</strong>
-								<span className="hub-muted">
-									{batch[0].from.taskId ?? '无任务'} · {batch[0].to === 'user' ? '问你' : '问派活者'}
-									{batch.length > 1 ? ` · ${batch.filter((item) => item.status !== 'pending').length}/${batch.length} 已答` : ''}
-								</span>
-								{batch.map((decision) => {
-									const current = draft[decision.id] ?? { optionIds: [], text: '' };
-									return (
-										<div className="hub-decision-item" key={decision.id}>
-											<div>{decision.question}</div>
-											{decision.details ? <div className="hub-muted">{decision.details}</div> : null}
-											<div className="hub-actions">
-												{decision.options.map((option) => {
-													const picked = current.optionIds.includes(option.id);
-													return (
-														<button
-															type="button"
-															key={option.id}
-															className={picked ? 'primary' : 'ghost'}
-															title={option.hint ?? ''}
-															onClick={() =>
-																setDraft((previous) => {
-																	const base = previous[decision.id] ?? { optionIds: [], text: '' };
-																	const optionIds = decision.multi
-																		? base.optionIds.includes(option.id)
-																			? base.optionIds.filter((id) => id !== option.id)
-																			: [...base.optionIds, option.id]
-																		: [option.id];
-																	return { ...previous, [decision.id]: { ...base, optionIds } };
-																})
-															}
-														>
-															{option.label}
-														</button>
-													);
-												})}
-											</div>
-											<input
-												type="text"
-												placeholder="补充一句（可留空；和选项冲突时以文字为准）"
-												value={current.text}
-												onChange={(event) =>
-													setDraft((previous) => ({
-														...previous,
-														[decision.id]: { ...(previous[decision.id] ?? { optionIds: [] }), text: event.target.value },
-													}))
-												}
-											/>
-										</div>
-									);
-								})}
-							</div>
-							<div className="hub-actions">
-								<button
-									type="button"
-									className="primary"
-									disabled={busyId === batchId}
-									onClick={() => {
-										const answers = batch.map((decision) => ({
-											id: decision.id,
-											optionIds: draft[decision.id]?.optionIds ?? [],
-											text: draft[decision.id]?.text ?? '',
-										}));
-										// 一批一起答：每题独立提交，但只触发一次投递。
-										void act(
-											batchId,
-											async () => {
-												for (const answer of answers) {
-													await api('/api/hub/decision', answer);
-												}
-											},
-											'已提交',
+					{Object.entries(decisionBatches).map(([batchId, batch]) => {
+						const pending = batch.filter((item) => item.status === 'pending');
+						const answeredCount = batch.length - pending.length;
+						const target = batch[0].to === 'user' ? '等你拍板' : '等派活者';
+						return (
+							<article className="hub-decision" key={batchId}>
+								<header className="hub-decision-head">
+									<div className="hub-decision-title">
+										<strong>{batch[0].from.agent || '执行者'}</strong>
+										<span className="hub-muted">
+											{batch.length > 1 ? `${batch.length} 题 · ${answeredCount}/${batch.length} 已答` : '1 题'} · {target}
+										</span>
+									</div>
+									{batch[0].from.taskId ? <code className="hub-decision-task">{batch[0].from.taskId}</code> : null}
+								</header>
+								<ol className="hub-decision-list">
+									{batch.map((decision, index) => {
+										const current = draft[decision.id] ?? { optionIds: [], text: '' };
+										const locked = decision.status !== 'pending';
+										return (
+											<li className={`hub-decision-item${locked ? ' is-locked' : ''}`} key={decision.id}>
+												<div className="hub-decision-q">
+													{batch.length > 1 ? <span className="hub-decision-index">{index + 1}</span> : null}
+													<span>{decision.question}</span>
+												</div>
+												{decision.details ? <p className="hub-decision-details">{decision.details}</p> : null}
+												{decision.options.length ? (
+													<div className="hub-choices" role="group" aria-label={decision.question}>
+														{decision.options.map((option) => {
+															const picked = current.optionIds.includes(option.id);
+															return (
+																<Button
+																	variant="unstyled"
+																	key={option.id}
+																	className={`hub-choice ${picked ? 'primary' : 'ghost'}`}
+																	title={option.hint ?? ''}
+																	aria-pressed={picked}
+																	disabled={locked}
+																	onClick={() =>
+																		setDraft((previous) => {
+																			const base = previous[decision.id] ?? { optionIds: [], text: '' };
+																			const optionIds = decision.multi
+																				? base.optionIds.includes(option.id)
+																					? base.optionIds.filter((id) => id !== option.id)
+																					: [...base.optionIds, option.id]
+																				: [option.id];
+																			return { ...previous, [decision.id]: { ...base, optionIds } };
+																		})
+																	}
+																>
+																	{option.label}
+																</Button>
+															);
+														})}
+													</div>
+												) : null}
+												<Input
+													className="hub-decision-input"
+													placeholder={decision.options.length ? '补充一句（可留空；与选项冲突时以文字为准）' : '写你的回答'}
+													value={current.text}
+													disabled={locked}
+													onChange={(event) =>
+														setDraft((previous) => ({
+															...previous,
+															[decision.id]: {
+																...(previous[decision.id] ?? { optionIds: [] }),
+																text: event.target.value,
+															},
+														}))
+													}
+												/>
+											</li>
 										);
-									}}
-								>
-									提交
-								</button>
-								<button
-									type="button"
-									className="ghost"
-									disabled={busyId === batchId}
-									onClick={() =>
-										void act(
-											batchId,
-											async () => {
-												for (const decision of batch) {
-													await api('/api/hub/decision', { id: decision.id, defer: true });
-												}
-											},
-											'已标记暂不决定',
-										)
-									}
-								>
-									暂不决定
-								</button>
-							</div>
-						</div>
-					))}
+									})}
+								</ol>
+								<footer className="hub-decision-foot">
+									<span className="hub-muted">
+										{pending.length ? `${pending.length} 题待答` : '已全部答完'}
+										{answeredCount && batch[0].to === 'user' ? ' · 已提交的部分不会被重复发送' : ''}
+									</span>
+									<div className="hub-actions">
+										<Button
+											variant="unstyled"
+											className="ghost"
+											disabled={busyId === batchId || !pending.length}
+											onClick={() =>
+												void act(
+													batchId,
+													async () => {
+														for (const decision of pending) {
+															await api('/api/hub/decision', { id: decision.id, defer: true });
+														}
+													},
+													'已标记暂不决定',
+												)
+											}
+										>
+											暂不决定
+										</Button>
+										<Button
+											variant="unstyled"
+											className="primary"
+											disabled={busyId === batchId || !pending.length}
+											onClick={() => {
+												// 一批一起答：每题独立提交，落定后只触发一次投递。
+												void act(
+													batchId,
+													async () => {
+														for (const decision of pending) {
+															await api('/api/hub/decision', {
+																id: decision.id,
+																optionIds: draft[decision.id]?.optionIds ?? [],
+																text: draft[decision.id]?.text ?? '',
+															});
+														}
+													},
+													'已提交',
+												);
+											}}
+										>
+											提交
+										</Button>
+									</div>
+								</footer>
+							</article>
+						);
+					})}
 				</section>
 
 				<section className="hub-section" aria-labelledby="hub-tasks-title">
@@ -432,29 +458,32 @@ export function HubView() {
 								</div>
 								<div className="hub-actions">
 									{task.sessionId ? (
-										<button type="button" className="ghost" onClick={() => void openSession(task.sessionId!)}>
+										<Button variant="unstyled" className="ghost" onClick={() => void openSession(task.sessionId!)}>
 											打开会话
-										</button>
+										</Button>
 									) : null}
 									{(task.status === 'interrupted' || task.status === 'blocked') && task.sessionId ? (
-										<button
-											type="button"
+										<Button
+											variant="unstyled"
 											className="primary"
 											disabled={busyId === task.id}
 											onClick={() => void act(task.id, () => api('/api/hub/resume', { id: task.id }), '已续跑')}
 										>
 											续跑
-										</button>
+										</Button>
 									) : null}
-									{task.status === 'queued' || task.status === 'running' || task.status === 'blocked' ? (
-										<button
-											type="button"
+									{task.status === 'queued' ||
+									task.status === 'running' ||
+									task.status === 'waiting' ||
+									task.status === 'blocked' ? (
+										<Button
+											variant="unstyled"
 											className="ghost danger"
 											disabled={busyId === task.id}
 											onClick={() => void act(task.id, () => api('/api/hub/cancel', { id: task.id }), '已取消')}
 										>
 											取消
-										</button>
+										</Button>
 									) : null}
 								</div>
 							</div>
@@ -467,9 +496,9 @@ export function HubView() {
 				<section className="hub-section" aria-labelledby="hub-team-title">
 					<div className="hub-section-head">
 						<h2 id="hub-team-title">团队</h2>
-						<button type="button" className="ghost" onClick={() => setView('agents')}>
+						<Button variant="unstyled" className="ghost" onClick={() => setView('agents')}>
 							管理岗位
-						</button>
+						</Button>
 					</div>
 					{agents.length ? (
 						agents.map((agent) => (

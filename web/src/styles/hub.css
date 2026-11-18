@@ -1,4 +1,12 @@
-/* 中枢面板：只读看板 + 三个动作（打开 / 取消 / 续跑）。 */
+/*
+ * 中枢面板：任务 / 收件箱 / 决策 / 团队。
+ *
+ * 控件一律用 `ui/button.tsx`、`ui/input.tsx`（外观只有一份定义），
+ * 这里只补两块它管不到的东西：
+ *  - `.hub-view button.primary`：app.css 只在 `.card .actions` 下定义过 primary，
+ *    中枢的「批准 / 续跑 / 提交」原先点上去是浏览器默认样式。
+ *  - 决策卡的版式：批量卡片、逐题、选项组、底部动作条。
+ */
 
 /* 窄屏多一层 .module-view 外壳（顶部模块条 + 可滚动内容），这里只负责滚动区 */
 .hub-view {
@@ -121,6 +129,16 @@
 	padding: 2px 6px;
 }
 
+.hub-status.status-queued {
+	background: var(--panel-2);
+	color: var(--muted);
+}
+
+.hub-status.status-waiting {
+	background: rgba(224, 175, 104, 0.16);
+	color: var(--warn);
+}
+
 .hub-status.status-running {
 	background: rgba(122, 162, 247, 0.16);
 	color: var(--accent);
@@ -165,6 +183,150 @@
 	border-color: rgba(224, 175, 104, 0.5);
 }
 
-.hub-actions .danger {
+/*
+ * 主按钮：整条 border 都要写，不能只覆盖 border-color —— 浏览器默认 `2px outset`，
+ * 只改颜色会留一圈斜面（深色下像嵌了个内框）。
+ */
+.hub-view button.primary {
+	color: var(--accent);
+	border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--accent) 10%, transparent);
+	transition: border-color 0.15s ease, background 0.15s ease;
+}
+.hub-view button.primary:hover:not(:disabled) {
+	border-color: var(--accent);
+	background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.hub-view button.ghost.danger {
 	color: var(--err);
+	border-color: color-mix(in srgb, var(--err) 34%, var(--line));
+}
+.hub-view button.ghost.danger:hover:not(:disabled) {
+	border-color: var(--err);
+	color: var(--err);
+}
+.hub-view button:disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+/* ---------- 决策卡 ---------- */
+.hub-decision {
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	background: var(--panel);
+	overflow: hidden;
+}
+
+.hub-decision-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 10px 12px;
+	border-bottom: 1px solid var(--line);
+	background: var(--panel-2);
+}
+
+.hub-decision-title {
+	display: flex;
+	min-width: 0;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.hub-decision-title strong { font-size: 13px; }
+
+.hub-decision-task {
+	flex: none;
+	max-width: 40%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font: 11px var(--mono);
+	color: var(--muted);
+}
+
+.hub-decision-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.hub-decision-item {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 12px;
+	border-top: 1px solid var(--line);
+}
+
+.hub-decision-item:first-child { border-top: 0; }
+.hub-decision-item.is-locked { opacity: 0.68; }
+
+.hub-decision-q {
+	display: flex;
+	gap: 8px;
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.hub-decision-index {
+	flex: none;
+	width: 18px;
+	height: 18px;
+	border-radius: 6px;
+	background: var(--panel-2);
+	color: var(--muted);
+	font: 11px/18px var(--mono);
+	text-align: center;
+}
+
+.hub-decision-details {
+	margin: 0;
+	color: var(--muted);
+	font-size: 12px;
+	line-height: 1.55;
+	white-space: pre-wrap;
+}
+
+.hub-choices {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+/*
+ * 选项用按钮本体，只收一下尺寸：决策卡里选项是「一排可点的标签」。
+ * 选择器要压过 `button.ghost`（0,1,1）——那是 app.css 的通用刻度，
+ * 否则选项会被撑成和普通按钮一样高。
+ */
+.hub-view button.hub-choice {
+	padding: 6px 10px;
+	border-radius: 8px;
+	font-size: 12px;
+}
+
+@media (max-width: 980px) {
+	.hub-view button.hub-choice { padding: 8px 12px; }
+}
+
+.hub-view .hub-decision-input { font-size: 12px; }
+
+.hub-decision-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 10px 12px;
+	border-top: 1px solid var(--line);
+	background: color-mix(in srgb, var(--panel-2) 55%, transparent);
+}
+
+@media (max-width: 980px) {
+	.hub-decision-foot { flex-wrap: wrap; }
+	.hub-decision-foot .hub-actions { width: 100%; justify-content: flex-end; }
 }
