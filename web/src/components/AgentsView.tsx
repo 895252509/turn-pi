@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	AlertTriangle,
+	ArrowUpRight,
 	Bot,
+	Brain,
 	Check,
 	FileText,
 	GitFork,
@@ -10,17 +12,22 @@ import {
 	Plus,
 	RefreshCw,
 	Save,
+	Share2,
 	Sparkles,
+	Trash2,
 	Wrench,
 } from 'lucide-react';
 import { MobileModuleStrip } from '@/components/MobileModuleStrip';
+import { SharedSectionsDialog } from '@/components/SharedSectionsDialog';
 import { SkillDocDialog } from '@/components/SkillDocDialog';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { api } from '@/lib/api';
 import { useStore } from '@/lib/store';
 import type {
+	AgentMemory,
 	AgentMergeChange,
 	AgentPreview,
+	AgentSharedSection,
 	AgentSkillRef,
 	AgentSummary,
 	AgentToolInfo,
@@ -31,8 +38,10 @@ interface AgentsPayload {
 	tools: AgentToolInfo[];
 	skills: AgentSkillRef[];
 	pinnedTools: string[];
-	/** 服务端注册表里的段名，前端只负责勾选 */
+	/** 服务端内置段名，前端只负责勾选 */
 	promptSections?: string[];
+	/** 全局共享段：正文只读，编辑走「共享段管理」弹窗 */
+	sharedSections?: AgentSharedSection[];
 }
 
 interface Draft {
@@ -43,8 +52,10 @@ interface Draft {
 	tools: string[];
 	mcp: string[];
 	skills: string[];
-	/** 提示词段名（服务端注册表）；空 = 不覆盖，pi 基线保留 */
+	/** 提示词段名（服务端注册表 + 卡自定义段）；空 = 不覆盖，pi 基线保留 */
 	sections: string[];
+	/** 卡自定义段正文：name → text */
+	sectionTexts: Record<string, string>;
 	model: string;
 	thinking: string;
 	prompt: string;
@@ -70,6 +81,11 @@ const SECTION_HINTS: Record<string, string> = {
 	agent: '这个 agent 在网页里怎么被使用：轨迹、文件卡、Git tab、压缩、凭据租约',
 };
 
+/** 和服务端 `SECTION_NAME_RE` 同一条规则：SDK 只接受小写段名。 */
+const SECTION_NAME_RE = /^[a-z][a-z0-9_-]*$/;
+/** 会话事实段 / SDK 保留段：卡里写了也不会生效。 */
+const RESERVED_SECTIONS = new Set(['preamble', 'worktree']);
+
 function toDraft(card: AgentSummary): Draft {
 	return {
 		id: card.id,
@@ -80,6 +96,7 @@ function toDraft(card: AgentSummary): Draft {
 		mcp: [...(card.mcp ?? [])],
 		skills: [...card.skills],
 		sections: [...(card.sections ?? [])],
+		sectionTexts: { ...(card.sectionTexts ?? {}) },
 		model: card.model,
 		thinking: card.thinking || 'high',
 		prompt: card.prompt ?? '',
@@ -139,6 +156,20 @@ export function AgentsView() {
 	const [preview, setPreview] = useState<AgentPreview | null>(null);
 	// 技能正文弹窗：只存技能名，内容由 SkillDocDialog 自己拉
 	const [skillDoc, setSkillDoc] = useState<string | null>(null);
+	/** 共享段管理弹窗 */
+	const [sharedOpen, setSharedOpen] = useState(false);
+	/** 列表里展开预览的共享段名；null = 都收起 */
+	const [sharedPreview, setSharedPreview] = useState<string | null>(null);
+	/** 共享段正文变了：预览缓存按服务端数据走，这里给一个重算信号 */
+	const [sharedRevision, setSharedRevision] = useState(0);
+	/** 岗位记忆：MEMORY.md 独立于 CARD 保存，journal 只读 */
+	const [memory, setMemory] = useState<AgentMemory | null>(null);
+	const [memoryDoc, setMemoryDoc] = useState('');
+	const [memoryError, setMemoryError] = useState<string | null>(null);
+	const [memoryLoading, setMemoryLoading] = useState(false);
+	const [memorySaving, setMemorySaving] = useState(false);
+	/** 正在新建的自定义段（name + 正文）；null = 没有在编辑 */
+	const [newSection, setNewSection] = useState<{ name: string; text: string } | null>(null);
 	const [previewError, setPreviewError] = useState<string | null>(null);
 	const [previewCodemode, setPreviewCodemode] = useState(false);
 	/** 预览的是哪种跑法：false = 人开的会话（默认，也是绝大多数情况），true = 主脑派活的班次。 */
@@ -152,6 +183,7 @@ export function AgentsView() {
 	/** 移动端一次只显示一块：模板 / 编辑 / 预览（桌面端忽略） */
 	const [pane, setPane] = useState<'list' | 'edit' | 'preview'>('list');
 	const previewSeq = useRef(0);
+	const memorySeq = useRef(0);
 
 	const load = useCallback(async (select?: string) => {
 		setLoading(true);
@@ -188,6 +220,38 @@ export function AgentsView() {
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, []);
 
+	// 记忆只对岗位（domain / variant）存在；换模板或换类型时重新读，编辑 CARD 不触发。
+	useEffect(() => {
+		const id = draft?.id;
+		const kind = draft?.kind;
+		if (!id || (kind !== 'domain' && kind !== 'variant')) {
+			memorySeq.current += 1;
+			setMemory(null);
+			setMemoryDoc('');
+			setMemoryError(null);
+			setMemoryLoading(false);
+			return;
+		}
+		const seq = ++memorySeq.current;
+		setMemoryLoading(true);
+		api<AgentMemory>(`/api/agents/memory?id=${encodeURIComponent(id)}`)
+			.then((data) => {
+				if (seq !== memorySeq.current) return;
+				setMemory(data);
+				setMemoryDoc(data.doc);
+				setMemoryError(null);
+			})
+			.catch((err) => {
+				if (seq !== memorySeq.current) return;
+				setMemory(null);
+				setMemoryDoc('');
+				setMemoryError(err instanceof Error ? err.message : String(err));
+			})
+			.finally(() => {
+				if (seq === memorySeq.current) setMemoryLoading(false);
+			});
+	}, [draft?.id, draft?.kind]);
+
 	const dirty = useMemo(() => {
 		if (!draft || !saved) return false;
 		return JSON.stringify({ ...draft, writable: 0 }) !== JSON.stringify({ ...saved, writable: 0 });
@@ -214,7 +278,7 @@ export function AgentsView() {
 				});
 		}, 400);
 		return () => window.clearTimeout(timer);
-	}, [draft, previewCodemode, previewTask]);
+	}, [draft, previewCodemode, previewTask, sharedRevision]);
 
 	const tools = useMemo(() => {
 		const list = payload?.tools ?? [];
@@ -328,11 +392,166 @@ export function AgentsView() {
 		});
 	}
 
+	/** 卡自定义段：正文跟着 CARD 走，名字仍然只能是小写段名。 */
+	function addSection() {
+		if (!draft || !newSection) return;
+		const name = newSection.name.trim();
+		const text = newSection.text.trim();
+		if (!SECTION_NAME_RE.test(name)) {
+			showToast('段名不合法：小写字母开头，只能有小写字母、数字、- 和 _');
+			return;
+		}
+		if (RESERVED_SECTIONS.has(name)) {
+			showToast(`${name} 是保留段名：preamble 由 SDK 固定，worktree 由会话事实注入`);
+			return;
+		}
+		if ((payload?.promptSections ?? []).includes(name)) {
+			showToast(`${name} 是内置段名：直接在上面勾选它`);
+			return;
+		}
+		if ((payload?.sharedSections ?? []).some((section) => section.name === name)) {
+			showToast(`${name} 已经是共享段：直接在上面勾选它`);
+			return;
+		}
+		if (draft.sectionTexts[name]) {
+			showToast(`自定义段 ${name} 已经存在`);
+			return;
+		}
+		if (!text) {
+			showToast('自定义段的正文不能为空');
+			return;
+		}
+		patch({
+			sectionTexts: { ...draft.sectionTexts, [name]: text },
+			sections: draft.sections.includes(name) ? draft.sections : [...draft.sections, name],
+		});
+		setNewSection(null);
+	}
+
+	function updateSectionText(name: string, text: string) {
+		if (!draft) return;
+		patch({ sectionTexts: { ...draft.sectionTexts, [name]: text } });
+	}
+
+	function removeSection(name: string) {
+		if (!draft) return;
+		const next = { ...draft.sectionTexts };
+		delete next[name];
+		patch({ sectionTexts: next, sections: draft.sections.filter((item) => item !== name) });
+	}
+
+	/**
+	 * 升级为共享段：正文搬到全局，卡里只留引用。
+	 *
+	 * 用当前草稿的正文，不是磁盘上的旧版本：用户刚改过、还没保存 CARD 时，
+	 * 升级的应该是他眼前这一份。服务器会先写共享段，再从 CARD 里删正文。
+	 */
+	async function promoteSection(name: string) {
+		if (!draft) return;
+		const text = draft.sectionTexts[name] ?? '';
+		if (!text.trim()) {
+			showToast('正文为空：先写点内容再升级');
+			return;
+		}
+		if ((payload?.sharedSections ?? []).some((section) => section.name === name)) {
+			showToast(`${name} 已经是共享段`);
+			return;
+		}
+		if (
+			!window.confirm(
+				`把 ${name} 升级为共享段？\n\n正文会移到全局，所有勾选它的 agent 共用；之后只能到「共享段管理」里改。`,
+			)
+		) {
+			return;
+		}
+		try {
+			const data = await api<{ card: AgentSummary; sharedSections: AgentSharedSection[] }>(
+				'/api/agents/shared-sections/promote',
+				{ id: draft.id, name, text },
+			);
+			setDraft((current) => {
+				if (!current) return current;
+				const sectionTexts = { ...current.sectionTexts };
+				delete sectionTexts[name];
+				return {
+					...current,
+					sectionTexts,
+					sections: current.sections.includes(name) ? current.sections : [...current.sections, name],
+				};
+			});
+			// 磁盘上的 CARD 已经改了：保存基线跟着服务端返回的卡走，其他未保存改动仍然保留。
+			setSaved(toDraft(data.card));
+			setPayload((current) =>
+				current
+					? {
+							...current,
+							sharedSections: data.sharedSections,
+							agents: current.agents.map((card) => (card.id === data.card.id ? { ...card, ...data.card } : card)),
+						}
+					: current,
+			);
+			setSharedRevision((value) => value + 1);
+			setSharedPreview(name);
+			showToast(`已升级为共享段 ${name}：以后到「共享段管理」里改`);
+		} catch (err) {
+			showToast(`升级失败：${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+
+	/** 共享段弹窗改了内容：同步列表 + 让预览重算；删掉的段同时从当前草稿里摘掉。 */
+	function handleSharedChanged(next: AgentSharedSection[]) {
+		const previous = payload?.sharedSections ?? [];
+		const removed = previous.filter((section) => !next.some((item) => item.name === section.name)).map((section) => section.name);
+		if (removed.length) {
+			const strip = (current: Draft): Draft => ({
+				...current,
+				sections: current.sections.filter((name) => !removed.includes(name)),
+			});
+			setDraft((current) => (current ? strip(current) : current));
+			setSaved((current) => (current ? strip(current) : current));
+			setSharedPreview((current) => (current && removed.includes(current) ? null : current));
+		}
+		setPayload((current) => (current ? { ...current, sharedSections: next } : current));
+		setSharedRevision((value) => value + 1);
+	}
+
+	async function saveMemory(doc = memoryDoc) {
+		if (!draft) return;
+		setMemorySaving(true);
+		try {
+			const data = await api<AgentMemory>('/api/agents/memory', { id: draft.id, doc });
+			setMemory(data);
+			setMemoryDoc(data.doc);
+			setMemoryError(null);
+			showToast(data.doc ? `已保存 ${draft.id} 的岗位记忆` : `已清空 ${draft.id} 的岗位记忆`);
+		} catch (err) {
+			showToast(`记忆保存失败：${err instanceof Error ? err.message : String(err)}`);
+		} finally {
+			setMemorySaving(false);
+		}
+	}
+
+	async function clearMemory() {
+		if (!draft) return;
+		if (!window.confirm(`清空 ${draft.id} 的 MEMORY.md？旧版本会留一份 .bak。`)) return;
+		await saveMemory('');
+	}
+
 	async function save() {
 		if (!draft) return;
 		setSaving(true);
 		try {
-			const card = await api<AgentSummary>('/api/agents/save', { card: draft });
+			// 自定义段正文被清空 = 删掉这个段；否则会留下一个看不见的空引用。
+			const sectionTexts = Object.fromEntries(
+				Object.entries(draft.sectionTexts).filter(([, text]) => text.trim()),
+			);
+			const card = await api<AgentSummary>('/api/agents/save', {
+				card: {
+					...draft,
+					sectionTexts,
+					sections: draft.sections.filter((name) => !draft.sectionTexts[name] || sectionTexts[name]),
+				},
+			});
 			showToast(`已保存 ${card.id}（CARD.md）`);
 			await load(card.id);
 		} catch (err) {
@@ -394,6 +613,7 @@ export function AgentsView() {
 	const skills = payload?.skills ?? [];
 	// 兼容旧服务端 / smoke mock：新字段可能缺席。
 	const compositionSkills = preview?.compositionSkills ?? [];
+	const memoryKind = draft?.kind === 'domain' || draft?.kind === 'variant';
 
 	return (
 		<main className="agents-view" id="module-agents" data-pane={pane}>
@@ -703,9 +923,96 @@ export function AgentsView() {
 
 						<div className="agents-block">
 							<h3>
+								<Brain aria-hidden="true" />
+								岗位记忆
+								<span>
+									{memoryKind
+										? memoryLoading
+											? '读取中…'
+											: memory
+												? `${memory.chars} / ${memory.max} 字符`
+												: 'MEMORY.md'
+										: '只对岗位生效'}
+								</span>
+							</h3>
+							{memoryKind ? (
+								<>
+									<textarea
+										id="agent-memory"
+										className="agents-textarea agents-memory-textarea"
+										value={memoryDoc}
+										rows={8}
+										spellCheck={false}
+										disabled={memoryLoading || memorySaving}
+										placeholder="可复用的做法、坑、工具组合和偏好。不要写这次任务的流水账。"
+										onChange={(event) => setMemoryDoc(event.target.value)}
+									/>
+									{memoryError ? <p className="agents-error">{memoryError}</p> : null}
+									<div className="agents-memory-actions">
+										<span className="agents-hint">
+											MEMORY.md 在新会话开始时注入一次（上限 {memory?.max ?? 4096} 字符）；这里保存后，下一个班次生效。
+										</span>
+										<button
+											type="button"
+											className="ghost"
+											onClick={clearMemory}
+											disabled={!memory || memorySaving || (!memoryDoc && !memory.doc)}
+										>
+											<Trash2 aria-hidden="true" />
+											清空
+										</button>
+										<button
+											type="button"
+											className="primary"
+											onClick={() => saveMemory()}
+											disabled={!memory || memorySaving || memoryDoc.trim() === memory.doc.trim()}
+										>
+											<Save aria-hidden="true" />
+											{memorySaving ? '保存中…' : '保存记忆'}
+										</button>
+									</div>
+									{memory?.entries.length ? (
+										<details className="agents-preview-block agents-memory-log">
+											<summary>最近任务 {memory.entries.length} 条（journal 只读）</summary>
+											<ul>
+												{memory.entries.map((entry) => (
+													<li key={`${entry.taskId}:${entry.outcome}:${entry.ts}`}>
+														<div className="agents-memory-log-head">
+															<strong>{entry.taskId}</strong>
+															<small>
+																{entry.outcome} · {new Date(entry.ts).toISOString().slice(0, 10)}
+															</small>
+														</div>
+														<p>{entry.did}</p>
+														{entry.how ? <p className="dim">做法：{entry.how}</p> : null}
+														{entry.pitfalls.length ? <p className="dim">坑：{entry.pitfalls.join('；')}</p> : null}
+													</li>
+												))}
+											</ul>
+										</details>
+									) : (
+										<p className="agents-hint">还没有任务记录：收尾（hub_report）后才会写 journal。</p>
+									)}
+								</>
+							) : (
+								<p className="agents-hint">只有岗位（domain / variant）有记忆；base / 环境 / 主脑不写记忆。</p>
+							)}
+						</div>
+
+						<div className="agents-block">
+							<h3>
 								<Layers aria-hidden="true" />
 								提示词段
 								<span>{draft.sections.length ? `${draft.sections.length} 个生效` : '不覆盖'}</span>
+								<button
+									type="button"
+									className="ghost agents-shared-manage"
+									onClick={() => setSharedOpen(true)}
+									title="管理全局共享段：新增、编辑、删除"
+								>
+									<Share2 aria-hidden="true" />
+									共享段管理
+								</button>
 							</h3>
 							{(payload?.promptSections ?? []).length ? (
 								<div className="tools-toggle">
@@ -722,9 +1029,129 @@ export function AgentsView() {
 							) : (
 								<p className="agents-hint">服务端没有注册任何提示词段。</p>
 							)}
+							{(payload?.sharedSections ?? []).length ? (
+								<div className="agents-shared-sections">
+									<p className="agents-section-subtitle">共享段（正文全局一份，只能到管理弹窗里改）</p>
+									{(payload?.sharedSections ?? []).map((section) => {
+										const active = draft.sections.includes(section.name);
+										const open = sharedPreview === section.name;
+										return (
+											<div key={section.name} className={`agents-shared-section${active ? ' on' : ''}`}>
+												<div className="agents-shared-section-head">
+													<label className="agents-inline">
+														<input type="checkbox" checked={active} onChange={() => toggleSection(section.name)} />
+														<strong>{section.name}</strong>
+														<span className="agents-badge">共享</span>
+														<small>
+															{section.chars} 字符
+															{section.usedBy.length ? ` · ${section.usedBy.length} 张卡在用` : ''}
+														</small>
+													</label>
+													<button
+														type="button"
+														className="ghost agents-shared-preview"
+														onClick={() => setSharedPreview(open ? null : section.name)}
+													>
+														{open ? '收起' : '预览'}
+													</button>
+												</div>
+												{open ? <pre className="agents-pre">{section.text}</pre> : null}
+											</div>
+										);
+									})}
+								</div>
+							) : null}
+							{Object.keys(draft.sectionTexts).length ? (
+								<div className="agents-custom-sections">
+									{Object.entries(draft.sectionTexts).map(([name, text]) => (
+										<div key={name} className={`agents-custom-section${draft.sections.includes(name) ? ' on' : ''}`}>
+											<div className="agents-custom-section-head">
+												<label className="agents-inline">
+													<input
+														type="checkbox"
+														checked={draft.sections.includes(name)}
+														onChange={() => toggleSection(name)}
+													/>
+													<strong>{name}</strong>
+												</label>
+												<span className="agents-badge">{Math.ceil(text.length / 4)} tokens</span>
+												<button
+													type="button"
+													className="ghost agents-promote-section"
+													onClick={() => promoteSection(name)}
+													title="升级为共享段：正文移到全局，之后只能在共享段管理里改"
+												>
+													<ArrowUpRight aria-hidden="true" />
+													升级为共享
+												</button>
+												<button
+													type="button"
+													className="ghost"
+													onClick={() => removeSection(name)}
+													title="删除这个自定义段（正文和引用一起删）"
+												>
+													<Trash2 aria-hidden="true" />
+												</button>
+											</div>
+											<textarea
+												className="agents-textarea"
+												value={text}
+												rows={5}
+												spellCheck={false}
+												placeholder="段正文：会作为独立的系统提示词段写回。"
+												onChange={(event) => updateSectionText(name, event.target.value)}
+											/>
+										</div>
+									))}
+								</div>
+							) : null}
+							{newSection ? (
+								<div className="agents-custom-section on">
+									<div className="agents-row">
+										<label htmlFor="agent-section-name">段名</label>
+										<input
+											id="agent-section-name"
+											className="agents-input"
+											value={newSection.name}
+											placeholder="如 product-facts"
+											spellCheck={false}
+											onChange={(event) => setNewSection({ ...newSection, name: event.target.value })}
+										/>
+									</div>
+									<textarea
+										className="agents-textarea"
+										value={newSection.text}
+										rows={5}
+										spellCheck={false}
+										placeholder="段正文：写进系统提示词的独立块，适合岗位专属的口径、边界、检查清单。"
+										onChange={(event) => setNewSection({ ...newSection, text: event.target.value })}
+									/>
+									<div className="agents-memory-actions">
+										<span className="agents-hint">
+											段名会成为系统提示词的 &lt;name&gt; 块；只能小写字母开头，避免和内置段重名。
+										</span>
+										<button type="button" className="ghost" onClick={() => setNewSection(null)}>
+											取消
+										</button>
+										<button type="button" className="primary" onClick={addSection}>
+											加入这张卡
+										</button>
+									</div>
+								</div>
+							) : (
+								<button
+									type="button"
+									className="ghost agents-add-section"
+									onClick={() => setNewSection({ name: '', text: '' })}
+								>
+									<Plus aria-hidden="true" />
+									新增自定义段
+								</button>
+							)}
+
 							<p className="agents-hint">
 								一个都不选 = pi 的默认提示词原样保留（改 pi 本体的会话应该保持这样）。选中的段在建会话时渲染一次，
-								之后每轮原样写回 —— 段文本稳定，前缀缓存不掉。
+								之后每轮原样写回 —— 段文本稳定，前缀缓存不掉。 自定义段的正文跟着这张卡走（CARD 的 sectionTexts），fork 会复制一份。
 							</p>
 						</div>
 
@@ -946,6 +1373,13 @@ export function AgentsView() {
 				) : null}
 			</aside>
 			{skillDoc ? <SkillDocDialog name={skillDoc} onClose={() => setSkillDoc(null)} /> : null}
+			{sharedOpen ? (
+				<SharedSectionsDialog
+					sections={payload?.sharedSections ?? []}
+					onClose={() => setSharedOpen(false)}
+					onChanged={handleSharedChanged}
+				/>
+			) : null}
 		</main>
 	);
 }

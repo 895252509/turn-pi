@@ -859,6 +859,8 @@ export interface AgentSummary {
 	skills: string[];
 	/** 提示词段名：空 = 不覆盖任何段，pi 基线原样保留 */
 	sections?: string[];
+	/** 卡自带段的正文（name → text）；注册表里没有的段靠它生效 */
+	sectionTexts?: Record<string, string>;
 	model: string;
 	thinking: string;
 	status: string;
@@ -915,6 +917,33 @@ export interface AgentToolInfo {
 	namespace?: { name: string; description?: string };
 }
 
+/** 共享提示词段：全局一份，Agent 页只勾选/预览；编辑走共享段管理弹窗。 */
+export interface AgentSharedSection {
+	name: string;
+	text: string;
+	chars: number;
+	/** 哪些模板的 sections 里勾选了它；有使用方时不允许删除 */
+	usedBy: string[];
+}
+
+/** 岗位记忆：MEMORY.md 可编辑，journal 只读（收尾自述的历史）。 */
+export interface AgentMemory {
+	id: string;
+	doc: string;
+	chars: number;
+	max: number;
+	entries: {
+		ts: number;
+		taskId: string;
+		agent: string;
+		outcome: string;
+		did: string;
+		how: string;
+		pitfalls: string[];
+		tools: string[];
+	}[];
+}
+
 export interface AgentSkillRef {
 	id: string;
 	state: string;
@@ -923,7 +952,7 @@ export interface AgentSkillRef {
 }
 
 export interface AgentMergeChange {
-	field: 'tools' | 'skills' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain';
+	field: 'tools' | 'skills' | 'sections' | 'sectionTexts' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain' | 'mcp';
 	label: string;
 	from: string;
 	to: string;

@@ -28,6 +28,9 @@ const {
 	PINNED_CUSTOM_TOOLS,
 	SECTIONS,
 	SECTION_NAME_RE,
+	BUILTIN_SECTION_NAMES,
+	registerSharedSection,
+	unregisterSharedSection,
 	EXTENSIONS,
 	assertSpec,
 	resolveAgentSpec,
@@ -114,6 +117,44 @@ ok(
 SECTIONS['empty-section'] = () => '   ';
 ok('空段不入表（关掉某段 = 不放进结果，不是写空串）', JSON.stringify(specSections({ ...spec, sections: ['empty-section'] })) === '{}');
 ok('未注册的段不会渲染成空块', JSON.stringify(specSections({ ...spec, sections: ['no-such-section'] })) === '{}');
+
+// 卡自定义段：正文跟着 CARD（sectionTexts），注册表里没有的段也能生效。
+const custom = resolveAgentSpec(
+	card({ sections: ['card-section'], sectionTexts: { 'card-section': '  卡自带正文  ', Bad_Name: '非法段名应被丢掉' } }),
+);
+ok('卡自定义段渲染出正文', JSON.stringify(specSections(custom)) === JSON.stringify({ 'card-section': '卡自带正文' }), JSON.stringify(specSections(custom)));
+ok('未注册但带正文的段不再判为问题', specProblems(custom, ctx).length === 0, JSON.stringify(specProblems(custom, ctx)));
+ok('未注册且没正文的段仍然报错', specProblems({ ...spec, sections: ['no-such-section'] }, ctx).some((problem) => problem.includes('未注册')));
+ok('自定义段正文进指纹（改文案不能静默生效）', specFingerprint(custom) !== specFingerprint({ ...custom, sectionTexts: { 'card-section': '改过的正文' } }));
+SECTIONS['card-override'] = () => '注册表文本';
+ok(
+	'同名时卡里的正文优先于注册表',
+	specSections({ ...custom, sections: ['card-override'], sectionTexts: { 'card-override': '卡文本' } })['card-override'] === '卡文本',
+);
+ok(
+	'会话事实段不认卡里的正文',
+	JSON.stringify(specSections({ ...custom, sections: ['worktree'], sectionTexts: { worktree: '伪造的 worktree' } })) === '{}',
+);
+delete SECTIONS['card-override'];
+
+// 共享段：全局注册进同一张 SECTIONS 表，卡只写名字；正文变了指纹必须变。
+registerSharedSection('shared-fixture', '共享正文');
+const sharedSpec = resolveAgentSpec(card({ sections: ['shared-fixture'] }));
+ok(
+	'共享段注册后渲染出正文',
+	JSON.stringify(specSections(sharedSpec)) === JSON.stringify({ 'shared-fixture': '共享正文' }),
+	JSON.stringify(specSections(sharedSpec)),
+);
+ok('共享段不再判为未注册', specProblems(sharedSpec, ctx).length === 0, JSON.stringify(specProblems(sharedSpec, ctx)));
+ok('内置段名单不含共享段', BUILTIN_SECTION_NAMES.includes('docs') && !BUILTIN_SECTION_NAMES.includes('shared-fixture'));
+const sharedBefore = specFingerprint(sharedSpec);
+registerSharedSection('shared-fixture', '共享正文改了');
+ok('共享段正文变 → 指纹变', specFingerprint(sharedSpec) !== sharedBefore);
+unregisterSharedSection('shared-fixture');
+ok('删掉共享段后回到未注册', specProblems(sharedSpec, ctx).some((problem) => problem.includes('未注册')));
+unregisterSharedSection('docs');
+ok('unregister 不会误删内置段', Boolean(SECTIONS['docs']) && BUILTIN_SECTION_NAMES.includes('docs'));
+
 delete SECTIONS['fixture-section'];
 delete SECTIONS['empty-section'];
 

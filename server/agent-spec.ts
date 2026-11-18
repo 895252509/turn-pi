@@ -55,6 +55,25 @@ export const SECTIONS: Record<string, (facts: SpecFacts) => string> = Object.fro
 	Object.entries(SECTION_TEXT).map(([name, text]) => [name, () => text]),
 );
 
+/** 代码里注册的内置段名：前端据此把「内置」和「共享」分开列。 */
+export const BUILTIN_SECTION_NAMES = Object.keys(SECTION_TEXT);
+
+/**
+ * 共享段运行时注册：`server/shared-sections.ts` 启动时把全局段装进来。
+ *
+ * `SECTIONS` 是唯一的查表入口，共享段必须在这里注册，否则预览和真会话会拿不到文本。
+ * 名称冲突（内置段）在 shared-sections 的写入口就挡住了，这里不做第二次判断。
+ */
+export function registerSharedSection(name: string, text: string): void {
+	SECTIONS[name] = () => text;
+}
+
+/** 删除共享段：只删共享注册，内置段名不会被写入口放进来。 */
+export function unregisterSharedSection(name: string): void {
+	if (BUILTIN_SECTION_NAMES.includes(name)) return;
+	delete SECTIONS[name];
+}
+
 /** 段名字规则：SDK 强制（`preamble` 保留，写了会抛错）。 */
 export const SECTION_NAME_RE = /^[a-z][a-z0-9_-]*$/;
 
@@ -78,6 +97,8 @@ export interface AgentSpec {
 	systemPrompt: string | null;
 	/** → 段名，渲染后写回 `systemPromptOptions.sections` */
 	sections: string[];
+	/** 卡自带段正文（name → text）；同名时优先于 `SECTIONS` 里的注册文本。 */
+	sectionTexts: Record<string, string>;
 	/** → tools（allowlist） */
 	tools: string[];
 	/** → 从 allowlist 里减掉（环境/域限制，不是岗位选择） */
@@ -125,6 +146,21 @@ function dedupe(list: string[] | undefined): string[] {
 }
 
 /**
+ * 卡里的自定义段正文。只收合法段名与非空文本：段名错了会在 `specProblems` 里报，
+ * 而空文本在 pi 里等于「没写这一段」，留着只会让预览看起来像有东西。
+ */
+function normalizeSectionTexts(value: unknown): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+	for (const [name, text] of Object.entries(value as Record<string, unknown>)) {
+		if (!SECTION_NAME_RE.test(name) || name === 'preamble') continue;
+		const body = String(text ?? '').replace(/\r\n/g, '\n').trim();
+		if (body) out[name] = body;
+	}
+	return out;
+}
+
+/**
  * CARD → spec。纯函数：同样的 CARD 永远得到同样的 spec。
  *
  * 现在只映射已经存在的字段；`systemPrompt / sections / excludeTools / customTools / extensions`
@@ -156,7 +192,10 @@ export function specFingerprint(
 				thinking: spec.thinking,
 				extensions: spec.extensions,
 				sections: spec.sections,
-				sectionText: spec.sections.map((name) => `${name}\u0000${(SECTIONS[name] ?? (() => ''))({}).trim()}`),
+				sectionTexts: Object.fromEntries(Object.entries(spec.sectionTexts).sort(([a], [b]) => a.localeCompare(b))),
+				sectionText: spec.sections.map(
+					(name) => `${name}\u0000${(spec.sectionTexts[name] ?? (SECTIONS[name] ?? (() => ''))({})).trim()}`,
+				),
 				skillHashes: skillHashes.map((item) => `${item.id}@${item.sha256}`).sort(),
 			}),
 		)
@@ -170,6 +209,7 @@ export function resolveAgentSpec(card: AgentCardLike): AgentSpec {
 		prompt: (card.prompt ?? '').trim(),
 		systemPrompt: null,
 		sections: dedupe(card.sections),
+		sectionTexts: normalizeSectionTexts(card.sectionTexts),
 		tools: dedupe(card.tools),
 		excludeTools: [],
 		customTools: null,
@@ -197,7 +237,7 @@ export function specProblems(spec: AgentSpec, ctx: Pick<SpecContext, 'knownTools
 	for (const name of spec.sections) {
 		if (SECTION_NAME_RE.test(name) === false || name === 'preamble') problems.push(`段名 ${name} 不合法（小写字母开头，preamble 保留）`);
 		else if ((SESSION_FACT_SECTIONS as readonly string[]).includes(name)) problems.push(`提示词段 ${name} 由会话事实自动注入，不要写进 CARD`);
-		else if (!SECTIONS[name]) problems.push(`提示词段 ${name} 未注册（sections）`);
+		else if (!SECTIONS[name] && !spec.sectionTexts[name]) problems.push(`提示词段 ${name} 未注册，也没有自定义正文（sections）`);
 	}
 	for (const name of spec.extensions) if (!EXTENSIONS[name]) problems.push(`扩展 ${name} 未注册（extensions）`);
 	for (const name of spec.customTools ?? []) {
@@ -242,9 +282,12 @@ export function specAppendPrompt(spec: AgentSpec): string[] {
 export function specSections(spec: AgentSpec, facts: SpecFacts = {}): Record<string, string> {
 	const out: Record<string, string> = {};
 	for (const name of spec.sections) {
+		// 会话事实段永远不认卡里的正文：worktree 只能由运行时按 cwd 注入。
+		if ((SESSION_FACT_SECTIONS as readonly string[]).includes(name)) continue;
+		// 卡自带正文优先：同名时用这张卡的文字，不再套注册表的全局文本。
+		const custom = spec.sectionTexts[name];
 		const render = SECTIONS[name];
-		if (!render) continue;
-		const text = render(facts).trim();
+		const text = (custom ?? (render ? render(facts) : '')).trim();
 		if (text) out[name] = text;
 	}
 	return out;

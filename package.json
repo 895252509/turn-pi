@@ -39,6 +39,7 @@
 		"check:diff": "node scripts/check-diff.mjs",
 		"check:agent-card": "node scripts/check-agent-card.mjs",
 		"check:agent-spec": "node scripts/check-agent-spec.mjs",
+		"check:shared-sections": "node scripts/check-shared-sections.mjs",
 		"check:tools": "node scripts/check-tools.mjs",
 		"check:skills": "node scripts/check-skills.mjs",
 		"check:hub": "node scripts/check-hub.mjs",

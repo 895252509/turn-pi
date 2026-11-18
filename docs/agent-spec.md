@@ -103,7 +103,9 @@
 
 `worktree` **不在**这张表里：它由会话事实注入，注册进 `SECTIONS` 会让 CARD 以为可以选。`SESSION_FACT_SECTIONS = ['worktree']` 把它挡住——CARD 写了直接报错。
 
-CARD **只写名字，不带文本**。理由：文本进 CARD 就是 10 张卡 10 份副本，一定漂移；要不同文案就注册新段，宁可多一个键。`specProblems` 已经有「段名未注册 → 报错」的校验，不需要新机制。
+CARD 默认**只写名字，不带文本**。理由：文本进 CARD 就是 10 张卡 10 份副本，一定漂移；要全局复用就注册新段，宁可多一个键。
+
+需要岗位专属文案时用卡自定义段（`sectionTexts`，见 §5.6）：正文只属于这张卡，fork 会复制，合并时可选择是否并回父模板。`specProblems` 的判定因此变成「注册表里有，或者卡里带非空正文」；两样都没有才报错。
 
 `docs` / `agent` 默认只在声明时启用，所以文本可以放心写成 turn-pi 专用的；按 §3.2 的不变量，它们必须是**纯常量**（不读任何逐 run 事实）。
 
@@ -152,9 +154,42 @@ CARD.sections → resolveAgentSpec → spec.sections
 - **删不掉内置 `<docs>`**。`buildSystemPromptSections` 在非 `customPrompt` 分支里无条件写 `promptSections.docs`；自定义段只是「同名赋值」，`''` 和纯空白都会被 `if (content)` 跳过，等于没写（实测 `sections: { docs: '' }` 仍然是 pi 原文）。要彻底没有 `<docs>`，只有 `customPrompt` / `forceSystemPrompt` 整份替换——代价是 `<tools>` / `<rules>` 一起丢——或者等 pi 上游提供「删除内置段」的语义。
 - **首句 `preamble` 不可覆盖**。`preamble` 是 SDK 保留段名，写进 `sections` 直接抛 `Invalid system prompt section name: preamble`；`You are a coding assistant running inside pi…` 这句只能随整份替换一起换。`AgentSpec.systemPrompt` 字段是为整份替换预留的，但 `specLoaderOptions` 还没接线（见 §2 未接线表）。
 
+## 5.6 卡自定义段：`sectionTexts`
+
+Agent 页的「提示词段」允许新增段名 + 正文，存在 CARD frontmatter 的 `sectionTexts` 里：
+
+```yaml
+sections: [docs, product-facts]
+sectionTexts:
+  product-facts: |-
+    这个岗位只认已记录的口径。
+    拿不准时先列出两种解释，再问主脑。
+```
+
+规则：
+
+- 段名仍受 SDK 约束（`^[a-z][a-z0-9_-]*$`，`preamble` 保留），`worktree` 不能由卡提供正文。
+- 卡正文**优先于**同名注册段；没写正文的名字才回落到 `SECTIONS`。
+- 正文和注册段一样在建会话时渲染一次、之后每轮原样写回。它进 `specFingerprint`，改一句话 = 装配变了。
+- 空正文等于没写：`specSections` 不会产出空块，`specProblems` 会把它当未注册段报出来。
+- 代价是放弃了「一份文本全局维护」：只在确实需要岗位专属口径时用，通用文案仍应注册成段。
+- 序列化用 YAML 块标量 `|-4`（显式缩进指示器），保证正文里的空行、`---`、行首缩进都能原样往返。
+
+## 5.7 共享段：全局一份，卡里只勾选
+
+共享段是卡自定义段的另一极：**定义一次，所有勾选它的卡共用**。存在
+`<runtime>/prompt-sections.json`（`{ version: 1, sections: { name: text } }`），由
+`server/shared-sections.ts` 管理，启动时注册进 `SECTIONS`，所以预览和真会话走同一张表。
+
+- Agent 页的「共享段管理」弹窗负责新增 / 编辑 / 删除；提示词段列表里只勾选和预览，正文不可就地编辑。
+- 段名不能占用内置段（`docs` / `agent`）、`worktree`、`preamble`；正文 1–20000 字符，最多 50 段。
+- 改共享段正文会同时改变所有勾选它的卡：`specFingerprint` 因 `SECTIONS` 文本变化而变，预览缓存键也带段文本。
+- 还有卡在用共享段时禁止删除（服务端 409 并列出卡 id）；先在那些卡里取消勾选。
+- 卡自定义段可「升级为共享」：正文搬到全局、CARD 的 `sectionTexts` 删掉、`sections` 保留名字。写入顺序是先共享段再改 CARD，CARD 失败会回滚共享段；成功之后只能到共享段管理里改。
+
 ## 6. 验收与检查脚本
 
-`scripts/check-agent-spec.mjs`（`npm run check:agent-spec`）现在 43 项离线和 4 项逐字节断言，相关的是这几组：
+`scripts/check-agent-spec.mjs`（`npm run check:agent-spec`）现在 64 项离线和 4 项逐字节断言；共享段的落盘 / 名字边界在 `scripts/check-shared-sections.mjs`（`npm run check:shared-sections`）。相关的是这几组：
 
 1. **默认不动**：`sections: []` 的 spec → applier 冻结表为空、不注册钩子 → 装配出的提示词与改动前逐字节相同（含 `<docs>`）。
 2. **声明即覆盖**：`sections: [docs]` → `specSections()` 的文本等于注册表文本；`sections.docs` 与内置文本不同、与注册表逐字节相同。
@@ -193,10 +228,11 @@ CARD.sections → resolveAgentSpec → spec.sections
 
 | 文件 | 改动 |
 |---|---|
-| `server/prompt-sections.ts` | 新建：`docs` / `agent` 段文本（纯常量） |
-| `server/agent-spec.ts` | 注册 `SECTIONS`；`SESSION_FACT_SECTIONS`；`resolveAgentSpec` 映射 `sections`；指纹并入段文本 hash |
-| `server/agents.ts` | `AgentCard.sections?`、`parseCard` / `serializeCard` / `normalizeForWrite`、`mergeDiff` / `mergeApply` 加 `sections`、`previewAgent` 挂 applier + 返回 `sections` |
-| `server/index.ts` | `GET /api/agents` 返回 `promptSections`（注册表名单） |
+| `server/prompt-sections.ts` | 新建：`docs` / `agent` 段文本（纯常量）；头部说明卡自定义段 / 共享段的边界 |
+| `server/shared-sections.ts` | 共享段读写（`prompt-sections.json`）、启动注册、名字 / 正文校验 |
+| `server/agent-spec.ts` | 注册 `SECTIONS`；`SESSION_FACT_SECTIONS`；`resolveAgentSpec` 映射 `sections` / `sectionTexts`；指纹并入段文本 hash |
+| `server/agents.ts` | `AgentCard.sections?` / `sectionTexts?`、`parseCard` / `serializeCard` / `normalizeForWrite`、`mergeDiff` / `mergeApply` 加 `sections` / `sectionTexts`、`previewAgent` 挂 applier + 返回 `sections` |
+| `server/index.ts` | `GET /api/agents` 返回 `promptSections`（内置名单）+ `sharedSections`；共享段增删改 / 升级路由 |
 | `server/chat.ts` | `extraFactories` 换成 `createSpecSectionsApplier(specSections + worktreeSections)` |
 | `web/src/lib/types.ts` | `AgentSummary.sections?`、`AgentPreview.sections` |
 | `web/src/components/AgentsView.tsx` | 段多选 + 预览里的段文本面板 |

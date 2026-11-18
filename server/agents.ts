@@ -21,8 +21,14 @@ import { createSessionLoader } from './session-config.ts';
 import { availableSkills } from './skill-blocks.ts';
 import { createCustomTools } from './custom-tools.ts';
 import { DEFAULT_CUSTOM_TOOLS } from './agent-spec.ts';
-import { SECTIONS, createSpecSectionsApplier, resolveAgentSpec, specLoaderOptions, specSections } from './agent-spec.ts';
+import { SECTIONS, SECTION_NAME_RE, createSpecSectionsApplier, resolveAgentSpec, specLoaderOptions, specSections } from './agent-spec.ts';
 import { loadSkillComposition } from './skills.ts';
+import {
+	deleteSharedSection,
+	isSharedSectionName,
+	saveSharedSection,
+	type SharedSection,
+} from './shared-sections.ts';
 import { MCP_ENABLED, readMcpFile } from './mcp.ts';
 import { applyToolFacts, mergeDiscoveredTools, resolveToolSelection, staticToolSpecs, type DiscoveredTool, type ToolSpec } from './tools.ts';
 import { taskPrompt } from './hub.ts';
@@ -58,6 +64,8 @@ export interface AgentCard {
 	skills: string[];
 	/** 提示词段名（选择 `SECTIONS` 里的注册项）；空 = 不覆盖任何段，pi 基线原样保留 */
 	sections?: string[];
+	/** 卡自定义段的正文：name → text。注册表里没有的段靠它生效。 */
+	sectionTexts?: Record<string, string>;
 	model: string;
 	thinking: string;
 	parent: string | null;
@@ -145,6 +153,18 @@ function asStringList(value: unknown): string[] {
 	return raw.map((item) => String(item).trim()).filter(Boolean);
 }
 
+/** 段正文表：只收合法段名和非空文本；坏键跳过，不让一条脏数据把整张卡读废。 */
+function asTextMap(value: unknown): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+	for (const [name, text] of Object.entries(value as Record<string, unknown>)) {
+		if (!SECTION_NAME_RE.test(name) || name === 'preamble') continue;
+		const body = String(text ?? '').replace(/\r\n/g, '\n').trim();
+		if (body) out[name] = body;
+	}
+	return out;
+}
+
 function asNumber(value: unknown, fallback: number): number {
 	const n = Number(value);
 	return Number.isFinite(n) ? n : fallback;
@@ -178,6 +198,22 @@ function yamlList(values: string[]): string {
 	return `[${values.map(yamlScalar).join(', ')}]`;
 }
 
+/**
+ * 自定义段正文用 YAML 块标量写：键是合法段名，值逐行缩进。
+ *
+ * `|-4` 是显式缩进指示器：不做的话，正文第一行以空格开头时 YAML 会把
+ * 更大的缩进当成块基准，后面的普通行反而把块截断。4 = 相对 2 格键的 6 格内容缩进。
+ * 不用 JSON 单行：正文是给人看、能在 git 里 diff 的文本。
+ */
+function yamlSectionTexts(map: Record<string, string>): string[] {
+	const lines = ['sectionTexts:'];
+	for (const [name, text] of Object.entries(map).sort(([a], [b]) => a.localeCompare(b))) {
+		lines.push(`  ${name}: |-4`);
+		for (const line of text.split('\n')) lines.push(line ? `      ${line}` : '');
+	}
+	return lines;
+}
+
 function serializeCard(card: AgentCard): string {
 	const lines = [
 		'---',
@@ -190,6 +226,7 @@ function serializeCard(card: AgentCard): string {
 		`skills: ${yamlList(card.skills)}`,
 		// 空数组不写进 CARD：绝大多数卡不选段，写一行 `sections: []` 只是噪音。
 		...(card.sections?.length ? [`sections: ${yamlList(card.sections)}`] : []),
+		...(Object.keys(card.sectionTexts ?? {}).length ? yamlSectionTexts(card.sectionTexts ?? {}) : []),
 		`model: ${yamlScalar(card.model)}`,
 		`thinking: ${yamlScalar(card.thinking)}`,
 		`description: ${yamlScalar(card.description)}`,
@@ -222,6 +259,7 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		mcp: asStringList(frontmatter.mcp),
 		skills: asStringList(frontmatter.skills),
 		sections: asStringList(frontmatter.sections),
+		sectionTexts: asTextMap(frontmatter.sectionTexts),
 		model: asString(frontmatter.model),
 		thinking: asString(frontmatter.thinking),
 		parent,
@@ -567,6 +605,7 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		mcp,
 		skills: [...new Set(asStringList(input.skills))],
 		sections: [...new Set(asStringList(input.sections))],
+		sectionTexts: asTextMap(input.sectionTexts ?? existing?.sectionTexts),
 		model,
 		thinking: asString(input.thinking) || (isEnvironment ? '' : 'high'),
 		parent: isEnvironment ? null : asString(input.parent) || null,
@@ -581,6 +620,41 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		writable: true,
 		warnings,
 	};
+}
+
+/**
+ * 把一个卡自定义段升级成共享段。
+ *
+ * 顺序很重要：先写共享段，再改 CARD。反过来的话，共享段写失败会留下一张引用未注册段的卡。
+ * 任何一步失败都回滚共享段；CARD 没写成时它还不该存在。
+ *
+ * `text` 用前端当前草稿：用户可能刚改过正文还没保存 CARD，升级的应该就是他看到的那份。
+ */
+export async function promoteSectionToShared(
+	id: string,
+	name: string,
+	text: string,
+): Promise<{ card: AgentCard; shared: SharedSection }> {
+	const card = await cardById(id);
+	if (!card) throw Object.assign(new Error(`模板不存在：${id}`), { status: 404 });
+	if (!card.writable) throw Object.assign(new Error(`${id} 是只读模板，不能改共享段引用`), { status: 400 });
+	const sectionName = String(name ?? '').trim();
+	if (isSharedSectionName(sectionName)) {
+		throw Object.assign(new Error(`共享段 ${sectionName} 已存在：直接勾选它，或者改名`), { status: 409 });
+	}
+	const shared = await saveSharedSection(sectionName, text);
+	try {
+		const sectionTexts = { ...(card.sectionTexts ?? {}) };
+		delete sectionTexts[sectionName];
+		const sections = (card.sections ?? []).includes(sectionName)
+			? (card.sections ?? [])
+			: [...(card.sections ?? []), sectionName];
+		const next = await saveAgent({ ...card, sectionTexts, sections });
+		return { card: next, shared };
+	} catch (error) {
+		await deleteSharedSection(sectionName).catch(() => undefined);
+		throw error;
+	}
 }
 
 /** 原子写：先写同目录 .tmp 再 rename，避免读到半个 CARD。 */
@@ -652,7 +726,7 @@ async function extraIdExists(id: string): Promise<boolean> {
 }
 
 export interface MergeChange {
-	field: 'tools' | 'mcp' | 'skills' | 'sections' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain';
+	field: 'tools' | 'mcp' | 'skills' | 'sections' | 'sectionTexts' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain';
 	label: string;
 	from: string;
 	to: string;
@@ -698,6 +772,18 @@ export async function mergeDiff(id: string): Promise<{ parent: AgentCard; child:
 	if (skills) changes.push(skills);
 	const sections = listDiff('sections', '提示词段', parent.sections ?? [], child.sections ?? []);
 	if (sections) changes.push(sections);
+	const parentTexts = parent.sectionTexts ?? {};
+	const childTexts = child.sectionTexts ?? {};
+	const stableTexts = (map: Record<string, string>) =>
+		JSON.stringify(Object.fromEntries(Object.entries(map).sort(([a], [b]) => a.localeCompare(b))));
+	if (stableTexts(parentTexts) !== stableTexts(childTexts)) {
+		changes.push({
+			field: 'sectionTexts',
+			label: '自定义段正文',
+			from: Object.keys(parentTexts).join(', ') || '(空)',
+			to: Object.keys(childTexts).join(', ') || '(空)',
+		});
+	}
 	if (parent.prompt.trim() !== child.prompt.trim()) {
 		changes.push({ field: 'prompt', label: '岗位说明', from: parent.prompt.trim(), to: child.prompt.trim() });
 	}
@@ -728,6 +814,9 @@ export async function mergeApply(id: string, fields?: MergeChange['field'][]): P
 				break;
 			case 'sections':
 				next.sections = child.sections ?? [];
+				break;
+			case 'sectionTexts':
+				next.sectionTexts = child.sectionTexts ?? {};
 				break;
 			case 'prompt':
 				next.prompt = child.prompt;
@@ -789,8 +878,9 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	}
 	// 段名写错不静默：预览是唯一能看到"选了这个段"的地方。
 	const sectionNames = [...new Set(asStringList(input.sections))];
+	const sectionTexts = asTextMap(input.sectionTexts);
 	for (const name of sectionNames) {
-		if (!SECTIONS[name]) warnings.push(`提示词段 ${name} 未注册，不会生效`);
+		if (!SECTIONS[name] && !sectionTexts[name]) warnings.push(`提示词段 ${name} 未注册，也不会生效（没有自定义正文）`);
 	}
 
 	// 技能库组合：真会话把它作为 native skills 交给 loader，来源是**卡的 skills**。
@@ -824,6 +914,11 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 				tools,
 				skills,
 				sections: sectionNames,
+				sectionTexts,
+				// 共享段正文不在卡里：改了全局正文也要换缓存键，否则预览会拿旧文本。
+				sectionText: sectionNames.map(
+					(name) => `${name}\u0000${(sectionTexts[name] ?? (SECTIONS[name] ? SECTIONS[name]({}) : '')).trim()}`,
+				),
 				codemode,
 				asTask,
 				model: modelKey,

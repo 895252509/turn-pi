@@ -34,6 +34,11 @@
 | `POST /api/agents/fork` | 入参 `{ id, name?, domain? }` |
 | `POST /api/agents/merge-diff` | 与父模板比较，返回 `changes[]` 或 `blocked` |
 | `POST /api/agents/merge` | 入参 `{ id, fields? }`，把选中字段写回父模板 |
+| `GET /api/agents/memory?id=` | 岗位记忆：`{ doc, chars, max, entries }`；只有 domain / variant 有 |
+| `POST /api/agents/memory` | 入参 `{ id, doc }`；空正文 = 清空 MEMORY.md（旧版留 `.bak`） |
+| `POST /api/agents/shared-sections` | 入参 `{ name, text }`，新增/覆盖全局共享段；返回更新后的 `sharedSections` |
+| `POST /api/agents/shared-sections/delete` | 入参 `{ name }`；还有卡在用则 409，不静默打断引用 |
+| `POST /api/agents/shared-sections/promote` | 入参 `{ id, name, text }`，把卡自定义段升级为共享段 |
 
 ## 2. CARD 字段
 
@@ -46,7 +51,10 @@ appliesTo: [hr, payroll]
 tools: [read, grep, find, ls, bash, edit, write]
 mcp: [github]                # 选中的 MCP 服务器；翻译成 mcp__github__* 后进 allowlist
 skills: [pdf@sha256:9f2c…]   # 钉住的技能引用（treeHash 前缀）；空 = 没有技能
-sections: [docs, agent]      # 提示词段（注册表里的名字）；空/省略 = 不覆盖，pi 基线原样保留
+sections: [docs, agent]      # 提示词段（注册表里的名字 + 卡自定义段）；空/省略 = 不覆盖，pi 基线原样保留
+sectionTexts:                # 可选：卡自定义段的正文；注册表里没有的段靠它生效
+  product-facts: |-
+    只认已记录的口径。
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
 description: 薪酬分摊              # 新增：新对话选择器里的一行说明
@@ -68,7 +76,7 @@ status: active
    引用格式 `name` 或 `name@sha256:<treeHash 前缀>`，hash 决定「钉的是哪一份」，对不上就当没钉（不静默换成别的版本）。
    **技能正文不注入**：system prompt 里只有 name + description + 绝对路径，模型用 `read` 自己读——所以钉了技能却没有 `read` / `bash` 的卡，预览会告警。
 3. **`cred_list / cred_use` 关不掉**。它们是产品固定出口，建会话时总会被加回 allowlist（页面显示「固定」）。
-4. **`sections` 是「覆盖/追加段」，不是「追加正文」**。`[]` = 一个段都不动，pi 的 `<docs>` 等基线原样保留（改 pi 本体的会话就该这样）；选了 `docs` 才把 pi 的文档指针换成 `server/prompt-sections.ts` 里那份 turn-pi 文档地图。段文本**不进 CARD**：文本在代码里，卡里只写名字，免得 10 张卡 10 份副本各自漂移。`worktree` 不是可选项——它由会话事实自动注入，写进 CARD 会报错。`docs` 是替换 pi 的内置 `<docs>`（原位），`agent` 没有内置同名段所以只能追加在内置段之后；段文本全局一份、按卡只能选「用不用」，而且内置 `<docs>` 删不掉（空串会被跳过），细节见 [`agent-spec.md` §5.5](agent-spec.md#55-段的边界能覆盖什么不能覆盖什么)。
+4. **`sections` 是「覆盖/追加段」，不是「追加正文」**。`[]` = 一个段都不动，pi 的 `<docs>` 等基线原样保留（改 pi 本体的会话就该这样）；选了 `docs` 才把 pi 的文档指针换成 `server/prompt-sections.ts` 里那份 turn-pi 文档地图。内置段文本在代码里，卡里只写名字，免得 10 张卡 10 份副本各自漂移。需要岗位专属文案时用 `sectionTexts`（Agent 页可新增自定义段）：正文跟着这张卡走，同名时优先于注册表，fork 复制、合并可选。需要多张卡共用一份文案时用**共享段**（`<runtime>/prompt-sections.json`，只能从「共享段管理」弹窗改），卡里同样只写名字；卡自定义段可以「升级为共享」，升级后正文只剩全局一份。`worktree` 不是可选项——它由会话事实自动注入，写进 CARD 会报错。`docs` 是替换 pi 的内置 `<docs>`（原位），`agent` 没有内置同名段所以只能追加在内置段之后；内置 `<docs>` 删不掉（空串会被跳过），细节见 [`agent-spec.md` §5.5](agent-spec.md#55-段的边界能覆盖什么不能覆盖什么) / §5.6 / §5.7。
 5. **中枢工具只给主脑**：`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel` 只应出现在 `kind: orchestrator` 的卡上；`hub_report` **不写进 CARD**，由 resolver 按会话的任务注入。
 
 ## 2.1 base 的正文是**岗位基线**，不是维护说明
@@ -123,7 +131,7 @@ dry-run 会话建不起来（模型不可用、凭据缺失）时，预览不会
 ## 5. 已知留白（别顺手补成半套）
 
 - **派活已经实现**：`mainAgent/CARD.md` 里的旧名字 `dispatch / send / status / remember` 换成了 `hub_*`（见 [`docs/hub.md`](docs/hub.md)）。`npm run check:agent-card` 仍然会抓「卡里写了但注册表没有」的工具。
-- **岗位记忆**：收尾自述已接（`memory/journal.jsonl`，只追加）；**合并仍只并配置**，记忆合并在第三步。
+- **岗位记忆**：收尾自述已接（`memory/journal.jsonl`，只追加）；Agent 页可编辑 `MEMORY.md`，journal 只读；**合并仍只并配置**，记忆合并在第三步。
 - **lease / 多激活 / 订阅**：属于 `agent-hub.md` 的本体，等有真实岗位跑起来再定。
 - **新对话选择器的能力摘要**（工具数 / token）：只有 `N 工具 · M 技能`，token 要等选完才在预览里看。
 

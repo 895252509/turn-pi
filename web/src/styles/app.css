@@ -331,7 +331,9 @@ body {
 .agents-input::placeholder,
 .agents-textarea::placeholder { color: var(--muted); }
 .field-input:disabled,
-.field-textarea:disabled { opacity: 0.65; cursor: not-allowed; }
+.field-textarea:disabled,
+.agents-input:disabled,
+.agents-textarea:disabled { opacity: 0.65; cursor: not-allowed; }
 .field-textarea { resize: vertical; }
 /* 等宽变体：命令行、args/env、headers 这类结构化文本 */
 .field-input.mono,
