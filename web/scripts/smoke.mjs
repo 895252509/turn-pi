@@ -3137,7 +3137,7 @@ await waitFor('展开共享段预览', () => $('.agents-shared-section .agents-p
 assert(text('.agents-shared-section .agents-pre').includes('共享正文'), '共享段可预览正文');
 // agent 自有段可以升级为共享；升级后正文从卡里消失，只剩共享引用
 assert($('.agents-custom-section .agents-promote-section') !== null, 'agent 自有段有「升级为共享」按钮');
-assert($('.agents-custom-section .agents-promote-section').classList.contains('ghost'), '升级为共享按钮复用 .ghost');
+assert($('.agents-custom-section .agents-promote-section').classList.contains('ui-action'), '升级为共享按钮复用 ActionButton');
 const previousAgentConfirm = window.confirm;
 window.confirm = () => true;
 $('.agents-custom-section .agents-promote-section').click();
@@ -3154,8 +3154,8 @@ await waitFor('打开共享段管理', () => $('.shared-sections-dialog') !== nu
 assert($$('.shared-section-row').length >= 2, '共享段管理列出已有段 + 新增表单');
 // 新 UI 不能出现裸控件：输入框 / 多行 / 按钮都走站内主题件
 assert($('#agent-memory')?.className.includes('agents-textarea'), '记忆多行输入复用 .agents-textarea');
-assert($('.agents-shared-manage')?.classList.contains('ghost'), '共享段管理按钮复用 .ghost');
-assert($('.agents-shared-preview')?.classList.contains('ghost'), '共享段预览按钮复用 .ghost');
+assert($('.agents-shared-manage')?.classList.contains('ui-action'), '共享段管理按钮复用 ActionButton');
+assert($('.agents-shared-preview')?.classList.contains('ui-action'), '共享段预览按钮复用 ActionButton');
 assert(
 	$$('.shared-sections-dialog textarea').every((el) => el.className.includes('agents-textarea')),
 	'共享段弹窗的多行输入都复用 .agents-textarea',
@@ -3165,10 +3165,10 @@ assert(
 	'共享段弹窗的文本输入都复用 .agents-input',
 );
 assert(
-	$$('.shared-sections-dialog button').every((el) =>
-		['ghost', 'primary', 'icon-btn'].some((name) => el.classList.contains(name)),
+	$$('.shared-sections-dialog button').every(
+		(el) => el.classList.contains('ui-action') || el.classList.contains('icon-btn'),
 	),
-	'共享段弹窗的按钮都复用 .ghost / .primary / .icon-btn',
+	'共享段弹窗的按钮都复用 ActionButton / .icon-btn',
 );
 $('.skill-detail-close').click();
 await waitFor('关闭共享段管理', () => $('.shared-sections-dialog') === null);
@@ -3178,9 +3178,9 @@ setMemoryText?.call($('#agent-memory'), '新的方法论');
 $('#agent-memory').dispatchEvent(new window.Event('input', { bubbles: true }));
 await waitFor(
 	'记忆保存按钮可点',
-	() => $('.agents-memory-actions button.primary') && !$('.agents-memory-actions button.primary').disabled,
+	() => $('.agents-memory-actions .ui-action-primary') && !$('.agents-memory-actions .ui-action-primary').disabled,
 );
-$('.agents-memory-actions button.primary').click();
+$('.agents-memory-actions .ui-action-primary').click();
 await waitFor('保存岗位记忆', () => agentMemorySaveCalls.length > 0, 3000);
 assert(agentMemorySaveCalls.at(-1).doc === '新的方法论', '记忆保存把 MEMORY.md 正文发给后端');
 assert(text('.agents-budget p').includes('tokens'), '预览给出首轮 token 预算');
