@@ -72,6 +72,7 @@ import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, up
 import {
 	answerDecisions,
 	cancelTask,
+	clearMemoryDoc,
 	countInbox,
 	forwardDecisions,
 	inboxCounts,
@@ -81,12 +82,16 @@ import {
 	initHub,
 	isTerminal,
 	listTasks,
+	MEMORY_DOC_MAX,
+	readMemoryDoc,
+	readMemoryEntries,
 	reconcileTasks,
 	roster,
 	sendToTask,
 	startHubTicker,
 	stopHubTicker,
 	taskView,
+	writeMemoryDoc,
 } from './hub.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
@@ -120,10 +125,17 @@ import {
 	mergeDiff,
 	PINNED_TOOLS,
 	previewAgent,
+	promoteSectionToShared,
 	saveAgent,
 	toolRegistry,
 } from './agents.ts';
-import { SECTIONS } from './agent-spec.ts';
+import { BUILTIN_SECTION_NAMES } from './agent-spec.ts';
+import {
+	deleteSharedSection,
+	initSharedSections,
+	listSharedSections,
+	saveSharedSection,
+} from './shared-sections.ts';
 
 const PORT = Number(process.env.PORT ?? 44100);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -503,6 +515,18 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		/* -------------------------- Agent 模板（CARD） -------------------------- */
 
+		/**
+		 * 共享段 + 使用方：管理弹窗用它显示「删了会影响谁」。
+		 * 只读 CARD，不建会话；调用次数很少（打开 Agent 页 / 保存共享段）。
+		 */
+		const sharedSectionsPayload = async (cards?: Awaited<ReturnType<typeof listAgents>>) => {
+			const agents = cards ?? (await listAgents());
+			return listSharedSections().map((section) => ({
+				...section,
+				usedBy: agents.filter((card) => (card.sections ?? []).includes(section.name)).map((card) => card.id),
+			}));
+		};
+
 		if (req.method === 'GET' && path === '/api/agents') {
 			try {
 				const [agents, tools, skills] = await Promise.all([listAgents(), toolRegistry(), availableSkills()]);
@@ -525,8 +549,10 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 					tools,
 					skills,
 					pinnedTools: PINNED_TOOLS,
-					// 注册表名单：前端只负责勾选，具体段名以服务端为准。
-					promptSections: Object.keys(SECTIONS),
+					// 内置段名单：前端只负责勾选，具体段名以服务端为准。
+					promptSections: BUILTIN_SECTION_NAMES,
+					// 共享段：正文全局一份，前端只读展示 + 勾选；编辑走管理弹窗。
+					sharedSections: await sharedSectionsPayload(agents),
 				});
 			} catch (error) {
 				return json(res, 500, { error: error instanceof Error ? error.message : String(error) });
@@ -586,6 +612,111 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			try {
 				const fields = Array.isArray(body.fields) ? body.fields.map(String) : undefined;
 				return json(res, 200, await mergeApply(String(body.id ?? ''), fields));
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		/* --------------------------- 岗位记忆（MEMORY.md） --------------------------- */
+
+		/** 记忆只挂在岗位（domain / variant）上；其余卡没有记忆目录，也不该在这里写。 */
+		const memoryCard = async (raw: unknown) => {
+			const id = String(raw ?? '').trim();
+			const card = await cardById(id);
+			if (!card) throw Object.assign(new Error(`模板不存在：${id}`), { status: 404 });
+			if (card.kind !== 'domain' && card.kind !== 'variant') {
+				throw Object.assign(new Error('只有岗位（domain / variant）有记忆；base / 环境 / 主脑都不写记忆'), { status: 400 });
+			}
+			return card;
+		};
+		const memorySnapshot = async (id: string) => {
+			const [doc, entries] = await Promise.all([readMemoryDoc(id), readMemoryEntries(id)]);
+			return {
+				id,
+				doc: doc ?? '',
+				chars: (doc ?? '').length,
+				max: MEMORY_DOC_MAX,
+				// 新条目在前：页面先看最近发生了什么；完整 journal 仍在磁盘上。
+				entries: entries.slice(-20).reverse(),
+			};
+		};
+
+		if (req.method === 'GET' && path === '/api/agents/memory') {
+			try {
+				const card = await memoryCard(url.searchParams.get('id'));
+				return json(res, 200, await memorySnapshot(card.id));
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/agents/memory') {
+			const body = await readBody(req);
+			try {
+				const card = await memoryCard(body.id);
+				const doc = String(body.doc ?? '');
+				// 空正文 = 清空。写入走 hub 的同一道门（长度 / 密钥校验、.bak、tmp+rename）。
+				if (doc.trim()) await writeMemoryDoc(card.id, doc);
+				else await clearMemoryDoc(card.id);
+				return json(res, 200, await memorySnapshot(card.id));
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		/* --------------------------- 共享提示词段 --------------------------- */
+
+		if (req.method === 'POST' && path === '/api/agents/shared-sections') {
+			const body = await readBody(req);
+			try {
+				const section = await saveSharedSection(body.name, body.text);
+				return json(res, 200, { ok: true, section, sharedSections: await sharedSectionsPayload() });
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/agents/shared-sections/delete') {
+			const body = await readBody(req);
+			try {
+				const name = String(body.name ?? '').trim();
+				const users = (await listAgents()).filter((card) => (card.sections ?? []).includes(name)).map((card) => card.id);
+				if (users.length) {
+					return json(res, 409, {
+						error: `还有 ${users.length} 张卡在用 ${name}：${users.join(', ')}。先在那些卡的提示词段里取消勾选`,
+					});
+				}
+				await deleteSharedSection(name);
+				return json(res, 200, { ok: true, sharedSections: await sharedSectionsPayload() });
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/agents/shared-sections/promote') {
+			const body = await readBody(req);
+			try {
+				const result = await promoteSectionToShared(
+					String(body.id ?? ''),
+					String(body.name ?? ''),
+					String(body.text ?? ''),
+				);
+				return json(res, 200, {
+					ok: true,
+					card: result.card,
+					section: result.shared,
+					sharedSections: await sharedSectionsPayload(),
+				});
 			} catch (error) {
 				return json(res, Number((error as any)?.status) || 400, {
 					error: error instanceof Error ? error.message : String(error),
@@ -1483,6 +1614,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 await initWorkspaces();
 await initWorktrees();
+await initSharedSections();
 
 // 中枢只拿到形状，不 import chat/agents：避免 hub ⇄ chat ⇄ agents 的环。
 const writeTools = new Set(toolNamesWithTag('write'));

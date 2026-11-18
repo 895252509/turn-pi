@@ -23,6 +23,7 @@ make check-web      # tsc + 构建 + happy-dom 冒烟（不需要浏览器）
 |---|---|
 | `runtime/agents/*/CARD.md`、`server/agents.ts` | `npm run check:agent-card` |
 | `server/agent-spec.ts` | `npm run check:agent-spec` |
+| `server/shared-sections.ts`、共享段接口 | `npm run check:shared-sections` |
 | `server/mcp.ts`、`/api/mcp/*` | `npm run check:mcp`（会真连服务器，离线环境请加超时） |
 | `server/git.ts`、Git tab | `npm run check:git-panel` |
 | `server/worktrees.ts`、依赖共享 | `npm run check:worktree-deps` |

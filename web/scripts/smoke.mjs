@@ -764,6 +764,7 @@ const queueCalls = [];
 /** Agent 模块：预览 / 保存的请求体 */
 let agentPreviewCalls = 0;
 const agentSaveCalls = [];
+const agentMemorySaveCalls = [];
 const agentsMock = [
 	{
 		id: 'base',
@@ -790,6 +791,8 @@ const agentsMock = [
 		domain: 'hr',
 		tools: ['read', 'grep'],
 		skills: ['bundle-a'],
+		sections: ['agent-notes'],
+		sectionTexts: { 'agent-notes': '岗位专属口径：先读再改。' },
 		model: 'opencode-go/deepseek-v4.1-flash',
 		thinking: 'high',
 		status: 'active',
@@ -809,6 +812,14 @@ const agentToolsMock = [
 	{ name: 'read', label: 'Read', description: 'read files' },
 ];
 const agentSkillsMock = [{ id: 'bundle-a', state: 'active', version: '3', main: 'read → report', injected: true }];
+let sharedSectionsMock = [
+	{
+		name: 'product-facts',
+		text: '共享正文：这个产品只认已记录的口径。',
+		chars: 19,
+		usedBy: ['agent-hr'],
+	},
+];
 const json = (body, status = 200) =>
 	new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -894,7 +905,63 @@ globalThis.fetch = async (url, options = {}) => {
 			tools: agentToolsMock,
 			skills: agentSkillsMock,
 			pinnedTools: ['record_method', 'cred_list', 'cred_use'],
+			promptSections: ['docs', 'agent'],
+			sharedSections: sharedSectionsMock,
 		});
+	}
+	if (path === '/api/agents/shared-sections' && method === 'POST') {
+		const name = String(body?.name ?? '').trim();
+		const text = String(body?.text ?? '').trim();
+		const existing = sharedSectionsMock.find((section) => section.name === name);
+		if (existing) {
+			existing.text = text;
+			existing.chars = text.length;
+		} else {
+			sharedSectionsMock = [...sharedSectionsMock, { name, text, chars: text.length, usedBy: [] }];
+		}
+		return json({ ok: true, section: sharedSectionsMock.find((section) => section.name === name), sharedSections: sharedSectionsMock });
+	}
+	if (path === '/api/agents/shared-sections/delete' && method === 'POST') {
+		sharedSectionsMock = sharedSectionsMock.filter((section) => section.name !== body?.name);
+		return json({ ok: true, sharedSections: sharedSectionsMock });
+	}
+	if (path === '/api/agents/shared-sections/promote' && method === 'POST') {
+		const name = String(body?.name ?? '').trim();
+		const text = String(body?.text ?? '').trim();
+		const card = agentsMock.find((item) => item.id === body?.id) ?? agentsMock[1];
+		if (card.sectionTexts) delete card.sectionTexts[name];
+		card.sections = [...new Set([...(card.sections ?? []), name])];
+		sharedSectionsMock = [
+			...sharedSectionsMock.filter((section) => section.name !== name),
+			{ name, text, chars: text.length, usedBy: [card.id] },
+		];
+		return json({ ok: true, card, sharedSections: sharedSectionsMock });
+	}
+	if (path === '/api/agents/memory' && method === 'GET') {
+		const doc = '可复用做法\n- 先读再改';
+		return json({
+			id: 'agent-hr',
+			doc,
+			chars: doc.length,
+			max: 4096,
+			entries: [
+				{
+					ts: 1730000000000,
+					taskId: 't-mem0001',
+					agent: 'agent-hr',
+					outcome: 'done',
+					did: '改完薪酬分摊口径',
+					how: '先读再改',
+					pitfalls: ['口径只认已记录'],
+					tools: ['read'],
+				},
+			],
+		});
+	}
+	if (path === '/api/agents/memory' && method === 'POST') {
+		agentMemorySaveCalls.push(body);
+		const doc = String(body?.doc ?? '');
+		return json({ id: body?.id ?? 'agent-hr', doc, chars: doc.length, max: 4096, entries: [] });
 	}
 	if (path === '/api/agents/preview') {
 		agentPreviewCalls += 1;
@@ -3059,6 +3126,63 @@ assert($$('.agents-pick').length === 2, '列出 base 与岗位两个模板');
 assert($('.agents-pick.on') !== null, '默认选中第一个可编辑模板');
 await waitFor('dry-run 预览返回', () => $('.agents-budget p') !== null, 4000);
 assert(agentPreviewCalls > 0, '打开 Agent 页就会请求 dry-run 预览');
+await waitFor('岗位记忆加载', () => $('#agent-memory')?.value.includes('可复用做法'), 4000);
+assert($('.agents-memory-log') !== null, '岗位记忆卡列出 journal 历史（只读）');
+assert($('.agents-add-section') !== null, '提示词段可以新增自定义段');
+// 共享段只读：能在列表里勾选和预览，但不能就地编辑
+assert($('.agents-shared-section') !== null, '共享段出现在提示词段列表里');
+assert($('.agents-shared-section textarea') === null, '共享段不能在列表里直接编辑');
+$('.agents-shared-preview').click();
+await waitFor('展开共享段预览', () => $('.agents-shared-section .agents-pre') !== null);
+assert(text('.agents-shared-section .agents-pre').includes('共享正文'), '共享段可预览正文');
+// agent 自有段可以升级为共享；升级后正文从卡里消失，只剩共享引用
+assert($('.agents-custom-section .agents-promote-section') !== null, 'agent 自有段有「升级为共享」按钮');
+assert($('.agents-custom-section .agents-promote-section').classList.contains('ghost'), '升级为共享按钮复用 .ghost');
+const previousAgentConfirm = window.confirm;
+window.confirm = () => true;
+$('.agents-custom-section .agents-promote-section').click();
+await waitFor('升级为共享段', () => !document.querySelector('.agents-custom-section'), 3000);
+window.confirm = previousAgentConfirm;
+assert(
+	$('.agents-shared-section strong')?.textContent === 'product-facts' ||
+		Array.from(document.querySelectorAll('.agents-shared-section strong')).some((el) => el.textContent === 'agent-notes'),
+	'升级后出现同名共享段',
+);
+// 共享段管理弹窗：全局增删改入口
+$('.agents-shared-manage').click();
+await waitFor('打开共享段管理', () => $('.shared-sections-dialog') !== null);
+assert($$('.shared-section-row').length >= 2, '共享段管理列出已有段 + 新增表单');
+// 新 UI 不能出现裸控件：输入框 / 多行 / 按钮都走站内主题件
+assert($('#agent-memory')?.className.includes('agents-textarea'), '记忆多行输入复用 .agents-textarea');
+assert($('.agents-shared-manage')?.classList.contains('ghost'), '共享段管理按钮复用 .ghost');
+assert($('.agents-shared-preview')?.classList.contains('ghost'), '共享段预览按钮复用 .ghost');
+assert(
+	$$('.shared-sections-dialog textarea').every((el) => el.className.includes('agents-textarea')),
+	'共享段弹窗的多行输入都复用 .agents-textarea',
+);
+assert(
+	$$('.shared-sections-dialog input:not([type="checkbox"])').every((el) => el.className.includes('agents-input')),
+	'共享段弹窗的文本输入都复用 .agents-input',
+);
+assert(
+	$$('.shared-sections-dialog button').every((el) =>
+		['ghost', 'primary', 'icon-btn'].some((name) => el.classList.contains(name)),
+	),
+	'共享段弹窗的按钮都复用 .ghost / .primary / .icon-btn',
+);
+$('.skill-detail-close').click();
+await waitFor('关闭共享段管理', () => $('.shared-sections-dialog') === null);
+// 记忆独立于 CARD 保存：编辑 MEMORY.md 走 /api/agents/memory
+const setMemoryText = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+setMemoryText?.call($('#agent-memory'), '新的方法论');
+$('#agent-memory').dispatchEvent(new window.Event('input', { bubbles: true }));
+await waitFor(
+	'记忆保存按钮可点',
+	() => $('.agents-memory-actions button.primary') && !$('.agents-memory-actions button.primary').disabled,
+);
+$('.agents-memory-actions button.primary').click();
+await waitFor('保存岗位记忆', () => agentMemorySaveCalls.length > 0, 3000);
+assert(agentMemorySaveCalls.at(-1).doc === '新的方法论', '记忆保存把 MEMORY.md 正文发给后端');
 assert(text('.agents-budget p').includes('tokens'), '预览给出首轮 token 预算');
 assert($$('.agents-preview-block').length >= 3, '预览分块展示工具/技能/提示词');
 // 技能只列名字（不再铺 description），一行一个、右侧「查看」打开原文 + 中文对照

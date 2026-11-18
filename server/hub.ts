@@ -1392,6 +1392,21 @@ export async function writeMemoryDoc(agentId: string, text: string): Promise<{ c
 	return { chars: body.length };
 }
 
+/** 删掉 MEMORY.md：Agent 页的「清空」入口。旧内容先留 `.bak`，和覆盖写一样可回看。 */
+export async function clearMemoryDoc(agentId: string): Promise<void> {
+	if (!SAFE_AGENT_ID.test(agentId)) throw hubError('E_AGENT', `岗位 id 不合法：${agentId}`);
+	const file = memoryDocFile(agentId);
+	try {
+		const old = await readFile(file, 'utf8');
+		await writeFile(`${file}.bak`, old, 'utf8');
+	} catch {
+		/* 没有旧版 */
+	}
+	await unlink(file).catch((error) => {
+		if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+	});
+}
+
 /** `hub_memory` 的 read：方法论 + 最近 6 条任务，不包 XML（工具结果是数据）。 */
 export async function readMemoryBrief(agentId: string): Promise<string> {
 	const doc = await readMemoryDoc(agentId);

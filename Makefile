@@ -82,6 +82,7 @@ docker-cli:
 check:
 	@node --experimental-strip-types --no-warnings scripts/check-server.mjs
 	@node --experimental-strip-types --no-warnings scripts/check-search.mjs
+	@node scripts/check-shared-sections.mjs
 	@node scripts/check-routes.mjs
 
 check-web:

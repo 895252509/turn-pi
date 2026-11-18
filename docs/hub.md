@@ -64,6 +64,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 - `runtime/agents/<id>/memory/MEMORY.md`，agent 自己维护；覆盖写，上一版留 `.bak`。
 - `hub_memory`：`{op:'read'}` 返回 MEMORY.md + 最近 6 条流水；`{op:'write', text}` 原子覆盖写。
+- Agent 页的「岗位记忆」卡也能直接编辑 MEMORY.md（`GET/POST /api/agents/memory`）：同样走长度 / 密钥校验、`.bak` 和 tmp+rename；journal 只读，不能从页面改历史。
 - 上限 4096 字符（≈1k tokens），超了让模型自己删，不静默截断；空写、疑似密钥拒绝。
 - 只对**下一个班次**生效：本会话中途写的，靠工具结果本身进上下文。
 
