@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Plus, Save, Share2, Trash2, X } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { ActionButton } from '@/components/ui/action-button';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import { api } from '@/lib/api';
 import type { AgentSharedSection } from '@/lib/types';
 
@@ -112,9 +116,14 @@ export function SharedSectionsDialog({
 							<p>全局一份正文。勾选它的 agent 共用；改这里会影响所有使用方，下一轮预览 / 新会话生效。</p>
 						</div>
 					</div>
-					<button type="button" className="icon-btn skill-detail-close" aria-label="关闭共享段管理" onClick={onClose}>
+					<Button
+						variant="unstyled"
+						className="icon-btn skill-detail-close"
+						aria-label="关闭共享段管理"
+						onClick={onClose}
+					>
 						<X aria-hidden="true" />
-					</button>
+					</Button>
 				</header>
 
 				<div className="shared-sections-body">
@@ -135,9 +144,8 @@ export function SharedSectionsDialog({
 											{section.chars} 字符 ·{' '}
 											{section.usedBy.length ? `${section.usedBy.length} 张卡在用` : '没有卡在用'}
 										</small>
-										<button
-											type="button"
-											className="ghost"
+										<ActionButton
+											tone="danger"
 											onClick={() => remove(section.name)}
 											disabled={disabled || section.usedBy.length > 0}
 											title={
@@ -148,18 +156,17 @@ export function SharedSectionsDialog({
 										>
 											<Trash2 aria-hidden="true" />
 											删除
-										</button>
-										<button
-											type="button"
-											className="primary"
+										</ActionButton>
+										<ActionButton
+											tone="primary"
 											onClick={() => save(section.name)}
 											disabled={disabled || !changed}
 										>
 											<Save aria-hidden="true" />
 											{busy === section.name ? '保存中…' : '保存'}
-										</button>
+										</ActionButton>
 									</div>
-									<textarea
+									<Textarea
 										className="agents-textarea"
 										value={text}
 										rows={6}
@@ -187,7 +194,7 @@ export function SharedSectionsDialog({
 						</div>
 						<div className="agents-row">
 							<label htmlFor="shared-section-name">段名</label>
-							<input
+							<Input
 								id="shared-section-name"
 								className="agents-input"
 								value={newName}
@@ -196,7 +203,7 @@ export function SharedSectionsDialog({
 								onChange={(event) => setNewName(event.target.value)}
 							/>
 						</div>
-						<textarea
+						<Textarea
 							className="agents-textarea"
 							value={newText}
 							rows={5}
@@ -206,15 +213,14 @@ export function SharedSectionsDialog({
 						/>
 						<div className="shared-section-actions">
 							<span className="agents-hint">小写字母开头；内置段名（docs / agent）不能占用。</span>
-							<button
-								type="button"
-								className="primary"
+							<ActionButton
+								tone="primary"
 								onClick={create}
 								disabled={busy !== null || !newName.trim() || !newText.trim()}
 							>
 								<Plus aria-hidden="true" />
 								{busy === '__new__' ? '新增中…' : '新增共享段'}
-							</button>
+							</ActionButton>
 						</div>
 					</section>
 				</div>

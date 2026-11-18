@@ -953,6 +953,39 @@ button.ghost {
 }
 button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 
+/* ---------- 紧凑行内动作按钮（图标 + 文本 / 纯图标） ---------- */
+.ui-action {
+	display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+	padding: 4px 9px; border: 1px solid var(--line); border-radius: 7px;
+	background: transparent; color: var(--text); cursor: pointer;
+	font: 11px/1.35 var(--sans); white-space: nowrap;
+	transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.ui-action svg { width: 12px; height: 12px; flex: none; }
+.ui-action:hover:not(:disabled) {
+	border-color: var(--accent); color: var(--accent);
+	background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.ui-action:disabled { opacity: 0.45; cursor: not-allowed; }
+.ui-action-primary {
+	color: var(--accent);
+	border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+	background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.ui-action-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.ui-action-danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 28%, var(--line)); }
+.ui-action-danger:hover:not(:disabled) {
+	border-color: var(--err); color: var(--err);
+	background: color-mix(in srgb, var(--err) 8%, transparent);
+}
+.ui-action-icon { width: 24px; height: 24px; padding: 0; }
+.ui-action-icon svg { width: 12px; height: 12px; }
+
+@media (max-width: 900px) {
+	.ui-action { padding: 7px 10px; font-size: 12px; }
+	.ui-action-icon { width: 30px; height: 30px; padding: 0; }
+}
+
 
 .card {
 	background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;

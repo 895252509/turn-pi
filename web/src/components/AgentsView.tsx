@@ -20,6 +20,9 @@ import {
 import { MobileModuleStrip } from '@/components/MobileModuleStrip';
 import { SharedSectionsDialog } from '@/components/SharedSectionsDialog';
 import { SkillDocDialog } from '@/components/SkillDocDialog';
+import { ActionButton } from '@/components/ui/action-button';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { api } from '@/lib/api';
 import { useStore } from '@/lib/store';
@@ -937,7 +940,7 @@ export function AgentsView() {
 							</h3>
 							{memoryKind ? (
 								<>
-									<textarea
+									<Textarea
 										id="agent-memory"
 										className="agents-textarea agents-memory-textarea"
 										value={memoryDoc}
@@ -952,24 +955,21 @@ export function AgentsView() {
 										<span className="agents-hint">
 											MEMORY.md 在新会话开始时注入一次（上限 {memory?.max ?? 4096} 字符）；这里保存后，下一个班次生效。
 										</span>
-										<button
-											type="button"
-											className="ghost"
+										<ActionButton
 											onClick={clearMemory}
 											disabled={!memory || memorySaving || (!memoryDoc && !memory.doc)}
 										>
 											<Trash2 aria-hidden="true" />
 											清空
-										</button>
-										<button
-											type="button"
-											className="primary"
+										</ActionButton>
+										<ActionButton
+											tone="primary"
 											onClick={() => saveMemory()}
 											disabled={!memory || memorySaving || memoryDoc.trim() === memory.doc.trim()}
 										>
 											<Save aria-hidden="true" />
 											{memorySaving ? '保存中…' : '保存记忆'}
-										</button>
+										</ActionButton>
 									</div>
 									{memory?.entries.length ? (
 										<details className="agents-preview-block agents-memory-log">
@@ -1004,15 +1004,14 @@ export function AgentsView() {
 								<Layers aria-hidden="true" />
 								提示词段
 								<span>{draft.sections.length ? `${draft.sections.length} 个生效` : '不覆盖'}</span>
-								<button
-									type="button"
-									className="ghost agents-shared-manage"
+								<ActionButton
+									className="agents-shared-manage"
 									onClick={() => setSharedOpen(true)}
 									title="管理全局共享段：新增、编辑、删除"
 								>
 									<Share2 aria-hidden="true" />
 									共享段管理
-								</button>
+								</ActionButton>
 							</h3>
 							{(payload?.promptSections ?? []).length ? (
 								<div className="tools-toggle">
@@ -1047,13 +1046,12 @@ export function AgentsView() {
 															{section.usedBy.length ? ` · ${section.usedBy.length} 张卡在用` : ''}
 														</small>
 													</label>
-													<button
-														type="button"
-														className="ghost agents-shared-preview"
+													<ActionButton
+														className="agents-shared-preview"
 														onClick={() => setSharedPreview(open ? null : section.name)}
 													>
 														{open ? '收起' : '预览'}
-													</button>
+													</ActionButton>
 												</div>
 												{open ? <pre className="agents-pre">{section.text}</pre> : null}
 											</div>
@@ -1075,25 +1073,25 @@ export function AgentsView() {
 													<strong>{name}</strong>
 												</label>
 												<span className="agents-badge">{Math.ceil(text.length / 4)} tokens</span>
-												<button
-													type="button"
-													className="ghost agents-promote-section"
+												<ActionButton
+													className="agents-promote-section"
 													onClick={() => promoteSection(name)}
 													title="升级为共享段：正文移到全局，之后只能在共享段管理里改"
 												>
 													<ArrowUpRight aria-hidden="true" />
 													升级为共享
-												</button>
-												<button
-													type="button"
-													className="ghost"
+												</ActionButton>
+												<ActionButton
+													tone="danger"
+													iconOnly
 													onClick={() => removeSection(name)}
 													title="删除这个自定义段（正文和引用一起删）"
+													aria-label={`删除自定义段 ${name}`}
 												>
 													<Trash2 aria-hidden="true" />
-												</button>
+												</ActionButton>
 											</div>
-											<textarea
+											<Textarea
 												className="agents-textarea"
 												value={text}
 												rows={5}
@@ -1109,7 +1107,7 @@ export function AgentsView() {
 								<div className="agents-custom-section on">
 									<div className="agents-row">
 										<label htmlFor="agent-section-name">段名</label>
-										<input
+										<Input
 											id="agent-section-name"
 											className="agents-input"
 											value={newSection.name}
@@ -1118,7 +1116,7 @@ export function AgentsView() {
 											onChange={(event) => setNewSection({ ...newSection, name: event.target.value })}
 										/>
 									</div>
-									<textarea
+									<Textarea
 										className="agents-textarea"
 										value={newSection.text}
 										rows={5}
@@ -1130,23 +1128,20 @@ export function AgentsView() {
 										<span className="agents-hint">
 											段名会成为系统提示词的 &lt;name&gt; 块；只能小写字母开头，避免和内置段重名。
 										</span>
-										<button type="button" className="ghost" onClick={() => setNewSection(null)}>
-											取消
-										</button>
-										<button type="button" className="primary" onClick={addSection}>
+										<ActionButton onClick={() => setNewSection(null)}>取消</ActionButton>
+										<ActionButton tone="primary" onClick={addSection}>
 											加入这张卡
-										</button>
+										</ActionButton>
 									</div>
 								</div>
 							) : (
-								<button
-									type="button"
-									className="ghost agents-add-section"
+								<ActionButton
+									className="agents-add-section"
 									onClick={() => setNewSection({ name: '', text: '' })}
 								>
 									<Plus aria-hidden="true" />
 									新增自定义段
-								</button>
+								</ActionButton>
 							)}
 
 							<p className="agents-hint">
