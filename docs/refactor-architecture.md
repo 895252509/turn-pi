@@ -1,6 +1,6 @@
 # 装配 / 会话 / 中枢 一次性重构 · 目标架构
 
-> 状态：设计基线（未实现）
+> 状态：S0–S2 已完成（行为冻结基线全绿）；S3–S6 待做
 > 基线提交：`cf4cbd9`（文中行号会随代码漂移，符号名稳定）
 > 关系：本文不动 `docs/hub-decisions.md` 的语义，只重新划它的**代码边界**；P0/P1/P2 已落地，本文的窗口是 **P3 之前**。
 
@@ -292,7 +292,7 @@ interface AssemblyResult {
 - `task`：卡里**没有**选 `hub_report`，但有 `taskId` → 工具被**授予**（11 个工具）；
 - `orchestrator`：卡里**选了** `hub_report` / `hub_say`，但没有 taskId → 工具被**过滤**（`omitted` 各一条）。
 
-### 4.3 S2 的预期变化清单（expected-diff，需人工确认）
+### 4.3 S2 的预期变化清单（已落地，golden 已按新 preview 重录）
 
 | 卡 / 场景 | 现在（preview） | S2 之后 |
 |---|---|---|
@@ -310,6 +310,9 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 
 | 切片 | 内容 | 行为变化 | 验收 |
 |---|---|---|---|
+| ✅ S0 | 本文 + 架构规则检查 + 行为冻结 golden | 无 | `check:architecture` 6 条规则；golden 5 个用例 |
+| ✅ S1 | `paths`/`model-runtime`/`agent-defaults`/`agent-types`/`agent-cards`/`tool-discovery`；解 chat⇄agents 环 | 无 | golden 逐项相等；`check:hub*` 全绿 |
+| ✅ S2 | `capabilities`（grant/filter/assumed）+ `agent-assembly`（resolve/create 两段）；预览与 live 同一路径；发现段改 loader 枚举 | preview 有 4 处预期变化（§4.3），live 不变 | golden live 相等；`check:assembly` 加“预览=真会话”断言；`check:agent-spec` 64 项全绿 |
 | **S0** | 本文 + `scripts/check-architecture.mjs`（6 条硬规则）+ `scripts/check-refactor-golden.mjs`（行为冻结基线）+ `package.json` 加两个 script | 无 | 架构脚本先红（列出当前违规）；golden 录制成功并两次一致。三组基线归属：grant/filter → 已在 golden；report 失败重试 → S4；只读+MCP → S6 expected-diff |
 | **S1** | L0 抽离：`paths.ts`、`model-runtime`、`agent-defaults`、`agent-types`、`agent-cards`（含 `Principal`/`Scope` 类型）；`agents.ts` 去 chat import；chat 的动态 import 改走 `agent-cards` | 无 | golden 不变；`check:agent-card` / `check:tools` / `check:skills` / typecheck |
 | **S2** | `capabilities.ts`（grant / filter 规则表 + `assumed`）+ `agent-assembly.ts` + `FactsSource`；Chat 与 preview 都改调；`tool-discovery` 改为 loader 枚举（不再建会话）+ 脚本探测 | live 不变；preview 有**预期变化**（见下） | golden 里 live 逐项相等；preview 单独 `expected-diff`；发现段新旧输出逐项相等；grant / filter 对偶用例全绿 |
@@ -359,6 +362,14 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 - 不做通用 DI 容器、事件总线、插件系统。
 
 ---
+
+### 4.4 已知基线问题（不是本次重构引入）
+
+| 检查 | 现象 | 归属 |
+|---|---|---|
+| `check-tools` | 环境卡 `model/thinking` 断言失败（宿主机 runtime 里已有 environment CARD） | 重构前就红（S1 前已验证） |
+| `check-workspace-tools` | `chat.setTools is not a function`（脚本引用了已移除的 API） | 重构前就红，S6 一并修 |
+| `check-hub` | “P0 取消与新派活并发”偶发失败（FIFO 时序），重跑稳定通过 | 既有 flake，与重构无关 |
 
 ## 9. 风险与回退
 
