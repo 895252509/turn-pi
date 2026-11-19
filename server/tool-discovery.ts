@@ -5,16 +5,13 @@
  * 从 agents.ts 拆出来是为了让 chat 能静态 import（不再 `await import('./agents.ts')`），
  * 同时把「预览」与「注册表」两件事分开。
  */
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { createAgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { AGENT_DIR, TOOLS_CACHE_FILE } from './paths.ts';
-import { MODEL_ID, PROVIDER } from './agent-defaults.ts';
 import type { AgentToolInfo } from './agent-types.ts';
 import { MCP_ENABLED, readMcpFile } from './mcp.ts';
 import { createSessionLoader } from './session-config.ts';
 import { createCustomTools } from './custom-tools.ts';
-import { getRuntime } from './model-runtime.ts';
 import {
 	mergeDiscoveredTools,
 	staticToolSpecs,
@@ -119,18 +116,22 @@ export function toolSpecsSource(): 'discovered' | 'static' {
 }
 
 /**
- * 建一个**不带 allowlist** 的 dry-run 会话问 SDK 要工具清单。
+ * 枚举扩展注册的工具。
  *
- * 不带 allowlist 是关键：带 allowlist 时 `_isAllowedTool` 会把第三方扩展注册的工具
- * 直接滤掉，页面就永远看不到“可配但未启用”的工具。
+ * 以前这条路径要建一个**不带 allowlist** 的 dry-run 会话（`createAgentSession`），
+ * 因为带 allowlist 时 SDK 会把第三方扩展的工具滤掉。但枚举本身不需要会话：
+ * `loader.getExtensions()` 返回的就是会话装载时用的同一份 `LoadExtensionsResult`，
+ * `RegisteredTool.definition` 里有 name/label/description/parameters/exposure/namespace。
+ *
+ * 两个已知边界（写在这里，免得以后当成 bug 查）：
+ *   - SDK 的 base tools 不在扩展里，静态段（`staticToolSpecs`）负责；
+ *   - 在 `tool_call` 里晚注册的工具，加载期枚举不到（会话发现同样看不到）。
+ * `scripts/check-tool-registry.mjs` 用一次真会话对比两边，盯住漂移。
  */
 export async function discoverToolSpecs(force = false): Promise<ToolSpec[]> {
 	ensureSpecCacheFromDisk();
 	if (!force && specCache && Date.now() - specCache.at < 60_000) return specCache.specs;
 	try {
-		const runtime = await getRuntime();
-		const model = runtime.getModel(PROVIDER, MODEL_ID);
-		if (!model) throw new Error('模型不可用');
 		const loader = createSessionLoader({
 			cwd: process.cwd(),
 			agentDir: AGENT_DIR,
@@ -139,43 +140,39 @@ export async function discoverToolSpecs(force = false): Promise<ToolSpec[]> {
 			codemode: 'auto',
 		});
 		await loader.reload();
-		const created = await createAgentSession({
+		const discovered: DiscoveredTool[] = [];
+		for (const extension of loader.getExtensions?.()?.extensions ?? []) {
+			for (const registered of extension.tools?.values?.() ?? []) {
+				const definition = registered.definition;
+				if (!definition?.name) continue;
+				discovered.push({
+					name: definition.name,
+					label: definition.label,
+					description: definition.description,
+					parameters: definition.parameters,
+					kind: 'extension',
+					source: registered.sourceInfo?.path,
+					exposure: definition.exposure,
+					namespace: definition.namespace,
+				});
+			}
+		}
+		// 我们自己的 SDK 自定义工具：定义本身就是 schema，不需要会话。
+		for (const tool of createCustomTools({
+			chatId: 'tool-registry',
+			sessionId: 'tool-registry',
 			cwd: process.cwd(),
-			agentDir: AGENT_DIR,
-			modelRuntime: runtime,
-			model,
-			// 故意不传 tools：要枚举“全部注册过的工具”，不是“这个 agent 装了哪些”。
-			customTools: createCustomTools({
-				chatId: 'tool-registry',
-				sessionId: 'tool-registry',
-				cwd: process.cwd(),
-				emit() {},
-				turn: () => 1,
-			}),
-			resourceLoader: loader,
-			sessionManager: SessionManager.inMemory(),
-		});
-		const all: any[] = created.session.getAllTools?.() ?? [];
-		created.session.dispose?.();
-		const discovered: DiscoveredTool[] = all.map((tool) => {
-			const source = String(tool?.sourceInfo?.source ?? '');
-			const kind = source === 'builtin' ? 'builtin' : source === 'sdk' ? 'sdk' : 'extension';
-			return {
-				name: String(tool.name),
-				label: tool.label ? String(tool.label) : undefined,
-				description: tool.description ? String(tool.description) : undefined,
+			emit() {},
+			turn: () => 1,
+		})) {
+			discovered.push({
+				name: tool.name,
+				label: tool.label,
+				description: tool.description,
 				parameters: tool.parameters,
-				kind,
-				source: tool?.sourceInfo?.path ? String(tool.sourceInfo.path) : undefined,
-				exposure: tool?.exposure ? String(tool.exposure) : undefined,
-				namespace: tool?.namespace
-					? {
-							name: String(tool.namespace.name),
-							description: tool.namespace.description ? String(tool.namespace.description) : undefined,
-						}
-					: undefined,
-			};
-		});
+				kind: 'sdk',
+			});
+		}
 		const specs = [...mergeDiscoveredTools(discovered), ...mcpServerSpecs()];
 		specCache = { at: Date.now(), specs, source: 'discovered' };
 		persistSpecCache(specCache);

@@ -8,26 +8,22 @@
  * 「把提示词再拼一遍」的分叉正是这个页面要消除的东西（S2 会把它也并进 assembly）。
  */
 import { createHash } from 'node:crypto';
-import { createAgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { AGENT_DIR } from './paths.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
 import type { AgentCard, AgentCardSpec, AgentToolInfo, AgentPreview, PreviewFacts } from './agent-types.ts';
 import { ENV_AGENT_ID } from './agent-types.ts';
 import {
 	SECTIONS,
-	createSpecSectionsApplier,
 	resolveAgentSpec,
-	specLoaderOptions,
 	specSections,
 } from './agent-spec.ts';
-import { createSessionLoader } from './session-config.ts';
 import { availableSkills } from './skill-blocks.ts';
-import { createCustomTools } from './custom-tools.ts';
 import { loadSkillComposition } from './skills.ts';
 import { MCP_ENABLED } from './mcp.ts';
 import { getRuntime } from './model-runtime.ts';
 import { cachedToolSpecs } from './tool-discovery.ts';
-import { applyToolFacts, resolveToolSelection } from './tools.ts';
+import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
 import { taskPrompt } from './hub.ts';
 import { asString, asStringList, asTextMap } from './agent-cards.ts';
 
@@ -63,16 +59,6 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	const model = runtime.getModel(provider, rest.join('/'));
 	if (!model) throw Object.assign(new Error(`未知模型：${modelKey}`), { status: 400 });
 
-	// 技能只有一条投递通道：原生（按需）。不注入正文，所以 skills 桶恒 0。
-	// 预览与真会话用同一份自定义工具定义（stub host：只读 schema，不执行）。
-	const customTools = createCustomTools({
-		chatId: 'preview',
-		sessionId: 'preview',
-		cwd: process.cwd(),
-		emit() {},
-		turn: () => 1,
-	});
-	const registryNames = cachedToolSpecs().map((tool) => tool.name);
 	const warnings: string[] = [];
 	if ((Array.isArray(input.mcp) ? input.mcp : []).length) {
 		warnings.push('MCP 工具在连接后按命名空间注入，dry-run 预览未计入它们的 schema 与 token');
@@ -122,6 +108,11 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 				),
 				codemode,
 				asTask,
+				// 缓存键必须覆盖所有会影响结果的输入：以前漏了 mcp / excludeTools / 卡类型。
+				mcp: asStringList(input.mcp),
+				excludeTools: asStringList((input as any).excludeTools),
+				kind: asString((input as any).kind),
+				memoryAgentId: asString((input as any).kind) === 'domain' || asString((input as any).kind) === 'variant' ? id : '',
 				model: modelKey,
 				skillPaths,
 				skillTrust: skillEntries.map((entry) => `${entry.name}:${entry.trust}`),
@@ -131,76 +122,67 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	const cached = previewCache.get(key);
 	if (cached) return cached;
 
-	// 两层：卡选定（与事实无关）→ 按事实生效。预览必须走和运行时同一个 resolve/apply，
-	// 否则页面上那套工具集就是另一条拼装路径的产物 —— 而分叉正是这个页面要消除的东西。
+	// 与真会话同一条装配路径：facts 未知（还没选工作区）用 null，不用 false。
 	const registry = cachedToolSpecs();
-	const selection = resolveToolSelection({
-		tools,
-		mcp: asStringList(input.mcp),
+	const kind = asString((input as any).kind) || undefined;
+	const resolved = resolveAssembly({
+		card: { ...(input as any), id },
+		agentId: id,
+		domain: asString(input.domain) || 'general',
+		cwd: process.cwd(),
+		agentDir: AGENT_DIR,
+		modelRuntime: runtime,
+		model,
+		registry,
+		desiredTools: tools,
 		excludeTools: asStringList((input as any).excludeTools),
-		registry,
+		sectionTable: specSections(resolveAgentSpec({ ...(input as any), id })),
+		skillEntries,
+		skillPaths,
+		codemode,
+		facts: {
+			// 工作区还没选：只读与 MCP 是未知，不是 false。未知会进 assumed，不冒充已确认。
+			readonly: null,
+			codemode,
+			mcpEnabled: null,
+			taskId: asTask ? 'preview-task' : undefined,
+			cardKind: kind,
+			memoryAgentId: kind === 'domain' || kind === 'variant' ? id : undefined,
+		},
+		// 预览不连 MCP：loader 不该为了看一眼工具去起 stdio 子进程。
+		mcpEnabled: false,
+		customToolsHost: {
+			chatId: 'preview',
+			sessionId: 'preview',
+			cwd: process.cwd(),
+			emit() {},
+			turn: () => 1,
+			cardKind: kind,
+			agentId: id,
+			domain: asString(input.domain) || 'general',
+		},
+		sessionManager: SessionManager.inMemory(),
 	});
-	const effective = applyToolFacts(
-		selection,
-		// readonly / mcp 开关在 Agent 页还不知道（工作区还没选），只算能算的那部分。
-		{ readonly: false, codemode, mcpEnabled: MCP_ENABLED, taskId: asTask ? 'preview-task' : undefined },
-		registry,
-	);
-	const effectiveTools = effective.tools;
-	const omitted = [...selection.omitted, ...effective.omitted];
+	const effectiveTools = resolved.capability.tools;
+	const omitted = resolved.capability.omitted;
 	// 技能正文靠模型自己 read SKILL.md：没有 read / bash 的卡，清单看得见、正文读不到。
-	// 必须等 effectiveTools 解析完再判：放在上面那段 try 里会撞上 TDZ（const 还没初始化），
-	// 报错又会被同一个 catch 错归成「技能库加载失败」。
 	if (skillEntries.length && !effectiveTools.includes('read') && !effectiveTools.includes('bash')) {
 		warnings.push('钉了技能但没有 read / bash：模型能看到技能清单，却读不到 SKILL.md 正文');
 	}
 
 	let system = '';
 	let toolsText = '';
-	let sectionTable: Record<string, string> = {};
+	let sectionTable: Record<string, string> = resolved.sectionTable;
 	let perTool: { name: string; tokens: number }[] = [];
 	let activeTools: string[] = [];
 	let contextWindow = Number(model.contextWindow ?? 0);
 	let degraded: string | undefined;
 	try {
-		// 与真会话同一份映射：prompt / 技能 / codemode 都从 spec + 同一份 ctx 走。
-		const spec = resolveAgentSpec({ ...input, id });
-		// 段表与真会话同一份渲染结果（`specSections`），applier 在 dry-run 里是 no-op：
-		// 没有 run 就没有 before_agent_start。挂上是为了"装配路径只有一条"，
-		// 页面显示的是 `preview.sections` 而不是拼进 `system`（见 docs/agent-spec.md §5.4）。
-		sectionTable = specSections(spec);
-		const loader = createSessionLoader(
-			specLoaderOptions(
-				spec,
-				{
-					cwd: process.cwd(),
-					agentDir: AGENT_DIR,
-					knownTools: [],
-					skillEntries,
-					skillPaths,
-					extraFactories: [createSpecSectionsApplier(sectionTable)],
-				},
-				{ codemode },
-			),
-		);
-		await loader.reload();
-		const created = await createAgentSession({
-			cwd: process.cwd(),
-			agentDir: AGENT_DIR,
-			modelRuntime: runtime,
-			model,
-			// 只读 + 写工具都放进去，再由 active 过滤：预览要能显示"选了但不生效"的工具
-			tools: [...new Set([...tools, ...TOOLS, ...registryNames, ...PINNED_TOOLS])],
-			customTools,
-			resourceLoader: loader,
-			sessionManager: SessionManager.inMemory(),
-		});
-		const session = created.session;
+		const assembled = await createAssemblySession(resolved);
+		const session = assembled.session;
 		try {
-			session.setActiveToolsByName(effectiveTools);
 			// dry-run 不跑 run，`before_agent_start` 不会触发，段文本不会自己进提示词；
-			// 把同一份冻结表写进 base options，再用 pi 的 `systemPrompt` getter 重算一次
-			// （它内部调 buildSystemPrompt）—— 这样预览全文 = 真会话跑起来拿到的全文。
+			// 把同一份冻结表写进 base options，再用 pi 的 `systemPrompt` getter 重算一次。
 			// 只用公开 getter；唯一碰到的是 `_baseSystemPromptOptions` 这个内部字段，
 			// SDK 改了形状就退回「段单独列出」的老行为，并明确告警，不装作已合并。
 			const baseOptions = (
@@ -247,7 +229,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 		sections: Object.entries(sectionTable).map(([name, text]) => ({ name, text })),
 		tools: perTool,
 		activeTools,
-		selectedTools: selection.tools,
+		selectedTools: resolved.capability.selected,
 		omitted,
 		facts: { task: asTask },
 		// 班次比人开的会话多的东西：一条任务消息。用占位符，不偷编真实任务。

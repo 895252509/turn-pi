@@ -80,13 +80,13 @@
 				"cred_list",
 				"cred_use",
 				"grep",
+				"hub_memory",
 				"read",
 				"write"
 			],
-			"systemSha": "0154161a0d10b8161f31c10ce79eadfcd12ebb467f1a7dc52af420902b1b85cd",
+			"systemSha": "41c7efd8358dde6ec24cc16cb0444c7b755e657fef710600067f5ebb7fa28c69",
 			"sections": [],
 			"omitted": [
-				"hub_memory:no-agent-memory",
 				"no_such_tool:unknown"
 			]
 		}

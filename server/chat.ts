@@ -11,25 +11,22 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createAgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { clampThinkingLevel } from '@earendil-works/pi-ai/compat';
 import {
 	DEFAULT_CUSTOM_TOOLS,
 	PINNED_CUSTOM_TOOLS,
-	createSpecSectionsApplier,
 	resolveAgentSpec,
-	specFingerprint,
-	specLoaderOptions,
 	specSections,
 } from './agent-spec.ts';
 import { appendToolAudit } from './tool-audit.ts';
-import { createSessionLoader, type CodemodeMode } from './session-config.ts';
+import type { CodemodeMode } from './session-config.ts';
 import { MCP_ENABLED, readMcpFile, reportMcpFileState } from './mcp.ts';
 import { revokeSessionCredentials, type ApprovalRequestEvent } from './credentials.ts';
 import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
-import { createCustomTools } from './custom-tools.ts';
+
 import {
 	HUB_LIMITS,
 	drainInbox,
@@ -44,7 +41,8 @@ import {
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
-import { applyToolFacts, resolveToolSelection, staticToolSpecs, type ToolSpec } from './tools.ts';
+import { staticToolSpecs, type ToolSpec } from './tools.ts';
+import { resolveCapabilities, type CapabilityFacts } from './capabilities.ts';
 import { loadSkillComposition, type SkillCompositionItem } from './skills.ts';
 import {
 	bindWorktreeSession,
@@ -61,6 +59,7 @@ import { AGENT_DIR, ARCHIVE_DIR, FAVORITES_DIR, SESSION_DIR } from './paths.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
 import { getRuntime, listModels, type ModelInfo } from './model-runtime.ts';
 import { cardById, environmentCard } from './agent-cards.ts';
+import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
 import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from './tool-discovery.ts';
 import type { AgentCardSpec } from './agent-types.ts';
 
@@ -1654,25 +1653,24 @@ export class Chat {
 		return Boolean(workspace?.readonly);
 	}
 
+	/** facts 的唯一求值点：热刷新与建会话用的是同一份，不再各写一遍。 */
+	private capabilityFacts(): CapabilityFacts {
+		return {
+			readonly: this.readonlyWorkspace(),
+			codemode: this.codemode,
+			mcpEnabled: MCP_ENABLED,
+			taskId: this.taskId,
+			cardKind: this.card?.kind,
+			memoryAgentId: this.memoryAgentId(),
+		};
+	}
+
 	private allowedToolNames(names: string[]): string[] {
 		// 选择（卡片/默认集 + 固定出口 + 排除/未知/deferred）与事实（readonly、codemode）分开算：
 		// 后者会随工作区状态变化，`refreshChatTools()` 走同一个入口重算。
-		const selection = resolveToolSelection({
-			tools: names,
-			mcp: this.card?.mcp,
-			excludeTools: this.excludeTools,
-			registry: this.toolSpecs,
-		});
-		return applyToolFacts(
-			selection,
-			{
-				readonly: this.readonlyWorkspace(),
-				codemode: this.codemode,
-				mcpEnabled: MCP_ENABLED,
-				taskId: this.taskId,
-				cardKind: this.card?.kind,
-				memoryAgentId: this.memoryAgentId(),
-			},
+		return resolveCapabilities(
+			{ tools: names, mcp: this.card?.mcp, excludeTools: this.excludeTools, registry: this.toolSpecs },
+			this.capabilityFacts(),
 			this.toolSpecs,
 		).tools;
 	}
@@ -1954,103 +1952,13 @@ export class Chat {
 			this.toolSpecs = staticToolSpecs();
 		}
 
-		// CARD → spec 是唯一映射：prompt / 技能 / 段 / codemode 都从 spec 走，不再在这里现拼。
-		const spec = resolveAgentSpec(this.card ?? { id: this.agentId });
-		// 段表在**建会话时**渲染一次（此时 cwd 已定稿，见 init 开头），之后每轮原样写回：
-		// pi 会自己 diff，稳定段零代价；见 docs/agent-spec.md §3.2。
-		const sectionTable = { ...specSections(spec), ...worktreeSections(this.cwd) };
-		const loader = createSessionLoader(
-			specLoaderOptions(
-				spec,
-				{
-					cwd: this.cwd,
-					agentDir: AGENT_DIR,
-					knownTools: this.toolSpecs.map((tool) => tool.name),
-					skillEntries: this.skillEntries,
-					skillPaths,
-					extraFactories: [injector, createSpecSectionsApplier(sectionTable)],
-				},
-				{
-					codemode: this.codemode,
-					// 只读工作区里 MCP 会绕开 WRITE_TOOLS 过滤（server/workspaces.ts:501），直接整块不接。
-					mcp: { enabled: MCP_ENABLED && !this.readonlyWorkspace() },
-				},
-			),
-		);
-		await loader.reload();
-
-		const selection = resolveToolSelection({
-			tools: this.desiredTools,
-			mcp: this.card?.mcp,
-			excludeTools: this.excludeTools,
-			registry: this.toolSpecs,
-		});
-		this.desiredTools = selection.tools;
-		if (selection.omitted.length) {
-			const note =
-				registrySource === 'static'
-					? '（工具注册表尚未发现：扩展工具会被当成未知；打开一次 Agent 页或等 S5 的持久缓存）'
-					: '';
-			process.stderr.write(
-				`[chat ${this.id}] 工具装配：${selection.omitted.map((item) => `${item.name}(${item.reason})`).join(', ')}${note}\n`,
-			);
-		}
-		// codemode-exposure 工具（MCP 等）只能从脚本调用：新会话不允许 off；
-		// 已有会话沿用记录值并告警，不静默改策略。
-		if (selection.requiresCodemode && this.codemode === 'off') {
-			if (this.sessionPath) {
-				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，但会话记录是 off：相关工具将不可达\n`);
-			} else {
-				this.codemode = 'auto';
-				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，已从 off 联动为 auto\n`);
-			}
-		}
-
-		// 装配指纹：只覆盖 spec + 技能标识，不落配置副本；重开时只比对、不恢复。
-		// 技能标识取组合层的 treeHash（技能库的内容寻址 ID）—— 它才是"钉住的是哪一份"。
-		const skillHashes = this.skillEntries.map((entry) => ({ id: entry.name, sha256: entry.treeHash }));
-		const specHash = specFingerprint(spec, skillHashes);
-		this.assemblyHash = specHash;
-		if (this.sessionPath) {
-			const stored = await readAssemblyHash(this.sessionPath).catch(() => undefined);
-			if (stored && stored !== specHash) {
-				this.assemblyDrift = { from: stored.slice(0, 12), to: specHash.slice(0, 12), at: Date.now() };
-				process.stderr.write(
-					`[chat ${this.id}] 会话配置漂移：创建时 ${stored.slice(0, 12)}，当前 ${specHash.slice(0, 12)}；已按当前 CARD 装载\n`,
-				);
-			}
-		}
-		const facts = applyToolFacts(
-			selection,
-			{
-				readonly: this.readonlyWorkspace(),
-				codemode: this.codemode,
-				mcpEnabled: MCP_ENABLED,
-				taskId: this.taskId,
-				cardKind: this.card?.kind,
-				memoryAgentId: this.memoryAgentId(),
-			},
-			this.toolSpecs,
-		);
-		const omittedForAudit = [...selection.omitted, ...facts.omitted].map((item) =>
-			item.reason === 'unknown' && registrySource === 'static'
-				? { ...item, reason: 'discovery-unavailable' as const }
-				: item,
-		);
-		appendToolAudit({
-			phase: this.sessionPath ? 'reopen' : 'create',
-			sessionId: this.sessionPath ?? this.id,
-			chatId: this.id,
-			cardId: this.card?.id ?? null,
-			specHash,
-			registry: registrySource,
-			omitted: omittedForAudit,
-			...(this.assemblyDrift ? { drift: this.assemblyDrift } : {}),
-		});
-
-		// 工具定义在 server/custom-tools.ts：注册表、预览、真会话读同一份 schema。
-		// sessionId 必须是 getter：调用点在建会话之前，此刻 this.session 还不存在。
-		const customTools = createCustomTools({
+		// CARD → spec 是唯一映射；段表在**建会话时**渲染一次（cwd 已定稿），之后原样写回。
+		// 装配本身在 agent-assembly.ts：live 与 preview 走同一条路径，facts 只在这里求值。
+		const sectionTable = {
+			...specSections(resolveAgentSpec(this.card ?? { id: this.agentId })),
+			...worktreeSections(this.cwd),
+		};
+		const customToolsHost = {
 			chatId: self.id,
 			get sessionId() {
 				return self.sessionId;
@@ -2064,21 +1972,90 @@ export class Chat {
 			workspaceId: self.workspaceId,
 			agentId: self.agentId,
 			domain: self.domain,
-		});
-
-		const created = await createAgentSession({
+		};
+		const assemblyInput = {
+			card: this.card,
+			agentId: this.agentId,
+			domain: this.domain,
 			cwd: this.cwd,
 			agentDir: AGENT_DIR,
 			modelRuntime: runtime,
 			model,
-			// allowlist 会同时过滤掉 customTools，所以自定义工具要单独列。
-			tools: this.allowedToolNames(this.desiredTools),
-			...(this.excludeTools.length ? { excludeTools: this.excludeTools } : {}),
-			customTools,
-			resourceLoader: loader,
+			registry: this.toolSpecs,
+			desiredTools: this.desiredTools,
+			excludeTools: this.excludeTools,
+			sectionTable,
+			skillEntries: this.skillEntries,
+			skillPaths,
+			extraFactories: [injector],
+			codemode: this.codemode,
+			facts: {
+				readonly: this.readonlyWorkspace(),
+				codemode: this.codemode,
+				mcpEnabled: MCP_ENABLED,
+				taskId: this.taskId,
+				cardKind: this.card?.kind,
+				memoryAgentId: this.memoryAgentId(),
+			},
+			// 只读工作区里 MCP 会绕开 WRITE_TOOLS 过滤（server/workspaces.ts:501），直接整块不接。
+			mcpEnabled: MCP_ENABLED && !this.readonlyWorkspace(),
+			customToolsHost,
 			sessionManager,
+		};
+		let resolved = resolveAssembly(assemblyInput);
+		if (resolved.capability.omitted.length) {
+			const note =
+				registrySource === 'static'
+					? '（工具注册表尚未发现：扩展工具会被当成未知；打开一次 Agent 页或等 S5 的持久缓存）'
+					: '';
+			process.stderr.write(
+				`[chat ${this.id}] 工具装配：${resolved.capability.omitted.map((item) => `${item.name}(${item.reason})`).join(', ')}${note}\n`,
+			);
+		}
+		// codemode-exposure 工具（MCP 等）只能从脚本调用：新会话不允许 off；
+		// 已有会话沿用记录值并告警，不静默改策略。决定发生在 create 之前，预览走同一条。
+		if (resolved.capability.requiresCodemode && this.codemode === 'off') {
+			if (this.sessionPath) {
+				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，但会话记录是 off：相关工具将不可达\n`);
+			} else {
+				this.codemode = 'auto';
+				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，已从 off 联动为 auto\n`);
+				resolved = resolveAssembly({
+					...assemblyInput,
+					codemode: this.codemode,
+					facts: { ...assemblyInput.facts, codemode: this.codemode },
+				});
+			}
+		}
+		this.desiredTools = resolved.capability.tools;
+		// 装配指纹：只覆盖 spec + 技能标识，不落配置副本；重开时只比对、不恢复。
+		this.assemblyHash = resolved.specHash;
+		if (this.sessionPath) {
+			const stored = await readAssemblyHash(this.sessionPath).catch(() => undefined);
+			if (stored && stored !== resolved.specHash) {
+				this.assemblyDrift = { from: stored.slice(0, 12), to: resolved.specHash.slice(0, 12), at: Date.now() };
+				process.stderr.write(
+					`[chat ${this.id}] 会话配置漂移：创建时 ${stored.slice(0, 12)}，当前 ${resolved.specHash.slice(0, 12)}；已按当前 CARD 装载\n`,
+				);
+			}
+		}
+		const omittedForAudit = resolved.capability.omitted.map((item) =>
+			item.reason === 'unknown' && registrySource === 'static'
+				? { ...item, reason: 'discovery-unavailable' as const }
+				: item,
+		);
+		appendToolAudit({
+			phase: this.sessionPath ? 'reopen' : 'create',
+			sessionId: this.sessionPath ?? this.id,
+			chatId: this.id,
+			cardId: this.card?.id ?? null,
+			specHash: resolved.specHash,
+			registry: registrySource,
+			omitted: omittedForAudit,
+			...(this.assemblyDrift ? { drift: this.assemblyDrift } : {}),
 		});
-		this.session = created.session;
+		const assembled = await createAssemblySession(resolved);
+		this.session = assembled.session;
 		registerLiveCwd(this.sessionId, this.cwd);
 
 		// MCP 扩展在 session_start 上连服务器，SDK 不会自动 bind（docs/sdk.md:116）。
@@ -2093,7 +2070,7 @@ export class Chat {
 		if (MCP_ENABLED) reportMcpFileState();
 
 		// 思考等级只在建会话时设一次（会话内改会掉前缀缓存）：UI 首条消息前选的 > CARD > SDK 默认。
-		const thinking = this.thinkingOverride?.trim() || spec.thinking?.trim();
+		const thinking = this.thinkingOverride?.trim() || resolved.spec.thinking?.trim();
 		if (thinking) {
 			const levels: string[] = this.session.getAvailableThinkingLevels?.() ?? [];
 			if (!levels.length || levels.includes(thinking)) {
