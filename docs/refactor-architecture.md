@@ -1,0 +1,426 @@
+# 装配 / 会话 / 中枢 一次性重构 · 目标架构
+
+> 状态：设计基线（未实现）
+> 基线提交：`cf4cbd9`（文中行号会随代码漂移，符号名稳定）
+> 关系：本文不动 `docs/hub-decisions.md` 的语义，只重新划它的**代码边界**；P0/P1/P2 已落地，本文的窗口是 **P3 之前**。
+
+---
+
+## 0. 一句话
+
+边界按**变化轴**划，不按当前重复划：把「能力装配」「任务生命周期」「中枢通信」「会话运行时」四件事各自收进一个 seam，让 P3/P4/P5 与后续的「项目 / 多用户」只加东西、不改形状。
+
+重构是否成立，用三条标准验收（比“只剩一个调用点”更能证明行为没走样）：
+
+> 1. 加一个只用到**现有事实**的工具（如 `hub_accept`），只改 `capabilities.ts` 一条规则 + 工具定义，不改 `chat.ts` / `agents.ts`；
+> 2. 加一个生命周期状态（如 `exhausted`），只改迁移表 + 该操作的提交效果，不改 `reportTask` 的提交点语义；
+> 3. 加一条非模型决策通道，复用 `deliverDecision()`，不重写答案流程。
+
+**新增事实**（如未来的 `projectId`）必须改事实提供方（Chat / preview 各一处）——这是必要成本，不算破边界；破边界的是“同一事实在三个地方各算一遍”。
+
+---
+
+## 1. 判据：未来哪些东西会各自独立变化
+
+| 变化轴 | 未来条目 | 今天的实现位置 | 目标唯一入口 |
+|---|---|---|---|
+| 工具面增长 | P4 `hub_accept`；后续验证/转发类工具 | `hub-tools.ts` 定义 + `tools.ts` facts + `chat.ts` facts×2 + `agents.ts` preview | `capabilities.ts` 规则表 |
+| 任务生命周期 | P3 `exhausted`；P4 `reported`/`closing`/late report/reject | `hub.ts` 状态 union、`assertTransition`、`reportTask`、sweep、reconcile | `hub/task-store.ts` 迁移表 + 显式操作的提交效果（**不是状态钩子**，见 §3.3） |
+| 收尾流水线 | P4 freeze→verify→merge→remove→memory→archive | 不存在；直觉做法是继续往 `hub.ts` 塞 | `hub/closing.ts` step 注册表 |
+| 隔离原语 | P4 merge、冲突→决策 | `worktrees.ts` 只有 create/remove | `isolation` 模块（create/merge/remove/status） |
+| 记忆写入点 | P4 从 report 移到 accept；之后可能按项目分 | `hub.ts` 内联 + tool + HTTP + chat 注入 | `hub/memory.ts` + 生命周期钩子 |
+| 决策投递通道 | P5 `POST /api/hub/decision` 非模型通道 | `chat.deliver` 与 hub 答案流程各一半 | `deliverDecision()` 单一出口 |
+| 身份与路由 | 项目概念、多用户、`to: project:<id>` | 每个工具各自拼 host 字段、各自判 ACL | `Principal` / `Scope` + `hub/principal.ts` |
+| 装配与预览 | 段、技能、MCP 继续长 | live 两遍 + preview 一遍 | `agent-assembly.ts` |
+| UI/SSE 面 | P5 tabs、closing 进度、决策卡 | `emit('hub_task', any)` 字符串 + any | `hub/events.ts` 类型化事件 |
+
+---
+
+## 2. 现状证据（只列会影响边界判断的）
+
+### 2.1 有效工具集算了三遍，facts 手写三份
+
+| 位置 | 作用 | 结果去向 |
+|---|---|---|
+| `chat.ts:2056` `resolveToolSelection` | init 第一遍 | 写回 `desiredTools`、决定 `codemode` 联动 |
+| `chat.ts:2097` `applyToolFacts` | init 第二遍 | **只喂审计**，不生效 |
+| `chat.ts:2149` → `chat.ts:1730` `allowedToolNames` | 真正生效 | 又跑一遍 selection + facts |
+| `agents.ts:936/942` | 预览 | 与 live 无共享代码 |
+
+`facts` 字面量在 `chat.ts:1741-1748` 与 `chat.ts:2098-2105` 各写一份，`agents.ts:945` 是第三份。
+
+### 2.2 预览与 live 的输入差异（已在四类卡上可复现）
+
+| 输入 | live | preview | 证据 |
+|---|---|---|---|
+| `knownTools` | 真实注册表 | `[]` | `agents.ts:977` |
+| `readonly` | `readonlyWorkspace()` | 固定 `false` | `agents.ts:945` |
+| `cardKind` | 卡的 kind | 未传 | `agents.ts:945` |
+| `memoryAgentId` | `memoryAgentId()` | 未传 | `agents.ts:945` |
+| 段表 | `specSections + worktreeSections` | 只有 `specSections` | `chat.ts:2035` vs `agents.ts:970` |
+| mcp 开关 | `MCP_ENABLED && !readonly` | 未传 | `chat.ts:2050` |
+| customTools host | 9 个字段 | 5 个字段 | `chat.ts:2127` vs `agents.ts:867` |
+| 预览缓存键 | — | 缺 `mcp`/`excludeTools`/facts | `agents.ts:910-929` |
+
+结论：`hub_memory`（domain 卡）与 `hub_ask/answer/forward`（orchestrator 卡）在预览里被摘掉，只读工作区预览失真。**预览页显示的“生效工具集”不等于真实会话的。**
+
+### 2.3 三个 `createAgentSession` 站点
+
+| 位置 | 性质 | 是否属于「装配」 | 目标做法 |
+|---|---|---|---|
+| `chat.ts:2143` | 真会话（live） | 是 | 迁入 `agent-assembly.ts` |
+| `agents.ts:986` | 预览（dry-run） | 是 | 同上，`mode:'dry-run'` |
+| `agents.ts:489` | 工具发现（故意不带 allowlist，枚举全部注册工具） | **不是**，是注册表枚举 | **不再建会话**：`loader.getExtensions()` + `createCustomTools()` + 静态段 + MCP 段 |
+
+结论：`createAgentSession` 只留一个调用点（`agent-assembly.ts`）。发现段不需要会话——`createSessionLoader(...).reload()` 之后 `loader.getExtensions()` 直接返回 `LoadExtensionsResult`（`extensions[].tools` 是 `Map<string, RegisteredTool>`，`definition` 含 name/label/description/parameters/exposure/namespace），`createCustomTools()` 本身返回的就是工具定义数组。两者拼上 `staticToolSpecs()` 与 `mcpServerSpecs()` 就是注册表，而且**不需要模型、不需要凭据、可以离线跑**。
+
+两个已知代价，必须在 S2 里用脚本盯住：
+
+1. **SDK 内置工具的真值**：会话会列出 SDK 的 base tools，静态段只是手抄。删掉会话发现后，SDK 增删 base tool 会静默漂移 → 保留一个只在 CI/脚本里跑的探针（见下）。
+2. **晚注册的工具**：MCP/扩展在 `tool_call` 里补注册的工具，加载期枚举看不到。今天的会话发现同样看不到，所以不算回退，但要在注释里写清。
+
+探针：`scripts/check-tool-registry.mjs`（可与 `check-tools.mjs` 合并）用一次 `createAgentSession` 对比「会话看到的工具」与「发现段产出的工具」，**只允许出现在 `scripts/`，不属于 `server/`**。
+
+### 2.4 依赖环
+
+- `agents.ts:19` → `import { AGENT_DIR, getRuntime, TOOLS } from './chat.ts'`
+- `chat.ts` → `agents.ts` 三处动态 import（`1596`、`1601`、`2014`）
+- 同一批常量还被 `providers.ts:12`、`quota.ts:11`、`skill-market.ts:15` 和 3 个脚本 import：它们只想拿 `ModelRuntime`，却拉进整个 chat 依赖链。
+
+### 2.5 类型缺口
+
+`chat.ts:84-101` 的 `AgentCardSpec` 不含 `sections` / `sectionTexts` / `domain` / `maxActive`；`agents.ts:54-83` 的 `AgentCard` 才有。live 能生效是因为调用方在运行时塞了完整 `AgentCard`；任何按 `AgentCardSpec` 构造的调用方会**静默丢段**。
+
+### 2.6 记忆跨四个文件
+
+| 环节 | 位置 |
+|---|---|
+| 结构 / 归一化 / journal / MEMORY.md / digest | `hub.ts:1227-1454` |
+| 自动写入 | `reportTask`（`hub.ts:1839-1852`） |
+| 工具读写 | `hub-tools.ts:617-630` |
+| 注入 | `chat.ts:1971-1985` |
+| HTTP | `index.ts:634-668` |
+
+`reportTask` 一个函数里串了六个副作用：写记忆 → 写 inbox → `transition` → `setHubLocked(false)` → `pumpSerialWorkspace` → `wakeSession`（`hub.ts:1826-1900`）。
+
+### 2.7 会话恢复缺卡静默降级
+
+`chat.ts:1596-1603`：`cardById` 返回 `undefined` 不告警，会话退回环境默认工具集，`hub_memory`、技能、段表全部消失。
+
+### 2.8 两个待实测的分叉（不在主重构里赌）
+
+1. **`selection.excludeTools` 是死输出**：`tools.ts:209-214` 写入，全仓无人读；`chat.ts:2150` 只传卡里的 exclude。SDK 是否因此仍能激活未选中的 MCP 服务器工具，**需真实 MCP 环境实测**。
+2. **mcp 开关算两次**：loader 用 `MCP_ENABLED && !readonly`（`chat.ts:2050`），facts 用 `MCP_ENABLED`（`chat.ts:1744`、`2102`）。只读工作区下 allowlist 可能保留实际未注册的 MCP 工具名。合并为单一 facts 构造器后自然消除。
+
+---
+
+## 3. 目标架构
+
+```
+L0  facts（纯叶子：无副作用、可离线检查）
+    model-runtime.ts     getRuntime / listModels
+    agent-defaults.ts    AGENT_DIR / TOOLS / PROVIDER / MODEL_ID / PINNED
+    agent-types.ts       AgentCard / AgentCardSpec(Partial) / Principal / Scope
+    agent-cards.ts       CARD 的读/写/发现（cardById、environmentCard、listCards）——不含预览与工具发现
+    tool-types.ts        （已有）ToolMeta / ToolSpec / ToolTag
+    paths.ts             RUNTIME_DIR / SESSION_DIR / AGENTS_DIR / HUB_DIR 的唯一计算点
+
+L1  capability（“谁能拿到什么”的唯一 seam）
+    capabilities.ts      声明式激活规则：{ tool, requires(facts) → ok | reason }
+    agent-assembly.ts    collect → resolve → create（live / dry-run 同一路径）
+    tool-discovery.ts    注册表发现：loader.getExtensions() + createCustomTools() + 静态段 + MCP 段（不建会话）
+
+L2  session 面（server/chat/）
+    chat.ts              生命周期、事件转发、prompt/steer/followUp、工具热刷新
+    history.ts           historyFromEntries / pageHistory / trajectory / step context
+    payload.ts           请求快照、调用统计、payload ring
+    session-meta.ts      agent-template / hub-task / codemode / assembly hash 的持久化
+    injection.ts         before_agent_start 三个钩子：引用 / 记忆 / inbox
+    bridge.ts            wake / deliver / 节流 / 队列（hub 只认 HubChat 形状）
+
+L3  hub 面（server/hub/）
+    task-store.ts        Task、加载/保存、迁移表、active 判定
+    lifecycle.ts         提交点执行器：beforeCommit / commit / afterCommit（见 §3.3）
+    closing.ts           ClosingStep 注册表（本文只定接口，不实现步骤）
+    inbox.ts             InboxEntry v2、append/upsert/peek/drain/render
+    memory.ts            MemoryEntry、journal、MEMORY.md、digest/brief
+    decisions.ts         现有 hub-decisions.ts 迁入
+    principal.ts         Principal/Scope → 路由与 ACL；deliverDecision()
+    spawn.ts serial.ts   派活与共享工作区串行
+    events.ts            hub_task / hub_message / hub_decision / hub_closing 类型联合
+
+L4  接口
+    index.ts             只做 HTTP / SSE 适配
+    tools/*              hub-tools、memory-tool 等只做「参数 → 领域调用」翻译
+```
+
+### 3.1 六条硬规则（用 `check-architecture.mjs` 钉死）
+
+1. L0 不许 import L1–L4。
+2. `hub/*` 不许 import `chat/*`、`agents/*`；只能依赖 `HubChat` / `HubDeps` 形状。
+3. `chat/*` 不许 import `agents/*`（预览/发现层）；卡片读取只允许走 `agent-cards.ts`，类型来自 `agent-types.ts`。
+4. `createAgentSession` 在 `server/` 里只允许出现在 `agent-assembly.ts`；`scripts/` 允许一个对比探针（工具注册表真值），且只能是脚本。
+5. `applyToolFacts` / 事实规则只允许 `capabilities.ts` 定义一次；任何 `facts` 字面量只允许 `chat` 里的 `chatToolFacts()` 构造一次。
+6. 路径只允许 `paths.ts` 计算：其他模块不得出现 `import.meta.dirname` + `..`（现有 8 处都要收编，否则移目录就会把 `runtime/` 指到 `server/runtime`）。
+
+### 3.2 接口草案
+
+```ts
+// capabilities.ts
+/** `null` = 这个调用方不知道（preview 未选工作区），不是 false。 */
+type Fact<T> = T | null;
+interface CapabilityFacts {
+  readonly: Fact<boolean>;
+  codemode: 'auto' | 'on' | 'off';
+  mcpEnabled: Fact<boolean>;
+  taskId?: string;
+  cardKind?: string;
+  memoryAgentId?: string;
+}
+/**
+ * grant  = 事实满足就“授予”，即使 CARD 没选（hub_report / hub_memory 就是这样）；
+ * filter = 只在已选范围内“过滤”（readonly / mcp / codemode-off）。
+type CapabilityRule =
+  | { mode: 'grant'; tool: string; when(facts: CapabilityFacts): boolean; reason: OmittedReason }
+  | { mode: 'filter'; tool: string; drop(facts: CapabilityFacts): boolean; reason: OmittedReason };
+
+interface CapabilityResult {
+  tools: string[];
+  omitted: OmittedTool[];
+  /** 因事实未知而“按假设”的条目：UI 分开显示，不当作已确认。 */
+  assumed: OmittedTool[];
+  requiresCodemode: boolean;
+}
+
+// 执行顺序（与现有 applyToolFacts 等价，不得调换）：
+// selection（显式选择 → 显式排除 → pinned）
+//   → grant（task / memory）
+//   → filter（readonly → mcp-off → codemode-off）
+//   → requiresCodemode
+```
+
+```ts
+// agent-assembly.ts
+interface FactsSource {
+  /** Chat 实时求值（工作区可能刚变只读）；preview 在未选工作区时返回 null。 */
+  facts(): Promise<CapabilityFacts> | CapabilityFacts;
+}
+interface AssemblyInput {
+  card?: AgentCardSpec;
+  identity: { agentId: string; domain?: string; principal: Principal };
+  env: { cwd: string; workspaceId?: string; sessionManager; customToolsHost?: CustomToolHost };
+  deps: { runtime; model; registry: ToolSpec[] };
+  facts: FactsSource;
+  mode: 'live' | 'dry-run';
+}
+interface AssemblyResult {
+  session;
+  capability: CapabilityResult;   // tools / omitted / assumed / requiresCodemode
+  spec; specHash; sectionTable;
+  skillEntries; skillPaths;
+  warnings: string[];
+}
+```
+
+`dry-run` 与 `live` 的差异只有三处：`sessionManager`、`customToolsHost`、是否挂监听器。
+
+**facts 归属（评审补充）**：facts 不在 `chat.ts` 里构造，而是 `FactsSource` 接口——Chat 拥有工作区查询（热刷新要实时求值），preview 拥有自己的“未知”上下文。共享模块只负责**派生**，不负责**求值**。这样：新增事实改两个 provider，不改 Chat 之外的任何调用点；热刷新不会读到 init 时的旧值。
+
+### 3.3 提交点：`onEnter` 不能承接 `reportTask` 的副作用
+
+现状（`hub.ts:1826-1900`）的顺序是故意的：
+
+```
+校验 → 写 memory → 写 inbox → transition(终态) → 解锁 → emit → pump → wake
+```
+
+如果搬到 `onEnter('done')`，inbox 写失败时任务**已经是终态**，重试被 `E_TERMINAL` 拒绝，父会话永远收不到报告；而 `failed` 还可能来自 sweep（不是 worker 报告），不能只看目标状态就写岗位记忆。
+
+所以拆分口径是“**操作 + 两阶段效果**”，不是“状态钩子”：
+
+| 阶段 | 内容 | 失败时 |
+|---|---|---|
+| `beforeCommit` | 写 memory（仅 worker report；按 taskId+outcome 幂等）、写 inbox（按 message id 幂等） | 抛出，**不** transition，worker 可重试 |
+| `commit` | `transition(status, patch)` | 抛出，内存与 inbox 已写，重试幂等 |
+| `afterCommit` | `setHubLocked(false)`、`emit`、`pumpSerialWorkspace`、`wakeSession` | 只记日志，不阻塞返回 |
+
+`reportTask` 保留为显式操作（P4 再加 `acceptTask` / `rejectTask`），共享的只是这三阶段的**执行器**。
+
+验收（必测）：注入 inbox 写失败 → 状态未提交 → 重试成功且 memory 不重复；sweep 超时不得写岗位记忆。
+
+---
+
+---
+
+## 4. 迁移策略
+
+1. **barrel 过渡**：`server/hub.ts`、`server/chat.ts` 先变成 re-export barrel（`export * from './hub/…'`），`index.ts`、`hub-tools.ts`、以及只拿常量的 `check-*.mjs` 的 import 一行不改；迁移完再决定是否删 barrel。
+2. **纯搬家提交**：每个切片先「移动 + 改 import」，不夹带行为修改；行为修改单独提交。
+3. **行为不变量**：S1–S5 期间，P0–P2 的回归场景（R1–R6）必须全绿；`fix` 类改动只允许出现在 S6。
+4. **一次架构、分批验证**：分支上按顺序提交，合并时按切片 review；不对生产开 feature flag（因为不改行为）。
+
+### 4.1 行为不变量（重构不能动的）
+
+| 不变量 | 具体要求 | 怎么验 |
+|---|---|---|
+| 磁盘格式 | `runtime/hub/tasks/*.json`、`runtime/hub/inbox/*.jsonl`（v2）、`runtime/hub/decisions/*.json`、`agents/<id>/memory/{MEMORY.md,journal.jsonl}`（v1）的目录名、文件名、字段一律不变；不写迁移、不双写 | 用现有 `runtime/` 副本跑一遍，文件逐字节对比（除时间戳） |
+| 环境变量 | `PI_RUNTIME_DIR` / `PI_SESSION_DIR` / `PI_AGENT_DIR` / `PI_AGENTS_DIR` / `PI_HUB_DIR` / `PI_TOOLS` / `PI_MCP` 的名字与语义不变 | `check-architecture` 扫 env 名白名单 |
+| 路径计算 | **只有 `paths.ts` 可以用 `import.meta.dirname` + `..`**；其余模块一律从 `paths.ts` 取 | 硬规则 6 |
+| 副作用顺序 | `reportTask` 六步、`before_agent_start` 三钩子、`thinking → bindExtensions → subscribe` 顺序不变 | golden 断言 + `check:hub` |
+| 模块级单例 | `hubDeps`、任务 index、`journalQueue`、serial gate、`specCache`、`runtimePromise`、wake timer 各自只能存在一份 | grep + 同一进程重复读写断言 |
+| 源扫描检查 | `check-skills.mjs` 按文件扫描 `server/chat.ts` 的字符串（`loadSkillComposition(this.card?.skills)` 等）；搬家后必须改成符号级断言，不得改路径让它假绿 | S2/S5 同步改脚本，review 里单独看 |
+
+### 4.2 行为冻结基线（S0 必做）
+
+在动第一行代码之前，用当前实现录一份 golden，之后每个切片都与它 diff：
+
+```
+固定六张卡 × 一次装配：
+  environment / domain / orchestrator / readonly-workspace / task / preview
+记录：
+  activeTools[]、systemPrompt sha256、section 名列表、omitted[{name,reason}]、specHash、
+  preview.activeTools[]、preview.system sha256
+```
+
+- live 的六项必须**逐项相等**；不相等就是行为变了，必须解释。
+- preview 在 S2 会**故意**变（修分叉），所以 golden 里给 preview 单独一份 `expected-diff`，人工 review 后更新，不能默默覆盖。
+- 没有模型运行时时按 `check-assembly` 的惯例**打印跳过**，不装作通过。
+- 已实现：`scripts/check-refactor-golden.mjs`（`--record` / `--self-check`），固定 `/tmp/pi-golden/workspace` 以消除路径差异，并在录制前先验证两次装配结果一致。
+
+**grant / filter 对偶用例已经录进 golden**（评审要求）：
+
+- `task`：卡里**没有**选 `hub_report`，但有 `taskId` → 工具被**授予**（11 个工具）；
+- `orchestrator`：卡里**选了** `hub_report` / `hub_say`，但没有 taskId → 工具被**过滤**（`omitted` 各一条）。
+
+### 4.3 S2 的预期变化清单（expected-diff，需人工确认）
+
+| 卡 / 场景 | 现在（preview） | S2 之后 |
+|---|---|---|
+| domain 卡 | 无 `hub_memory` | 有（与 live 一致） |
+| orchestrator 卡 | 无 `hub_ask/answer/forward` | 有 |
+| 只读工作区 | 写工具照常显示 | 被摘掉，并在 `assumed`/`omitted` 里注明 |
+| worktree 会话 | 无 worktree 段 | 有（与 live 一致） |
+| 预览缓存 | 改 `mcp`/`excludeTools` 不失效 | 失效并重算 |
+
+live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools` 接线都推到 S6，各自带 expected-diff。
+
+---
+
+## 5. 切片
+
+| 切片 | 内容 | 行为变化 | 验收 |
+|---|---|---|---|
+| **S0** | 本文 + `scripts/check-architecture.mjs`（6 条硬规则）+ `scripts/check-refactor-golden.mjs`（行为冻结基线）+ `package.json` 加两个 script | 无 | 架构脚本先红（列出当前违规）；golden 录制成功并两次一致。三组基线归属：grant/filter → 已在 golden；report 失败重试 → S4；只读+MCP → S6 expected-diff |
+| **S1** | L0 抽离：`paths.ts`、`model-runtime`、`agent-defaults`、`agent-types`、`agent-cards`（含 `Principal`/`Scope` 类型）；`agents.ts` 去 chat import；chat 的动态 import 改走 `agent-cards` | 无 | golden 不变；`check:agent-card` / `check:tools` / `check:skills` / typecheck |
+| **S2** | `capabilities.ts`（grant / filter 规则表 + `assumed`）+ `agent-assembly.ts` + `FactsSource`；Chat 与 preview 都改调；`tool-discovery` 改为 loader 枚举（不再建会话）+ 脚本探测 | live 不变；preview 有**预期变化**（见下） | golden 里 live 逐项相等；preview 单独 `expected-diff`；发现段新旧输出逐项相等；grant / filter 对偶用例全绿 |
+| **S3** | `hub/*` 拆分：task-store、inbox、memory、decisions、principal、events、spawn/serial；`hub.ts` 变 barrel | 无 | `check:hub` / `check:hub-inbox` / `check:hub-decisions` / R1–R6 |
+| **S4** | 迁移表 + **提交点拆分**（`beforeCommit` / `commit` / `afterCommit`，见 §3.3）+ `closing` 接口（只定接口）；`reportTask` 的六个副作用按阶段归位，顺序与幂等保持 | 无 | 注入 inbox 写失败 → 状态未提交 → 重试不重复；sweep 超时不写记忆；迁移表全覆盖 |
+| **S5** | `chat/*` 拆分 + `injection.ts` + `bridge.ts`；`deliverDecision()` 抽出（工具通道先接，HTTP 通道留给 P5） | 无 | `check:assembly` / `check:workspace-tools` / 唤醒与节流回归 |
+| **S6** | 行为修正单列：`mcpEnabled` 合一（只读 + MCP 的 allowlist/omitted 会变，记 live expected-diff）、`selection.excludeTools` 接线或删除（先实测 MCP）、缺卡告警、`taskPrompt` 迁出 hub | 有（需审核） | `check:tools` + MCP 实测 + 单独的 expected-diff 记录 |
+
+依赖：S1 → S2；S2 与 S3 可并行；S3 → S4；S5 依赖 S2（装配）与 S3（hub 接口）；S4/S5/S6 不要同时改 `reportTask`。
+
+---
+
+## 6. 架构验收：未来条目改哪里
+
+| 未来条目 | 今天 | 重构后 | 备注 |
+|---|---|---|---|
+| 加 `hub_accept` | `hub-tools.ts`（定义/meta/执行）+ `tools.ts` facts + CARD；预览默认漏 | `hub-tools.ts` + `capabilities.ts` 一条规则 + CARD；预览自动一致 | 预览漏不是假设：`memoryAgentId` / `cardKind` 已发生 |
+| 加 `exhausted` 状态 | 状态 union、`assertTransition`、sweep、`taskView`、UI 类型、文档 | 迁移表 + `onEnter` 一条 | **前置**：先定“谁提供 turn 事件 / 谁持有 `activeMs` / 谁判定预算”（P3），否则表只能管“进入后做什么”，管不了“何时进入” |
+| 记忆写入移到 accept | `reportTask` 内联 + accept（新）+ 迁移兼容 | `lifecycle.ts` 的 beforeCommit 换一个调用点 | P4-5 |
+| 加收尾步骤 | 往 `hub.ts` 加一段 | `closing.ts` 注册一个 `ClosingStep` | P4-3 |
+| 加 `POST /api/hub/decision` | 答案流程要重写一遍 | `principal.deliverDecision()` 复用 | P5-3 |
+| 加 `project` 维度 | 每个工具 host / ACL / 路由 | `Scope` 加字段 + `principal.ts` 一处 | 未来 |
+| 多用户 | 身份散在 host 字段 | `Principal` 已是参数，只加认证适配 | 未来 |
+
+反向验收：**若重构后上述任一条仍要改 `chat.ts` 或 `agents.ts`，说明边界划错了。**
+
+---
+
+## 7. 现在只定类型、不实现的 seam
+
+| seam | 现在给什么 | 明确不做 |
+|---|---|---|
+| `hub/closing.ts` | `ClosingStep { name; run(task, ctx); resumable; idempotent }` + 空注册表 | 不写 freeze/verify/merge |
+| `hub/principal.ts` | 单用户 + `to: parent \| user \| session:<id>` 路由 | 不写多用户 ACL、不写 `project:` 解析 |
+| `agent-types.ts` `Scope` | `{ workspaceId?; projectId?; taskId? }` 字段预留 | 不做项目表、项目 UI |
+| `capabilities.ts` | 只表达现有规则 | 不做插件式能力市场 |
+| `hub/events.ts` | 现有三类事件 + `hub_closing` 占位 | 不做事件总线 |
+
+---
+
+## 8. 不做
+
+- 不重写 `hub-decisions.ts` 的状态机与 schema（P2 刚落地，行为已验证）。
+- 不改 inbox v2 语义、不改唤醒参数（前导节流 2min / 30 per hour / 5 per task 已定稿）。
+- 不做「目录快照隔离」、不做自动 `git init`、不做 `--force` merge。
+- 不为多用户提前写认证/权限模型；只保证 `Principal` 是显式参数。
+- 不做通用 DI 容器、事件总线、插件系统。
+
+---
+
+## 9. 风险与回退
+
+| 风险 | 对策 |
+|---|---|
+| 一次重构 diff 过大 | barrel + 纯搬家提交；每切片独立绿；S1–S5 禁止顺手改行为 |
+| 拆错边界又要合回 | 边界由变化轴决定；`Principal`/`Scope`/`ClosingStep` 是唯一“现在不用但确定会用”的类型，其余按需 |
+| 移目录后路径漂移 | `paths.ts` 单一计算点 + 硬规则 6；S1 先把 8 处 `import.meta.dirname` 收编再动 `hub/`、`chat/` 子目录 |
+| 模块级单例被复制（双写、双队列、双 timer） | 状态随模块一起搬；barrel 只 re-export，不得持有状态；S3 逐个 grep 单例名 |
+| 源扫描型检查假绿/假红 | S2/S5 同步把 `check-skills.mjs` 的源码字符串断言改为符号级断言；review 时单独看 |
+| 把 `onEnter` 当通用钩子用 | §3.3 的两阶段效果写进代码注释；S4 验收必含“inbox 写失败可重试”，不接受只测正常路径 |
+| facts 读旧值（热刷新） | facts 由 `FactsSource` 实时求值，不得缓存到 init；`check:workspace-tools` 覆盖“切成只读不重建会话” |
+| P3 被拖住 | S1–S2 不碰状态机；P3 可在 S2 后与 S3 并行 |
+| 预览 parity 断言本身不可靠 | 断言比较 `effectiveTools` + `specHash` + `sectionNames` 三项，且用同一 facts 输入；不比较自由文本 |
+| 删掉会话发现后 SDK base tool 漂移 | 保留 `scripts/` 里的对比探针；`check-tool-registry` 失败即报错，不体现为静默缺工具 |
+| 发现段与真实会话不一致（晚注册） | 注释写清边界；对比探针在真实扩展环境下跑一次 |
+| `excludeTools` 类未验证问题 | 独立切片 S6，先实测再改，不进主重构 |
+
+---
+
+## 10. 与 `docs/hub-decisions.md` 的关系
+
+- 语义与阶段划分仍以 `hub-decisions.md` 为准（P3/P4/P5、R1–R6）。
+- 本文只改**代码形状**：P3/P4 的实现落点从 `hub.ts` 迁到 `hub/*`，P4-5 的记忆写入变成生命周期钩子，P5-3 的非模型通道复用 `deliverDecision()`。
+- `docs/hub-decisions.md` §9「现有代码必须动的点」在 S3/S4 完成后需要改写为符号级引用，避免行号漂移。
+
+---
+
+## 11. 目录树（目标态）
+
+```
+server/
+  paths.ts
+  model-runtime.ts
+  agent-defaults.ts
+  agent-types.ts
+  agent-cards.ts
+  capabilities.ts
+  agent-assembly.ts
+  tool-discovery.ts
+  tools.ts
+  hub/
+    index.ts        (barrel)
+    task-store.ts
+    lifecycle.ts
+    closing.ts
+    inbox.ts
+    memory.ts
+    decisions.ts
+    principal.ts
+    spawn.ts
+    serial.ts
+    events.ts
+  chat/
+    index.ts        (barrel)
+    chat.ts
+    history.ts
+    payload.ts
+    session-meta.ts
+    injection.ts
+    bridge.ts
+scripts/
+  check-architecture.mjs
+  check-refactor-golden.mjs
+```

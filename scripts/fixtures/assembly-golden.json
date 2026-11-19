@@ -1,0 +1,94 @@
+{
+	"version": 1,
+	"workspace": "/tmp/pi-golden/workspace",
+	"note": "由 scripts/check-refactor-golden.mjs --record 生成",
+	"cases": {
+		"environment": {
+			"tools": [
+				"bash",
+				"codemode",
+				"cred_list",
+				"cred_use",
+				"edit",
+				"find",
+				"grep",
+				"ls",
+				"read",
+				"read_fetched",
+				"report_files",
+				"web_fetch",
+				"web_search",
+				"write"
+			],
+			"systemSha": "df4c0a73c08d4abc00717c7702c9ed6b4df6eaf3c05f3abe70f0538857bfc606",
+			"specHash": "2a461fa902b6e5dd901bb46161f8aac010f5269bdf807f0ce7895c7d6eefeaa5",
+			"omitted": []
+		},
+		"domain": {
+			"tools": [
+				"cred_list",
+				"cred_use",
+				"grep",
+				"hub_memory",
+				"read",
+				"write"
+			],
+			"systemSha": "41c7efd8358dde6ec24cc16cb0444c7b755e657fef710600067f5ebb7fa28c69",
+			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
+			"omitted": [
+				"no_such_tool:unknown"
+			]
+		},
+		"orchestrator": {
+			"tools": [
+				"cred_list",
+				"cred_use",
+				"hub_answer",
+				"hub_ask",
+				"hub_forward",
+				"read"
+			],
+			"systemSha": "44c5e00476dccd250c5fb94dc1c4c605e350b3bea9d0831319c4088560a8e31f",
+			"specHash": "06bbb04990850cb80ef23e1941f6b5f91040668b436780c7431a8dc8bcf0e6e8",
+			"omitted": [
+				"hub_report:no-task",
+				"hub_say:no-task"
+			]
+		},
+		"task": {
+			"tools": [
+				"cred_list",
+				"cred_use",
+				"grep",
+				"hub_answer",
+				"hub_ask",
+				"hub_forward",
+				"hub_memory",
+				"hub_report",
+				"hub_say",
+				"read",
+				"write"
+			],
+			"systemSha": "7943bcd3920569111e7d08f703293c5633faa97ae59e9a5b087adeff4591bd63",
+			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
+			"omitted": [
+				"no_such_tool:unknown"
+			]
+		},
+		"preview": {
+			"activeTools": [
+				"cred_list",
+				"cred_use",
+				"grep",
+				"read",
+				"write"
+			],
+			"systemSha": "0154161a0d10b8161f31c10ce79eadfcd12ebb467f1a7dc52af420902b1b85cd",
+			"sections": [],
+			"omitted": [
+				"hub_memory:no-agent-memory",
+				"no_such_tool:unknown"
+			]
+		}
+	}
+}
