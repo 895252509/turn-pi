@@ -22,9 +22,7 @@ import { appendFile, mkdir, rename, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { resolveSecret } from './credentials.ts';
 
-const RUNTIME_DIR = resolve(
-	process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'),
-);
+import { RUNTIME_DIR } from './paths.ts';
 const AUDIT_FILE = process.env.PI_SEARCH_AUDIT ?? join(RUNTIME_DIR, 'search-audit.jsonl');
 const AUDIT_MAX_BYTES = Number(process.env.PI_SEARCH_AUDIT_MAX ?? 5 * 1024 * 1024);
 

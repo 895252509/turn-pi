@@ -15,8 +15,8 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'));
-export const DECISIONS_DIR = resolve(process.env.PI_HUB_DECISIONS_DIR ?? join(RUNTIME_DIR, 'hub', 'decisions'));
+export { DECISIONS_DIR } from './paths.ts';
+import { DECISIONS_DIR } from './paths.ts';
 
 export type DecisionTo = 'parent' | 'user' | `session:${string}`;
 export type DecisionStatus = 'pending' | 'answered' | 'deferred' | 'expired' | 'stale';

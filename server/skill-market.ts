@@ -12,7 +12,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { getRuntime } from './chat.ts';
+import { getRuntime } from './model-runtime.ts';
 import { resolveSecret } from './credentials.ts';
 import { listSkills, readInstalledSkill, type SkillEntry, type SkillTrust } from './skills.ts';
 

@@ -20,11 +20,7 @@
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-/** 仓库根：`server/` 的上一级。运行时（容器 / 直接 node）都是这个形状。 */
-const ROOT = resolve(import.meta.dirname ?? '.', '..');
-const DOCS_DIR = join(ROOT, 'docs');
-/** Pi 本体的文档：装在 node_modules 里；不存在就不提（离线裁剪过的镜像）。 */
-const PI_DOCS_DIR = join(ROOT, 'node_modules', '@earendil-works', 'pi-coding-agent', 'docs');
+import { DOCS_DIR, PI_DOCS_DIR, REPO_ROOT } from './paths.ts';
 
 /**
  * 覆盖 pi 内置 `<docs>`：不再介绍"pi 有哪些文档"，而是介绍**这个产品**。
@@ -41,7 +37,7 @@ export const DOCS_SECTION = [
 	'- git-panel.md / diff-view.md / input-triggers.md / app-shell.md / hub.md',
 	'- superpowers/specs/ — 已批准的设计基线（按日期命名）',
 	'',
-	`Server code is server/*.ts (entry: server/index.ts); the web UI is web/src/. Regression checks are ${join(ROOT, 'scripts')}/check-*.mjs, run via npm run check:* — they are the CI, not optional extras.`,
+	`Server code is server/*.ts (entry: server/index.ts); the web UI is web/src/. Regression checks are ${join(REPO_ROOT, 'scripts')}/check-*.mjs, run via npm run check:* — they are the CI, not optional extras.`,
 	PI_DOCS_DIR && existsSync(PI_DOCS_DIR)
 		? `The Pi harness itself (SDK, extensions, prompt sections, providers) is documented in ${PI_DOCS_DIR}; read it only when the task is about changing Pi or writing an extension.`
 		: 'The Pi harness itself is a dependency; read its source when the task is about changing Pi or writing an extension.',

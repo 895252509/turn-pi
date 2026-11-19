@@ -9,7 +9,8 @@
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { getRuntime } from './chat.ts';
+import { getRuntime } from './model-runtime.ts';
+import { RUNTIME_DIR } from './paths.ts';
 import { resolveSecret } from './credentials.ts';
 
 export const PROVIDER_APIS = [
@@ -73,9 +74,7 @@ export interface ProviderCard {
 	models?: ProviderModelOption[];
 }
 
-const CONFIG_PATH =
-	process.env.PI_PROVIDER_CONFIG ??
-	join(process.env.PI_RUNTIME_DIR ?? resolve(import.meta.dirname ?? '.', '..', 'runtime'), 'providers.json');
+const CONFIG_PATH = process.env.PI_PROVIDER_CONFIG ?? join(RUNTIME_DIR, 'providers.json');
 
 const API_SET = new Set<string>(PROVIDER_APIS);
 const registered = new Set<string>();

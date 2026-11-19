@@ -48,6 +48,16 @@ await mkdir(RUNTIME, { recursive: true });
 await mkdir(AGENT, { recursive: true });
 process.chdir(WORKSPACE);
 
+// 工具注册表钉死：发现段要么走磁盘缓存、要么现发现，结果依赖时序与扩展目录。
+// golden 只验证装配，不验证发现；写入一份固定缓存，让 registrySource 恒为 discovered。
+{
+	const { staticToolSpecs } = await import(join(root, 'server/tools.ts'));
+	await writeFile(
+		join(BASE, 'tools-cache.json'),
+		JSON.stringify({ version: 1, at: 1, agentDir: AGENT, source: 'discovered', tools: staticToolSpecs() }),
+	);
+}
+
 function sha(text) {
 	return createHash('sha256').update(String(text)).digest('hex');
 }

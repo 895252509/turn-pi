@@ -1,0 +1,44 @@
+/**
+ * 路径的唯一计算点。
+ *
+ * 为什么单独一个文件：`RUNTIME_DIR` 以前在 8 个模块里各自用
+ * `import.meta.dirname + '..'` 算。文件一旦挪进子目录（`server/hub/`、`server/chat/`），
+ * 那句 `..` 就会指到 `server/runtime` —— 数据「消失」但不报错，是最难查的一类故障。
+ *
+ * 规则（见 docs/refactor-architecture.md 硬规则 R6）：`import.meta.dirname` 只允许出现在这里。
+ * 所有 `PI_*` 环境变量的名字与语义保持不变。
+ */
+import { join, resolve } from 'node:path';
+
+/** 仓库根目录（`server/` 的上一级）。 */
+export const REPO_ROOT = resolve(import.meta.dirname ?? '.', '..');
+
+export const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(REPO_ROOT, 'runtime'));
+
+export const SESSION_DIR = process.env.PI_SESSION_DIR ?? '/sessions';
+export const FAVORITES_DIR = join(SESSION_DIR, '.favorites');
+export const ARCHIVE_DIR = join(SESSION_DIR, '.archive');
+
+export const AGENT_DIR = process.env.PI_AGENT_DIR ?? '/root/.pi/agent';
+
+/** 岗位记忆 / CARD 的根：`runtime/agents/<id>/`。 */
+export const AGENTS_DIR = resolve(process.env.PI_AGENTS_DIR ?? join(RUNTIME_DIR, 'agents'));
+/** 主脑卡：`runtime/mainAgent/CARD.md`。 */
+export const MAIN_AGENT_DIR = resolve(process.env.PI_MAIN_AGENT_DIR ?? join(RUNTIME_DIR, 'mainAgent'));
+
+export const HUB_DIR = resolve(process.env.PI_HUB_DIR ?? join(RUNTIME_DIR, 'hub'));
+export const TASKS_DIR = join(HUB_DIR, 'tasks');
+export const INBOX_DIR = join(HUB_DIR, 'inbox');
+export const DECISIONS_DIR = resolve(process.env.PI_HUB_DECISIONS_DIR ?? join(HUB_DIR, 'decisions'));
+
+/** 工具发现段的持久缓存。 */
+export const TOOLS_CACHE_FILE = resolve(process.env.PI_TOOLS_CACHE_FILE ?? join(RUNTIME_DIR, 'tools-cache.json'));
+export const TOOL_AUDIT_FILE = resolve(process.env.PI_TOOL_AUDIT_FILE ?? join(RUNTIME_DIR, 'tool-audit.jsonl'));
+
+export const WEB_DIR = resolve(process.env.PI_WEB_DIR ?? join(REPO_ROOT, 'web', 'dist'));
+export const PACKAGE_JSON = join(REPO_ROOT, 'package.json');
+export const DOCS_DIR = join(REPO_ROOT, 'docs');
+export const PI_DOCS_DIR = join(REPO_ROOT, 'node_modules', '@earendil-works', 'pi-coding-agent', 'docs');
+
+/** git 凭据 helper（相对仓库，不能随调用方文件移动）。 */
+export const GIT_CREDENTIAL_HELPER = join(REPO_ROOT, 'scripts', 'git-credential-pi.mjs');

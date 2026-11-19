@@ -20,9 +20,7 @@ import { existsSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
-const RUNTIME_DIR = resolve(
-	process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'),
-);
+import { GIT_CREDENTIAL_HELPER, RUNTIME_DIR } from './paths.ts';
 const CREDENTIALS_FILE =
 	process.env.PI_CREDENTIALS_FILE ?? join(RUNTIME_DIR, 'credentials.json');
 const KEY_FILE = process.env.PI_CREDENTIAL_KEY_FILE ?? join(RUNTIME_DIR, 'credentials.key');
@@ -1189,7 +1187,7 @@ function resolveGitHelper(): string {
 		// 写死一个会在改名完成前把 git 凭据整条链断掉。
 		join(workspace, 'turn-pi/scripts/git-credential-pi.mjs'),
 		join(workspace, 'pi-webchat/scripts/git-credential-pi.mjs'),
-		resolve(import.meta.dirname ?? '.', '..', 'scripts', 'git-credential-pi.mjs'),
+		GIT_CREDENTIAL_HELPER,
 	];
 	for (const candidate of candidates) {
 		if (candidate && existsSync(candidate)) return candidate;

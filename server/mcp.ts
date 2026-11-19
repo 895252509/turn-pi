@@ -15,7 +15,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'no
 import { dirname, join, resolve } from 'node:path';
 import type { LoadedMcpConfig, McpServerConfig, McpServerEntry } from '@earendil-works/pi-coding-agent';
 
-const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'));
+import { RUNTIME_DIR } from './paths.ts';
 
 /** 平台托管的 MCP 配置文件。 */
 export const MCP_FILE = resolve(process.env.PI_MCP_FILE ?? join(RUNTIME_DIR, 'mcp.json'));

@@ -30,15 +30,8 @@ import {
 import { appendFile, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'));
-
-/** 中枢运行态根；`.gitignore` 已整目录忽略。 */
-export const HUB_DIR = resolve(process.env.PI_HUB_DIR ?? join(RUNTIME_DIR, 'hub'));
-export const TASKS_DIR = join(HUB_DIR, 'tasks');
-/** 岗位记忆：`<runtime>/agents/<id>/memory/journal.jsonl`，`.gitignore` 已整目录忽略。 */
-export const AGENTS_DIR = resolve(process.env.PI_AGENTS_DIR ?? join(RUNTIME_DIR, 'agents'));
-/** 离线投递（父会话不在跑时，结果先落这里）。第一步只建目录，S3 才写。 */
-export const INBOX_DIR = join(HUB_DIR, 'inbox');
+export { AGENTS_DIR, HUB_DIR, INBOX_DIR, TASKS_DIR } from './paths.ts';
+import { AGENTS_DIR, HUB_DIR, INBOX_DIR, TASKS_DIR } from './paths.ts';
 
 export type TaskStatus =
 	| 'queued'

@@ -11,12 +11,8 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import {
-	createAgentSession,
-	ModelRuntime,
-	SessionManager,
-} from '@earendil-works/pi-coding-agent';
-import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai/compat';
+import { createAgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+import { clampThinkingLevel } from '@earendil-works/pi-ai/compat';
 import {
 	DEFAULT_CUSTOM_TOOLS,
 	PINNED_CUSTOM_TOOLS,
@@ -61,45 +57,18 @@ import {
 	worktreeForCwd,
 } from './worktrees.ts';
 import { worktreeSections } from './worktree-guidance.ts';
-export const AGENT_DIR = process.env.PI_AGENT_DIR ?? '/root/.pi/agent';
-const PROVIDER = process.env.PI_PROVIDER ?? 'opencode-go';
-const MODEL_ID = process.env.PI_MODEL ?? 'deepseek-v4.1-flash';
-// 默认全开：只读 + bash + edit + write + codemode。真正的写权限由容器挂载决定（/workspace 可写）。
-// 注意 codemode 必须出现在创建期白名单里才会被注册：不在列表里 = 连 SDK 都不知道有这个工具，
-// 之后也没法从设置里再打开。
-export const TOOLS = (process.env.PI_TOOLS ?? 'read,grep,find,ls,bash,edit,write,codemode')
-	.split(',')
-	.map((t) => t.trim())
-	.filter(Boolean);
+import { AGENT_DIR, ARCHIVE_DIR, FAVORITES_DIR, SESSION_DIR } from './paths.ts';
+import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
+import { getRuntime, listModels, type ModelInfo } from './model-runtime.ts';
+import { cardById, environmentCard } from './agent-cards.ts';
+import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from './tool-discovery.ts';
+import type { AgentCardSpec } from './agent-types.ts';
 
+export { AGENT_DIR, getRuntime, listModels, TOOLS };
+export type { AgentCardSpec, ModelInfo };
 /** 新会话的 codemode 策略：auto 默认 / on 强制走脚本 / off 本会话不给这个工具。 */
 export type { CodemodeMode };
 
-/**
- * AgentTemplate（CARD）里影响会话装载的字段子集。
- *
- * 故意不用 `import type { AgentCard } from './agents.ts'`：agents.ts 要 import 本文件的
- * getRuntime/TOOLS，反过来 import 会形成运行时环。这里只描述形状，装配在 init() 里。
- */
-export interface AgentCardSpec {
-	id: string;
-	/** kind 只用于两件事：环境卡不写 template entry；其余字段与装配无关。 */
-	kind?: string;
-	/** CARD 正文 = 岗位说明，追加到系统提示词末尾 */
-	prompt?: string;
-	tools?: string[];
-	/** 选中的 MCP 服务器名；翻译成 `mcp__<server>__*`。 */
-	mcp?: string[];
-	/** 显式排除（支持 glob）；固定出口不受影响 */
-	excludeTools?: string[];
-	/** 钉住的技能引用（`name` 或 `name@sha256:<前缀>`）；空 = 不注入 */
-	skills?: string[];
-	model?: string;
-	thinking?: string;
-}
-const SESSION_DIR = process.env.PI_SESSION_DIR ?? '/sessions';
-const FAVORITES_DIR = join(SESSION_DIR, '.favorites');
-const ARCHIVE_DIR = join(SESSION_DIR, '.archive');
 
 function favoritesPath(sessionId: string): string {
 	return join(FAVORITES_DIR, `${String(sessionId).replace(/[^A-Za-z0-9._-]/g, '_')}.json`);
@@ -251,46 +220,6 @@ export function pageHistory(
 			pageTurns,
 		},
 	};
-}
-
-let runtimePromise: Promise<any> | undefined;
-/** 全进程共用一个 ModelRuntime：模型目录/凭据只需加载一次。 */
-export function getRuntime(): Promise<any> {
-	runtimePromise ??= ModelRuntime.create();
-	return runtimePromise;
-}
-
-export interface ModelInfo {
-	key: string;
-	provider: string;
-	id: string;
-	name: string;
-	contextWindow: number;
-	reasoning: boolean;
-	supportsImages: boolean;
-	/** 这个模型支持的思考等级（非 reasoning 模型只有 off）。前端在还没建会话时靠它决定选择器可用状态。 */
-	thinkingLevels: string[];
-	/** 没显式选择时会话会用的等级（模型钳制后的 SDK 默认值）。 */
-	defaultThinking: string;
-}
-
-export async function listModels(): Promise<ModelInfo[]> {
-	const runtime = await getRuntime();
-	const models = await runtime.getAvailable();
-	return models
-		.map((m: any) => ({
-			key: `${m.provider}/${m.id}`,
-			provider: m.provider,
-			id: m.id,
-			name: m.name ?? m.id,
-			contextWindow: m.contextWindow ?? 0,
-			reasoning: Boolean(m.reasoning),
-			supportsImages: Array.isArray(m.input) && m.input.includes('image'),
-			thinkingLevels: getSupportedThinkingLevels(m),
-			// 和 SDK 的 DEFAULT_THINKING_LEVEL 对齐；模型不支持时 getSupportedThinkingLevels 会把它钳到可用档。
-			defaultThinking: clampThinkingLevel(m, 'medium'),
-		}))
-		.sort((a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
 }
 
 export type PromptMode = 'prompt' | 'steer' | 'followUp';
@@ -1593,13 +1522,11 @@ export class Chat {
 			// 动态 import 避开 agents.ts ⇄ chat.ts 的顶层环。
 			const templateId = await readTemplateId(options.sessionPath);
 			if (templateId && !options.card) {
-				const { cardById } = await import('./agents.ts').catch(() => ({ cardById: undefined }));
-				if (cardById) chat.card = (await cardById(templateId).catch(() => undefined)) ?? undefined;
+				chat.card = (await cardById(templateId).catch(() => undefined)) ?? undefined;
 			}
 			// 没有 template entry（默认会话 / 统一前的旧会话）= 环境工具集。
 			if (!templateId && !options.card) {
-				const { environmentCard } = await import('./agents.ts').catch(() => ({ environmentCard: undefined }));
-				if (environmentCard) chat.card = await environmentCard().catch(() => undefined);
+				chat.card = await environmentCard().catch(() => undefined);
 			}
 			// 班次会话：重开后仍然认领同一个任务（否则 hub_report / 续跑找不到它）。
 			// 必须核对 sessionId：fork 出来的会话会继承 hub-task entry，但它不是那个班次。
@@ -2011,18 +1938,17 @@ export class Chat {
 		// 注册表快照：建会话只用缓存（发现段由 Agent 页打开时刷新），不为看一眼工具再建 dry-run 会话。
 		let registrySource: 'discovered' | 'static' = 'static';
 		try {
-			const registry = await import('./agents.ts');
-			this.toolSpecs = registry.cachedToolSpecs();
-			registrySource = registry.toolSpecsSource();
+			this.toolSpecs = cachedToolSpecs();
+			registrySource = toolSpecsSource();
 			// 从没发现过（首次启动且没有磁盘缓存）：同步发现一次，3 秒兜底。
 			// 没有这一步，"CARD 里选了扩展工具"的会话会取决于有没有人打开过 Agent 页。
 			if (registrySource === 'static') {
 				await Promise.race([
-					registry.discoverToolSpecs().catch(() => undefined),
+					discoverToolSpecs().catch(() => undefined),
 					new Promise((resolve) => setTimeout(resolve, 3000)),
 				]);
-				this.toolSpecs = registry.cachedToolSpecs();
-				registrySource = registry.toolSpecsSource();
+				this.toolSpecs = cachedToolSpecs();
+				registrySource = toolSpecsSource();
 			}
 		} catch {
 			this.toolSpecs = staticToolSpecs();
