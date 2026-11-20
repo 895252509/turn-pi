@@ -1,6 +1,6 @@
 # 装配 / 会话 / 中枢 一次性重构 · 目标架构
 
-> 状态：S0–S2 完成；S3 进行中（记忆/收件箱/决策已拆）；S4 提交点已落地；S5–S6 待做
+> 状态：S0–S3 完成；S4 提交点已落地（迁移表数据化 / accept / closing 待做）；S5–S6 待做
 > 基线提交：`cf4cbd9`（文中行号会随代码漂移，符号名稳定）
 > 关系：本文不动 `docs/hub-decisions.md` 的语义，只重新划它的**代码边界**；P0/P1/P2 已落地，本文的窗口是 **P3 之前**。
 
@@ -316,7 +316,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | **S0** | 本文 + `scripts/check-architecture.mjs`（6 条硬规则）+ `scripts/check-refactor-golden.mjs`（行为冻结基线）+ `package.json` 加两个 script | 无 | 架构脚本先红（列出当前违规）；golden 录制成功并两次一致。三组基线归属：grant/filter → 已在 golden；report 失败重试 → S4；只读+MCP → S6 expected-diff |
 | **S1** | L0 抽离：`paths.ts`、`model-runtime`、`agent-defaults`、`agent-types`、`agent-cards`（含 `Principal`/`Scope` 类型）；`agents.ts` 去 chat import；chat 的动态 import 改走 `agent-cards` | 无 | golden 不变；`check:agent-card` / `check:tools` / `check:skills` / typecheck |
 | **S2** | `capabilities.ts`（grant / filter 规则表 + `assumed`）+ `agent-assembly.ts` + `FactsSource`；Chat 与 preview 都改调；`tool-discovery` 改为 loader 枚举（不再建会话）+ 脚本探测 | live 不变；preview 有**预期变化**（见下） | golden 里 live 逐项相等；preview 单独 `expected-diff`；发现段新旧输出逐项相等；grant / filter 对偶用例全绿 |
-| 🟡 S3 | 已拆：`hub/util.ts`、`hub/memory.ts`、`hub/inbox.ts`、`hub/decisions.ts`、`hub/task-store.ts`、`hub/contracts.ts`、`hub/spawn.ts`（派活/串行/超时/ticker/收尾/叫醒）；`hub.ts` 只剩 roster 与决策视图；最后变 barrel | 无 | 已过：`check:hub*` 全绿 + golden 不变；spawn 拆分后 `hub.ts` 从 2378 → 约 500 行 |
+| ✅ S3 | `hub/{util,memory,inbox,decisions,task-store,lifecycle,contracts,spawn,decisions-flow}.ts`；`hub.ts` 变成 88 行 barrel（2378 → 88） | 无 | `check:hub*` 全绿（50/50）+ golden 不变；旧 import 一行未改 |
 | 🟡 S4 | 已落地 `hub/lifecycle.ts`（`beforeCommit`/`commit`/`afterCommit`），`reportTask` 已改用；待做：迁移表数据化、`accepted`/`rejected` 操作、`closing` 接口 | 无（顺序保持） | 已加故障注入：inbox 写失败 → 状态不提交 → 重试成功且记忆不重复（`check:hub` 50 项） |
 | **S4** | 迁移表 + **提交点拆分**（`beforeCommit` / `commit` / `afterCommit`，见 §3.3）+ `closing` 接口（只定接口）；`reportTask` 的六个副作用按阶段归位，顺序与幂等保持 | 无 | 注入 inbox 写失败 → 状态未提交 → 重试不重复；sweep 超时不写记忆；迁移表全覆盖 |
 | **S5** | `chat/*` 拆分 + `injection.ts` + `bridge.ts`；`deliverDecision()` 抽出（工具通道先接，HTTP 通道留给 P5） | 无 | `check:assembly` / `check:workspace-tools` / 唤醒与节流回归 |
