@@ -1635,6 +1635,7 @@ initHub({
 	},
 	isGitWorkspace: (id) => workspaceIsGit(id),
 	isWriteTool: (name) => writeTools.has(name),
+	archiveSession: async (sessionId) => setSessionArchived(sessionId, true),
 	isApprovalPending: (sessionId) => pendingApprovalSessionIds().includes(sessionId),
 	emit: (event, payload) => broadcast('hub', event, payload),
 });

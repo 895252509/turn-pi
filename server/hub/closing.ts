@@ -20,7 +20,11 @@ import { askBatch } from './decisions.ts';
 import { appendMemoryEntry } from './memory.ts';
 import { emitTask } from './task-view.ts';
 import { getTask, patchTask, transition } from './task-store.ts';
-import { mergeWorktree } from '../worktrees.ts';
+import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -87,6 +91,84 @@ export const memoryStep: ClosingStep = {
 	},
 };
 
+/** 冻结未提交改动：merge 只看提交，worker 忘 commit 的改动会凭空消失。 */
+export const freezeStep: ClosingStep = {
+	name: 'freeze',
+	async run({ task, setData }) {
+		if (!task.worktreeId) return { kind: 'done', data: { freeze: 'no-worktree' } };
+		const result = await freezeWorktree(task.worktreeId, `hub: freeze ${task.title || task.id}`).catch((error) => {
+			throw new Error(`冻结 worktree 失败：${error instanceof Error ? error.message : String(error)}`);
+		});
+		if (result.dirty) await setData({ freezeCommit: result.commit });
+		return { kind: 'done', data: { freeze: result.dirty ? 'committed' : 'clean' } };
+	},
+};
+
+/**
+ * 验证（P4-3）：跑一条命令，默认不跑。
+ *
+ * 为什么默认关：验证命令是项目自己的事，服务端猜不到；猜错会给出假的安全感。
+ * 设 `PI_HUB_VERIFY_CMD` 才启用，在 worktree（没有就主工作区）里跑。
+ */
+export const verifyStep: ClosingStep = {
+	name: 'verify',
+	async run({ task, answer }) {
+		const command = process.env.PI_HUB_VERIFY_CMD?.trim();
+		if (!command) return { kind: 'done', data: { verify: 'skipped' } };
+		const choice = answer?.optionIds?.[0];
+		if (choice === 'manual') return { kind: 'blocked', reason: '验证未通过，等人工处理' };
+		if (choice === 'abandon') return { kind: 'failed', error: '验证未通过，按用户选择放弃', retryable: false };
+		const { workspaceInfo } = deps();
+		const worktree = task.worktreeId ? getWorktree(task.worktreeId) : undefined;
+		const cwd = worktree?.path ?? workspaceInfo(task.workspaceId ?? undefined)?.root;
+		if (!cwd) return { kind: 'failed', error: '找不到验证目录（工作区/ worktree 都没了）', retryable: false };
+		try {
+			await execFileAsync('bash', ['-lc', command], { cwd, timeout: 10 * 60_000, maxBuffer: 10 * 1024 * 1024 });
+			return { kind: 'done', data: { verify: 'passed' } };
+		} catch (error: any) {
+			const detail = String(error?.stderr || error?.stdout || error?.message || error).trim();
+			return {
+				kind: 'needs-decision',
+				question: `验证命令失败：${clip(detail || command, 200)}`,
+				details: `命令：${command}\n目录：${cwd}\n修完再选「再跑一次」；也可以保留现场人工处理。`,
+				options: [
+					{ id: 'retry', label: '再跑一次' },
+					{ id: 'manual', label: '保留现场，我人工处理' },
+					{ id: 'abandon', label: '放弃这个任务' },
+				],
+			};
+		}
+	},
+};
+
+/**
+ * 清理 worktree（P4-3）：**只有真合过才删**。
+ *
+ * 没合过就删等于把活干没了；merge 被放弃时保留现场，让人还能进去看。
+ */
+export const removeStep: ClosingStep = {
+	name: 'remove',
+	async run({ task, data }) {
+		if (!task.worktreeId) return { kind: 'done', data: { remove: 'no-worktree' } };
+		const merged = Boolean(data.mergeCommit);
+		if (!merged) return { kind: 'done', data: { remove: 'kept（未合并）' } };
+		await removeWorktree(task.worktreeId).catch((error) => {
+			throw new Error(`清理 worktree 失败：${error instanceof Error ? error.message : String(error)}`);
+		});
+		return { kind: 'done', data: { remove: 'removed' } };
+	},
+};
+
+/** 归档会话（P4-3）：只是 UI 元数据，失败不影响任务终态。 */
+export const archiveStep: ClosingStep = {
+	name: 'archive',
+	async run({ task }) {
+		if (!task.sessionId) return { kind: 'done', data: { archive: 'no-session' } };
+		await deps().archiveSession?.(task.sessionId).catch(() => undefined);
+		return { kind: 'done', data: { archive: 'ok' } };
+	},
+};
+
 /**
  * 合并 worktree（P4-4）：干净合入就继续，冲突就让人决定。
  *
@@ -132,7 +214,7 @@ export const mergeStep: ClosingStep = {
 	},
 };
 
-export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [mergeStep, memoryStep];
+export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [freezeStep, verifyStep, mergeStep, removeStep, memoryStep, archiveStep];
 
 /**
  * 步骤表是**应用配置**，不是每次调用传进来的参数：决策答完、子任务交卷后要「重跑同一步」，

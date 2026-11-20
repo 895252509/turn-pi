@@ -558,6 +558,41 @@ export async function touchWorktree(id: string): Promise<void> {
 	});
 }
 
+/**
+ * 冻结 worktree：把未提交的改动落成一笔（P4-3 的 freeze）。
+ *
+ * 为什么要冻结：merge 只看提交；worker 忘记 commit 的改动会凭空消失。
+ * 幂等：已经干净就返回 `{ commit: null, dirty: false }`，不造空提交。
+ */
+export async function freezeWorktree(
+	id: string,
+	message?: string,
+): Promise<{ commit: string | null; dirty: boolean }> {
+	await initWorktrees();
+	return withLock(async () => {
+		const worktree = getWorktree(id);
+		if (!worktree) throw new Error(`未知 worktree：${id}`);
+		if (worktree.state === 'removed') throw new Error(`worktree 已删除：${id}`);
+		if (!(await pathExists(worktree.path))) throw new Error(`worktree 目录不存在：${worktree.path}`);
+		const status = withoutLinkNoise(await git(worktree.path, ['status', '--porcelain']), worktree.links);
+		if (!status.trim()) return { commit: null, dirty: false };
+		await git(worktree.path, ['add', '-A']);
+		await git(worktree.path, [
+			'-c',
+			'user.name=turn-pi',
+			'-c',
+			'user.email=dev@turn-pi.local',
+			'commit',
+			'-q',
+			'-m',
+			message?.trim() || `hub: freeze ${id}`,
+		]);
+		const commit = await git(worktree.path, ['rev-parse', 'HEAD']);
+		process.stdout.write(`[worktrees] 冻结 ${id} -> ${commit.slice(0, 8)}\n`);
+		return { commit, dirty: true };
+	});
+}
+
 export type WorktreeMergeResult =
 	| { status: 'merged'; commit: string; alreadyMerged: boolean }
 	| { status: 'conflict'; files: string[] }

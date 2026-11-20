@@ -115,7 +115,7 @@ await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲�
 		listCards: async () => [],
 		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
 		countAgents: async () => 1,
-		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false }),
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: repo }),
 		isWriteTool: () => true,
 		isApprovalPending: () => false,
 		emit() {},
@@ -163,6 +163,96 @@ await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲�
 	}
 });
 
+await ok('冻结：未提交改动落成一笔，幂等', async () => {
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	writeFileSync(join(worktree.path, 'wip.txt'), 'wip\n');
+	const first = await worktrees.freezeWorktree(worktree.id, 'freeze test');
+	assert.equal(first.dirty, true);
+	assert.ok(first.commit);
+	assert.equal(git(worktree.path, ['status', '--porcelain']), '', '冻结后工作区要干净');
+	const second = await worktrees.freezeWorktree(worktree.id);
+	assert.equal(second.dirty, false, '已经干净就不造空提交');
+	assert.equal(second.commit, null);
+});
+
+await ok('清理：合过才删树；合并被放弃就保留现场', async () => {
+	const merged = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(merged.path, 'clean.txt', 'x\n', 'clean change');
+	const result = await worktrees.mergeWorktree(merged.id);
+	assert.equal(result.status, 'merged');
+	const task = await hubStore.createTask({
+		goal: '清理已合并',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: merged.id,
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: 's-remove-1' });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubClosing.runClosing(task.id, {
+		steps: [hubClosing.removeStep],
+		answer: undefined,
+	});
+	// 没走 merge 步骤 → data.mergeCommit 为空 → 应保留
+	assert.equal((await hubStore.getTask(task.id)).closing.data?.remove, 'kept（未合并）');
+	assert.ok(existsSync(merged.path), '没证据表明合过，就不能删树');
+
+	const kept = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	const task2 = await hubStore.createTask({
+		goal: '清理未合并',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: kept.id,
+	});
+	await hubStore.transition(task2.id, 'running', { sessionId: 's-remove-2' });
+	await hubStore.transition(task2.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	// 先写一个 mergeCommit 再跑 remove：模拟真合过。
+	await hubStore.patchTask(task2.id, { closing: { step: 'remove', retries: 0, data: { mergeCommit: 'deadbeef' } } });
+	await hubStore.transition(task2.id, 'closing');
+	await hubClosing.runClosing(task2.id, { steps: [hubClosing.removeStep] });
+	assert.equal((await hubStore.getTask(task2.id)).closing.data?.remove, 'removed');
+	assert.equal(existsSync(kept.path), false, '合过才删');
+});
+
+await ok('验证：默认跳过；配了命令就真跑，失败挂决策', async () => {
+	const task = await hubStore.createTask({
+		goal: '验证',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: 's-verify' });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	delete process.env.PI_HUB_VERIFY_CMD;
+	const skipped = await hubClosing.runClosing(task.id, { steps: [hubClosing.verifyStep] });
+	assert.equal(skipped.closing.data?.verify, 'skipped');
+
+	const task2 = await hubStore.createTask({
+		goal: '验证失败',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+	});
+	await hubStore.transition(task2.id, 'running', { sessionId: 's-verify-2' });
+	await hubStore.transition(task2.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	process.env.PI_HUB_VERIFY_CMD = 'exit 3';
+	try {
+		const waiting = await hubClosing.runClosing(task2.id, { steps: [hubClosing.verifyStep] });
+		assert.equal(waiting.waitingOn?.kind, 'decision');
+	} finally {
+		delete process.env.PI_HUB_VERIFY_CMD;
+	}
+});
+
 await ok('委派收尾：复用同一个 worktree，不新建树', async () => {
 	// 收尾冲突时「起一个解冲突任务」必须落在同一棵树里，否则冲突现场就没了。
 	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
@@ -195,7 +285,7 @@ await ok('委派收尾：复用同一个 worktree，不新建树', async () => {
 		listCards: async () => [],
 		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
 		countAgents: async () => 1,
-		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false }),
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: repo }),
 		isWriteTool: () => true,
 		isApprovalPending: () => false,
 		emit() {},

@@ -56,11 +56,13 @@ export interface HubDeps {
 	forkCard(input: { from: 'base'; name: string; domain: string; description: string; prompt: string }): Promise<HubCard>;
 	countAgents(): Promise<number>;
 	/** 不给 id = 默认工作区。 */
-	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean } | undefined;
+	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean; root?: string } | undefined;
 	/** 实时判定：工作区此刻是不是 git。缓存里的 `kind` 会过期（用户刚初始化过仓库）。 */
 	isGitWorkspace?(id?: string): Promise<boolean>;
 	isWriteTool(name: string): boolean;
 	isApprovalPending(sessionId: string): boolean;
+	/** 收尾归档：写会话侧的 UI 元数据（hub 不认识 catalog）。 */
+	archiveSession?(sessionId: string): Promise<unknown>;
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision', payload: unknown): void;
 }
 
