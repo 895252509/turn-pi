@@ -316,7 +316,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | **S0** | 本文 + `scripts/check-architecture.mjs`（6 条硬规则）+ `scripts/check-refactor-golden.mjs`（行为冻结基线）+ `package.json` 加两个 script | 无 | 架构脚本先红（列出当前违规）；golden 录制成功并两次一致。三组基线归属：grant/filter → 已在 golden；report 失败重试 → S4；只读+MCP → S6 expected-diff |
 | **S1** | L0 抽离：`paths.ts`、`model-runtime`、`agent-defaults`、`agent-types`、`agent-cards`（含 `Principal`/`Scope` 类型）；`agents.ts` 去 chat import；chat 的动态 import 改走 `agent-cards` | 无 | golden 不变；`check:agent-card` / `check:tools` / `check:skills` / typecheck |
 | **S2** | `capabilities.ts`（grant / filter 规则表 + `assumed`）+ `agent-assembly.ts` + `FactsSource`；Chat 与 preview 都改调；`tool-discovery` 改为 loader 枚举（不再建会话）+ 脚本探测 | live 不变；preview 有**预期变化**（见下） | golden 里 live 逐项相等；preview 单独 `expected-diff`；发现段新旧输出逐项相等；grant / filter 对偶用例全绿 |
-| 🟡 S3 | 已拆：`hub/util.ts`、`hub/memory.ts`、`hub/inbox.ts`、`hub/decisions.ts`；待拆：task-store、spawn/serial、`initHub`/contracts；最后 `hub.ts` 变 barrel | 无 | 已过：`check:hub*` 全绿 + golden 不变 |
+| 🟡 S3 | 已拆：`hub/util.ts`、`hub/memory.ts`、`hub/inbox.ts`、`hub/decisions.ts`、`hub/task-store.ts`（Task + 迁移表 + load/save/transition/reconcile + recordUsage/patchTask）；待拆：spawn/serial、`initHub`/contracts；最后 `hub.ts` 变 barrel | 无 | 已过：`check:hub*` 全绿 + golden 不变 |
 | 🟡 S4 | 已落地 `hub/lifecycle.ts`（`beforeCommit`/`commit`/`afterCommit`），`reportTask` 已改用；待做：迁移表数据化、`accepted`/`rejected` 操作、`closing` 接口 | 无（顺序保持） | 已加故障注入：inbox 写失败 → 状态不提交 → 重试成功且记忆不重复（`check:hub` 50 项） |
 | **S4** | 迁移表 + **提交点拆分**（`beforeCommit` / `commit` / `afterCommit`，见 §3.3）+ `closing` 接口（只定接口）；`reportTask` 的六个副作用按阶段归位，顺序与幂等保持 | 无 | 注入 inbox 写失败 → 状态未提交 → 重试不重复；sweep 超时不写记忆；迁移表全覆盖 |
 | **S5** | `chat/*` 拆分 + `injection.ts` + `bridge.ts`；`deliverDecision()` 抽出（工具通道先接，HTTP 通道留给 P5） | 无 | `check:assembly` / `check:workspace-tools` / 唤醒与节流回归 |
@@ -380,6 +380,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | 拆错边界又要合回 | 边界由变化轴决定；`Principal`/`Scope`/`ClosingStep` 是唯一“现在不用但确定会用”的类型，其余按需 |
 | 移目录后路径漂移 | `paths.ts` 单一计算点 + 硬规则 6；S1 先把 8 处 `import.meta.dirname` 收编再动 `hub/`、`chat/` 子目录 |
 | 模块级单例被复制（双写、双队列、双 timer） | 状态随模块一起搬；barrel 只 re-export，不得持有状态；S3 逐个 grep 单例名 |
+| 搬家后**内部函数未导出**，被 `.catch(() => undefined)` 吞掉 | 实例：`refreshQueueHeads` 用 `saveTask`，搬家后 `saveTask` 未导出 → 错误被吞，队列 blockedBy 不刷新。对策：搬完先 `grep` 出所有被调用但未导入的符号，再靠行为测试兜底 |
 | 源扫描型检查假绿/假红 | S2/S5 同步把 `check-skills.mjs` 的源码字符串断言改为符号级断言；review 时单独看 |
 | 把 `onEnter` 当通用钩子用 | §3.3 的两阶段效果写进代码注释；S4 验收必含“inbox 写失败可重试”，不接受只测正常路径 |
 | facts 读旧值（热刷新） | facts 由 `FactsSource` 实时求值，不得缓存到 init；`check:workspace-tools` 覆盖“切成只读不重建会话” |
