@@ -16,11 +16,11 @@ export interface EventBus<Events> {
 	/** 返回退订函数；与 EventEmitter 的语义一致（同一个 listener 只退它自己）。 */
 	on<K extends keyof Events>(event: K, listener: (payload: Events[K]) => void): () => void;
 	emit<K extends keyof Events>(event: K, payload: Events[K]): void;
-	/** 会话销毁时调用：不清会让 SSE 订阅与 hub 的 settled 回调留住整个 Chat。 */
+	/** 会话销毁时调用：不清会让 SSE 订阅与 hub 的 settled 回调留住整个 Session。 */
 	dispose(): void;
 }
 
-/** 用 EventEmitter 实现的极薄总线；不做缓冲、不做重放，行为与 Chat 原来一致。 */
+/** 用 EventEmitter 实现的极薄总线；不做缓冲、不做重放，行为与 Session 原来一致。 */
 export function createEventBus<Events>(): EventBus<Events> {
 	const emitter = new EventEmitter();
 	return {

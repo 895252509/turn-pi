@@ -1,7 +1,7 @@
 /**
  * SDK 自定义工具（`createAgentSession({ customTools })`）的唯一定义处。
  *
- * 为什么从 `Chat.init` 里搬出来：这些工具的 schema 也是注册表 / Agent 页 / 预览的一部分。
+ * 为什么从 `Session.init` 里搬出来：这些工具的 schema 也是注册表 / Agent 页 / 预览的一部分。
  * 定义留在会话闭包里，另外三条路径就只能各自抄一份（或者像今天一样干脆看不到它们）。
  *
  * 这里只做"工具是什么"：`execute` 依赖的会话事实（sessionId、cwd、事件出口、轮次）
@@ -26,7 +26,7 @@ import {
 import { HUB_TOOL_META, createHubTools } from './hub-tools.ts';
 import { withToolName, type ToolMeta } from './tool-types.ts';
 
-/** 自定义工具拿到的会话事实。注册表用 stub，真会话由 Chat 注入。 */
+/** 自定义工具拿到的会话事实。注册表用 stub，真会话由 Session 注入。 */
 export interface CustomToolHost {
 	chatId: string;
 	sessionId: string;

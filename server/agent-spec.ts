@@ -1,14 +1,14 @@
 /**
  * AgentSpec：把一份元数据翻译成装载入参的**唯一**纯函数入口。
  *
- * 为什么要有这个文件（而不是继续在 Chat.init / previewAgent 里各拼一遍）：
+ * 为什么要有这个文件（而不是继续在 Session.init / previewAgent 里各拼一遍）：
  *   - 现在「CARD 里写了什么」和「会话真的装了什么」是两条代码路径拼出来的，
  *     预览能对上只是因为两边抄了同样的三段（提示词 / 工具 / 技能）。抄第三遍就一定分叉，
  *     这个仓库已经踩过两次（PI_TOOLS vs 设置勾选、mainAgent/CARD.md 声明不存在的工具）。
  *   - 这里只做**翻译**：不读盘、不建会话、不碰模型。盘上的东西（技能路径、worktree 事实）
  *     由调用方通过 `SpecContext` 传进来，所以它能在 CI 里跑，也能被逐字节对比。
  *
- * 设计基线见 docs/agent-spec.md。**本文件尚未接进运行时**：`Chat.init` / `previewAgent`
+ * 设计基线见 docs/agent-spec.md。**本文件尚未接进运行时**：`Session.init` / `previewAgent`
  * 仍走原路径，等 `npm run check:agent-spec` 的逐字节对比全绿后才换入口（回滚 = 改回一行）。
  */
 
@@ -319,7 +319,7 @@ export function createSpecSectionsApplier(sections: Record<string, string>): (pi
 }
 
 /**
- * spec → `createSessionLoader` 入参。与 `Chat.init` / `previewAgent` 里的拼装逐字节对齐：
+ * spec → `createSessionLoader` 入参。与 `Session.init` / `previewAgent` 里的拼装逐字节对齐：
  * 同样的 spec + 同样的会话事实，必须得到同样的 systemPrompt。
  */
 export function specLoaderOptions(

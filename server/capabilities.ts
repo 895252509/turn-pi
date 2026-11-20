@@ -187,7 +187,7 @@ export function resolveCapabilities(
 	return { tools, omitted, assumed, selected: selection.tools, excludeTools: selection.excludeTools, requiresCodemode };
 }
 
-/** Chat 的热刷新入口：selection 与 facts 分开算，facts 每次实时求值。 */
+/** Session 的热刷新入口：selection 与 facts 分开算，facts 每次实时求值。 */
 export function refreshCapabilities(
 	input: ResolveInput,
 	facts: CapabilityFacts,

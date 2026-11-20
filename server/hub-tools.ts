@@ -434,7 +434,7 @@ function text(value: string) {
 
 export function createHubTools(host: HubToolHost) {
 	/**
-	 * 本会话领的任务：按 sessionId 反查，不再让 Chat 转交 taskId。
+	 * 本会话领的任务：按 sessionId 反查，不再让 Session 转交 taskId。
 	 * 反过来也成立——fork 出来的会话查不到，不用额外校验。
 	 */
 	const claimed = () => taskForSession(host.sessionId);

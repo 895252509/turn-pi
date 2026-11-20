@@ -49,7 +49,8 @@ function sandbox() {
 
 const dir = sandbox();
 const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
-const { getRuntime, Session } = await import(join(root, 'server/engine/session.ts'));
+const { Session } = await import(join(root, 'server/engine/session.ts'));
+const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
 const cards = await import(join(root, 'server/agent-cards.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));

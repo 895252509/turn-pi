@@ -1,7 +1,7 @@
 /**
  * 工具注册表（静态段）：内置基础工具 + 内置扩展工具 + SDK 自定义工具。
  *
- * 为什么要有它：工具"存在"这件事今天散在 `PI_TOOLS`、`Chat.init` 的闭包、
+ * 为什么要有它：工具"存在"这件事今天散在 `PI_TOOLS`、`Session.init` 的闭包、
  * `agents.ts` 的 `PINNED_TOOLS`、`agent-spec.ts` 的 `CUSTOM_TOOLS`、`workspaces.ts`
  * 的 `WRITE_TOOLS` 五处。注册表把"名字 / 来源 / 能力标签 / 是否固定"收成一份，
  * 解析器和 Agent 页只读它。

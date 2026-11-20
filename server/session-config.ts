@@ -1,7 +1,7 @@
 /**
  * 会话装载配置的**唯一**组装路径。
  *
- * 为什么单独一个文件：真实会话（`Chat.init`）和 agent 预览（dry-run 会话）
+ * 为什么单独一个文件：真实会话（`Session.init`）和 agent 预览（dry-run 会话）
  * 必须拿到逐字节相同的系统提示词 / 工具声明。提示词一旦拼两遍，两遍一定会分叉 ——
  * 这个仓库已经踩过两次（`PI_TOOLS` vs 设置勾选；`mainAgent/CARD.md` 声明了
  * 根本不存在的 dispatch/send/status/remember）。新增装载项只改这里。

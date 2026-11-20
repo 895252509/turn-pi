@@ -43,7 +43,6 @@ import {
 	readSessionEntries,
 	readTemplateId,
 } from '../chat/session-meta.ts';
-export { readCodemodeMode, readHubTaskId, readTemplateId } from '../chat/session-meta.ts';
 import { createPayloadRecorder } from '../chat/payload.ts';
 import { createInjectionHooks } from '../chat/injection.ts';
 import { createSessionBridge, type WakeLimits } from '../chat/bridge.ts';
@@ -73,10 +72,6 @@ import { createAssemblySession, resolveAssembly } from '../agent-assembly.ts';
 import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from '../tool-discovery.ts';
 import type { AgentCardSpec } from '../agent-types.ts';
 
-export { AGENT_DIR, getRuntime, listModels, TOOLS };
-export type { AgentCardSpec, ModelInfo };
-/** 新会话的 codemode 策略：auto 默认 / on 强制走脚本 / off 本会话不给这个工具。 */
-export type { CodemodeMode };
 
 
 export type PromptMode = 'prompt' | 'steer' | 'followUp';

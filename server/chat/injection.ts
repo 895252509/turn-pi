@@ -3,7 +3,7 @@
  *
  * 三个钩子都是 before_agent_start，顺序有意义（引用 → 记忆 → inbox），
  * 以前和 tool_call 闸门、payload 记录混在一个闭包里。这里只保留「决定注入什么」，
- * 是否注入、注入几次由 Chat 的状态决定（通过 InjectionState 传入）。
+ * 是否注入、注入几次由 Session 的状态决定（通过 InjectionState 传入）。
  */
 import { customMessageText } from './history.ts';
 

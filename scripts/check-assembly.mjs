@@ -40,7 +40,10 @@ function ok(name, condition, detail) {
 }
 
 try {
-	const { AGENT_DIR, Session, TOOLS, getRuntime } = await import(join(root, 'server/engine/session.ts'));
+	const { Session } = await import(join(root, 'server/engine/session.ts'));
+	const { AGENT_DIR } = await import(join(root, 'server/paths.ts'));
+	const { TOOLS } = await import(join(root, 'server/agent-defaults.ts'));
+	const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
 	const {
 		DEFAULT_CUSTOM_TOOLS,
 		PINNED_CUSTOM_TOOLS,

@@ -420,7 +420,7 @@ export async function sharedDepsInstallBlock(cwd: string, command: string): Prom
 export async function createWorktree(input: {
 	workspaceId: string;
 	baseRef?: string;
-	/** 仅用于恢复/测试；正常新会话在 Chat.init 后绑定。 */
+	/** 仅用于恢复/测试；正常新会话在 Session.init 后绑定。 */
 	sessionId?: string;
 }): Promise<Worktree> {
 	await initWorktrees();

@@ -1,7 +1,7 @@
 /**
  * 历史渲染：把 pi session 的 entries/messages 变成 UI 的时间线、轨迹和上下文视图。
  *
- * 纯函数，不碰会话状态。拆出之前它们和 Chat 生命周期混在一个 3200 行的文件里，
+ * 纯函数，不碰会话状态。拆出之前它们和 Session 生命周期混在一个 3200 行的文件里，
  * 改历史展示和改工具装配互不相干，却要一起读。类型仍从 ../chat.ts 借用（type-only）。
  */
 import type { HistoryMeta, TurnOverview } from './catalog.ts';
@@ -716,7 +716,7 @@ export function messageContextText(message: any): string {
 /**
  * 还原某个思考步之前模型实际看到的上下文：
  * 系统提示词 + 工具 schema + 最近一次压缩摘要 + 压缩后保留的消息。
- * skill 由 Chat 额外附上（它不写进 session）。
+ * skill 由 Session 额外附上（它不写进 session）。
  */
 export function buildStepContext(entries: any[], stepId: string, fallback: { system?: string; tools?: any[] }) {
 	const targetIndex = entries.findIndex((entry) => entry?.type === 'message' && entry?.id === stepId);

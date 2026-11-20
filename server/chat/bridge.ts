@@ -2,7 +2,7 @@
  * 会话桥：中枢叫醒（前导节流 + 每小时窗口）与决策投递的计时状态。
  *
  * 计时器是这里最容易被拆坏的东西：节流窗口、积压补醒、dispose 清理必须落在同一处。
- * 所以队列字段（wakePending / wakeTimes / wakeTimer）跟着 bridge 走，Chat 只留一个委托。
+ * 所以队列字段（wakePending / wakeTimes / wakeTimer）跟着 bridge 走，Session 只留一个委托。
  */
 export interface WakeLimits {
 	minWakeInterval: number;

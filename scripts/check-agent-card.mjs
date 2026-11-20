@@ -24,7 +24,7 @@ const mainDir = process.env.PI_MAIN_AGENT_DIR ?? join(runtime, 'mainAgent');
 const { parseFrontmatter } = await import('@earendil-works/pi-coding-agent');
 // 只读注册表，不建会话：这里要能在没有模型/凭据的 CI 里跑。
 // known 取并集：静态段（内置 + SDK 自定义）∪ PI_TOOLS（可能额外加了扩展工具名）。
-const { TOOLS } = await import(join(root, 'server/engine/session.ts'));
+const { TOOLS } = await import(join(root, 'server/agent-defaults.ts'));
 const { staticToolSpecs } = await import(join(root, 'server/tools.ts'));
 
 const PINNED = ['cred_list', 'cred_use'];

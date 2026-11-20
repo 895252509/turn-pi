@@ -1,10 +1,10 @@
 /**
  * 会话注册表（S7-4d）：会话生命周期的唯一所有者。
  *
- * 从 `chat.ts` 搬出来：`Chat` 是「一段对话」，注册表是「现在有哪些对话在内存里」。
+ * 从 `session.ts` 搬出来：`Session` 是「一段对话」，注册表是「现在有哪些对话在内存里」。
  * 两件事的变化轴不同——前者随执行逻辑改（S7-4 还要继续搬），后者几乎不动。
  *
- * 这里只依赖 `Chat` 的构造与查找，不认识 hub：hub 拿到的是 `Engine`（本类的实例），
+ * 这里只依赖 `Session` 的构造与查找，不认识 hub：hub 拿到的是 `Engine`（本类的实例），
  * `sessionId` 就是全部契约。
  */
 import type { AgentCardSpec } from '../agent-types.ts';
@@ -16,7 +16,7 @@ export class ChatRegistry {
 	/** 键是 pi sessionId：同一段对话无论谁在看都只有一份，切走不销毁。 */
 	private chats = new Map<string, Session>();
 	private clientIds = new Map<string, string>();
-	/** 正在按磁盘会话捞回来的 Chat：并发请求共用同一个 Promise，别建两份。 */
+	/** 正在按磁盘会话捞回来的 Session：并发请求共用同一个 Promise，别建两份。 */
 	private resuming = new Map<string, Promise<Session | undefined>>();
 	private sweeper?: NodeJS.Timeout;
 
@@ -73,8 +73,8 @@ export class ChatRegistry {
 	}
 
 	/**
-	 * 需要 Chat 的接口（切模型 / 改思考等级 / 压上下文）走这个：会话可能已被空闲 sweeper 回收，
-	 * 或者服务重启后内存里根本没建过。这两件事用户都看不见，所以按磁盘会话把 Chat 捞回来，
+	 * 需要 Session 的接口（切模型 / 改思考等级 / 压上下文）走这个：会话可能已被空闲 sweeper 回收，
+	 * 或者服务重启后内存里根本没建过。这两件事用户都看不见，所以按磁盘会话把 Session 捞回来，
 	 * 而不是把 "session not found" 抛给 UI（rename 早就是这么兜的，这里补齐）。
 	 */
 	async resume(options: { sessionId: string; agentId?: string; domain?: string }): Promise<Session | undefined> {

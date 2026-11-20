@@ -171,7 +171,7 @@ function refreshChatTools(): number {
 	return changed;
 }
 /**
- * 已经接过线的 Chat 实例：监听器只能挂一次，否则第 N 条消息会被广播 N 次。
+ * 已经接过线的 Session 实例：监听器只能挂一次，否则第 N 条消息会被广播 N 次。
  * 不能按 chat.id 记：同一个浏览器打开多个会话时 clientId 相同，按 id 去重会把
  * 后打开的会话误判成“已接线”，导致那个会话的 SSE 永远收不到增量。
  */
@@ -974,7 +974,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const clientId = body.clientId ?? body.sid ?? `web-${Math.random().toString(16).slice(2, 8)}`;
 			// 选了 AgentTemplate 就用它；没选 = 环境工具集（磁盘或合成卡）。
 			// 选了但不存在直接报错，不静默回退到 web-xxx：那会让“页面配了但没生效”变成默认行为。
-			// 已有会话不在这里解析默认卡：由 Chat 按 session 里的 template entry 恢复（没有 entry = 环境卡）。
+			// 已有会话不在这里解析默认卡：由 Session 按 session 里的 template entry 恢复（没有 entry = 环境卡）。
 			const openingSession = Boolean(body.sessionId);
 			const requestedAgent = typeof body.agentId === 'string' ? body.agentId.trim() : '';
 			const card = requestedAgent
@@ -1424,7 +1424,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 					presentedByTurn: await readReportedByTurn(chat.sessionId),
 				});
 			}
-			// 首屏历史加载可能和 /api/session/open 并行：Chat 还没建好时直接从文件读。
+			// 首屏历史加载可能和 /api/session/open 并行：Session 还没建好时直接从文件读。
 			try {
 				const page = await historyPageForSession(key, options);
 				return json(res, 200, {
@@ -1572,7 +1572,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			const key = String(body.sessionId ?? body.sid ?? '');
 			if (!key) return json(res, 400, { error: 'sessionId required' });
-			// 空闲会话会被 sweeper 回收（重启后内存也是空的）：切模型/改思考等级前先把 Chat
+			// 空闲会话会被 sweeper 回收（重启后内存也是空的）：切模型/改思考等级前先把 Session
 			// 按磁盘会话捞回来，否则 UI 上明明开着的会话会收到 "session not found"。
 			const chat = await chats.resume({
 				sessionId: key,
@@ -1590,7 +1590,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			const key = String(body.sessionId ?? body.sid ?? '');
 			if (!key) return json(res, 400, { error: 'sessionId required' });
-			// 同上：压缩也是会话级操作，别因为 Chat 被回收就报找不到。
+			// 同上：压缩也是会话级操作，别因为 Session 被回收就报找不到。
 			const chat = await chats.resume({
 				sessionId: key,
 				domain: typeof body.domain === 'string' ? body.domain : undefined,
