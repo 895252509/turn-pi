@@ -8,7 +8,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
-import { ChatRegistry, findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './chat.ts';
+import { ChatRegistry, findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setSessionClaim, setFavoriteTurn, setSessionArchived } from './chat.ts';
 
 import {
 	deleteCustomProvider,
@@ -74,7 +74,7 @@ import { answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, 
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
-import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks } from './hub/task-store.ts';
+import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, taskClaim } from './hub/task-store.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
@@ -153,6 +153,8 @@ function readAppVersion(): string | null {
 const chats = new ChatRegistry();
 // 会话引擎：hub 只认识这个端口（S7-1）。不包装、不复制状态——同一个实例既是路由表也是会话宿主。
 const engine = createEngine(chats);
+// 会话归属倒过来：chat 不认识任务存储，只按 sessionId 问 hub（实现在 task-store）。
+setSessionClaim(taskClaim);
 const clients = new Map<string, Set<ServerResponse>>();
 /**
  * 工作区注册表变了（新增/重载）之后，已打开会话的工具白名单必须重算：

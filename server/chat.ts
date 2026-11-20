@@ -29,7 +29,6 @@ import type { ReportPayload } from './file-report.ts';
 
 import { drainInbox, renderHubResults, restoreInbox } from './hub/inbox.ts';
 import { readMemoryDigest } from './hub/memory.ts';
-import { getTask, isTerminal } from './hub/task-store.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
@@ -669,9 +668,10 @@ export class Chat {
 			const snapshot = await getSessionSnapshot(options.sessionPath);
 			const hubTaskId = snapshot?.hubTaskId;
 			if (hubTaskId && snapshot?.id) {
-				const task = await getTask(hubTaskId);
-				if (task && task.sessionId === snapshot.id) {
-					chat.taskId = hubTaskId;
+				// 归属由 hub 判定（它才知道 task.sessionId 对不对）；这里只接受结论。
+				const claim = sessionClaim(snapshot.id);
+				if (claim && claim.taskId === hubTaskId) {
+					chat.taskId = claim.taskId;
 					chat.hubLocked = true;
 				}
 			}
@@ -1943,12 +1943,10 @@ export async function listSessions() {
 	const [snapshots, archived] = await Promise.all([listSessionSnapshots(), readArchivedSessionIds()]);
 	const sorted = snapshots.sort((a, b) => b.modified - a.modified);
 	// 班次会话要带任务状态：UI 用它把输入框锁成只读，服务端在 /api/chat 里也拦一次。
-	const tasks = await Promise.all(sorted.map((snapshot) => (snapshot.hubTaskId ? getTask(snapshot.hubTaskId) : undefined)));
+	// 归属和状态都由 hub 回答（按 sessionId 反查），fork 出来的会话自然查不到。
 	return sorted
-		.map((snapshot, index) => {
-			// fork 出来的会话会继承 hub-task entry；task.sessionId 对不上就不算班次。
-			const candidate = tasks[index];
-			const task = candidate && candidate.sessionId === snapshot.id ? candidate : undefined;
+		.map((snapshot) => {
+			const claim = sessionClaim(snapshot.id);
 			const worktree = worktreeForCwd(snapshot.cwd);
 			const workspace = worktree ? getWorkspace(worktree.workspaceId) : workspaceForCwd(snapshot.cwd);
 			return {
@@ -1968,9 +1966,9 @@ export async function listSessions() {
 				worktreePath: worktree?.path ?? null,
 				worktreeState: worktree?.state ?? null,
 				archived: archived.has(snapshot.id),
-				taskId: task?.id ?? null,
-				taskStatus: task?.status ?? null,
-				taskLocked: Boolean(task && !isTerminal(task.status)),
+				taskId: claim?.taskId ?? null,
+				taskStatus: claim?.status ?? null,
+				taskLocked: Boolean(claim?.live),
 			};
 		});
 }
@@ -2067,6 +2065,24 @@ export async function historyPageForSession(
 			text: String(items[start]?.text ?? '').slice(0, 600),
 		})),
 	};
+}
+
+/**
+ * 会话归属策略：由 index 注入（实现在 hub）。
+ *
+ * chat 只问「这个 session 领了哪个任务」——不知道任务存储、状态机、预算。
+ * 返回的 `status` 只用来展示，parse 它的人不该在这里。
+ */
+export interface SessionClaim {
+	taskId: string;
+	status: string;
+	live: boolean;
+}
+
+let sessionClaim: (sessionId: string) => SessionClaim | null = () => null;
+
+export function setSessionClaim(fn: (sessionId: string) => SessionClaim | null): void {
+	sessionClaim = fn;
 }
 
 export class ChatRegistry {

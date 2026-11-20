@@ -304,6 +304,42 @@ export async function loadTasks(): Promise<void> {
 		}
 	}
 	index = next;
+	bySession.clear();
+	for (const task of next.values()) indexSession(task);
+}
+
+/**
+ * sessionId → taskId 的反查索引（内存形态）。
+ *
+ * 为什么要有它：会话层不该认识任务存储。它只问「我这个 session 属于哪个任务」，
+ * 由 hub 回答（`taskClaim`）；反过来 hub 的工具也不再需要会话替它转交 taskId。
+ * 索引是 derived state：只在 `loadTasks` / `saveTask` 时重建，查询不落盘、不缓存结果。
+ */
+const bySession = new Map<string, string>();
+
+function indexSession(task: Task): void {
+	for (const [sessionId, taskId] of bySession) {
+		if (taskId === task.id && sessionId !== task.sessionId) bySession.delete(sessionId);
+	}
+	if (task.sessionId) bySession.set(task.sessionId, task.id);
+}
+
+/** 按会话反查任务；进程还没加载任务时返回 undefined（查询永不等 IO）。 */
+export function taskForSession(sessionId: string): Task | undefined {
+	if (!sessionId || !index) return undefined;
+	const taskId = bySession.get(sessionId);
+	return taskId ? index.get(taskId) : undefined;
+}
+
+/** 会话层要的唯一事实：这个会话领了哪个任务、任务还活着吗。 */
+/**
+ * 会话层要的事实：领了哪个任务、状态字符串（只用于展示）、还活着吗。
+ * `status` 故意保留成 string：会话层不该 import 任务状态机。
+ */
+export function taskClaim(sessionId: string): { taskId: string; status: string; live: boolean } | null {
+	const task = taskForSession(sessionId);
+	if (!task) return null;
+	return { taskId: task.id, status: task.status, live: !isTerminal(task.status) };
 }
 
 export async function ensureLoaded(): Promise<void> {
@@ -328,6 +364,7 @@ export async function saveTask(task: Task): Promise<Task> {
 		await rename(tmp, taskPath(task.id));
 	});
 	index?.set(snapshot.id, snapshot);
+	if (index) indexSession(snapshot);
 	return snapshot;
 }
 

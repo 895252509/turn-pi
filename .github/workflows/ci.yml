@@ -52,6 +52,7 @@ jobs:
           npm run --silent check:hub-ticker
           npm run --silent check:hub-budget
           npm run --silent check:chat-golden
+          npm run --silent check:session-claim
           npm run --silent check:history
           npm run --silent check:credentials
           npm run --silent check:workspace-tools

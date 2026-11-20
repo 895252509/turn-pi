@@ -13,7 +13,7 @@ import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
-import { getTask, listTasks } from './hub/task-store.ts';
+import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */
@@ -404,6 +404,11 @@ function text(value: string) {
 }
 
 export function createHubTools(host: HubToolHost) {
+	/**
+	 * 本会话领的任务：按 sessionId 反查，不再让 Chat 转交 taskId。
+	 * 反过来也成立——fork 出来的会话查不到，不用额外校验。
+	 */
+	const claimed = () => taskForSession(host.sessionId);
 	const spawn = {
 		...hubSpawnMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -424,7 +429,7 @@ export function createHubTools(host: HubToolHost) {
 				},
 				{
 					sessionId: host.sessionId,
-					taskId: host.taskId ?? null,
+					taskId: claimed()?.id ?? null,
 					workspaceId: host.workspaceId ?? null,
 					agent: host.agentId ?? null,
 					domain: host.domain ?? null,
@@ -459,14 +464,15 @@ export function createHubTools(host: HubToolHost) {
 	const say = {
 		...hubSayMeta,
 		async execute(_toolCallId: string, params: any) {
-			if (!host.taskId) throw new Error('这个会话没有领任务；hub_say 只给班次会话用');
+			const task = claimed();
+			if (!task) throw new Error('这个会话没有领任务；hub_say 只给班次会话用');
 			const result = await sayToTask(
 				{
 					text: String(params?.text ?? ''),
 					notify: params?.notify === 'now' ? 'now' : 'later',
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId },
+				{ sessionId: host.sessionId, taskId: task.id },
 			);
 			const tail =
 				result.notify === 'now'
@@ -487,7 +493,7 @@ export function createHubTools(host: HubToolHost) {
 					expiresAt: typeof params?.expiresAt === 'number' ? params.expiresAt : undefined,
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId ?? null },
+				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null },
 			);
 			return text(
 				[
@@ -525,7 +531,7 @@ export function createHubTools(host: HubToolHost) {
 					note: typeof params?.note === 'string' ? params.note : undefined,
 					optionIds: Array.isArray(params?.optionIds) ? params.optionIds.map(String) : undefined,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId ?? null, agent: host.agentId ?? null },
+				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null, agent: host.agentId ?? null },
 			);
 			return text(`已转发：${result.ids.join('、')} → ${result.to === 'user' ? '用户' : '派活者'}。`);
 		},
@@ -562,7 +568,8 @@ export function createHubTools(host: HubToolHost) {
 	const report = {
 		...hubReportMeta,
 		async execute(_toolCallId: string, params: any) {
-			if (!host.taskId) {
+			const task = claimed();
+			if (!task) {
 				throw new Error('这个会话没有领任务；hub_report 只给班次会话用');
 			}
 			const result = await reportTask(
@@ -574,7 +581,7 @@ export function createHubTools(host: HubToolHost) {
 					tools: params?.tools,
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId },
+				{ sessionId: host.sessionId, taskId: task.id },
 			);
 			return text(`已收尾：${result.taskId}（${result.status}）。记忆已写入本岗位。`);
 		},

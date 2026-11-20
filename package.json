@@ -48,6 +48,7 @@
 		"check:hub-ticker": "node scripts/check-hub-ticker.mjs",
 		"check:hub-budget": "node scripts/check-hub-budget.mjs",
 		"check:chat-golden": "node scripts/check-chat-golden.mjs",
+		"check:session-claim": "node scripts/check-session-claim.mjs",
 		"check:history": "node scripts/check-history.mjs",
 		"check:server-undefined": "node scripts/check-server-undefined.mjs",
 		"check:architecture": "node scripts/check-architecture.mjs",
