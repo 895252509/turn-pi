@@ -142,12 +142,12 @@ const HOST = process.env.HOST ?? '0.0.0.0';
 /** 代理允许的 HTTP 方法；实际能用哪些还要过凭据的 allowedMethods。 */
 const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 // 前端是 Vite 构建产物：npm run build:web → web/dist
-const WEB_DIR = resolve(process.env.PI_WEB_DIR ?? join(import.meta.dirname ?? '.', '..', 'web', 'dist'));
+import { PACKAGE_JSON, WEB_DIR } from './paths.ts';
 /** Turn Pi 自己的版本：读仓库根的 package.json，改版本号重启即生效；读不到就当未知。 */
 const APP_VERSION = readAppVersion();
 function readAppVersion(): string | null {
 	try {
-		const raw = readFileSync(join(import.meta.dirname ?? '.', '..', 'package.json'), 'utf8');
+		const raw = readFileSync(PACKAGE_JSON, 'utf8');
 		const version = (JSON.parse(raw) as { version?: unknown }).version;
 		return typeof version === 'string' && version ? version : null;
 	} catch {

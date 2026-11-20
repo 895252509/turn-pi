@@ -149,6 +149,14 @@ export interface ResolveInput {
 	registry?: ToolSpec[];
 }
 
+/**
+ * MCP 命名空间：与 SDK 生成工具名时的清洗规则一致（只保留 [A-Za-z0-9_]）。
+ * 勾选、排除、注册表三处必须用同一套，否则 `host-exec` 这类名字：勾了装不上、排除也排不掉。
+ */
+export function mcpNamespace(server: string): string {
+	return `mcp__${String(server).replace(/[^A-Za-z0-9_]/g, '_')}`;
+}
+
 export interface ToolSelection {
 	tools: string[];
 	excludeTools: string[];
@@ -171,7 +179,7 @@ export function resolveToolSelection(input: ResolveInput): ToolSelection {
 	const registry = input.registry ?? staticToolSpecs();
 	const byName = new Map(registry.map((tool) => [tool.name, tool]));
 	const explicit = dedupe(input.tools);
-	const mcpSelection = dedupe(input.mcp ?? []).map((server) => `mcp__${server}__*`);
+	const mcpSelection = dedupe(input.mcp ?? []).map((server) => `${mcpNamespace(server)}__*`);
 	const requested = [...explicit, ...mcpSelection];
 	const source = requested.length
 		? requested

@@ -23,7 +23,7 @@ import {
 	unregisterSharedSection,
 } from './agent-spec.ts';
 
-const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'));
+import { RUNTIME_DIR } from './paths.ts';
 export const SHARED_SECTIONS_FILE = resolve(
 	process.env.PI_PROMPT_SECTIONS_FILE ?? join(RUNTIME_DIR, 'prompt-sections.json'),
 );

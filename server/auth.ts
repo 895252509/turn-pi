@@ -15,9 +15,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-const RUNTIME_DIR = resolve(
-	process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'),
-);
+import { RUNTIME_DIR } from './paths.ts';
 const TOKEN_FILE = process.env.PI_ACCESS_TOKEN_FILE ?? join(RUNTIME_DIR, 'access-token');
 const COOKIE_NAME = 'pi_access';
 const COOKIE_MAX_AGE = 2_592_000;

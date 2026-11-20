@@ -1,0 +1,109 @@
+/**
+ * CARD 的类型真相。
+ *
+ * 以前 `AgentCard` 在 `agents.ts`、`AgentCardSpec` 在 `chat.ts`，后者是前者的手抄子集，
+ * 漏了 `sections` / `sectionTexts` / `domain` / `maxActive`。live 能生效只是因为调用方
+ * 在运行时塞了完整 `AgentCard`；任何按 `AgentCardSpec` 构造的调用方会静默丢段。
+ */
+
+export type AgentKind = 'base' | 'domain' | 'variant' | 'orchestrator' | 'environment';
+
+/** 保留 id：没选模板的会话都按这张卡装载（不可 fork / 合并）。 */
+export const ENV_AGENT_ID = 'environment';
+
+export interface AgentCard {
+	id: string;
+	description: string;
+	kind: AgentKind;
+	domain: string;
+	appliesTo: string[];
+	tools: string[];
+	/** 选中的 MCP 服务器名；翻译成 `mcp__<server>__*` 后进入 allowlist。 */
+	mcp: string[];
+	/** `id` 或 `id@sha256`；空 = 走域自动授权 */
+	skills: string[];
+	/** 提示词段名（选择 `SECTIONS` 里的注册项）；空 = 不覆盖任何段，pi 基线原样保留 */
+	sections?: string[];
+	/** 卡自定义段的正文：name → text。注册表里没有的段靠它生效。 */
+	sectionTexts?: Record<string, string>;
+	model: string;
+	thinking: string;
+	parent: string | null;
+	forkedAt: string | null;
+	forkOffset: number;
+	expiresAt: string | null;
+	external: boolean;
+	maxActive: number;
+	status: string;
+	/** CARD 正文 = 岗位说明 = 追加到系统提示词的片段 */
+	prompt: string;
+	path: string;
+	writable: boolean;
+	warnings: string[];
+}
+
+/**
+ * 装配只需要卡的一个子集；`Partial<AgentCard>` 保证新增字段不会被这里吞掉。
+ * `excludeTools` 不在 `AgentCard` 里：它只影响 SDK 的 allowlist，不进 CARD 的 spec 指纹。
+ */
+export type AgentCardSpec = Partial<AgentCard> & { id: string; excludeTools?: string[] };
+
+export interface AgentToolInfo {
+	name: string;
+	label?: string;
+	description?: string;
+	pinned?: boolean;
+	kind?: string;
+	exposure?: string;
+	tags?: string[];
+	tagsKnown?: boolean;
+	status?: string;
+	source?: string;
+	namespace?: { name: string; description?: string };
+}
+
+/**
+ * 预览的"跑法"：CARD 是选择，跑起来是什么样还取决于这一轮的事实。
+ *
+ * 目前只暴露一个开关：是不是主脑派出去的班次。其余事实（只读工作区 / MCP 开关）
+ * 在 Agent 页还没选工作区，做成勾选就是假精确，所以只在页面上提示。
+ */
+export interface PreviewFacts {
+	/** true = 班次会话（多一个 `hub_report`，首条消息是任务）。默认 = 人开的会话。 */
+	task?: boolean;
+}
+
+export interface AgentPreview {
+	id: string;
+	model: string;
+	thinking: string;
+	contextWindow: number;
+	/** 真实生效的系统提示词（SDK 基线 + CARD 正文 + codemode 强制段） */
+	system: string;
+	toolsText: string;
+	/** 实际生效的工具（含固定出口），与 `activeTools` 同源 */
+	tools: { name: string; tokens: number }[];
+	/**
+	 * 会被写进 `systemPromptOptions.sections` 的段（CARD 声明的）。
+	 *
+	 * 为什么不拼进 `system`：pi 没有公开的 renderer，dry-run 会话也拿不到 `BuildSystemPromptOptions`，
+	 * 段只能在 `before_agent_start` 时写回（见 docs/agent-spec.md §5.4）。页面单独展示它们，
+	 * 而不是在 `system` 里重建一份合并结果（拼两遍必然分叉）。
+	 */
+	sections: { name: string; text: string }[];
+	activeTools: string[];
+	/** CARD 选定的工具（第一层：与事实无关，含固定出口） */
+	selectedTools: string[];
+	/** 被事实摘掉的工具及原因（如 `no-task`：卡上写了但没领任务） */
+	omitted: { name: string; reason: string }[];
+	/** 本次预览假设的跑法（回显，页面据此显示"你正在看哪一种"） */
+	facts: { task: boolean };
+	/** 班次会话的首条消息；人开的会话没有这一条 */
+	taskPrompt?: string;
+	pinnedTools: string[];
+	chars: { system: number; tools: number; skills: number };
+	tokens: { system: number; tools: number; skills: number; total: number };
+	warnings: string[];
+	/** 没走 SDK 真实装载时的降级说明；正常情况为空 */
+	degraded?: string;
+}

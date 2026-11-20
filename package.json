@@ -45,6 +45,8 @@
 		"check:hub": "node scripts/check-hub.mjs",
 		"check:hub-inbox": "node scripts/check-hub-inbox.mjs",
 		"check:hub-decisions": "node scripts/check-hub-decisions.mjs",
+		"check:architecture": "node scripts/check-architecture.mjs",
+		"check:golden": "node scripts/check-refactor-golden.mjs",
 		"check:assembly": "node scripts/check-assembly.mjs",
 		"check:mcp": "node scripts/check-mcp.mjs",
 		"check:credentials": "node scripts/check-credentials.mjs",

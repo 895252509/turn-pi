@@ -14,6 +14,14 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+// 隔离运行态：environmentCard() 会读 <runtime>/agents/environment/CARD.md。
+// 宿主机上如果已经存过一张环境卡，检查就会读到它而不是代码默认值 —— 这不是回归，是脏环境。
+process.env.PI_RUNTIME_DIR = await (async () => {
+	const { mkdtemp } = await import('node:fs/promises');
+	const { tmpdir } = await import('node:os');
+	return mkdtemp(join(tmpdir(), 'turn-pi-tools-'));
+})();
 const {
 	CUSTOM_TOOL_META,
 	CUSTOM_TOOL_META_RAW,
@@ -150,7 +158,8 @@ ok('catalog 条目都带 status=available', specs.every((tool) => tool.status ==
 ok('catalog 与静态段一一对应', specs.length === STATIC_TOOL_META.length && specs.every((tool, index) => tool.name === names[index]));
 
 // ── 5. 解析器：选择 → 事实 ─────────────────────────────────────────────────
-const { applyToolFacts, mergeDiscoveredTools, resolveToolSelection } = await import(join(root, 'server/tools.ts'));
+const { applyToolFacts, mcpNamespace, mergeDiscoveredTools, resolveToolSelection } = await import(join(root, 'server/tools.ts'));
+const { resolveCapabilities } = await import(join(root, 'server/capabilities.ts'));
 const fake = (overrides) => ({ name: 'x', kind: 'extension', tags: [], status: 'available', ...overrides });
 
 const unknown = resolveToolSelection({ tools: ['read', 'no_such_tool', 'bash'], registry: specs });
@@ -161,6 +170,22 @@ const mcpSel = resolveToolSelection({
 });
 ok('选中的 MCP 命名空间进 tools，未选中的进 excludeTools', mcpSel.tools.includes('mcp__gh__*') && !mcpSel.tools.includes('mcp__other__*') && mcpSel.excludeTools.includes('mcp__other__*'), JSON.stringify(mcpSel));
 ok('codemode-exposure 的 MCP 推导 requiresCodemode', mcpSel.requiresCodemode === true);
+
+// 服务器名里的 - / . 会被 SDK 清洗成 _（extensions/mcp/tools.ts）：勾选、排除、注册表必须同一套。
+ok('MCP 命名空间与 SDK 清洗一致', mcpNamespace('host-exec') === 'mcp__host_exec' && mcpNamespace('a.b') === 'mcp__a_b', mcpNamespace('host-exec'));
+const dashedRegistry = [...specs, fake({ name: `${mcpNamespace('host-exec')}__*`, kind: 'mcp', exposure: 'codemode' })];
+const dashedSelected = resolveCapabilities(
+	{ tools: ['read'], mcp: ['host-exec'], registry: dashedRegistry },
+	{ readonly: false, codemode: 'auto', mcpEnabled: true },
+	dashedRegistry,
+);
+ok('带 - 的 MCP 服务器能被勾选', dashedSelected.tools.includes('mcp__host_exec__*') && !dashedSelected.excludeTools.includes('mcp__host_exec__*'), JSON.stringify(dashedSelected));
+const dashedUnselected = resolveCapabilities(
+	{ tools: ['read'], mcp: [], registry: dashedRegistry },
+	{ readonly: false, codemode: 'auto', mcpEnabled: true },
+	dashedRegistry,
+);
+ok('没勾的 MCP 服务器进 excludeTools（SDK 才会从 codemode/tool_search 摘掉）', dashedUnselected.excludeTools.includes('mcp__host_exec__*'), JSON.stringify(dashedUnselected.excludeTools));
 const mcpOff = applyToolFacts(mcpSel, { codemode: 'auto', mcpEnabled: false }, [...specs, fake({ name: 'mcp__gh__*', kind: 'mcp', exposure: 'codemode' })]);
 ok('平台关 MCP 时选中的命名空间也不装', !mcpOff.tools.includes('mcp__gh__*') && mcpOff.omitted.some((item) => item.reason === 'mcp-off'), JSON.stringify(mcpOff));
 ok('未知名字进 omitted，不阻断其余工具', unknown.omitted.some((item) => item.name === 'no_such_tool' && item.reason === 'unknown') && !unknown.tools.includes('no_such_tool'), JSON.stringify(unknown));

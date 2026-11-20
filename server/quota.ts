@@ -8,7 +8,7 @@
  * 只做只读探测，不发起对话请求，不消耗 token。失败信息不会包含任何密钥。
  */
 
-import { getRuntime } from './chat.ts';
+import { getRuntime } from './model-runtime.ts';
 import { resolveSecret } from './credentials.ts';
 import { getCustomProviderRecord, type CustomProviderRecord } from './providers.ts';
 

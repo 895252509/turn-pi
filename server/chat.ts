@@ -11,45 +11,51 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import {
-	createAgentSession,
-	ModelRuntime,
-	SessionManager,
-} from '@earendil-works/pi-coding-agent';
-import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai/compat';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { clampThinkingLevel } from '@earendil-works/pi-ai/compat';
 import {
 	DEFAULT_CUSTOM_TOOLS,
 	PINNED_CUSTOM_TOOLS,
-	createSpecSectionsApplier,
 	resolveAgentSpec,
-	specFingerprint,
-	specLoaderOptions,
 	specSections,
 } from './agent-spec.ts';
 import { appendToolAudit } from './tool-audit.ts';
-import { createSessionLoader, type CodemodeMode } from './session-config.ts';
+import type { CodemodeMode } from './session-config.ts';
 import { MCP_ENABLED, readMcpFile, reportMcpFileState } from './mcp.ts';
 import { revokeSessionCredentials, type ApprovalRequestEvent } from './credentials.ts';
 import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
-import { createCustomTools } from './custom-tools.ts';
+
 import {
-	HUB_LIMITS,
 	drainInbox,
 	getTask,
 	isTerminal,
-	peekInbox,
 	readMemoryDigest,
 	renderHubResults,
-	renderInboxSummary,
 	restoreInbox,
 } from './hub.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
-import { applyToolFacts, resolveToolSelection, staticToolSpecs, type ToolSpec } from './tools.ts';
+import { staticToolSpecs, type ToolSpec } from './tools.ts';
+import { resolveCapabilities, type CapabilityFacts } from './capabilities.ts';
 import { loadSkillComposition, type SkillCompositionItem } from './skills.ts';
+import {
+	CODEMODE_ENTRY_TYPE,
+	HUB_TASK_ENTRY_TYPE,
+	TEMPLATE_ENTRY_TYPE,
+	readAssemblyHash,
+	readCodemodeMode,
+	readHubTaskId,
+	readSessionEntries,
+	readTemplateId,
+} from './chat/session-meta.ts';
+export { readCodemodeMode, readHubTaskId, readTemplateId } from './chat/session-meta.ts';
+import { createPayloadRecorder } from './chat/payload.ts';
+import { createInjectionHooks } from './chat/injection.ts';
+import { createSessionBridge } from './chat/bridge.ts';
+import { buildStepContext, buildTrajectory, contextBreakdown, contextChars, customMessageText, historyFromEntries, historyFromMessages, messagesAsEntries, skillListingText } from './chat/history.ts';
 import {
 	bindWorktreeSession,
 	createWorktree,
@@ -61,45 +67,19 @@ import {
 	worktreeForCwd,
 } from './worktrees.ts';
 import { worktreeSections } from './worktree-guidance.ts';
-export const AGENT_DIR = process.env.PI_AGENT_DIR ?? '/root/.pi/agent';
-const PROVIDER = process.env.PI_PROVIDER ?? 'opencode-go';
-const MODEL_ID = process.env.PI_MODEL ?? 'deepseek-v4.1-flash';
-// 默认全开：只读 + bash + edit + write + codemode。真正的写权限由容器挂载决定（/workspace 可写）。
-// 注意 codemode 必须出现在创建期白名单里才会被注册：不在列表里 = 连 SDK 都不知道有这个工具，
-// 之后也没法从设置里再打开。
-export const TOOLS = (process.env.PI_TOOLS ?? 'read,grep,find,ls,bash,edit,write,codemode')
-	.split(',')
-	.map((t) => t.trim())
-	.filter(Boolean);
+import { AGENT_DIR, ARCHIVE_DIR, FAVORITES_DIR, SESSION_DIR } from './paths.ts';
+import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
+import { getRuntime, listModels, type ModelInfo } from './model-runtime.ts';
+import { cardById, environmentCard } from './agent-cards.ts';
+import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
+import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from './tool-discovery.ts';
+import type { AgentCardSpec } from './agent-types.ts';
 
+export { AGENT_DIR, getRuntime, listModels, TOOLS };
+export type { AgentCardSpec, ModelInfo };
 /** 新会话的 codemode 策略：auto 默认 / on 强制走脚本 / off 本会话不给这个工具。 */
 export type { CodemodeMode };
 
-/**
- * AgentTemplate（CARD）里影响会话装载的字段子集。
- *
- * 故意不用 `import type { AgentCard } from './agents.ts'`：agents.ts 要 import 本文件的
- * getRuntime/TOOLS，反过来 import 会形成运行时环。这里只描述形状，装配在 init() 里。
- */
-export interface AgentCardSpec {
-	id: string;
-	/** kind 只用于两件事：环境卡不写 template entry；其余字段与装配无关。 */
-	kind?: string;
-	/** CARD 正文 = 岗位说明，追加到系统提示词末尾 */
-	prompt?: string;
-	tools?: string[];
-	/** 选中的 MCP 服务器名；翻译成 `mcp__<server>__*`。 */
-	mcp?: string[];
-	/** 显式排除（支持 glob）；固定出口不受影响 */
-	excludeTools?: string[];
-	/** 钉住的技能引用（`name` 或 `name@sha256:<前缀>`）；空 = 不注入 */
-	skills?: string[];
-	model?: string;
-	thinking?: string;
-}
-const SESSION_DIR = process.env.PI_SESSION_DIR ?? '/sessions';
-const FAVORITES_DIR = join(SESSION_DIR, '.favorites');
-const ARCHIVE_DIR = join(SESSION_DIR, '.archive');
 
 function favoritesPath(sessionId: string): string {
 	return join(FAVORITES_DIR, `${String(sessionId).replace(/[^A-Za-z0-9._-]/g, '_')}.json`);
@@ -253,46 +233,6 @@ export function pageHistory(
 	};
 }
 
-let runtimePromise: Promise<any> | undefined;
-/** 全进程共用一个 ModelRuntime：模型目录/凭据只需加载一次。 */
-export function getRuntime(): Promise<any> {
-	runtimePromise ??= ModelRuntime.create();
-	return runtimePromise;
-}
-
-export interface ModelInfo {
-	key: string;
-	provider: string;
-	id: string;
-	name: string;
-	contextWindow: number;
-	reasoning: boolean;
-	supportsImages: boolean;
-	/** 这个模型支持的思考等级（非 reasoning 模型只有 off）。前端在还没建会话时靠它决定选择器可用状态。 */
-	thinkingLevels: string[];
-	/** 没显式选择时会话会用的等级（模型钳制后的 SDK 默认值）。 */
-	defaultThinking: string;
-}
-
-export async function listModels(): Promise<ModelInfo[]> {
-	const runtime = await getRuntime();
-	const models = await runtime.getAvailable();
-	return models
-		.map((m: any) => ({
-			key: `${m.provider}/${m.id}`,
-			provider: m.provider,
-			id: m.id,
-			name: m.name ?? m.id,
-			contextWindow: m.contextWindow ?? 0,
-			reasoning: Boolean(m.reasoning),
-			supportsImages: Array.isArray(m.input) && m.input.includes('image'),
-			thinkingLevels: getSupportedThinkingLevels(m),
-			// 和 SDK 的 DEFAULT_THINKING_LEVEL 对齐；模型不支持时 getSupportedThinkingLevels 会把它钳到可用档。
-			defaultThinking: clampThinkingLevel(m, 'medium'),
-		}))
-		.sort((a, b) => a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name));
-}
-
 export type PromptMode = 'prompt' | 'steer' | 'followUp';
 
 /** 与 Pi SDK ImageContent 结构一致；避免直接依赖传递安装的 pi-ai 包。 */
@@ -430,889 +370,7 @@ export interface LiveState {
 }
 
 /** 从 SDK 的 user message 里取纯文本。 */
-function userMessageText(message: any): string {
-	const content = message?.content;
-	if (typeof content === 'string') return content.trim();
-	if (!Array.isArray(content)) return '';
-	return content
-		.filter((part: any) => part?.type === 'text')
-		.map((part: any) => String(part.text ?? ''))
-		.join('\n')
-		.trim();
-}
 
-/** 与 Pi SDK 的 compaction 估算保持同一量级：字符数 / 4。 */
-const IMAGE_ESTIMATE_CHARS = 4800;
-
-function contentChars(content: unknown): number {
-	if (typeof content === 'string') return content.length;
-	if (!Array.isArray(content)) return 0;
-	let chars = 0;
-	for (const block of content as any[]) {
-		if (!block || typeof block !== 'object') continue;
-		switch (block.type) {
-			case 'text':
-				chars += String(block.text ?? '').length;
-				break;
-			case 'thinking':
-				chars += String(block.thinking ?? block.text ?? '').length;
-				break;
-			case 'image':
-				chars += IMAGE_ESTIMATE_CHARS;
-				break;
-			case 'toolCall':
-				chars += String(block.name ?? '').length + JSON.stringify(block.arguments ?? {}).length;
-				break;
-			default:
-				if (typeof block.text === 'string') chars += block.text.length;
-		}
-	}
-	return chars;
-}
-
-function messageChars(message: any): number {
-	if (!message || typeof message !== 'object') return 0;
-	switch (message.role) {
-		case 'assistant':
-			return contentChars(message.content);
-		case 'bashExecution':
-			return String(message.command ?? '').length + String(message.output ?? '').length;
-		case 'branchSummary':
-		case 'compactionSummary':
-			return String(message.summary ?? '').length;
-		default:
-			return contentChars(message.content);
-	}
-}
-
-/** 按上下文的几个自然组成部分估算 token，供上下文环的点击明细使用。 */
-function contextBreakdown(session: any, ringTokens: number | null | undefined) {
-	const messages: any[] = Array.isArray(session.messages) ? session.messages : [];
-	const conversation = messages.filter((message) => message?.role !== 'system');
-
-	const systemPrompt = typeof session.systemPrompt === 'string' ? session.systemPrompt : '';
-	const systemChars =
-		systemPrompt.length ||
-		messages
-			.filter((message) => message?.role === 'system')
-			.reduce((sum, message) => sum + contentChars(message.content), 0);
-
-	const activeNames = new Set<string>(session.getActiveToolNames?.() ?? []);
-	const allTools: any[] = session.getAllTools?.() ?? [];
-	const defs = allTools
-		.filter((tool) => activeNames.has(tool.name))
-		.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
-	// 某些 SDK 版本可能不暴露 getAllTools；退化成只算工具名，至少不报错
-	const toolDefs = defs.length
-		? defs
-		: [...activeNames].map((name) => ({ name }));
-
-	const system = Math.ceil(systemChars / 4);
-	const tools = Math.ceil(JSON.stringify(toolDefs).length / 4);
-	const messagesTokens = conversation.reduce((sum, message) => sum + Math.ceil(messageChars(message) / 4), 0);
-	const subtotal = system + tools + messagesTokens;
-	const total = Number(ringTokens);
-	const other = Number.isFinite(total) && total > subtotal ? total - subtotal : 0;
-
-	return {
-		system,
-		tools,
-		messages: messagesTokens,
-		other,
-		subtotal,
-		toolCount: activeNames.size,
-		messageCount: conversation.length,
-	};
-}
-
-
-/** 轨迹视图：从 pi 的 session JSONL 还原执行过程，只保留适合浏览的预览。 */
-function timestampMs(value: unknown): number | undefined {
-	if (typeof value === 'number' && Number.isFinite(value)) return value;
-	if (typeof value === 'string') {
-		const parsed = Date.parse(value);
-		if (Number.isFinite(parsed)) return parsed;
-	}
-	return undefined;
-}
-
-function clipText(value: unknown, limit: number): string {
-	const text = typeof value === 'string' ? value : String(value ?? '');
-	if (text.length <= limit) return text;
-	return `${text.slice(0, limit)}\n\n… 已截断 ${text.length - limit} 字符`;
-}
-
-function usageOf(message: any) {
-	const usage = message?.usage;
-	if (!usage) return undefined;
-	const input = Number(usage.input ?? 0);
-	const output = Number(usage.output ?? 0);
-	const cacheRead = Number(usage.cacheRead ?? 0);
-	const cacheWrite = Number(usage.cacheWrite ?? 0);
-	return {
-		input,
-		output,
-		cacheRead,
-		cacheWrite,
-		total: Number(usage.totalTokens ?? usage.total ?? input + output + cacheRead + cacheWrite),
-	};
-}
-
-function textBlocks(content: unknown): string {
-	if (typeof content === 'string') return content;
-	if (!Array.isArray(content)) return '';
-	return content
-		.filter((block: any) => block?.type === 'text')
-		.map((block: any) => String(block.text ?? ''))
-		.join('');
-}
-
-type HistoryTool = {
-	id?: string;
-	name: string;
-	ok?: boolean;
-	detail?: string;
-	args?: string;
-	result?: string;
-	durationMs?: number;
-	/** edit 工具自带的 unified patch；其它工具没有 */
-	patch?: string;
-	/** codemode 的嵌套调用日志 */
-	children?: NestedToolCall[];
-};
-
-type HistoryMessage = {
-	role: string;
-	text?: string;
-	thinking?: string;
-	tools?: HistoryTool[];
-	images?: { name?: string; mimeType: string; data: string }[];
-	usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
-	durationMs?: number;
-	completedAt?: number;
-	/** 这条消息自己的时间戳（epoch ms）：user 用它显示"发送于"，assistant 用 completedAt */
-	at?: number;
-	/** assistant 以 error 结束时保留错误文本，重试耗尽后仍能在历史里看到 */
-	error?: string;
-	/** 内部标记：这次调用失败后 SDK 还会重试，渲染前只留同一轮最后一个未被恢复的错误 */
-	retryFailure?: boolean;
-};
-
-/** 工具参数：对象转 JSON 文本，展开时完整查看；字符串保持原样。 */
-function toolArgsText(value: unknown): string {
-	if (value == null) return '';
-	if (typeof value === 'string') return value;
-	try {
-		return JSON.stringify(value, null, 2);
-	} catch {
-		return String(value);
-	}
-}
-
-/** 展开工具行时显示的完整参数：codemode 的参数是一段脚本，按原文显示而不是 JSON 转义。 */
-function toolArgsFor(name: string, args: unknown): string {
-	const code = codemodeCode(args);
-	if (name === 'codemode' && code != null) return code;
-	return toolArgsText(args);
-}
-
-/** codemode 的脚本原文；其它工具返回 undefined。 */
-function codemodeCode(args: unknown): string | undefined {
-	if (!args || typeof args !== 'object') return undefined;
-	const code = (args as { code?: unknown }).code;
-	return typeof code === 'string' ? code : undefined;
-}
-
-/** 脚本的第一行非空内容，用作工具行的一行预览。 */
-function scriptPreview(code: string): string {
-	const first = code.split('\n').find((line) => line.trim()) ?? '';
-	return first.trim().slice(0, 120);
-}
-
-const NESTED_CALL_LIMIT = 40;
-const PATCH_LIMIT = 60_000;
-
-/**
- * edit 工具的 toolResult.details 里带着 unified patch（Pi 自己生成）。
- * 这是唯一“零采集成本”的 diff 来源：write / bash 都没有。
- */
-function editPatchOf(toolName: unknown, details: unknown): string | undefined {
-	if (String(toolName ?? '') !== 'edit') return undefined;
-	const source = details as { patch?: unknown } | undefined;
-	// 只用 patch：details.diff 是带行号的展示文本，不是 unified diff。
-	const text = typeof source?.patch === 'string' ? source.patch.trim() : '';
-	return text ? clipText(text, PATCH_LIMIT) : undefined;
-}
-
-/**
- * codemode 的 `details.calls`：脚本里 `tools.xxx()` 的调用日志。
- * 它同时是实时进度（tool_execution_update 的 partialResult）和历史（toolResult.details）的来源，
- * 两边用同一份数据，刷新前后才不会一个样子。
- */
-function nestedCallsOf(details: unknown): NestedToolCall[] | undefined {
-	const calls = (details as { calls?: unknown } | undefined)?.calls;
-	if (!Array.isArray(calls) || !calls.length) return undefined;
-	const statuses = new Set(['running', 'ok', 'error', 'cancelled']);
-	return calls.slice(0, NESTED_CALL_LIMIT).map((call: any) => ({
-		id: typeof call?.id === 'string' ? call.id : undefined,
-		name: String(call?.name ?? 'tool'),
-		args: typeof call?.args === 'string' ? clipText(call.args, 400) : undefined,
-		status: statuses.has(String(call?.status)) ? call.status : 'ok',
-		durationMs: Number.isFinite(Number(call?.durationMs)) ? Number(call.durationMs) : undefined,
-		error: typeof call?.error === 'string' ? clipText(call.error, 300) : undefined,
-	}));
-}
-
-/** 一条 SDK message → 前端历史条目。user / assistant 以外的消息不产生条目。 */
-function historyItemOf(message: any, completedAt?: number): HistoryMessage | null {
-	if (message?.role === 'user') {
-		const content = message.content;
-		const texts =
-			typeof content === 'string'
-				? [content]
-				: Array.isArray(content)
-					? content.filter((part: any) => part?.type === 'text').map((part: any) => String(part.text ?? ''))
-					: [];
-		const images = Array.isArray(content)
-			? content
-					.filter((part: any) => part?.type === 'image' && typeof part.data === 'string' && part.data)
-					.map((part: any) => ({
-						mimeType: String(part.mimeType ?? 'image/png'),
-						data: String(part.data),
-					}))
-			: [];
-		return {
-			role: 'user',
-			text: texts.join('\n'),
-			images: images.length ? images : undefined,
-			at: timestampMs(message?.timestamp),
-		};
-	}
-	if (message?.role !== 'assistant') return null;
-	const parts = Array.isArray(message.content) ? message.content : [];
-	const text = parts
-		.filter((part: any) => part.type === 'text')
-		.map((part: any) => part.text)
-		.join('');
-	const thinking = parts
-		.filter((part: any) => part.type === 'thinking')
-		.map((part: any) => part.thinking ?? part.text ?? '')
-		.join('\n\n');
-	const tools = parts
-		.filter((part: any) => part.type === 'toolCall')
-		.map((part: any) => {
-			const args = part.arguments;
-			const name = String(part.name ?? 'tool');
-			const code = codemodeCode(args);
-			// 只显示最有信息量的那个参数（路径/命令/脚本首行），不要把整段 JSON 怼到界面上
-			const pick = code != null
-				? scriptPreview(code)
-				: args && typeof args === 'object'
-					? args.path ?? args.command ?? args.pattern ?? args.query ?? args.file ?? ''
-					: args ?? '';
-			return {
-				id: typeof part.id === 'string' ? part.id : undefined,
-				name,
-				detail: String(pick ?? '').replace(/\s+/g, ' ').slice(0, 90),
-				args: clipText(toolArgsFor(name, args), 4000),
-			};
-		});
-	const errorMessage = typeof message.errorMessage === 'string' ? message.errorMessage.trim() : '';
-	const failed = message.stopReason === 'error' && Boolean(errorMessage);
-	if (!text && !thinking.trim() && !tools.length && !failed) return null;
-	const usage = message.usage;
-	const durationMs = Number.isFinite(Number(message.durationMs)) ? Number(message.durationMs) : undefined;
-	const startedAt = timestampMs(message.timestamp);
-	const finishedAt =
-		completedAt ?? (startedAt != null && durationMs != null ? startedAt + durationMs : startedAt);
-	return {
-		role: 'assistant',
-		text,
-		thinking,
-		tools,
-		error: failed ? clipText(errorMessage, 2000) : undefined,
-		retryFailure: failed || undefined,
-		usage: usage
-			? {
-					input: Number(usage.input ?? 0),
-					output: Number(usage.output ?? 0),
-					cacheRead: Number(usage.cacheRead ?? 0),
-					cacheWrite: Number(usage.cacheWrite ?? 0),
-					total: Number(usage.totalTokens ?? usage.total ?? 0),
-				}
-			: undefined,
-		// 模型单步生成耗时；工具等待不在此列，适合算生成速度
-		durationMs,
-		// message.timestamp 是开始时间；entry.timestamp 才是消息完成落盘时间。
-		completedAt: finishedAt,
-	};
-}
-
-function toolResultsById(
-	messages: any[],
-): Map<string, { text: string; isError: boolean; durationMs?: number; patch?: string; children?: NestedToolCall[] }> {
-	const results = new Map<
-		string,
-		{ text: string; isError: boolean; durationMs?: number; patch?: string; children?: NestedToolCall[] }
-	>();
-	for (const message of messages) {
-		if (message?.role !== 'toolResult') continue;
-		const id = String(message.toolCallId ?? '');
-		if (!id) continue;
-		results.set(id, {
-			text: textBlocks(message.content),
-			isError: Boolean(message.isError),
-			durationMs: Number.isFinite(Number(message.durationMs)) ? Number(message.durationMs) : undefined,
-			// edit 的 unified patch；其它工具没有这一项
-			patch: editPatchOf(message.toolName, message.details),
-			// codemode 的嵌套调用日志；其它工具没有这一项
-			children: nestedCallsOf(message.details),
-		});
-	}
-	return results;
-}
-
-/** 把 toolResult 消息挂回同一轮的 toolCall，展开工具行时才能看到结果。 */
-function attachToolResults(
-	items: HistoryMessage[],
-	results: Map<string, { text: string; isError: boolean; durationMs?: number; patch?: string; children?: NestedToolCall[] }>,
-): HistoryMessage[] {
-	for (const item of items) {
-		if (!item.tools?.length) continue;
-		item.tools = item.tools.map((tool) => {
-			const result = tool.id ? results.get(tool.id) : undefined;
-			if (!result) return tool;
-			return {
-				...tool,
-				ok: !result.isError,
-				result: clipText(result.text, 4000),
-				durationMs: result.durationMs,
-				patch: result.patch,
-				children: result.children,
-			};
-		});
-	}
-	return items;
-}
-
-function historyFromMessages(messages: any[]): HistoryMessage[] {
-	const items = messages.map((message) => historyItemOf(message)).filter((item): item is HistoryMessage => Boolean(item));
-	return attachToolResults(pruneRecoveredRetries(items), toolResultsById(messages));
-}
-
-/**
- * 自动重试期间同一个用户轮次里可能落盘多条 error assistant。
- * 已经被后续成功调用救回来的错误全部隐藏；如果整轮最后仍失败，只保留最后一条错误。
- */
-function pruneRecoveredRetries(items: HistoryMessage[]): HistoryMessage[] {
-	const out: HistoryMessage[] = [];
-	let block: HistoryMessage[] = [];
-	const flush = () => {
-		let lastSuccess = -1;
-		let lastFailure = -1;
-		block.forEach((item, index) => {
-			if (!item.retryFailure) lastSuccess = index;
-			else lastFailure = index;
-		});
-		block.forEach((item, index) => {
-			if (!item.retryFailure || (index > lastSuccess && index === lastFailure)) out.push(item);
-		});
-		block = [];
-	};
-	for (const item of items) {
-		if (item.role === 'user') {
-			flush();
-			out.push(item);
-		} else {
-			block.push(item);
-		}
-	}
-	flush();
-	return out;
-}
-
-/** 从完整 session JSONL 还原历史；compaction 后 session.messages 会被裁剪，不能拿它分页。 */
-function historyFromEntries(entries: any[]): HistoryMessage[] {
-	const out: HistoryMessage[] = [];
-	for (const entry of entries) {
-		if (entry?.type !== 'message' || !entry.message) continue;
-		const item = historyItemOf(entry.message, timestampMs(entry.timestamp));
-		if (item) out.push(item);
-	}
-	return attachToolResults(
-		pruneRecoveredRetries(out),
-		toolResultsById(entries.map((entry) => entry?.message).filter(Boolean)),
-	);
-}
-
-function buildTrajectory(entries: any[]) {
-	const turns: any[] = [];
-	const events: any[] = [];
-	const toolById = new Map<string, any>();
-	const toolTurn = new Map<string, any>();
-	const totalsUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-	let currentTurn: any = null;
-	let currentStep: any = null;
-	let turnIndex = 0;
-	let stepIndex = 0;
-	let stepCount = 0;
-	let toolCalls = 0;
-	let startedAt: number | undefined;
-	let endedAt: number | undefined;
-
-	const touch = (time?: number) => {
-		if (time == null) return;
-		startedAt ??= time;
-		endedAt = Math.max(endedAt ?? time, time);
-	};
-
-	const ensureTurn = (time?: number) => {
-		if (currentTurn) return currentTurn;
-		turnIndex += 1;
-		stepIndex = 0;
-		currentTurn = { index: turnIndex, id: `turn-${turnIndex}`, steps: [], startedAt: time, endedAt: time };
-		turns.push(currentTurn);
-		return currentTurn;
-	};
-
-	const touchTurn = (turn: any, time?: number) => {
-		if (!turn || time == null) return;
-		turn.startedAt ??= time;
-		turn.endedAt = Math.max(turn.endedAt ?? time, time);
-	};
-
-	for (const entry of entries) {
-		const message = entry.message;
-		const time = timestampMs(entry.timestamp) ?? timestampMs(message?.timestamp);
-		touch(time);
-
-		if (entry.type === 'compaction') {
-			events.push({
-				id: entry.id ?? `event-${events.length + 1}`,
-				kind: 'compaction',
-				turn: currentTurn?.index ?? turnIndex,
-				step: currentStep?.index ?? stepIndex,
-				time,
-				title: '上下文压缩',
-				text: clipText(entry.summary, 4000),
-			});
-			continue;
-		}
-		if (entry.type === 'model_change') {
-			events.push({
-				id: entry.id ?? `event-${events.length + 1}`,
-				kind: 'model',
-				turn: currentTurn?.index ?? turnIndex,
-				step: currentStep?.index ?? stepIndex,
-				time,
-				title: '模型切换',
-				text: [entry.provider, entry.modelId].filter(Boolean).join('/'),
-			});
-			continue;
-		}
-		if (entry.type === 'thinking_level_change') {
-			events.push({
-				id: entry.id ?? `event-${events.length + 1}`,
-				kind: 'thinking',
-				turn: currentTurn?.index ?? turnIndex,
-				step: currentStep?.index ?? stepIndex,
-				time,
-				title: '思考级别',
-				text: String(entry.thinkingLevel ?? ''),
-			});
-			continue;
-		}
-		if (entry.type !== 'message' || !message) continue;
-
-		if (message.role === 'user') {
-			turnIndex += 1;
-			stepIndex = 0;
-			currentStep = null;
-			currentTurn = {
-				index: turnIndex,
-				id: entry.id ?? `turn-${turnIndex}`,
-				user: { text: clipText(userMessageText(message), 8000), timestamp: time },
-				steps: [],
-				startedAt: time,
-				endedAt: time,
-			};
-			turns.push(currentTurn);
-			continue;
-		}
-
-		if (message.role === 'assistant') {
-			const turn = ensureTurn(time);
-			stepIndex += 1;
-			const content = Array.isArray(message.content) ? message.content : [];
-			const durationMs = Number.isFinite(Number(message.durationMs)) ? Number(message.durationMs) : undefined;
-			const stepStart = timestampMs(message.timestamp) ?? (time != null && durationMs != null ? time - durationMs : time);
-			const step: any = {
-				id: entry.id ?? `step-${turn.index}-${stepIndex}`,
-				index: stepIndex,
-				timestamp: time,
-				startedAt: stepStart,
-				finishedAt: time,
-				durationMs,
-				text: clipText(
-					content
-						.filter((block: any) => block?.type === 'text')
-						.map((block: any) => String(block.text ?? ''))
-						.join(''),
-					8000,
-				),
-				thinking: clipText(
-					content
-						.filter((block: any) => block?.type === 'thinking')
-						.map((block: any) => String(block.thinking ?? block.text ?? ''))
-						.join('\n\n'),
-					5000,
-				),
-				usage: usageOf(message),
-				model: message.model ? [message.provider, message.model].filter(Boolean).join('/') : undefined,
-				responseId: typeof message.responseId === 'string' ? message.responseId : undefined,
-				stopReason: message.stopReason,
-				tools: [],
-			};
-			content
-				.filter((block: any) => block?.type === 'toolCall')
-				.forEach((call: any, index: number) => {
-					const id = String(call.id ?? `${step.id}-tool-${index}`);
-					const name = String(call.name ?? 'tool');
-					const args = toolArgsFor(name, call.arguments);
-					const tool: any = {
-						id,
-						name,
-						args: clipText(args, 4000),
-						status: 'running',
-						result: '',
-						isError: false,
-						startedAt: stepStart,
-						finishedAt: undefined,
-					};
-					step.tools.push(tool);
-					toolById.set(id, tool);
-					toolTurn.set(id, turn);
-					toolCalls += 1;
-				});
-			turn.steps.push(step);
-			currentStep = step;
-			stepCount += 1;
-			touchTurn(turn, time);
-			if (step.usage) {
-				totalsUsage.input += step.usage.input;
-				totalsUsage.output += step.usage.output;
-				totalsUsage.cacheRead += step.usage.cacheRead;
-				totalsUsage.cacheWrite += step.usage.cacheWrite;
-				totalsUsage.total += step.usage.total;
-			}
-			continue;
-		}
-
-		if (message.role === 'toolResult') {
-			const id = String(message.toolCallId ?? '');
-			const tool = toolById.get(id);
-			if (tool) {
-				tool.status = message.isError ? 'error' : 'ok';
-				tool.isError = Boolean(message.isError);
-				tool.result = clipText(textBlocks(message.content), 4000);
-				tool.durationMs = Number.isFinite(Number(message.durationMs)) ? Number(message.durationMs) : undefined;
-				tool.patch = editPatchOf(message.toolName, message.details);
-				tool.children = nestedCallsOf(message.details);
-				tool.finishedAt = time;
-				tool.startedAt = time != null && tool.durationMs != null ? Math.max(0, time - tool.durationMs) : time;
-				touchTurn(toolTurn.get(id), time);
-			} else if (currentStep) {
-				// 没有配对 toolCall 的结果也保留，避免轨迹缺一块
-				const orphan: any = {
-					id: id || `${currentStep.id}-result-${currentStep.tools.length}`,
-					name: String(message.toolName ?? 'tool'),
-					args: '',
-					status: message.isError ? 'error' : 'ok',
-					result: clipText(textBlocks(message.content), 1500),
-					isError: Boolean(message.isError),
-					durationMs: Number.isFinite(Number(message.durationMs)) ? Number(message.durationMs) : undefined,
-					startedAt: time != null && Number.isFinite(Number(message.durationMs)) ? Math.max(0, time - Number(message.durationMs)) : time,
-					finishedAt: time,
-				};
-				currentStep.tools.push(orphan);
-				toolCalls += 1;
-			}
-			continue;
-		}
-
-		if (message.role === 'compactionSummary') {
-			events.push({
-				id: entry.id ?? `event-${events.length + 1}`,
-				kind: 'compaction',
-				turn: currentTurn?.index ?? turnIndex,
-				step: currentStep?.index ?? stepIndex,
-				time,
-				title: '上下文压缩',
-				text: clipText(message.summary, 4000),
-			});
-		}
-	}
-
-	return {
-		turns,
-		events,
-		totals: {
-			turns: turns.length,
-			steps: stepCount,
-			toolCalls,
-			usage: totalsUsage,
-			startedAt,
-			endedAt,
-		},
-	};
-}
-
-function messagesAsEntries(messages: any[]): any[] {
-	return messages.map((message, index) => ({
-		type: 'message',
-		id: `fallback-${index}`,
-		timestamp: Number.isFinite(Number(message?.timestamp)) ? Number(message.timestamp) : undefined,
-		message,
-	}));
-}
-/** codemode 策略存在 session 自定义 entry 里（不参与上下文），会话内不允许再改。 */
-const CODEMODE_ENTRY_TYPE = 'codemode-mode';
-/** 会话建在哪个 AgentTemplate 上（custom entry，不参与上下文）。 */
-const TEMPLATE_ENTRY_TYPE = 'agent-template';
-/** 班次归属（custom entry，不参与上下文）：这个会话是哪个任务、谁派的。 */
-const HUB_TASK_ENTRY_TYPE = 'hub-task';
-
-/** 从会话文件读回 AgentTemplate id：取最后一条记录；没有记录（旧会话 / 默认工具集）= undefined。 */
-export async function readTemplateId(path: string): Promise<string | undefined> {
-	return (await getSessionSnapshot(path))?.templateId;
-}
-
-/** 从会话文件读回班次任务 id：重开后 hub_report / 续跑靠它认领。 */
-export async function readHubTaskId(path: string): Promise<string | undefined> {
-	return (await getSessionSnapshot(path))?.hubTaskId;
-}
-
-/** 从会话文件读回装配指纹：取最后一条 `agent-assembly` custom entry。 */
-async function readAssemblyHash(path: string): Promise<string | undefined> {
-	const entries = await readSessionEntries(path);
-	let hash: string | undefined;
-	for (const entry of entries) {
-		if (entry?.type === 'custom' && entry.customType === 'agent-assembly' && typeof entry.data?.specHash === 'string') {
-			hash = entry.data.specHash;
-		}
-	}
-	return hash;
-}
-
-/** 从会话文件读回策略：取最后一条记录；没有记录（旧会话）= undefined。 */
-export async function readCodemodeMode(path: string): Promise<CodemodeMode | undefined> {
-	return (await getSessionSnapshot(path))?.codemode;
-}
-
-/** 读取 pi session JSONL；损坏的行直接跳过，不让整份轨迹失败。 */
-async function readSessionEntries(path: string): Promise<any[]> {
-	const raw = await readFile(path, 'utf8');
-	return raw
-		.split('\n')
-		.filter(Boolean)
-		.map((line) => {
-			try {
-				return JSON.parse(line);
-			} catch {
-				return null;
-			}
-		})
-		.filter(Boolean);
-}
-
-function contextClock(value?: number): string {
-	if (!value) return '';
-	try {
-		return new Date(value).toLocaleTimeString('zh-CN', { hour12: false });
-	} catch {
-		return '';
-	}
-}
-
-/** 系统提示词在 session 里通常拆成 sections；拼回去就是实际注入的文本。 */
-function systemTextFromMessage(message: any): string {
-	const sections = message?.sections;
-	if (sections && typeof sections === 'object' && !Array.isArray(sections)) {
-		return Object.values(sections)
-			.map((part) => String(part ?? '').trim())
-			.filter(Boolean)
-			.join('\n\n');
-	}
-	return String(message?.content ?? '').trim();
-}
-
-function messageContextText(message: any): string {
-	if (!message || typeof message !== 'object') return '';
-	if (message.role === 'assistant') {
-		const content = Array.isArray(message.content) ? message.content : [];
-		const parts: string[] = [];
-		for (const block of content) {
-			if (!block || typeof block !== 'object') continue;
-			if (block.type === 'thinking') {
-				const text = String(block.thinking ?? block.text ?? '').trim();
-				if (text) parts.push(`思考：\n${text}`);
-			} else if (block.type === 'text') {
-				const text = String(block.text ?? '').trim();
-				if (text) parts.push(text);
-			} else if (block.type === 'toolCall') {
-				const args = typeof block.arguments === 'string'
-					? block.arguments
-					: JSON.stringify(block.arguments ?? {}, null, 2);
-				parts.push(`调用工具 ${block.name ?? 'tool'}\n${args}`);
-			}
-		}
-		return parts.join('\n\n');
-	}
-	if (message.role === 'toolResult') {
-		const body = textBlocks(message.content).trim();
-		if (!body) return '';
-		return `[${message.toolName ?? 'tool'} ${message.isError ? '失败' : '结果'}]\n${body}`;
-	}
-	if (message.role === 'compactionSummary' || message.role === 'branchSummary') {
-		return String(message.summary ?? '').trim();
-	}
-	if (message.role === 'bashExecution') {
-		return [String(message.command ?? ''), String(message.output ?? '')].filter(Boolean).join('\n').trim();
-	}
-	const text = textBlocks(message.content).trim();
-	const images = Array.isArray(message.content)
-		? message.content.filter((block: any) => block?.type === 'image').length
-		: 0;
-	return [text, images ? `[${images} 张图片]` : ''].filter(Boolean).join('\n');
-}
-
-/**
- * 还原某个思考步之前模型实际看到的上下文：
- * 系统提示词 + 工具 schema + 最近一次压缩摘要 + 压缩后保留的消息。
- * skill 由 Chat 额外附上（它不写进 session）。
- */
-function buildStepContext(entries: any[], stepId: string, fallback: { system?: string; tools?: any[] }) {
-	const targetIndex = entries.findIndex((entry) => entry?.type === 'message' && entry?.id === stepId);
-	const end = targetIndex >= 0 ? targetIndex : entries.length;
-	let systemMessage: any;
-	let compaction: any;
-	for (let i = 0; i < end; i += 1) {
-		const entry = entries[i];
-		if (entry?.type === 'message' && entry.message?.role === 'system') systemMessage = entry.message;
-		if (entry?.type === 'compaction') compaction = entry;
-	}
-	if (!systemMessage && compaction?.systemMessage?.role === 'system') systemMessage = compaction.systemMessage;
-	const system = systemTextFromMessage(systemMessage) || String(fallback.system ?? '').trim();
-	const tools = Array.isArray(systemMessage?.toolsAdded) && systemMessage.toolsAdded.length
-		? systemMessage.toolsAdded
-		: Array.isArray(compaction?.systemMessage?.toolsAdded)
-			? compaction.systemMessage.toolsAdded
-			: (fallback.tools ?? []);
-	const toolsText = tools.length ? JSON.stringify(tools, null, 2) : '';
-
-	let from = 0;
-	if (compaction?.firstKeptEntryId) {
-		const keptIndex = entries.findIndex((entry) => entry?.id === compaction.firstKeptEntryId);
-		if (keptIndex >= 0 && keptIndex < end) from = keptIndex;
-	}
-
-	const parts: string[] = [];
-	if (compaction?.summary) {
-		const when = contextClock(timestampMs(compaction.timestamp));
-		parts.push(`[上下文压缩摘要${when ? ` · ${when}` : ''}]\n${String(compaction.summary).trim()}`);
-	}
-	let messageCount = 0;
-	for (let i = from; i < end; i += 1) {
-		const entry = entries[i];
-		if (!entry || entry.type === 'compaction') continue;
-		const message = entry.message;
-		if (!message || message.role === 'system') continue;
-		const raw = messageContextText(message).trim();
-		if (!raw) continue;
-		const time = timestampMs(entry.timestamp) ?? timestampMs(message.timestamp);
-		const when = contextClock(time);
-		const label = message.role === 'user'
-			? '用户'
-			: message.role === 'assistant'
-				? '助手'
-				: message.role === 'toolResult'
-					? '工具'
-					: message.role;
-		parts.push(`[${[label, when].filter(Boolean).join(' · ')}]\n${raw}`);
-		messageCount += 1;
-	}
-
-	const messages = parts.join('\n\n');
-	return {
-		system,
-		tools: toolsText,
-		messages,
-		messageCount,
-		toolCount: tools.length,
-		compacted: Boolean(compaction),
-		compactionAt: timestampMs(compaction?.timestamp),
-	};
-}
-
-/** custom message 的正文取出（去重比较用）：可能是字符串，也可能是 text part 数组。 */
-function customMessageText(value: unknown): string {
-	if (typeof value === 'string') return value;
-	if (!Array.isArray(value)) return '';
-	return value
-		.filter((part: any) => part?.type === 'text')
-		.map((part: any) => String(part.text ?? ''))
-		.join('');
-}
-
-/**
- * 技能在上下文里的样子：**只有清单，没有正文**。
- *
- * 技能走 SDK 的原生通道（`additionalSkillPaths`）——system prompt 里是 name + description，
- * 模型需要时自己去读 SKILL.md。所以这里返回的是"按需可用"的清单，`tokens.skills` 记 0：
- * 它不占上下文。曾经的"CARD 钉住就把整份 SKILL.md 注入一条消息"已删（同一份内容会被送两遍，
- * 且那条通道的 hash 校验比的是内容 sha256、引用里存的是 treeHash，永远对不上）。
- */
-function skillListingText(entries: { name: string; specFields?: { description?: string } }[]): string {
-	return entries
-		.filter((entry) => Boolean(entry.name))
-		.map((entry) => `- ${entry.name}${entry.specFields?.description ? `：${entry.specFields.description}` : ''}`)
-		.join('\n');
-}
-
-function contextChars(system: string, tools: string, skills: string, messages: string) {
-	const chars = {
-		system: system.length,
-		tools: tools.length,
-		skills: skills.length,
-		messages: messages.length,
-	};
-	return {
-		chars: { ...chars, total: chars.system + chars.tools + chars.skills + chars.messages },
-		tokens: {
-			system: Math.ceil(chars.system / 4),
-			tools: Math.ceil(chars.tools / 4),
-			skills: Math.ceil(chars.skills / 4),
-			messages: Math.ceil(chars.messages / 4),
-			total: Math.ceil((chars.system + chars.tools + chars.skills + chars.messages) / 4),
-		},
-	};
-}
-
-
-/** 原始 provider payload 只保留最近 20 步；每个会话一个目录，避免 session 越滚越大。 */
-const PAYLOAD_RING_SIZE = 20;
-
-function callStatsPathFor(sessionPath: string): string {
-	return `${sessionPath}.calls.ndjson`;
-}
-
-function payloadDirFor(sessionPath: string): string {
-	return `${sessionPath}.payloads`;
-}
-
-function payloadFileKey(value: string): string {
-	return value.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'unknown';
-}
 
 
 /** 浏览器通过 @ 引用会话时提交的稳定结构；turn 是「引用某一轮」预留口。 */
@@ -1467,16 +525,17 @@ export class Chat {
 	private memoryInjected = false;
 	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
 	private pendingHubContext?: string;
-	/** 中枢叫醒：忙时记一笔，settle 后再来；waking 防并发重复起轮。 */
-	private wakePending = false;
-	private waking = false;
 	/** hub_ask 之后本轮的工具闸门：true = 后续工具调用一律拒绝（见 docs/hub-decisions.md §9）。 */
 	private awaitingDecision = false;
-	/** 叫醒节流：首条立即醒，之后 minWakeInterval 内合并；窗口内计次数，不再终身封顶。 */
-	private wakeTimes: number[] = [];
-	private lastWakeAt = 0;
-	private wakeTimer?: NodeJS.Timeout;
 	private disposed = false;
+	/** 叫醒节流与积压补醒；计时器状态跟着 bridge 走。 */
+	private readonly bridge = createSessionBridge({
+		sessionId: () => this.sessionId,
+		disposed: () => this.disposed,
+		hubLocked: () => this.hubLocked,
+		busy: () => this.busy,
+		prompt: (text, mode) => this.prompt(text, mode),
+	});
 	/** 本轮 @ 会话引用生成的隐藏上下文；prompt 结束后清空 */
 	private pendingReferenceContext?: string;
 	/** 技能库组合的当前快照：loader 的 skillsOverride 用它判断 trust。 */
@@ -1515,14 +574,15 @@ export class Chat {
 	private contextCache?: { path: string; mtimeMs: number; size: number; stepId: string; data: any };
 	/** before_provider_request 的结果，等 assistant message_end 拿到 responseId 后落盘 */
 	private pendingPayload?: { at: number; model?: string; payload: unknown };
-	/** 串行写 payload 文件，避免并发 trim/rename 互相打架 */
-	private payloadQueue: Promise<void> = Promise.resolve();
 	/** 单次 provider 调用的计时；firstTokenAt 由 message_update 填充 */
 	private pendingCall?: { startedAt: number; firstTokenAt?: number; model?: string };
 	/** SDK 当前排定的自动重试；成功/失败/取消后清空 */
 	private retry?: RetryState;
-	/** 调用统计是追加写，串行化避免交错 */
-	private callStatsQueue: Promise<void> = Promise.resolve();
+	/** 调用统计 / payload 的串行写盘；队列跟着记录器走，不散在 Chat 里 */
+	private readonly payloads = createPayloadRecorder({
+		sessionId: () => this.sessionId,
+		sessionPath: () => this.sessionPathNow() ?? this.sessionPath,
+	});
 	/** 压缩后 SDK 到下一轮 assistant 前不给真实 tokens；这里暂存估算值，拿到真实值后自动清除 */
 	private contextEstimate?: number;
 
@@ -1593,13 +653,18 @@ export class Chat {
 			// 动态 import 避开 agents.ts ⇄ chat.ts 的顶层环。
 			const templateId = await readTemplateId(options.sessionPath);
 			if (templateId && !options.card) {
-				const { cardById } = await import('./agents.ts').catch(() => ({ cardById: undefined }));
-				if (cardById) chat.card = (await cardById(templateId).catch(() => undefined)) ?? undefined;
+				chat.card = (await cardById(templateId).catch(() => undefined)) ?? undefined;
+				// 岗位被删 / CARD 坏了：不能静默退回环境工具集。会话会照常打开，但
+				// hub_memory、技能、段表全部消失——必须留下可见的痕迹。
+				if (!chat.card) {
+					process.stderr.write(
+						`[chat ${options.id}] 模板 ${templateId} 不存在或读取失败：本会话按环境默认工具集装载（技能/记忆/段表不会生效）\n`,
+					);
+				}
 			}
 			// 没有 template entry（默认会话 / 统一前的旧会话）= 环境工具集。
 			if (!templateId && !options.card) {
-				const { environmentCard } = await import('./agents.ts').catch(() => ({ environmentCard: undefined }));
-				if (environmentCard) chat.card = await environmentCard().catch(() => undefined);
+				chat.card = await environmentCard().catch(() => undefined);
 			}
 			// 班次会话：重开后仍然认领同一个任务（否则 hub_report / 续跑找不到它）。
 			// 必须核对 sessionId：fork 出来的会话会继承 hub-task entry，但它不是那个班次。
@@ -1727,25 +792,27 @@ export class Chat {
 		return Boolean(workspace?.readonly);
 	}
 
+	/** facts 的唯一求值点：热刷新与建会话用的是同一份，不再各写一遍。 */
+	private capabilityFacts(): CapabilityFacts {
+		const readonly = this.readonlyWorkspace();
+		return {
+			readonly,
+			codemode: this.codemode,
+			// MCP 与只读是同一个事实：只读工作区不接 MCP（会绕开 WRITE_TOOLS 过滤），
+			// 所以 allowlist 也不该留 MCP 工具名。以前 loader 与 facts 各算一次，会不一致。
+			mcpEnabled: MCP_ENABLED && !readonly,
+			taskId: this.taskId,
+			cardKind: this.card?.kind,
+			memoryAgentId: this.memoryAgentId(),
+		};
+	}
+
 	private allowedToolNames(names: string[]): string[] {
 		// 选择（卡片/默认集 + 固定出口 + 排除/未知/deferred）与事实（readonly、codemode）分开算：
 		// 后者会随工作区状态变化，`refreshChatTools()` 走同一个入口重算。
-		const selection = resolveToolSelection({
-			tools: names,
-			mcp: this.card?.mcp,
-			excludeTools: this.excludeTools,
-			registry: this.toolSpecs,
-		});
-		return applyToolFacts(
-			selection,
-			{
-				readonly: this.readonlyWorkspace(),
-				codemode: this.codemode,
-				mcpEnabled: MCP_ENABLED,
-				taskId: this.taskId,
-				cardKind: this.card?.kind,
-				memoryAgentId: this.memoryAgentId(),
-			},
+		return resolveCapabilities(
+			{ tools: names, mcp: this.card?.mcp, excludeTools: this.excludeTools, registry: this.toolSpecs },
+			this.capabilityFacts(),
 			this.toolSpecs,
 		).tools;
 	}
@@ -1914,6 +981,17 @@ export class Chat {
 			this.workspaceId = (workspaceForCwd(this.cwd) ?? (await ensureWorkspaceForCwd(this.cwd)))?.id;
 		}
 
+		const inject = createInjectionHooks({
+			referenceContext: () => this.pendingReferenceContext,
+			hubContext: () => this.pendingHubContext,
+			memoryAgentId: () => this.memoryAgentId(),
+			memoryInjected: () => this.memoryInjected,
+			markMemoryInjected: () => {
+				this.memoryInjected = true;
+			},
+			messages: () => this.session?.messages ?? [],
+		});
+
 		const injector = (pi: any) => {
 			// worktree 共享主工作区依赖：在这里安装会写穿到主工作区，先拦住（见 docs/worktree-deps.md）。
 			pi.on('tool_call', async (event: any) => {
@@ -1946,50 +1024,18 @@ export class Chat {
 					const call = this.pendingCall;
 					this.pendingPayload = undefined;
 					this.pendingCall = undefined;
-					if (pending) void this.captureProviderPayload(pending, message);
-					if (call) void this.captureCallStats(call, message);
+					if (pending) void this.payloads.recordPayload(pending, message);
+					if (call) void this.payloads.recordCall(call, message);
 				} else if (message?.role === 'compactionSummary' || message?.role === 'branchSummary') {
 					this.pendingPayload = undefined;
 					this.pendingCall = undefined;
 				}
 				this.emitStats();
 			});
-			// @ 会话引用：隐藏 custom_message，不计入可见历史，但会进入本轮模型上下文。
-			pi.on('before_agent_start', async () => {
-				const content = this.pendingReferenceContext;
-				if (!content) return;
-				return {
-					message: {
-						customType: 'session-references',
-						display: false,
-						content,
-					},
-				};
-			});
-			// 岗位记忆：一个会话只注入一次（会话开始时的快照）；中途 hub_memory 写的内容
-			// 靠工具结果本身进上下文，不再重复注入。重开后如果内容变了，会再注入一版。
-			pi.on('before_agent_start', async () => {
-				if (this.memoryInjected) return;
-				this.memoryInjected = true;
-				const agentId = this.memoryAgentId();
-				if (!agentId) return;
-				const content = await readMemoryDigest(agentId).catch(() => undefined);
-				if (!content) return;
-				const already = (this.session?.messages ?? []).some(
-					(message: any) =>
-						message?.role === 'custom' &&
-						message?.customType === 'agent-memory' &&
-						customMessageText(message.content) === content,
-				);
-				if (already) return;
-				return { message: { customType: 'agent-memory', display: false, content } };
-			});
-			// 子任务结果：资料，不是指令；只在有 inbox 内容的那一轮注入一次。
-			pi.on('before_agent_start', async () => {
-				const content = this.pendingHubContext;
-				if (!content) return;
-				return { message: { customType: 'hub-result', display: false, content } };
-			});
+			// 首轮注入：引用 / 记忆 / inbox。顺序即行为，别调换。
+			pi.on('before_agent_start', inject.reference);
+			pi.on('before_agent_start', inject.memory);
+			pi.on('before_agent_start', inject.hubResult);
 		};
 
 		let skillPaths: string[] = [];
@@ -2011,120 +1057,29 @@ export class Chat {
 		// 注册表快照：建会话只用缓存（发现段由 Agent 页打开时刷新），不为看一眼工具再建 dry-run 会话。
 		let registrySource: 'discovered' | 'static' = 'static';
 		try {
-			const registry = await import('./agents.ts');
-			this.toolSpecs = registry.cachedToolSpecs();
-			registrySource = registry.toolSpecsSource();
+			this.toolSpecs = cachedToolSpecs();
+			registrySource = toolSpecsSource();
 			// 从没发现过（首次启动且没有磁盘缓存）：同步发现一次，3 秒兜底。
 			// 没有这一步，"CARD 里选了扩展工具"的会话会取决于有没有人打开过 Agent 页。
 			if (registrySource === 'static') {
 				await Promise.race([
-					registry.discoverToolSpecs().catch(() => undefined),
+					discoverToolSpecs().catch(() => undefined),
 					new Promise((resolve) => setTimeout(resolve, 3000)),
 				]);
-				this.toolSpecs = registry.cachedToolSpecs();
-				registrySource = registry.toolSpecsSource();
+				this.toolSpecs = cachedToolSpecs();
+				registrySource = toolSpecsSource();
 			}
 		} catch {
 			this.toolSpecs = staticToolSpecs();
 		}
 
-		// CARD → spec 是唯一映射：prompt / 技能 / 段 / codemode 都从 spec 走，不再在这里现拼。
-		const spec = resolveAgentSpec(this.card ?? { id: this.agentId });
-		// 段表在**建会话时**渲染一次（此时 cwd 已定稿，见 init 开头），之后每轮原样写回：
-		// pi 会自己 diff，稳定段零代价；见 docs/agent-spec.md §3.2。
-		const sectionTable = { ...specSections(spec), ...worktreeSections(this.cwd) };
-		const loader = createSessionLoader(
-			specLoaderOptions(
-				spec,
-				{
-					cwd: this.cwd,
-					agentDir: AGENT_DIR,
-					knownTools: this.toolSpecs.map((tool) => tool.name),
-					skillEntries: this.skillEntries,
-					skillPaths,
-					extraFactories: [injector, createSpecSectionsApplier(sectionTable)],
-				},
-				{
-					codemode: this.codemode,
-					// 只读工作区里 MCP 会绕开 WRITE_TOOLS 过滤（server/workspaces.ts:501），直接整块不接。
-					mcp: { enabled: MCP_ENABLED && !this.readonlyWorkspace() },
-				},
-			),
-		);
-		await loader.reload();
-
-		const selection = resolveToolSelection({
-			tools: this.desiredTools,
-			mcp: this.card?.mcp,
-			excludeTools: this.excludeTools,
-			registry: this.toolSpecs,
-		});
-		this.desiredTools = selection.tools;
-		if (selection.omitted.length) {
-			const note =
-				registrySource === 'static'
-					? '（工具注册表尚未发现：扩展工具会被当成未知；打开一次 Agent 页或等 S5 的持久缓存）'
-					: '';
-			process.stderr.write(
-				`[chat ${this.id}] 工具装配：${selection.omitted.map((item) => `${item.name}(${item.reason})`).join(', ')}${note}\n`,
-			);
-		}
-		// codemode-exposure 工具（MCP 等）只能从脚本调用：新会话不允许 off；
-		// 已有会话沿用记录值并告警，不静默改策略。
-		if (selection.requiresCodemode && this.codemode === 'off') {
-			if (this.sessionPath) {
-				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，但会话记录是 off：相关工具将不可达\n`);
-			} else {
-				this.codemode = 'auto';
-				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，已从 off 联动为 auto\n`);
-			}
-		}
-
-		// 装配指纹：只覆盖 spec + 技能标识，不落配置副本；重开时只比对、不恢复。
-		// 技能标识取组合层的 treeHash（技能库的内容寻址 ID）—— 它才是"钉住的是哪一份"。
-		const skillHashes = this.skillEntries.map((entry) => ({ id: entry.name, sha256: entry.treeHash }));
-		const specHash = specFingerprint(spec, skillHashes);
-		this.assemblyHash = specHash;
-		if (this.sessionPath) {
-			const stored = await readAssemblyHash(this.sessionPath).catch(() => undefined);
-			if (stored && stored !== specHash) {
-				this.assemblyDrift = { from: stored.slice(0, 12), to: specHash.slice(0, 12), at: Date.now() };
-				process.stderr.write(
-					`[chat ${this.id}] 会话配置漂移：创建时 ${stored.slice(0, 12)}，当前 ${specHash.slice(0, 12)}；已按当前 CARD 装载\n`,
-				);
-			}
-		}
-		const facts = applyToolFacts(
-			selection,
-			{
-				readonly: this.readonlyWorkspace(),
-				codemode: this.codemode,
-				mcpEnabled: MCP_ENABLED,
-				taskId: this.taskId,
-				cardKind: this.card?.kind,
-				memoryAgentId: this.memoryAgentId(),
-			},
-			this.toolSpecs,
-		);
-		const omittedForAudit = [...selection.omitted, ...facts.omitted].map((item) =>
-			item.reason === 'unknown' && registrySource === 'static'
-				? { ...item, reason: 'discovery-unavailable' as const }
-				: item,
-		);
-		appendToolAudit({
-			phase: this.sessionPath ? 'reopen' : 'create',
-			sessionId: this.sessionPath ?? this.id,
-			chatId: this.id,
-			cardId: this.card?.id ?? null,
-			specHash,
-			registry: registrySource,
-			omitted: omittedForAudit,
-			...(this.assemblyDrift ? { drift: this.assemblyDrift } : {}),
-		});
-
-		// 工具定义在 server/custom-tools.ts：注册表、预览、真会话读同一份 schema。
-		// sessionId 必须是 getter：调用点在建会话之前，此刻 this.session 还不存在。
-		const customTools = createCustomTools({
+		// CARD → spec 是唯一映射；段表在**建会话时**渲染一次（cwd 已定稿），之后原样写回。
+		// 装配本身在 agent-assembly.ts：live 与 preview 走同一条路径，facts 只在这里求值。
+		const sectionTable = {
+			...specSections(resolveAgentSpec(this.card ?? { id: this.agentId })),
+			...worktreeSections(this.cwd),
+		};
+		const customToolsHost = {
 			chatId: self.id,
 			get sessionId() {
 				return self.sessionId;
@@ -2138,21 +1093,90 @@ export class Chat {
 			workspaceId: self.workspaceId,
 			agentId: self.agentId,
 			domain: self.domain,
-		});
-
-		const created = await createAgentSession({
+		};
+		const assemblyInput = {
+			card: this.card,
+			agentId: this.agentId,
+			domain: this.domain,
 			cwd: this.cwd,
 			agentDir: AGENT_DIR,
 			modelRuntime: runtime,
 			model,
-			// allowlist 会同时过滤掉 customTools，所以自定义工具要单独列。
-			tools: this.allowedToolNames(this.desiredTools),
-			...(this.excludeTools.length ? { excludeTools: this.excludeTools } : {}),
-			customTools,
-			resourceLoader: loader,
+			registry: this.toolSpecs,
+			desiredTools: this.desiredTools,
+			excludeTools: this.excludeTools,
+			sectionTable,
+			skillEntries: this.skillEntries,
+			skillPaths,
+			extraFactories: [injector],
+			codemode: this.codemode,
+			facts: {
+				readonly: this.readonlyWorkspace(),
+				codemode: this.codemode,
+				mcpEnabled: MCP_ENABLED && !this.readonlyWorkspace(),
+				taskId: this.taskId,
+				cardKind: this.card?.kind,
+				memoryAgentId: this.memoryAgentId(),
+			},
+			// 与会话事实同一个判断，别再各算一次。
+			mcpEnabled: MCP_ENABLED && !this.readonlyWorkspace(),
+			customToolsHost,
 			sessionManager,
+		};
+		let resolved = resolveAssembly(assemblyInput);
+		if (resolved.capability.omitted.length) {
+			const note =
+				registrySource === 'static'
+					? '（工具注册表尚未发现：扩展工具会被当成未知；打开一次 Agent 页或等 S5 的持久缓存）'
+					: '';
+			process.stderr.write(
+				`[chat ${this.id}] 工具装配：${resolved.capability.omitted.map((item) => `${item.name}(${item.reason})`).join(', ')}${note}\n`,
+			);
+		}
+		// codemode-exposure 工具（MCP 等）只能从脚本调用：新会话不允许 off；
+		// 已有会话沿用记录值并告警，不静默改策略。决定发生在 create 之前，预览走同一条。
+		if (resolved.capability.requiresCodemode && this.codemode === 'off') {
+			if (this.sessionPath) {
+				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，但会话记录是 off：相关工具将不可达\n`);
+			} else {
+				this.codemode = 'auto';
+				process.stderr.write(`[chat ${this.id}] 选中的工具需要 codemode，已从 off 联动为 auto\n`);
+				resolved = resolveAssembly({
+					...assemblyInput,
+					codemode: this.codemode,
+					facts: { ...assemblyInput.facts, codemode: this.codemode },
+				});
+			}
+		}
+		this.desiredTools = resolved.capability.tools;
+		// 装配指纹：只覆盖 spec + 技能标识，不落配置副本；重开时只比对、不恢复。
+		this.assemblyHash = resolved.specHash;
+		if (this.sessionPath) {
+			const stored = await readAssemblyHash(this.sessionPath).catch(() => undefined);
+			if (stored && stored !== resolved.specHash) {
+				this.assemblyDrift = { from: stored.slice(0, 12), to: resolved.specHash.slice(0, 12), at: Date.now() };
+				process.stderr.write(
+					`[chat ${this.id}] 会话配置漂移：创建时 ${stored.slice(0, 12)}，当前 ${resolved.specHash.slice(0, 12)}；已按当前 CARD 装载\n`,
+				);
+			}
+		}
+		const omittedForAudit = resolved.capability.omitted.map((item) =>
+			item.reason === 'unknown' && registrySource === 'static'
+				? { ...item, reason: 'discovery-unavailable' as const }
+				: item,
+		);
+		appendToolAudit({
+			phase: this.sessionPath ? 'reopen' : 'create',
+			sessionId: this.sessionPath ?? this.id,
+			chatId: this.id,
+			cardId: this.card?.id ?? null,
+			specHash: resolved.specHash,
+			registry: registrySource,
+			omitted: omittedForAudit,
+			...(this.assemblyDrift ? { drift: this.assemblyDrift } : {}),
 		});
-		this.session = created.session;
+		const assembled = await createAssemblySession(resolved);
+		this.session = assembled.session;
 		registerLiveCwd(this.sessionId, this.cwd);
 
 		// MCP 扩展在 session_start 上连服务器，SDK 不会自动 bind（docs/sdk.md:116）。
@@ -2167,7 +1191,7 @@ export class Chat {
 		if (MCP_ENABLED) reportMcpFileState();
 
 		// 思考等级只在建会话时设一次（会话内改会掉前缀缓存）：UI 首条消息前选的 > CARD > SDK 默认。
-		const thinking = this.thinkingOverride?.trim() || spec.thinking?.trim();
+		const thinking = this.thinkingOverride?.trim() || resolved.spec.thinking?.trim();
 		if (thinking) {
 			const levels: string[] = this.session.getAvailableThinkingLevels?.() ?? [];
 			if (!levels.length || levels.includes(thinking)) {
@@ -2439,10 +1463,7 @@ export class Chat {
 			this.lastActiveAt = Date.now();
 			this.emitStats();
 			if (!this.settled) this.emit('settled', {});
-			if (this.wakePending) {
-				this.wakePending = false;
-				void this.wake();
-			}
+			void this.bridge.onSettled();
 		}
 	}
 
@@ -2461,54 +1482,9 @@ export class Chat {
 		await this.prompt(text, this.busy ? 'steer' : 'prompt');
 	}
 
-	/**
-	 * 中枢叫醒：有未读消息就起一轮。
-	 *
-	 * 三条规则（见 docs/hub-decisions.md §4.2）：
-	 * - 前导节流：首条立即醒，之后 minWakeInterval 内只累积，窗口末补醒一次；
-	 * - 窗口计数：每小时最多 maxWakesPerHour 次，超了只留 inbox + 角标，不再静默「永久失效」；
-	 * - 文案只做摘要（谁、几条），完整内容仍由下次 prompt 排空时注入。
-	 * 只读班次会话（hubLocked）不叫醒。
-	 */
+	/** 中枢叫醒：节流、窗口计数与积压补醒在 chat/bridge.ts。 */
 	async wake(options: { urgent?: boolean } = {}): Promise<void> {
-		if (this.disposed || this.hubLocked) return;
-		if (this.busy || this.waking) {
-			this.wakePending = true;
-			this.scheduleTrailingWake();
-			return;
-		}
-		const now = Date.now();
-		// 决策请求是交棒，不能等节流窗口：urgent 跳过 2 分钟合并，但仍受每小时上限约束。
-		if (!options.urgent && this.lastWakeAt && now - this.lastWakeAt < HUB_LIMITS.minWakeInterval) {
-			this.wakePending = true;
-			this.scheduleTrailingWake();
-			return;
-		}
-		this.wakeTimes = this.wakeTimes.filter((at) => now - at < HUB_LIMITS.wakeWindowMs);
-		if (this.wakeTimes.length >= HUB_LIMITS.maxWakesPerHour) return;
-		this.waking = true;
-		try {
-			const entries = await peekInbox(this.sessionId, 50);
-			if (!entries.length) return;
-			this.wakeTimes.push(Date.now());
-			this.lastWakeAt = Date.now();
-			void this.prompt(renderInboxSummary(entries.slice(-3), entries.length), 'prompt').catch(() => undefined);
-		} finally {
-			this.waking = false;
-		}
-	}
-
-	/** 节流窗口结束再补醒一次：窗口内的消息合一次，不丢最后一条。 */
-	private scheduleTrailingWake(): void {
-		if (this.wakeTimer || this.disposed) return;
-		const wait = Math.max(1_000, HUB_LIMITS.minWakeInterval - (Date.now() - this.lastWakeAt));
-		this.wakeTimer = setTimeout(() => {
-			this.wakeTimer = undefined;
-			if (!this.wakePending || this.disposed) return;
-			this.wakePending = false;
-			void this.wake();
-		}, wait);
-		this.wakeTimer.unref?.();
+		return this.bridge.wake(options);
 	}
 
 	/** 当前待发送队列快照 */
@@ -2670,7 +1646,7 @@ export class Chat {
 		if (!data || !data.turns?.length) data = buildTrajectory(messagesAsEntries(this.session.messages));
 		if (path && data?.turns?.length) {
 			try {
-				this.attachCallStats(data, await this.readCallStats(path));
+				this.payloads.attachCallStats(data, await this.payloads.readCallStats(path));
 			} catch {
 				/* 统计文件不可读时轨迹照常显示 */
 			}
@@ -2684,188 +1660,9 @@ export class Chat {
 		};
 	}
 
-	/** assistant message_end 后调用：记录这次调用的耗时、TTFT、用量和 TPS。 */
-	private captureCallStats(
-		pending: { startedAt: number; firstTokenAt?: number; model?: string },
-		message: any,
-	) {
-		const path = this.sessionPathNow() ?? this.sessionPath;
-		if (!path) return;
-		const endedAt = Date.now();
-		const durationMs = Math.max(0, endedAt - pending.startedAt);
-		const ttftMs = pending.firstTokenAt != null ? Math.max(0, pending.firstTokenAt - pending.startedAt) : undefined;
-		const generationMs = pending.firstTokenAt != null ? Math.max(0, endedAt - pending.firstTokenAt) : durationMs;
-		const usage = usageOf(message) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-		const tps = usage.output > 0 && generationMs > 0
-			? Number((usage.output / (generationMs / 1000)).toFixed(1))
-			: undefined;
-		const record = {
-			responseId: typeof message?.responseId === 'string' ? message.responseId : undefined,
-			startedAt: pending.startedAt,
-			firstTokenAt: pending.firstTokenAt,
-			endedAt,
-			durationMs,
-			ttftMs,
-			generationMs,
-			tps,
-			usage,
-			model: [message?.provider, message?.model].filter(Boolean).join('/') || pending.model,
-		};
-		this.callStatsQueue = this.callStatsQueue
-			.then(() => appendFile(callStatsPathFor(path), `${JSON.stringify(record)}\n`))
-			.catch(() => {
-				/* 统计写失败不影响主流程 */
-			});
-	}
-
-	private async readCallStats(path: string): Promise<Map<string, any>> {
-		const map = new Map<string, any>();
-		try {
-			const raw = await readFile(callStatsPathFor(path), 'utf8');
-			for (const line of raw.split('\n')) {
-				if (!line.trim()) continue;
-				try {
-					const record = JSON.parse(line);
-					if (record?.responseId) map.set(record.responseId, record);
-				} catch {
-					/* 半行/坏行跳过 */
-				}
-			}
-		} catch {
-			/* 还没有调用统计 */
-		}
-		return map;
-	}
-
-	private attachCallStats(data: any, stats: Map<string, any>) {
-		for (const turn of data?.turns ?? []) {
-			for (const step of turn.steps ?? []) {
-				if (step.responseId && stats.has(step.responseId)) {
-					step.call = stats.get(step.responseId);
-					continue;
-				}
-				// 功能上线前的历史调用没有 TTFT；用 session 里的用量/耗时补一个明确标记的估算值。
-				if (!step.usage || step.finishedAt == null) continue;
-				const startedAt = step.startedAt ?? step.timestamp ?? step.finishedAt;
-				const durationMs = Math.max(0, Number(step.finishedAt) - Number(startedAt));
-				const output = Number(step.usage.output ?? 0);
-				step.call = {
-					responseId: step.responseId,
-					startedAt,
-					endedAt: step.finishedAt,
-					durationMs,
-					generationMs: durationMs,
-					tps: output > 0 && durationMs > 0 ? Number((output / (durationMs / 1000)).toFixed(1)) : undefined,
-					usage: step.usage,
-					model: step.model,
-					approximate: true,
-				};
-			}
-		}
-	}
-
-	/** assistant message_end 后调用：写一份原始 payload，并只保留最近 20 个。 */
-	private captureProviderPayload(
-		pending: { at: number; model?: string; payload: unknown },
-		message: any,
-	) {
-		const path = this.sessionPathNow() ?? this.sessionPath;
-		if (!path) return;
-		const responseId = typeof message?.responseId === 'string' ? message.responseId : '';
-		const at = pending.at;
-		const model = [message?.provider, message?.model].filter(Boolean).join('/') || pending.model;
-		const key = payloadFileKey(responseId || String(at));
-		const name = `${String(at).padStart(13, '0')}-${key}.json`;
-		const dir = payloadDirFor(path);
-		this.payloadQueue = this.payloadQueue
-			.then(async () => {
-				let body: string;
-				try {
-					body = JSON.stringify({ at, responseId, model, bytes: 0, payload: pending.payload });
-					// bytes 要在序列化后才知道，重写一次代价很小；也可以由读取端算
-					const bytes = Buffer.byteLength(body);
-					body = JSON.stringify({ at, responseId, model, bytes, payload: pending.payload });
-				} catch {
-					return;
-				}
-				await mkdir(dir, { recursive: true });
-				await writeFile(join(dir, name), body);
-				const files = (await readdir(dir)).filter((file) => file.endsWith('.json')).sort();
-				for (const old of files.slice(0, Math.max(0, files.length - PAYLOAD_RING_SIZE))) {
-					await unlink(join(dir, old)).catch(() => {});
-				}
-			})
-			.catch(() => {
-				/* payload 落盘失败不影响主流程 */
-			});
-	}
-
 	/** 某个思考步对应的原始 provider payload（只有最近 20 步）。 */
 	async trajectoryPayload(stepId: string) {
-		const path = this.sessionPathNow();
-		let target: any;
-		let entries: any[] = [];
-		if (path) {
-			try {
-				entries = await readSessionEntries(path);
-			} catch {
-				entries = [];
-			}
-		}
-		target = entries.find((entry) => entry?.type === 'message' && entry?.id === stepId);
-		const responseId = typeof target?.message?.responseId === 'string' ? target.message.responseId : '';
-		const targetTime = timestampMs(target?.timestamp) ?? timestampMs(target?.message?.timestamp);
-		const dir = path ? payloadDirFor(path) : '';
-		let record: any;
-		if (dir) {
-			try {
-				const files = (await readdir(dir)).filter((file) => file.endsWith('.json')).sort().reverse();
-				const wanted = responseId ? `-${payloadFileKey(responseId)}.json` : '';
-				const exact = wanted ? files.find((file) => file.endsWith(wanted)) : undefined;
-				// responseId 精确匹配不到就视为已移出 20 步窗口，不能拿最近时间硬凑
-				const candidates = exact ? [exact] : responseId ? [] : files;
-				let bestDiff = Number.POSITIVE_INFINITY;
-				for (const file of candidates) {
-					try {
-						const parsed = JSON.parse(await readFile(join(dir, file), 'utf8'));
-						if (exact) {
-							record = parsed;
-							break;
-						}
-						if (!targetTime || !Number.isFinite(Number(parsed.at))) continue;
-						const diff = Math.abs(Number(parsed.at) - targetTime);
-						if (diff <= 10 * 60 * 1000 && diff < bestDiff) {
-							bestDiff = diff;
-							record = parsed;
-						}
-					} catch {
-						/* 单个坏文件跳过 */
-					}
-				}
-			} catch {
-				/* 没有 payload 目录就是未记录 */
-			}
-		}
-		if (!record?.payload) {
-			return {
-				sessionId: this.sessionId,
-				stepId,
-				targetFound: Boolean(target),
-				available: false,
-				reason: '原始 payload 只保留最近 20 步；该步未记录（功能上线前或已被移出）。',
-			};
-		}
-		return {
-			sessionId: this.sessionId,
-			stepId,
-			targetFound: Boolean(target),
-			available: true,
-			responseId: record.responseId,
-			at: record.at,
-			model: record.model,
-			bytes: record.bytes ?? Buffer.byteLength(JSON.stringify(record.payload)),
-			payload: record.payload,
-		};
+		return this.payloads.trajectoryPayload(stepId);
 	}
 
 	/** 某个思考步展开时，按需返回它之前实际注入的上下文。 */
@@ -3028,8 +1825,7 @@ export class Chat {
 		const sessionId = this.sessionId;
 		this.unsubscribe?.();
 		this.session?.dispose();
-		if (this.wakeTimer) clearTimeout(this.wakeTimer);
-		this.wakeTimer = undefined;
+		this.bridge.dispose();
 		unregisterLiveCwd(sessionId);
 		revokeSessionCredentials(sessionId);
 		forgetSearchSession(sessionId);

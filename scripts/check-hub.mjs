@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -488,6 +488,38 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 	const other = await hub.createTask({ goal: '别人的任务', agent: 'agent-report', parent: { sessionId: 'web-other' } });
 	await hub.transition(other.id, 'running', { sessionId: 's-other' }, 1000);
 	await rejectionCode(() => hub.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: other.id }), 'E_FORBIDDEN');
+});
+
+await ok('收尾提交点：inbox 写失败 → 状态不提交、可重试、记忆不重复', async () => {
+	const task = await hub.createTask({ goal: '失败注入', agent: 'agent-fail', parent: { sessionId: 'web-fail-parent' } });
+	await hub.transition(task.id, 'running', { sessionId: 's-fail' }, 1000);
+
+	// 故障注入：把 inbox 文件本该在的位置做成目录，appendFile 会撞 EISDIR。
+	// 这正是「投递失败」的真实形状，不需要给生产代码开测试钩子。
+	const inboxPath = join(process.env.PI_HUB_DIR, 'inbox', 'web-fail-parent.jsonl');
+	mkdirSync(inboxPath, { recursive: true });
+	await assert.rejects(
+		() => hub.reportTask({ outcome: 'done', did: '第一次' }, { sessionId: 's-fail', taskId: task.id }),
+		'投递失败必须抛出，而不是假装收尾成功',
+	);
+	const still = await hub.getTask(task.id);
+	assert.equal(still.status, 'running', 'inbox 写失败时状态不能提交（否则重试被 E_TERMINAL 拒绝）');
+	assert.equal(
+		(await hub.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
+		1,
+		'提交前的记忆写入已经发生，但只写一次',
+	);
+
+	rmSync(inboxPath, { recursive: true, force: true });
+	const result = await hub.reportTask({ outcome: 'done', did: '第一次' }, { sessionId: 's-fail', taskId: task.id });
+	assert.equal(result.status, 'done', '修复投递后重试成功');
+	assert.equal(
+		(await hub.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
+		1,
+		'重试不能写第二份记忆（按 taskId+outcome 去重）',
+	);
+	const inbox = await hub.drainInbox('web-fail-parent');
+	assert.equal(inbox.length, 1);
 });
 
 await ok('收件箱：hasInbox 不消费、restoreInbox 原样写回', async () => {

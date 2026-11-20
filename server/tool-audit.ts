@@ -11,9 +11,8 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(import.meta.dirname ?? '.', '..', 'runtime'));
-
-export const TOOL_AUDIT_FILE = resolve(process.env.PI_TOOL_AUDIT_FILE ?? join(RUNTIME_DIR, 'tool-audit.jsonl'));
+export { TOOL_AUDIT_FILE } from './paths.ts';
+import { TOOL_AUDIT_FILE } from './paths.ts';
 
 /** 单个文件的上限；超过就滚动一份 `.1`（保留一份即可，便于排障，不追求长期归档）。 */
 const MAX_BYTES = 5 * 1024 * 1024;

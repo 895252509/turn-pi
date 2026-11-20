@@ -345,14 +345,15 @@ if (offline) {
 			agentDir: ctx.agentDir,
 			modelRuntime: runtime,
 			model,
-			tools: [...new Set([...spec.tools, ...TOOLS, ...registryNames, ...PINNED_CUSTOM_TOOLS])],
+			// domain / variant 岗位有记忆事实：预览会授予 hub_memory，spec 侧必须同样授予才是公平对比。
+			tools: [...new Set([...spec.tools, ...TOOLS, ...registryNames, ...PINNED_CUSTOM_TOOLS, ...(card().kind === 'domain' || card().kind === 'variant' ? ['hub_memory'] : [])])],
 			customTools,
 			resourceLoader: loader,
 			sessionManager: SessionManager.inMemory(),
 		});
 		const session = created.session;
 		try {
-			session.setActiveToolsByName(specSessionInputs(spec, ctx).tools);
+			session.setActiveToolsByName([...new Set([...specSessionInputs(spec, ctx).tools, ...(card().kind === 'domain' || card().kind === 'variant' ? ['hub_memory'] : [])])]);
 			const system = String(session.systemPrompt ?? '');
 			ok(
 				'逐字节：spec 的 systemPrompt 与 previewAgent 完全一致',
