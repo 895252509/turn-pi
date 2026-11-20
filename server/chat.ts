@@ -7,7 +7,6 @@
  * 技能正文只来自技能库（见 server/skill-blocks.ts）：CARD 钉了什么就注入什么，没钉就不注入。
  */
 
-import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -47,6 +46,7 @@ export { readCodemodeMode, readHubTaskId, readTemplateId } from './chat/session-
 import { createPayloadRecorder } from './chat/payload.ts';
 import { createInjectionHooks } from './chat/injection.ts';
 import { createSessionBridge, type WakeLimits } from './chat/bridge.ts';
+import { createEventBus } from './engine/events.ts';
 import { buildStepContext, buildTrajectory, clipText, contextBreakdown, contextChars, customMessageText, editPatchOf, historyFromEntries, historyFromMessages, messagesAsEntries, nestedCallsOf, skillListingText, textBlocks, timestampMs, toolArgsFor, userMessageText } from './chat/history.ts';
 import type { HistoryMessage } from './chat/history.ts';
 import {
@@ -515,7 +515,8 @@ export class Chat {
 	lastActiveAt = Date.now();
 	private session: any;
 	private unsubscribe?: () => void;
-	private emitter = new EventEmitter();
+	/** 事件总线住在 engine（S7-4b）；Chat 只负责在正确的时机 emit。 */
+	private readonly bus = createEventBus<ChatEvents>();
 	/** 岗位记忆只注入一次：注入的是"会话开始时的快照"，不是实时同步。 */
 	private memoryInjected = false;
 	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
@@ -714,12 +715,11 @@ export class Chat {
 	}
 
 	on<K extends keyof ChatEvents>(event: K, listener: (payload: ChatEvents[K]) => void): () => void {
-		this.emitter.on(event, listener as any);
-		return () => this.emitter.off(event, listener as any);
+		return this.bus.on(event, listener);
 	}
 
 	private emit<K extends keyof ChatEvents>(event: K, payload: ChatEvents[K]) {
-		this.emitter.emit(event, payload);
+		this.bus.emit(event, payload);
 	}
 
 	/** 只发状态栏需要的轻量字段，避免每次工具结束都重算上下文明细。 */
