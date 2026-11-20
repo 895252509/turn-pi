@@ -77,13 +77,15 @@ docker-cli:
 
 # 容器里是 node --watch：server/ 语法一坏进程就直接崩，线上立刻 502。
 # 这个目标用 Node 自带 TS 解析器（和运行时同一套）做纯语法检查，不启动服务。
-# 最后一条是前后端契约检查：语法没问题但路由被删（页面报 405 method not allowed）
-# 只有它能抓到，见 scripts/check-routes.mjs 的注释。
+# check-routes：语法没问题但路由被删（页面报 405），只有它能抓到。
+# check-hub-ticker：语法没问题但 ticker 里调了未定义的函数（启动 60 秒后崩），
+# 只有真的跑一跳才能发现。
 check:
 	@node --experimental-strip-types --no-warnings scripts/check-server.mjs
 	@node --experimental-strip-types --no-warnings scripts/check-search.mjs
 	@node scripts/check-shared-sections.mjs
 	@node scripts/check-routes.mjs
+	@node scripts/check-hub-ticker.mjs
 
 check-web:
 	@npm run check:web

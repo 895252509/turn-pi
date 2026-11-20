@@ -149,6 +149,7 @@ npm run check:mcp           # MCP 管理 API（会去连服务器，离线环境
 npm run check:git-panel     # Git tab 数据装配 + diff 接口
 npm run check:diff          # unified diff 解析（行号/增删/二进制）
 npm run check:worktree-deps # worktree 依赖共享
+npm run check:hub-ticker    # 中枢心跳真跑一跳（抓 ticker 里调未定义函数这类只在运行时才炸的 bug）
 ```
 
 ## 已知限制
