@@ -23,6 +23,8 @@ export interface HubChat {
 	setHubLocked?(locked: boolean): void;
 	/** 用量：`usage` 是会话累计 token（数字或 SDK 的 totals 对象），不是上下文占用。 */
 	stats?(): { usage?: number | { total?: number }; toolCalls?: number };
+	/** 中枢只关心两个边界：一轮开始（turn）和一轮结束（settled）。 */
+	on?(event: 'turn', listener: (payload: { at: number }) => void): () => void;
 	on?(event: 'settled', listener: () => void): () => void;
 	/** 中枢叫醒：有子任务结果就起一轮；忙时只记 pending。urgent = 跳过前导节流。 */
 	wake?(options?: { urgent?: boolean }): Promise<void>;

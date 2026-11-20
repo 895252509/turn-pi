@@ -90,6 +90,10 @@ export interface Task {
 	waitingOn: TaskWaitingOn | null;
 	createdAt: number;
 	startedAt: number | null;
+	/** 累计「真在跑」的毫秒：只算模型 turn 执行期间，等答案 / 等审批 / 停机都不算。 */
+	activeMs: number;
+	/** 当前 turn 起跑的墙钟；null = 没在跑（settle 清零，重启对账也清零）。 */
+	turnStartedAt: number | null;
 	endedAt: number | null;
 	budget: TaskBudget;
 	usage: TaskUsage;
@@ -258,6 +262,9 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		waitingOn: normalizeWaitingOn(raw),
 		createdAt: Number(raw.createdAt) || Date.now(),
 		startedAt: Number(raw.startedAt) || null,
+		// 旧任务没有这两个字段：按「没跑过」补，别把历史任务的墙钟时间误算成 active。
+		activeMs: Number.isFinite(raw.activeMs) && Number(raw.activeMs) > 0 ? Number(raw.activeMs) : 0,
+		turnStartedAt: Number(raw.turnStartedAt) || null,
 		endedAt: Number(raw.endedAt) || null,
 		budget: {
 			maxMs: positiveInt(raw.budget?.maxMs, HUB_LIMITS.taskMaxMs),
@@ -373,6 +380,8 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		waitingOn: null,
 		createdAt: now,
 		startedAt: null,
+		activeMs: 0,
+		turnStartedAt: null,
 		endedAt: null,
 		budget: {
 			maxMs: positiveInt(input.budget?.maxMs, HUB_LIMITS.taskMaxMs),
@@ -434,6 +443,32 @@ export async function transition(
 	return saveTask(task);
 }
 
+/** 当前累计 active 时间：已结算 + 这一轮正在跑的部分。 */
+export function activeMsOf(task: Pick<Task, 'activeMs' | 'turnStartedAt'>, now = Date.now()): number {
+	const inFlight = task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0;
+	return Math.max(0, task.activeMs ?? 0) + inFlight;
+}
+
+/** 一轮开始：记起跑时间。重复调用忽略（同一轮不会有两个 turn 事件）。 */
+export async function startTurn(taskId: string, at = Date.now()): Promise<void> {
+	await ensureLoaded();
+	const task = index!.get(taskId);
+	if (!task || task.turnStartedAt) return;
+	await saveTask({ ...task, turnStartedAt: at });
+}
+
+/** 一轮结束：把这一轮的时长并进 activeMs。没在跑就什么都不做。 */
+export async function endTurn(taskId: string, at = Date.now()): Promise<void> {
+	await ensureLoaded();
+	const task = index!.get(taskId);
+	if (!task || !task.turnStartedAt) return;
+	await saveTask({
+		...task,
+		activeMs: task.activeMs + Math.max(0, at - task.turnStartedAt),
+		turnStartedAt: null,
+	});
+}
+
 /** 只改字段、不动状态；给 waitingOn 这类「不是状态迁移」的补齐用。 */
 export async function patchTask(
 	id: string,
@@ -455,6 +490,9 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 		if (task.status === 'queued' && task.isolation.blockedBy) continue;
 		// waiting 是「等答案」，答案在盘上，重启后照样能答 —— 不能判成中断。
 		if (task.status === 'waiting') continue;
+		// 停机时正在跑的那一轮没法算清跑了多久：丢掉这一段，保留已经结算的 activeMs，
+		// 否则重启前的停机时间会被当成「在干活」。
+		if (task.turnStartedAt) await saveTask({ ...task, turnStartedAt: null });
 		await transition(task.id, 'interrupted', { error: 'process-restart' }, now);
 		interrupted.push(task.id);
 	}

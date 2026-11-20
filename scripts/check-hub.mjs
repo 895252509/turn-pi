@@ -158,13 +158,22 @@ await ok('对账：running / queued 变 interrupted，done 不动，重复对账
 	assert.deepEqual(second.interrupted, [], '第二次对账不该再改任何东西');
 });
 
-await ok('超时：只有 running 会超时，等审批时不超时', async () => {
+await ok('超时：只算 active time，等审批 / 没在跑都不超时', async () => {
+	// 预算读的是 activeMs（模型真在跑的时长），不是墙钟：startedAt 早一万毫秒也没关系。
 	const task = await hubStore.createTask({ goal: '超时', agent: 'agent-ci', parent, budget: { maxMs: 1000 } });
 	await hubStore.transition(task.id, 'running', {}, 10_000);
+	await hubStore.patchTask(task.id, { activeMs: 1200 });
 	const running = await hubStore.getTask(task.id);
 	assert.equal(hubSpawn.isTaskTimedOut(running, 12_000), true);
 	assert.equal(hubSpawn.isTaskTimedOut(running, 12_000, { approvalPending: true }), false);
-	assert.equal(hubSpawn.isTaskTimedOut(running, 10_500), false);
+
+	const idle = await hubStore.createTask({ goal: '没在跑', agent: 'agent-ci', parent, budget: { maxMs: 1000 } });
+	await hubStore.transition(idle.id, 'running', {}, 10_000);
+	await hubStore.patchTask(idle.id, { activeMs: 500 });
+	assert.equal(hubSpawn.isTaskTimedOut(await hubStore.getTask(idle.id), 3_600_000), false, '墙钟再久，没跑就不超时');
+	// 收尾：别让这两条 running 留到后面的 sweep 用例里（active 是绝对值，sweep 的 now 挡不住）。
+	await hubStore.transition(task.id, 'cancelled', {}, 20_000);
+	await hubStore.transition(idle.id, 'cancelled', {}, 20_000);
 });
 
 await ok('预算：按累计 token 判定，未知用量不误判', async () => {
@@ -311,6 +320,7 @@ await ok('发话：只能给自己派出的班次；忙时默认 followUp；终�
 await ok('超时扫除：只挑超时的 running，审批中的放过', async () => {
 	const task = await hubStore.createTask({ goal: '会超时', agent: 'agent-ro', parent: { sessionId: 'web-main' }, budget: { maxMs: 10 } });
 	await hubStore.transition(task.id, 'running', { sessionId: 's-2' }, 1000);
+	await hubStore.patchTask(task.id, { activeMs: 100 });
 	const now = 2000;
 	const pending = new Set();
 	const fakeChat = { id: 'hub:x', sessionId: 's-2', busy: true, async prompt() {}, async abort() {}, setHubLocked() {} };
@@ -823,13 +833,13 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 	});
 	const result = await hubSpawn.spawnTask({ goal: '测试兜底', agent: 'agent-nudge' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
 	await new Promise((resolve) => setTimeout(resolve, 10));
-	assert.equal(listeners.length, 2, 'spawn 注册了两个 settled 监听（用量 + 兜底）');
-	listeners[1]();
+	assert.equal(listeners.length, 3, 'spawn 注册了三个 settled 监听（active + 用量 + 兜底）');
+	listeners[2]();
 	await new Promise((resolve) => setTimeout(resolve, 30));
 	let task = await hubStore.getTask(result.taskId);
 	assert.ok(task.nudgedAt, '第一次要记提醒');
 	assert.ok(prompts.some((text) => text.includes('hub_report')), '提醒要明确要求 hub_report');
-	listeners[1]();
+	listeners[2]();
 	await new Promise((resolve) => setTimeout(resolve, 30));
 	task = await hubStore.getTask(result.taskId);
 	assert.equal(task.status, 'blocked');

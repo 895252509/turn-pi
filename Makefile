@@ -82,6 +82,7 @@ docker-cli:
 # 只有真的跑一跳才能发现。
 # check-server-undefined：语法没问题但用了没导入的标识符（重构搬函数时的经典漏项），
 # 只有 tsc 的 TS2304 能提前抓到。
+# check-hub-budget：预算以前按墙钟算，等答案/等审批/停机都在烧钱。
 # check-history：历史渲染是纯函数（entries → 时间线），重构搬家时最容易漏 import，
 # 而它原来一条行为测试都没有。
 check:
@@ -90,6 +91,7 @@ check:
 	@node scripts/check-shared-sections.mjs
 	@node scripts/check-routes.mjs
 	@node scripts/check-hub-ticker.mjs
+	@node scripts/check-hub-budget.mjs
 	@node scripts/check-server-undefined.mjs
 	@node scripts/check-history.mjs
 

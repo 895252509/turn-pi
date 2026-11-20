@@ -6,7 +6,9 @@
  */
 import {
 	HUB_LIMITS,
+	activeMsOf,
 	createTask,
+	endTurn,
 	getTask,
 	isActive,
 	isLive,
@@ -16,6 +18,7 @@ import {
 	patchTask,
 	recordUsage,
 	saveTask,
+	startTurn,
 	transition,
 } from './task-store.ts';
 import type {
@@ -88,8 +91,8 @@ export function isTaskTimedOut(
 	options: { approvalPending?: boolean } = {},
 ): boolean {
 	if (task.status !== 'running' || options.approvalPending) return false;
-	const startedAt = task.startedAt ?? task.createdAt;
-	return now - startedAt > task.budget.maxMs;
+	// 只算模型真在跑的时间：等答案、等审批、停机都不该烧预算。
+	return activeMsOf(task, now) > task.budget.maxMs;
 }
 
 /** 软预算：轮内停不了 provider 流，只能拦住下一次发话。 */
@@ -295,6 +298,13 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 		if (tokens == null) return;
 		void recordUsage(task.id, tokens, Number(stats.toolCalls));
 	};
+	// active time：turn 开始记起跑，settle 并入 activeMs（跟着用量一起落盘）。
+	chat.on?.('turn', ({ at }) => {
+		void startTurn(task.id, at).catch(() => undefined);
+	});
+	chat.on?.('settled', () => {
+		void endTurn(task.id).catch(() => undefined);
+	});
 	chat.on?.('settled', syncUsage);
 	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
 	let settling = false;

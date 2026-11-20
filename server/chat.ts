@@ -321,6 +321,8 @@ export interface ChatEvents {
 	tool: ToolCallEvent;
 	/** provider 429/5xx 等可重试错误的重试状态 */
 	retry: RetryEvent;
+	/** 一轮真正开始（模型开始干活）；中枢据此累计 activeMs。 */
+	turn: { at: number };
 	settled: Record<string, never>;
 	/** 轻量实时统计：轮/步/工具/token/上下文，供状态栏边执行边更新 */
 	stats: LiveStats;
@@ -1432,6 +1434,7 @@ export class Chat {
 		this.busy = true;
 		this.settled = false;
 		this.retry = undefined;
+		this.emit('turn', { at: Date.now() });
 		this.live = { text: '', thinking: '', tools: [], startedAt: Date.now() };
 		this.lastActiveAt = Date.now();
 		this.ignoreUserMessages += 1;

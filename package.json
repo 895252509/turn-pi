@@ -46,6 +46,7 @@
 		"check:hub-inbox": "node scripts/check-hub-inbox.mjs",
 		"check:hub-decisions": "node scripts/check-hub-decisions.mjs",
 		"check:hub-ticker": "node scripts/check-hub-ticker.mjs",
+		"check:hub-budget": "node scripts/check-hub-budget.mjs",
 		"check:history": "node scripts/check-history.mjs",
 		"check:server-undefined": "node scripts/check-server-undefined.mjs",
 		"check:architecture": "node scripts/check-architecture.mjs",
