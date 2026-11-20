@@ -137,6 +137,18 @@ import {
 	saveSharedSection,
 } from './shared-sections.ts';
 
+// 改掉自己的命令行，别让 `pkill -f "node server/index.ts"` 顺手把生产进程杀掉。
+//
+// 2026-11-20 事故：隔离 worktree 里的会话在 /tmp/pi-verify 起了个验证实例（端口 45999），
+// 验证完用 `pkill -f "node server/index.ts"` 清理。worktree 只隔离文件、不隔离进程，
+// 两个实例在同一个容器里、命令行一模一样 —— 生产进程被一起杀了。
+// 而 `node --watch` 在子进程"正常退出"（SIGTERM → exit 0）后只是等待文件变化，
+// 不会自动重启，于是服务静默停了两天（容器还活着，healthcheck 报 unhealthy 但没人拉起）。
+//
+// 改 title 之后 /proc/<pid>/cmdline 变成 "turn-pi-server"，上面的模糊匹配就打不中了；
+// 而 agent 自己起的 `node server/index.ts` 仍是原样，它照旧能精确杀掉自己的验证实例。
+process.title = 'turn-pi-server';
+
 const PORT = Number(process.env.PORT ?? 44100);
 const HOST = process.env.HOST ?? '0.0.0.0';
 /** 代理允许的 HTTP 方法；实际能用哪些还要过凭据的 allowedMethods。 */

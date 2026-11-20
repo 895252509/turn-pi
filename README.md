@@ -161,6 +161,13 @@ npm run check:worktree-deps # worktree 依赖共享
 - **中文界面**：UI 与文档目前是中文，没有 i18n。
 - **移动端**：能看能发，但右栏与 Git 图在窄屏是降级体验。
 - **容器内 docker 是提权选项**，默认关闭；打开等于把宿主 root 交给 agent。
+- **隔离 worktree 只隔离文件，不隔离进程**：worktree 里的会话和主服务在同一个容器里。
+  2026-11-20 事故：worktree 会话起了个验证实例（`/tmp/pi-verify`，端口 45999），
+  验证完用 `pkill -f "node server/index.ts"` 清理，把同容器里的生产进程一起杀了；
+  而 `node --watch` 对"正常退出"的子进程只会等待文件变化、不自动重启，服务就此静默停摆。
+  现在生产进程把 `process.title` 改成了 `turn-pi-server`（`server/index.ts:150`），
+  上面那条模糊匹配已经打不中它。**起临时实例后请用记录的 PID 精确 kill，不要用 `pkill -f` 模糊匹配。**
+  服务真被杀掉时：`docker restart turn-pi` 一条命令即可恢复。
 
 ## 文档
 
