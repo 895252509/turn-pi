@@ -166,6 +166,22 @@ function lineOf(text, index) {
 	ok('R6 路径只在 paths.ts 计算');
 }
 
+// ── R7：chat 不得 import hub（会话层不认识任务/收件箱/记忆） ─────────────────
+{
+	// 判定在 hub，接线在 engine/wire.ts；chat 只留注入的动词与数据钩子。
+	const chatFiles = files.filter((file) => rel(file) === 'server/chat.ts' || rel(file).startsWith('server/chat/'));
+	let violated = 0;
+	for (const file of chatFiles) {
+		for (const spec of localImports(source.get(file))) {
+			if (/(^|\/)hub(\/|\.ts)/.test(spec)) {
+				bad('R7', rel(file), `import 了 ${spec}（应改为注入，见 server/engine/wire.ts）`);
+				violated += 1;
+			}
+		}
+	}
+	if (!violated) ok('R7 chat 不依赖 hub');
+}
+
 // ── 结果 ───────────────────────────────────────────────────────────────────
 if (failures.length) {
 	console.error(`\n架构检查失败（${failures.length} 项）：`);
