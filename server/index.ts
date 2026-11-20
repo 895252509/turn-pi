@@ -8,7 +8,8 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
-import { findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './engine/session.ts';
+import { findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './chat/catalog.ts';
+import { listModels } from './model-runtime.ts';
 
 import {
 	deleteCustomProvider,

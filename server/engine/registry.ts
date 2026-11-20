@@ -9,7 +9,8 @@
  */
 import type { AgentCardSpec } from '../agent-types.ts';
 import type { CodemodeMode } from '../session-config.ts';
-import { Session, findSessionInfo } from './session.ts';
+import { Session } from './session.ts';
+import { findSessionInfo } from '../chat/catalog.ts';
 
 export class ChatRegistry {
 	/** 键是 pi sessionId：同一段对话无论谁在看都只有一份，切走不销毁。 */

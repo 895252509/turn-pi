@@ -4,7 +4,8 @@
  * 纯函数，不碰会话状态。拆出之前它们和 Chat 生命周期混在一个 3200 行的文件里，
  * 改历史展示和改工具装配互不相干，却要一起读。类型仍从 ../chat.ts 借用（type-only）。
  */
-import type { HistoryMeta, NestedToolCall, ToolCallEvent, TurnOverview } from '../engine/session.ts';
+import type { HistoryMeta, TurnOverview } from './catalog.ts';
+import type { NestedToolCall, ToolCallEvent } from '../engine/session.ts';
 
 export function userMessageText(message: any): string {
 	const content = message?.content;
