@@ -136,6 +136,7 @@ const HOST = process.env.HOST ?? '0.0.0.0';
 /** 代理允许的 HTTP 方法；实际能用哪些还要过凭据的 allowedMethods。 */
 const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 // 前端是 Vite 构建产物：npm run build:web → web/dist
+import { createEngine } from './engine/index.ts';
 import { PACKAGE_JSON, WEB_DIR } from './paths.ts';
 /** Turn Pi 自己的版本：读仓库根的 package.json，改版本号重启即生效；读不到就当未知。 */
 const APP_VERSION = readAppVersion();
@@ -150,6 +151,8 @@ function readAppVersion(): string | null {
 }
 
 const chats = new ChatRegistry();
+// 会话引擎：hub 只认识这个端口（S7-1）。不包装、不复制状态——同一个实例既是路由表也是会话宿主。
+const engine = createEngine(chats);
 const clients = new Map<string, Set<ServerResponse>>();
 /**
  * 工作区注册表变了（新增/重载）之后，已打开会话的工具白名单必须重算：
@@ -1613,7 +1616,7 @@ await initSharedSections();
 // 中枢只拿到形状，不 import chat/agents：避免 hub ⇄ chat ⇄ agents 的环。
 const writeTools = new Set(toolNamesWithTag('write'));
 initHub({
-	registry: chats,
+	registry: engine,
 	wire,
 	readCard: (id) => cardById(id),
 	listCards: () => listAgents(),

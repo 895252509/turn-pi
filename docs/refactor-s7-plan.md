@@ -68,7 +68,7 @@ export interface EnginePolicy {
 | # | 内容 | 规模 | 前置 | 验收 |
 |---|---|---|---|---|
 | ✅ S7-0 | **行为快照**：`check:chat-golden`（faux provider 跑真会话，2 场景） | S | — | 已落：改坏注入顺序会红（验证过） |
-| S7-1 | **engine 门面**：`engine.start/open/find` 委托现有 `Chat`；`index.ts` 改成 `initHub({ sessions: engine })` | S | S7-0 | 现有 24 个 `check:*` 全绿，行为零变化 |
+| ✅ S7-1 | **engine 门面**：`createEngine` 收 `ChatRegistry`，`index.ts` 改成 `initHub({ registry: engine })` | S | S7-0 | 25 个 `check:*` 全绿；真启动 `/api/hub` 200 |
 | S7-2 | **任务事实回迁**：加 `taskForSession()`；删 `chat.ts` 里 `getTask` / `isTerminal` 两处；锁由 `policy + setLocked` 决定 | M | S7-1 | 新 `check:session-claim`；`check:hub` 50 + `check:hub-budget` 13 |
 | S7-3 | **上下文钩子**：`engine.onBeforeTurn` 取代 `chat` 的 `drainInbox/restoreInbox/renderHubResults/peekInbox/readMemoryDigest` | M | S7-2 | `check:injection`（顺序 + 失败回滚恰好一次）；`check:hub-inbox` 10 |
 | S7-4 | **执行内迁**：prompt 循环 → 工具闸门 → 事件 → 持久化，逐项搬进 engine | L | S7-3 | 每步跑 `check:chat-golden` + `check:assembly` |
