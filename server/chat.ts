@@ -47,6 +47,7 @@ import { createPayloadRecorder } from './chat/payload.ts';
 import { createInjectionHooks } from './chat/injection.ts';
 import { createSessionBridge, type WakeLimits } from './chat/bridge.ts';
 import { createEventBus } from './engine/events.ts';
+import { createToolGates } from './engine/gates.ts';
 import { buildStepContext, buildTrajectory, clipText, contextBreakdown, contextChars, customMessageText, editPatchOf, historyFromEntries, historyFromMessages, messagesAsEntries, nestedCallsOf, skillListingText, textBlocks, timestampMs, toolArgsFor, userMessageText } from './chat/history.ts';
 import type { HistoryMessage } from './chat/history.ts';
 import {
@@ -55,7 +56,6 @@ import {
 	ensureWorktreeLinks,
 	getWorktree,
 	removeWorktree,
-	sharedDepsInstallBlock,
 	touchWorktree,
 	worktreeForCwd,
 } from './worktrees.ts';
@@ -992,21 +992,12 @@ export class Chat {
 		});
 
 		const injector = (pi: any) => {
-			// worktree 共享主工作区依赖：在这里安装会写穿到主工作区，先拦住（见 docs/worktree-deps.md）。
-			pi.on('tool_call', async (event: any) => {
-				// 交棒之后本轮不该再动手：模型习惯「边问边干」，那会让 ask 失去意义。
-				if (self.awaitingDecision) {
-					return {
-						block: true,
-						reason: '已经提交决策请求（hub_ask），本轮请结束；答案回来后会开新一轮。不要再调用工具。',
-					};
-				}
-				if (event?.toolName !== 'bash') return;
-				const command = String(event?.input?.command ?? '');
-				const reason = await sharedDepsInstallBlock(this.cwd, command);
-				if (!reason) return;
-				return { block: true, reason };
+			// 闸门在 engine 里（交棒后不许动手 + worktree 依赖写穿）；这里只交出两个事实。
+			const gates = createToolGates({
+				awaitingDecision: () => self.awaitingDecision,
+				cwd: () => self.cwd,
 			});
+			pi.on('tool_call', gates.toolCall);
 			// 注意：这里拿到的 payload 已经过 context/context_with_system 等 hook，是发送前的最终形状。
 			pi.on('before_provider_request', (event: any) => {
 				const at = Date.now();
