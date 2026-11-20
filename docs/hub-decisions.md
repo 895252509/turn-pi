@@ -244,8 +244,8 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 
 ### P3 预算（M）
 
-> 进度：P3-1 已落（`activeMs` / `turnStartedAt` + `check:hub-budget` 13 项）；P3-2..5 待做。
-> 判定改读 active time 后，sweep 仍然写 `failed`——`exhausted` 是 P3-2 的事，两者分开验证。
+> 进度：P3-1 ✅（`activeMs` / `turnStartedAt` + `check:hub-budget` 13 项）；P3-2 ✅、P3-3 ✅（`exhausted` + 加时/收尾/放弃，`check:hub-exhausted` 7 项）；P3-4 aging、P3-5 重启对账待做。
+> sweep 不再写 `failed`：预算用尽 = `exhausted` + 一张给用户的决策卡。
 
 - P3-1 active time 累计：turn 开始 / settle 记 `activeMs`；`waiting` / `exhausted` 不计。
 - P3-2 sweep：超时 → `exhausted`（不再 `failed`）；直接对用户建决策（加时 / 收尾 / 放弃）。

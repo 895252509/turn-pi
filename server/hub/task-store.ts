@@ -14,6 +14,8 @@ export type TaskStatus =
 	| 'running'
 	| 'waiting'
 	| 'blocked'
+	/** 预算用尽：停在这里等用户决定（加时 / 收尾 / 放弃），不是失败。 */
+	| 'exhausted'
 	| 'done'
 	| 'failed'
 	| 'cancelled'
@@ -130,6 +132,7 @@ const STATUSES: readonly TaskStatus[] = [
 	'running',
 	'waiting',
 	'blocked',
+	'exhausted',
 	'done',
 	'failed',
 	'cancelled',
@@ -139,12 +142,14 @@ const STATUSES: readonly TaskStatus[] = [
 /** 终态：不可再变；任务文件保留，会话文件也保留。 */
 const TERMINAL: readonly TaskStatus[] = ['done', 'failed', 'cancelled'];
 /** 活班次：占并发额度。interrupted 不算 —— 进程已经没了。 */
-const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked'];
+const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked', 'exhausted'];
 
 /** 只允许这些边；其余一律 E_TRANSITION（状态机写死，避免「顺手」跳状态）。 */
 const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	queued: ['running', 'cancelled', 'interrupted'],
-	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted'],
+	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted'],
+	// exhausted = 等用户决定：加时回 running，放弃走 cancelled；也能被进程重启打断。
+	exhausted: ['running', 'cancelled', 'interrupted'],
 	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
 	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
 	blocked: ['running', 'cancelled', 'failed'],

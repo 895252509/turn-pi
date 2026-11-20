@@ -83,6 +83,8 @@ const STATUS_LABELS: Record<string, string> = {
 	running: '在跑',
 	waiting: '等决策',
 	blocked: '等决定',
+	// 预算用尽：等人选「加时 / 收尾 / 放弃」，不是失败。
+	exhausted: '预算用尽',
 	done: '完成',
 	failed: '失败',
 	cancelled: '已取消',

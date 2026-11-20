@@ -341,7 +341,10 @@ await ok('超时扫除：只挑超时的 running，审批中的放过', async ()
 	pending.clear();
 	const swept = await hubSpawn.sweepHubTimeouts(now);
 	assert.ok(swept.includes(task.id));
-	assert.equal((await hubStore.getTask(task.id)).status, 'failed');
+	// 预算用尽不再是 failed：停成 exhausted，并挂一张「加时 / 收尾 / 放弃」的卡（见 check:hub-exhausted）。
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'exhausted');
+	assert.equal(after.waitingOn?.kind, 'budget');
 });
 
 await ok('叫醒节流默认值：chat 的兜底与 HUB_LIMITS 同源（防漂移）', async () => {

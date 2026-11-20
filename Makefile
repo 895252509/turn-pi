@@ -94,6 +94,7 @@ check:
 	@node scripts/check-routes.mjs
 	@node scripts/check-hub-ticker.mjs
 	@node scripts/check-hub-budget.mjs
+	@node scripts/check-hub-exhausted.mjs
 	@node scripts/check-chat-golden.mjs
 	@node scripts/check-session-claim.mjs
 	@node scripts/check-turn-context.mjs

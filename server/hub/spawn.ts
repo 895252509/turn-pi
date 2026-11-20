@@ -33,6 +33,10 @@ import type {
 	TaskWaitingOn,
 } from './task-store.ts';
 import { deps } from './contracts.ts';
+import { emitTask, taskView } from './task-view.ts';
+import { ensureExhaustedDecision, exhaustTask } from './budget.ts';
+export { emitTask, taskView } from './task-view.ts';
+export type { TaskView } from './task-view.ts';
 import type { HubCard, HubChat } from './contracts.ts';
 import { clip, hubError } from './util.ts';
 import { taskPrompt } from './prompts.ts';
@@ -135,48 +139,6 @@ export interface SpawnResult {
 }
 
 /** 紧凑视图：SSE / `/api/hub` / `hub_status` 共用，不把 goal 和 result 整段带出去。 */
-export interface TaskView {
-	id: string;
-	title: string;
-	status: TaskStatus;
-	agent: string;
-	sessionId: string | null;
-	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
-	depth: number;
-	workspaceId: string | null;
-	worktreeId: string | null;
-	isolation: TaskIsolation;
-	waitingOn: TaskWaitingOn | null;
-	createdAt: number;
-	startedAt: number | null;
-	endedAt: number | null;
-	usage: TaskUsage;
-	outcome: TaskOutcome | null;
-	error: string | null;
-}
-
-export function taskView(task: Task): TaskView {
-	return {
-		id: task.id,
-		title: task.title,
-		status: task.status,
-		agent: task.agent,
-		sessionId: task.sessionId,
-		parent: { ...task.parent },
-		depth: task.depth,
-		workspaceId: task.workspaceId,
-		worktreeId: task.worktreeId,
-		isolation: { ...task.isolation },
-		waitingOn: task.waitingOn ? { ...task.waitingOn } : null,
-		createdAt: task.createdAt,
-		startedAt: task.startedAt,
-		endedAt: task.endedAt,
-		usage: { ...task.usage },
-		outcome: task.result?.outcome ?? null,
-		error: task.error,
-	};
-}
-
 /** 班次的首条消息：任务本身 + 收尾要求。预览靠它展示"派活时模型到底看到什么"。 */
 function clipError(error: unknown): string {
 	return clip(error instanceof Error ? error.message : String(error), 500);
@@ -339,10 +301,6 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 		})();
 	});
 	syncUsage();
-}
-
-export function emitTask(task: Task, type: string): void {
-	deps().emit('hub_task', { type, task: taskView(task) });
 }
 
 /** 把任务真正跑起来：建会话（必要时 worktree）、转 running、挂钩子、发首条消息。 */
@@ -599,7 +557,8 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 }
 
 /**
- * 超时扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
+ * 预算扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
+ * 超时 → `exhausted`（不是 `failed`），并给用户建「加时 / 收尾 / 放弃」的决策卡。
  * 只 abort 不删会话：人还能打开看它跑到哪了。
  */
 export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
@@ -611,12 +570,16 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 			if (task.sessionId) registry.find(task.sessionId)?.setHubLocked?.(false);
 			continue;
 		}
+		// 已经在等用户决定：只补建卡（建卡那次失败能自愈），不再重复停任务。
+		if (task.status === 'exhausted') {
+			await ensureExhaustedDecision(task).catch(() => undefined);
+			continue;
+		}
 		const approvalPending = task.sessionId ? isApprovalPending(task.sessionId) : false;
 		if (!isTaskTimedOut(task, now, { approvalPending })) continue;
-		const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
-		if (chat?.busy) await chat.abort().catch(() => undefined);
-		await transition(task.id, 'failed', { error: 'timeout' }).catch(() => undefined);
-		chat?.setHubLocked?.(false);
+		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
+		const exhausted = await exhaustTask(task, now).catch(() => null);
+		if (!exhausted) continue;
 		void pumpSerialWorkspace(task.workspaceId ?? null).catch(() => undefined);
 		timedOut.push(task.id);
 	}

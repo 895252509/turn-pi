@@ -47,6 +47,7 @@
 		"check:hub-decisions": "node scripts/check-hub-decisions.mjs",
 		"check:hub-ticker": "node scripts/check-hub-ticker.mjs",
 		"check:hub-budget": "node scripts/check-hub-budget.mjs",
+		"check:hub-exhausted": "node scripts/check-hub-exhausted.mjs",
 		"check:chat-golden": "node scripts/check-chat-golden.mjs",
 		"check:session-claim": "node scripts/check-session-claim.mjs",
 		"check:turn-context": "node scripts/check-turn-context.mjs",

@@ -12,6 +12,7 @@ import type { HubChat } from './contracts.ts';
 import { readMemoryEntries } from './memory.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask, taskView, wakeSession } from './spawn.ts';
+import { BUDGET_EXTEND_MS, budgetChoice } from './budget.ts';
 import {
 	DECISIONS_DIR,
 	assertCanAnswer,
@@ -148,6 +149,68 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
  */
 function batchReadyToResume(requests: readonly DecisionRequest[]): boolean {
 	return requests.length > 0 && requests.every((request) => request.status === 'answered' || request.status === 'deferred');
+}
+
+/**
+ * 预算决策回来了（任务在 exhausted）：三条路都能接着走。
+ *
+ * - 加时：把 budget 加上去，回 running，续跑；
+ * - 收尾：回 running，但只让它 hub_report，不再做别的；
+ * - 放弃：直接 cancelled，并给派活者一条系统消息。
+ *
+ * 不写成决策钩子：这里是**显式操作**的提交效果（docs/hub-decisions.md §3.3）。
+ */
+async function resumeExhausted(task: Task, requests: readonly DecisionRequest[]): Promise<void> {
+	const choice = budgetChoice(requests[0].answer?.optionIds);
+	if (choice === 'abandon') {
+		const cancelled = await transition(task.id, 'cancelled', { error: 'budget', waitingOn: null }).catch(() => undefined);
+		if (!cancelled) return;
+		emitTask(cancelled, 'cancelled');
+		const chat = await openTaskChat(task);
+		chat?.setHubLocked?.(false);
+		await chat?.abort?.().catch(() => undefined);
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-budget-abandon-${task.id}`,
+			kind: 'system',
+			seq: 0,
+			at: Date.now(),
+			taskId: task.id,
+			agent: task.agent,
+			text: `任务「${task.title || task.id}」预算用尽，用户选择放弃。`,
+		}).catch(() => undefined);
+		return;
+	}
+	const budget = choice === 'extend' ? { ...task.budget, maxMs: task.budget.maxMs + BUDGET_EXTEND_MS } : task.budget;
+	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null, budget }).catch(() => undefined);
+	if (!resumed) return;
+	emitTask(resumed, 'resumed');
+	const chat = await openTaskChat(task);
+	chat?.setAwaitingDecision?.(false);
+	const text =
+		choice === 'extend'
+			? `预算已加时 ${Math.round(BUDGET_EXTEND_MS / 60_000)} 分钟（只算真正在跑的 active time）。继续这个任务。`
+			: '预算已用尽：立刻调用 hub_report 收尾，写下结论、做法、踩过的坑和用到的工具组合；不要再做别的。';
+	if (!chat) {
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-budget-resume-${task.id}`,
+			kind: 'system',
+			seq: 0,
+			at: Date.now(),
+			taskId: task.id,
+			agent: task.agent,
+			text: `预算决策已回，但班次会话打不开：任务回 running 等续跑。${text}`,
+		}).catch(() => undefined);
+		return;
+	}
+	if (chat.deliver) {
+		await chat.deliver(text).catch((error) => {
+			process.stderr.write(`[hub] 预算决策投递失败：${error instanceof Error ? error.message : String(error)}\n`);
+		});
+	} else {
+		await chat.prompt(text, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
+	}
 }
 
 /** 一批都能交回去了才投递；只 resume 一次（状态守卫在 waiting → running）。 */
@@ -338,7 +401,10 @@ export async function answerDecisions(
 		const requests = await batchRequests(batchId);
 		if (!batchReadyToResume(requests)) continue;
 		if (requests[0].from.taskId) {
-			await deliverBatch(requests);
+			// 预算是「人替任务做的决定」：任务在 exhausted，不是等待交棒，走自己的恢复路径。
+			const task = await getTask(requests[0].from.taskId);
+			if (task?.status === 'exhausted') await resumeExhausted(task, requests);
+			else await deliverBatch(requests);
 		} else {
 			// 没有任务的会话（主脑）问的问题：答案直接开它新一轮。
 			await deliverToSession(requests[0].from.sessionId, requests[0].from.agent, renderDecisionResume(requests));
