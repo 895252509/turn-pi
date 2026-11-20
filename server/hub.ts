@@ -26,7 +26,7 @@ import {
 	renderDecisionResume,
 	type DecisionRequest,
 	type DecisionStatus,
-} from './hub-decisions.ts';
+} from './hub/decisions.ts';
 import { appendFile, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
