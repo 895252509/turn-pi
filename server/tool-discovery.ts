@@ -13,6 +13,7 @@ import { MCP_ENABLED, readMcpFile } from './mcp.ts';
 import { createSessionLoader } from './session-config.ts';
 import { createCustomTools } from './custom-tools.ts';
 import {
+	mcpNamespace,
 	mergeDiscoveredTools,
 	staticToolSpecs,
 	type DiscoveredTool,
@@ -38,7 +39,8 @@ function mcpServerSpecs(): ToolSpec[] {
 					? Object.values(config.toolExposure).map((value) => String(value))
 					: [];
 			const requiresCodemode = exposure === 'codemode' || toolExposures.includes('codemode');
-			const namespace = `mcp__${server.name}`;
+			// 命名空间清洗与 SDK 一致（只保留 [A-Za-z0-9_]），勾选/排除/注册表三处共用。
+			const namespace = mcpNamespace(server.name);
 			return {
 				name: `${namespace}__*`,
 				label: `MCP · ${server.name}`,

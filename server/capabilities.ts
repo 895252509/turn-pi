@@ -36,6 +36,12 @@ export interface CapabilityResult {
 	assumed: OmittedTool[];
 	/** 卡片选定（未叠加事实）的工具：预览页用它区分「选了」和「生效」。 */
 	selected: string[];
+	/**
+	 * 必须显式交给 SDK 的排除集（含未选中 MCP 的 `mcp__<server>__*`）。
+	 * SDK 的 `_allowlistFiltersMcp` 只在 allowlist 出现 `mcp__` 时才过滤 MCP；
+	 * 不传这个，没选的 MCP 服务器仍然会被 codemode / tool_search 调到。
+	 */
+	excludeTools: string[];
 	requiresCodemode: boolean;
 }
 
@@ -170,7 +176,7 @@ export function resolveCapabilities(
 		return meta?.requiresCodemode === true || meta?.exposure === 'codemode';
 	});
 
-	return { tools, omitted, assumed, selected: selection.tools, requiresCodemode };
+	return { tools, omitted, assumed, selected: selection.tools, excludeTools: selection.excludeTools, requiresCodemode };
 }
 
 /** Chat 的热刷新入口：selection 与 facts 分开算，facts 每次实时求值。 */

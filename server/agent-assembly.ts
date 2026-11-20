@@ -107,7 +107,9 @@ export async function createAssemblySession(resolved: ResolvedAssembly): Promise
 		model: input.model,
 		// allowlist 会同时过滤 customTools，所以自定义工具要单独列。
 		tools: capability.tools,
-		...(input.excludeTools?.length ? { excludeTools: input.excludeTools } : {}),
+		// 卡里的排除 + 未选中 MCP 的命名空间 glob：SDK 只有在 excludeTools 里看到它们时，
+		// 才会把 MCP 工具从 codemode / tool_search 的可达集合里拿掉。
+		...(capability.excludeTools.length ? { excludeTools: capability.excludeTools } : {}),
 		customTools,
 		resourceLoader: loader,
 		sessionManager: input.sessionManager,

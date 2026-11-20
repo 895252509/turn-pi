@@ -320,7 +320,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | 🟡 S4 | 已落地 `hub/lifecycle.ts`（`beforeCommit`/`commit`/`afterCommit`），`reportTask` 已改用；待做：迁移表数据化、`accepted`/`rejected` 操作、`closing` 接口 | 无（顺序保持） | 已加故障注入：inbox 写失败 → 状态不提交 → 重试成功且记忆不重复（`check:hub` 50 项） |
 | **S4** | 迁移表 + **提交点拆分**（`beforeCommit` / `commit` / `afterCommit`，见 §3.3）+ `closing` 接口（只定接口）；`reportTask` 的六个副作用按阶段归位，顺序与幂等保持 | 无 | 注入 inbox 写失败 → 状态未提交 → 重试不重复；sweep 超时不写记忆；迁移表全覆盖 |
 | ✅ S5 | `chat/{session-meta,history,payload,injection,bridge}.ts`；`chat.ts` 3263 → 2192 行；`deliver()` 仍在 Chat（两行，碰 `awaitingDecision`，属会话状态） | 无 | `check:assembly` / `check:hub*` / 唤醒与节流回归 |
-| 🟡 S6 | 已做：缺卡告警（`check:assembly` 13 项）、`taskPrompt` 迁到 `hub/prompts.ts`、`mcpEnabled` 与只读合并为同一事实；待做：`selection.excludeTools` 接线（需真实 MCP 实测） | 只读 + MCP 的 allowlist 更准（预期变化） | `check:tools` + `check:mcp` + expected-diff |
+| ✅ S6 | 缺卡告警；`taskPrompt` → `hub/prompts.ts`；`mcpEnabled` 与只读合一；`excludeTools` 接线 + **MCP 命名空间与 SDK 清洗对齐**（`host-exec` 会变成 `host_exec`） | 只读 + MCP allowlist 更准；带 `-` 的服务器从“勾了装不上”变成可用 | `check:tools` 新用例；真机验证：不勾 → 注册 0 个 MCP 工具，勾选 → 注册 6 个 |
 
 依赖：S1 → S2；S2 与 S3 可并行；S3 → S4；S5 依赖 S2（装配）与 S3（hub 接口）；S4/S5/S6 不要同时改 `reportTask`。
 
@@ -371,6 +371,15 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | `check-tools` | ~~环境卡 model/thinking 断言失败~~ → 已修：检查改用临时 `PI_RUNTIME_DIR`，不再读宿主机 runtime | S6 已修 |
 | `check-workspace-tools` | `chat.setTools is not a function`（脚本引用了已移除的 API） | 重构前就红，S6 一并修 |
 | `check-hub` | “P0 取消与新派活并发”偶发失败（FIFO 时序），重跑稳定通过 | 既有 flake，与重构无关 |
+
+### 4.5 MCP 实测结论（2026-XX，host-exec 服务器）
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 卡不勾 MCP | 6 个 `mcp__host_exec__*` 仍注册，codemode / tool_search 可调到 | 0 个（`excludeTools` 生效） |
+| 卡勾 `host-exec` | 0 个（registry 用 `mcp__host-exec__*`，SDK 实际是 `mcp__host_exec__*`） | 6 个，可调 |
+
+结论：`excludeTools` 必须接线，且 MCP 命名空间要跟 SDK 的 `[^A-Za-z0-9_] → _` 清洗一致；两处都在 `check:tools` 里有断言。
 
 ## 9. 风险与回退
 
