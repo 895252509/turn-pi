@@ -270,6 +270,8 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 
 ### P5 UI + 提示词（M）
 
+> 进度：P5-1 ✅（HubView 四个 tab：任务 / 团队 / 决策 / 收件箱）；P5-2 ✅（batch 计数、逐题输入、defer、只读态、aging 等待时长）；P5-3 ✅（`POST /api/hub/decision` 已是非模型通道）；P5-4 ✅（任务行显示 activeMs / rejects / closing 步骤 / isolation）；P5-5 ✅（`hub_accept` guidelines + 主脑 CARD 补验收与冲突职责）；P5-6 本文档与 README 同步。
+
 - P5-1 HubView 分 tab：任务 / 团队 / 决策 / 收件箱。
 - P5-2 决策卡组件：batch、`2/3 已答`、逐题输入、defer、只读态、aging、出处分区。
 - P5-3 `POST /api/hub/decision`（非模型通道）+ SSE + 通知。

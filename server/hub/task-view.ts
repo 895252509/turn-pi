@@ -26,6 +26,13 @@ export interface TaskView {
 	usage: TaskUsage;
 	outcome: TaskOutcome | null;
 	error: string | null;
+	/** 真正在跑的累计时长（P3-1）：UI 用它显示「已跑」，不是墙钟。 */
+	activeMs: number;
+	budget: { maxMs: number; maxTokens: number };
+	/** 被打回重做的次数（P4-2）。 */
+	rejects: number;
+	/** 收尾进度（P4-3）：停在哪一步、重试几次。 */
+	closing: { step: string; retries: number } | null;
 }
 
 export function taskView(task: Task): TaskView {
@@ -47,6 +54,10 @@ export function taskView(task: Task): TaskView {
 		usage: { ...task.usage },
 		outcome: task.result?.outcome ?? null,
 		error: task.error,
+		activeMs: task.activeMs ?? 0,
+		budget: { ...task.budget },
+		rejects: task.rejects ?? 0,
+		closing: task.closing ? { step: task.closing.step, retries: task.closing.retries } : null,
 	};
 }
 

@@ -330,3 +330,33 @@
 	.hub-decision-foot { flex-wrap: wrap; }
 	.hub-decision-foot .hub-actions { width: 100%; justify-content: flex-end; }
 }
+
+/* P5-1：分区 tab。四块内容以前堆成一列，任务一多就要滚很久才能看到决策。 */
+.hub-tabs {
+	display: flex;
+	gap: 4px;
+	padding: 4px;
+	border: 1px solid var(--line);
+	border-radius: 10px;
+	background: var(--surface-2, rgba(255, 255, 255, 0.02));
+	margin: 0 0 14px;
+}
+.hub-tab {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 12px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--muted);
+	font: inherit;
+	font-size: 13px;
+	cursor: pointer;
+}
+.hub-tab:hover { color: var(--text); }
+.hub-tab.is-active {
+	background: var(--surface, #1b1f27);
+	color: var(--text);
+	box-shadow: inset 0 0 0 1px var(--line);
+}
