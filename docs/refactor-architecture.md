@@ -1,6 +1,6 @@
 # 装配 / 会话 / 中枢 一次性重构 · 目标架构
 
-> 状态：S0–S3 完成；S4 提交点已落地；S5 已拆 session-meta + history；S6 待做
+> 状态：S0–S3 完成；S4 提交点已落地；S5 已拆 session-meta + history + payload；S6 待做
 > 基线提交：`cf4cbd9`（文中行号会随代码漂移，符号名稳定）
 > 关系：本文不动 `docs/hub-decisions.md` 的语义，只重新划它的**代码边界**；P0/P1/P2 已落地，本文的窗口是 **P3 之前**。
 
@@ -319,7 +319,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | ✅ S3 | `hub/{util,memory,inbox,decisions,task-store,lifecycle,contracts,spawn,decisions-flow}.ts`；`hub.ts` 变成 88 行 barrel（2378 → 88） | 无 | `check:hub*` 全绿（50/50）+ golden 不变；旧 import 一行未改 |
 | 🟡 S4 | 已落地 `hub/lifecycle.ts`（`beforeCommit`/`commit`/`afterCommit`），`reportTask` 已改用；待做：迁移表数据化、`accepted`/`rejected` 操作、`closing` 接口 | 无（顺序保持） | 已加故障注入：inbox 写失败 → 状态不提交 → 重试成功且记忆不重复（`check:hub` 50 项） |
 | **S4** | 迁移表 + **提交点拆分**（`beforeCommit` / `commit` / `afterCommit`，见 §3.3）+ `closing` 接口（只定接口）；`reportTask` 的六个副作用按阶段归位，顺序与幂等保持 | 无 | 注入 inbox 写失败 → 状态未提交 → 重试不重复；sweep 超时不写记忆；迁移表全覆盖 |
-| **S5** | `chat/*` 拆分：已拆 `session-meta.ts`、`history.ts`（821 行，chat.ts 3263 → 2444）；待拆 `payload.ts`、`injection.ts`、`bridge.ts`；`deliverDecision()` 抽出 | 无 | `check:assembly` / `check:workspace-tools` / 唤醒与节流回归 |
+| 🟡 S5 | `chat/*` 拆分：已拆 `session-meta.ts`、`history.ts`（821 行）、`payload.ts`（`createPayloadRecorder`，队列随记录器走；chat.ts 3263 → 约 2300）；待拆 `injection.ts`、`bridge.ts`；`deliverDecision()` 抽出 | 无 | `check:assembly` / `check:workspace-tools` / 唤醒与节流回归 |
 | **S6** | 行为修正单列：`mcpEnabled` 合一（只读 + MCP 的 allowlist/omitted 会变，记 live expected-diff）、`selection.excludeTools` 接线或删除（先实测 MCP）、缺卡告警、`taskPrompt` 迁出 hub | 有（需审核） | `check:tools` + MCP 实测 + 单独的 expected-diff 记录 |
 
 依赖：S1 → S2；S2 与 S3 可并行；S3 → S4；S5 依赖 S2（装配）与 S3（hub 接口）；S4/S5/S6 不要同时改 `reportTask`。

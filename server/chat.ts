@@ -55,6 +55,7 @@ import {
 	readTemplateId,
 } from './chat/session-meta.ts';
 export { readCodemodeMode, readHubTaskId, readTemplateId } from './chat/session-meta.ts';
+import { createPayloadRecorder } from './chat/payload.ts';
 import { buildStepContext, buildTrajectory, contextBreakdown, contextChars, customMessageText, historyFromEntries, historyFromMessages, messagesAsEntries, skillListingText } from './chat/history.ts';
 import {
 	bindWorktreeSession,
@@ -370,19 +371,7 @@ export interface LiveState {
 }
 
 /** 从 SDK 的 user message 里取纯文本。 */
-const PAYLOAD_RING_SIZE = 20;
 
-function callStatsPathFor(sessionPath: string): string {
-	return `${sessionPath}.calls.ndjson`;
-}
-
-function payloadDirFor(sessionPath: string): string {
-	return `${sessionPath}.payloads`;
-}
-
-function payloadFileKey(value: string): string {
-	return value.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'unknown';
-}
 
 
 /** 浏览器通过 @ 引用会话时提交的稳定结构；turn 是「引用某一轮」预留口。 */
@@ -585,14 +574,15 @@ export class Chat {
 	private contextCache?: { path: string; mtimeMs: number; size: number; stepId: string; data: any };
 	/** before_provider_request 的结果，等 assistant message_end 拿到 responseId 后落盘 */
 	private pendingPayload?: { at: number; model?: string; payload: unknown };
-	/** 串行写 payload 文件，避免并发 trim/rename 互相打架 */
-	private payloadQueue: Promise<void> = Promise.resolve();
 	/** 单次 provider 调用的计时；firstTokenAt 由 message_update 填充 */
 	private pendingCall?: { startedAt: number; firstTokenAt?: number; model?: string };
 	/** SDK 当前排定的自动重试；成功/失败/取消后清空 */
 	private retry?: RetryState;
-	/** 调用统计是追加写，串行化避免交错 */
-	private callStatsQueue: Promise<void> = Promise.resolve();
+	/** 调用统计 / payload 的串行写盘；队列跟着记录器走，不散在 Chat 里 */
+	private readonly payloads = createPayloadRecorder({
+		sessionId: () => this.sessionId,
+		sessionPath: () => this.sessionPathNow() ?? this.sessionPath,
+	});
 	/** 压缩后 SDK 到下一轮 assistant 前不给真实 tokens；这里暂存估算值，拿到真实值后自动清除 */
 	private contextEstimate?: number;
 
@@ -1020,8 +1010,8 @@ export class Chat {
 					const call = this.pendingCall;
 					this.pendingPayload = undefined;
 					this.pendingCall = undefined;
-					if (pending) void this.captureProviderPayload(pending, message);
-					if (call) void this.captureCallStats(call, message);
+					if (pending) void this.payloads.recordPayload(pending, message);
+					if (call) void this.payloads.recordCall(call, message);
 				} else if (message?.role === 'compactionSummary' || message?.role === 'branchSummary') {
 					this.pendingPayload = undefined;
 					this.pendingCall = undefined;
@@ -1722,7 +1712,7 @@ export class Chat {
 		if (!data || !data.turns?.length) data = buildTrajectory(messagesAsEntries(this.session.messages));
 		if (path && data?.turns?.length) {
 			try {
-				this.attachCallStats(data, await this.readCallStats(path));
+				this.payloads.attachCallStats(data, await this.payloads.readCallStats(path));
 			} catch {
 				/* 统计文件不可读时轨迹照常显示 */
 			}
@@ -1736,188 +1726,9 @@ export class Chat {
 		};
 	}
 
-	/** assistant message_end 后调用：记录这次调用的耗时、TTFT、用量和 TPS。 */
-	private captureCallStats(
-		pending: { startedAt: number; firstTokenAt?: number; model?: string },
-		message: any,
-	) {
-		const path = this.sessionPathNow() ?? this.sessionPath;
-		if (!path) return;
-		const endedAt = Date.now();
-		const durationMs = Math.max(0, endedAt - pending.startedAt);
-		const ttftMs = pending.firstTokenAt != null ? Math.max(0, pending.firstTokenAt - pending.startedAt) : undefined;
-		const generationMs = pending.firstTokenAt != null ? Math.max(0, endedAt - pending.firstTokenAt) : durationMs;
-		const usage = usageOf(message) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-		const tps = usage.output > 0 && generationMs > 0
-			? Number((usage.output / (generationMs / 1000)).toFixed(1))
-			: undefined;
-		const record = {
-			responseId: typeof message?.responseId === 'string' ? message.responseId : undefined,
-			startedAt: pending.startedAt,
-			firstTokenAt: pending.firstTokenAt,
-			endedAt,
-			durationMs,
-			ttftMs,
-			generationMs,
-			tps,
-			usage,
-			model: [message?.provider, message?.model].filter(Boolean).join('/') || pending.model,
-		};
-		this.callStatsQueue = this.callStatsQueue
-			.then(() => appendFile(callStatsPathFor(path), `${JSON.stringify(record)}\n`))
-			.catch(() => {
-				/* 统计写失败不影响主流程 */
-			});
-	}
-
-	private async readCallStats(path: string): Promise<Map<string, any>> {
-		const map = new Map<string, any>();
-		try {
-			const raw = await readFile(callStatsPathFor(path), 'utf8');
-			for (const line of raw.split('\n')) {
-				if (!line.trim()) continue;
-				try {
-					const record = JSON.parse(line);
-					if (record?.responseId) map.set(record.responseId, record);
-				} catch {
-					/* 半行/坏行跳过 */
-				}
-			}
-		} catch {
-			/* 还没有调用统计 */
-		}
-		return map;
-	}
-
-	private attachCallStats(data: any, stats: Map<string, any>) {
-		for (const turn of data?.turns ?? []) {
-			for (const step of turn.steps ?? []) {
-				if (step.responseId && stats.has(step.responseId)) {
-					step.call = stats.get(step.responseId);
-					continue;
-				}
-				// 功能上线前的历史调用没有 TTFT；用 session 里的用量/耗时补一个明确标记的估算值。
-				if (!step.usage || step.finishedAt == null) continue;
-				const startedAt = step.startedAt ?? step.timestamp ?? step.finishedAt;
-				const durationMs = Math.max(0, Number(step.finishedAt) - Number(startedAt));
-				const output = Number(step.usage.output ?? 0);
-				step.call = {
-					responseId: step.responseId,
-					startedAt,
-					endedAt: step.finishedAt,
-					durationMs,
-					generationMs: durationMs,
-					tps: output > 0 && durationMs > 0 ? Number((output / (durationMs / 1000)).toFixed(1)) : undefined,
-					usage: step.usage,
-					model: step.model,
-					approximate: true,
-				};
-			}
-		}
-	}
-
-	/** assistant message_end 后调用：写一份原始 payload，并只保留最近 20 个。 */
-	private captureProviderPayload(
-		pending: { at: number; model?: string; payload: unknown },
-		message: any,
-	) {
-		const path = this.sessionPathNow() ?? this.sessionPath;
-		if (!path) return;
-		const responseId = typeof message?.responseId === 'string' ? message.responseId : '';
-		const at = pending.at;
-		const model = [message?.provider, message?.model].filter(Boolean).join('/') || pending.model;
-		const key = payloadFileKey(responseId || String(at));
-		const name = `${String(at).padStart(13, '0')}-${key}.json`;
-		const dir = payloadDirFor(path);
-		this.payloadQueue = this.payloadQueue
-			.then(async () => {
-				let body: string;
-				try {
-					body = JSON.stringify({ at, responseId, model, bytes: 0, payload: pending.payload });
-					// bytes 要在序列化后才知道，重写一次代价很小；也可以由读取端算
-					const bytes = Buffer.byteLength(body);
-					body = JSON.stringify({ at, responseId, model, bytes, payload: pending.payload });
-				} catch {
-					return;
-				}
-				await mkdir(dir, { recursive: true });
-				await writeFile(join(dir, name), body);
-				const files = (await readdir(dir)).filter((file) => file.endsWith('.json')).sort();
-				for (const old of files.slice(0, Math.max(0, files.length - PAYLOAD_RING_SIZE))) {
-					await unlink(join(dir, old)).catch(() => {});
-				}
-			})
-			.catch(() => {
-				/* payload 落盘失败不影响主流程 */
-			});
-	}
-
 	/** 某个思考步对应的原始 provider payload（只有最近 20 步）。 */
 	async trajectoryPayload(stepId: string) {
-		const path = this.sessionPathNow();
-		let target: any;
-		let entries: any[] = [];
-		if (path) {
-			try {
-				entries = await readSessionEntries(path);
-			} catch {
-				entries = [];
-			}
-		}
-		target = entries.find((entry) => entry?.type === 'message' && entry?.id === stepId);
-		const responseId = typeof target?.message?.responseId === 'string' ? target.message.responseId : '';
-		const targetTime = timestampMs(target?.timestamp) ?? timestampMs(target?.message?.timestamp);
-		const dir = path ? payloadDirFor(path) : '';
-		let record: any;
-		if (dir) {
-			try {
-				const files = (await readdir(dir)).filter((file) => file.endsWith('.json')).sort().reverse();
-				const wanted = responseId ? `-${payloadFileKey(responseId)}.json` : '';
-				const exact = wanted ? files.find((file) => file.endsWith(wanted)) : undefined;
-				// responseId 精确匹配不到就视为已移出 20 步窗口，不能拿最近时间硬凑
-				const candidates = exact ? [exact] : responseId ? [] : files;
-				let bestDiff = Number.POSITIVE_INFINITY;
-				for (const file of candidates) {
-					try {
-						const parsed = JSON.parse(await readFile(join(dir, file), 'utf8'));
-						if (exact) {
-							record = parsed;
-							break;
-						}
-						if (!targetTime || !Number.isFinite(Number(parsed.at))) continue;
-						const diff = Math.abs(Number(parsed.at) - targetTime);
-						if (diff <= 10 * 60 * 1000 && diff < bestDiff) {
-							bestDiff = diff;
-							record = parsed;
-						}
-					} catch {
-						/* 单个坏文件跳过 */
-					}
-				}
-			} catch {
-				/* 没有 payload 目录就是未记录 */
-			}
-		}
-		if (!record?.payload) {
-			return {
-				sessionId: this.sessionId,
-				stepId,
-				targetFound: Boolean(target),
-				available: false,
-				reason: '原始 payload 只保留最近 20 步；该步未记录（功能上线前或已被移出）。',
-			};
-		}
-		return {
-			sessionId: this.sessionId,
-			stepId,
-			targetFound: Boolean(target),
-			available: true,
-			responseId: record.responseId,
-			at: record.at,
-			model: record.model,
-			bytes: record.bytes ?? Buffer.byteLength(JSON.stringify(record.payload)),
-			payload: record.payload,
-		};
+		return this.payloads.trajectoryPayload(stepId);
 	}
 
 	/** 某个思考步展开时，按需返回它之前实际注入的上下文。 */
