@@ -20,6 +20,7 @@ import { askBatch } from './decisions.ts';
 import { appendMemoryEntry } from './memory.ts';
 import { emitTask } from './task-view.ts';
 import { getTask, patchTask, transition } from './task-store.ts';
+import { mergeWorktree } from '../worktrees.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -32,13 +33,17 @@ export type StepOutcome =
 			details?: string;
 			options: { id: string; label: string; hint?: string }[];
 	  }
-	| { kind: 'needs-worker'; goal: string; agent?: string };
+	| { kind: 'needs-worker'; goal: string; agent?: string }
+	/** 停下来等人动手（例如 merge 冲突要人工处理）：任务进 blocked，worktree 保留。 */
+	| { kind: 'blocked'; reason: string };
 
 export interface ClosingContext {
 	task: Task;
 	step: string;
 	/** 前面步骤留下的交接数据（只读拷贝）。 */
 	data: Record<string, unknown>;
+	/** 上一次 `needs-decision` 的答案；没有就是 undefined（第一次跑）。 */
+	answer?: { optionIds: string[]; text?: string };
 	/** 写交接数据；下一步能读到。 */
 	setData(patch: Record<string, unknown>): Promise<void>;
 }
@@ -53,6 +58,8 @@ export const MAX_STEP_RETRIES = 2;
 
 export interface ClosingOptions {
 	steps: ClosingStep[];
+	/** 决策答完后的重跑：把答案带进来，让步骤知道人选了什么。 */
+	answer?: { optionIds: string[]; text?: string };
 	/** `needs-worker` 的落点：默认由 accept.ts 起一个同 worktree 的子任务。 */
 	delegate?: (input: { task: Task; step: string; goal: string; agent?: string }) => Promise<{ taskId: string }>;
 }
@@ -80,7 +87,43 @@ export const memoryStep: ClosingStep = {
 	},
 };
 
-export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [memoryStep];
+/**
+ * 合并 worktree（P4-4）：干净合入就继续，冲突就让人决定。
+ *
+ * 它只说「我需要一个决定」，不写状态、不建卡——怎么问、问到哪一层是驱动的事。
+ */
+export const mergeStep: ClosingStep = {
+	name: 'merge',
+	async run({ task, data, answer, setData }) {
+		if (!task.worktreeId) return { kind: 'done', data: { merge: 'no-worktree' } };
+		const choice = answer?.optionIds?.[0];
+		if (choice === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
+		if (choice === 'manual') {
+			return { kind: 'blocked', reason: 'merge 冲突待人工处理；worktree 保留，处理完再验收' };
+		}
+		const result = await mergeWorktree(task.worktreeId);
+		if (result.status === 'merged') {
+			return { kind: 'done', data: { mergeCommit: result.commit, alreadyMerged: result.alreadyMerged } };
+		}
+		if (result.status === 'conflict') {
+			await setData({ conflictFiles: result.files });
+			const files = result.files.join('、') || '（git 没给出文件名）';
+			return {
+				kind: 'needs-decision',
+				question: `合并 ${task.worktreeId} 有冲突：${files}`,
+				details: '主工作区已经恢复到合并前；冲突现场在 worktree 里，不会被自动清理。',
+				options: [
+					{ id: 'manual', label: '保留 worktree，我手动处理' },
+					{ id: 'abandon', label: '放弃合并（worktree 保留）' },
+					{ id: 'retry', label: '再试一次' },
+				],
+			};
+		}
+		return { kind: 'failed', error: result.error, retryable: true };
+	},
+};
+
+export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [mergeStep, memoryStep];
 
 /**
  * 步骤表是**应用配置**，不是每次调用传进来的参数：决策答完、子任务交卷后要「重跑同一步」，
@@ -111,6 +154,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	const steps = options.steps ?? stepsProvider();
 	if (!steps.length) throw hubError('E_ARGS', '收尾步骤不能为空');
 	let task = await getTask(taskId);
+	let pendingAnswer = options.answer;
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	if (task.status === 'done') return task;
 	if (task.status === 'reported') {
@@ -139,6 +183,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			task,
 			step: step.name,
 			data,
+			...(pendingAnswer ? { answer: pendingAnswer } : {}),
 			async setData(patch) {
 				Object.assign(data, patch);
 				task = await patchTask(task.id, { closing: { ...cursor, data: { ...data } } });
@@ -146,6 +191,8 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		};
 
 		const outcome = await step.run(ctx);
+		// 答案只对「刚问过的那一步」有效，别带给后面的步骤。
+		pendingAnswer = undefined;
 		if (outcome.kind === 'done') {
 			task = await patchTask(task.id, {
 				closing: {
@@ -166,6 +213,15 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			const failed = await transition(task.id, 'failed', { error: clip(outcome.error, 500) });
 			emitTask(failed, 'failed');
 			return failed;
+		}
+
+		if (outcome.kind === 'blocked') {
+			const blocked = await transition(task.id, 'blocked', {
+				waitingOn: { kind: 'user', owner: 'user', since: Date.now() },
+				error: clip(outcome.reason, 300),
+			});
+			emitTask(blocked, 'blocked');
+			return blocked;
 		}
 
 		if (outcome.kind === 'needs-decision') {

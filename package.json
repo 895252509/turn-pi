@@ -51,6 +51,7 @@
 		"check:hub-aging": "node scripts/check-hub-aging.mjs",
 		"check:hub-accept": "node scripts/check-hub-accept.mjs",
 		"check:closing-driver": "node scripts/check-closing-driver.mjs",
+		"check:worktree-merge": "node scripts/check-worktree-merge.mjs",
 		"check:chat-golden": "node scripts/check-chat-golden.mjs",
 		"check:session-claim": "node scripts/check-session-claim.mjs",
 		"check:turn-context": "node scripts/check-turn-context.mjs",

@@ -425,7 +425,7 @@ export async function answerDecisions(
 			else if (task?.status === 'closing') {
 				// 收尾步骤问的问题：答案落定后清掉等待，重跑同一步（P4-3）。
 				await patchTask(task.id, { waitingOn: null });
-				await runClosing(task.id);
+				await runClosing(task.id, { answer: requests[0].answer });
 			} else await deliverBatch(requests);
 		} else {
 			// 没有任务的会话（主脑）问的问题：答案直接开它新一轮。

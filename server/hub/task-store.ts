@@ -175,7 +175,7 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	// reported = 交卷待验收：可重复交卷（最后一次为准），也可被打回重做。
 	reported: ['reported', 'closing', 'running', 'cancelled', 'interrupted', 'failed'],
 	// closing = 收尾流水线：每步幂等，重启后能接着做；失败就落到 failed。
-	closing: ['closing', 'done', 'failed', 'cancelled', 'interrupted'],
+	closing: ['closing', 'blocked', 'done', 'failed', 'cancelled', 'interrupted'],
 	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
 	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
 	blocked: ['running', 'closing', 'cancelled', 'failed'],

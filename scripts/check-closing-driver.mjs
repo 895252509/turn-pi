@@ -178,6 +178,40 @@ await ok('needs-decision：挂 waitingOn + 建卡，答完重跑同一步', asyn
 	}
 });
 
+await ok('答案带给重跑的步骤：步骤能按人选的路走', async () => {
+	const seen = [];
+	const steps = [
+		step('ask', async (ctx) => {
+			seen.push(ctx.answer?.optionIds?.[0] ?? null);
+			if (!ctx.answer) {
+				return { kind: 'needs-decision', question: '怎么合？', options: [{ id: 'manual', label: '人工' }, { id: 'retry', label: '重试' }] };
+			}
+			if (ctx.answer.optionIds[0] === 'manual') return { kind: 'blocked', reason: 'merge 冲突待人工处理' };
+			return { kind: 'done' };
+		}),
+	];
+	const task = await reportedTask('答案');
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		const waiting = await hubClosing.runClosing(task.id);
+		const requests = await hubDecisions.batchRequests(waiting.waitingOn.ref);
+		await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['manual'] }, { sessionId: 'web-parent', kind: 'agent' });
+		const after = await hubStore.getTask(task.id);
+		assert.deepEqual(seen, [null, 'manual'], '第一次没有答案，重跑时要带上');
+		assert.equal(after.status, 'blocked');
+		assert.equal(after.waitingOn?.kind, 'user');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('merge 步骤：没有 worktree 时直接放行', async () => {
+	const task = await reportedTask('无 worktree');
+	const done = await hubClosing.runClosing(task.id, { steps: [hubClosing.mergeStep] });
+	assert.equal(done.status, 'done');
+	assert.equal(done.closing.data?.merge, 'no-worktree');
+});
+
 await ok('needs-worker：委托出去并挂 waitingOn: worker', async () => {
 	const delegated = [];
 	const steps = [

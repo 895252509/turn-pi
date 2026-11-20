@@ -558,6 +558,60 @@ export async function touchWorktree(id: string): Promise<void> {
 	});
 }
 
+export type WorktreeMergeResult =
+	| { status: 'merged'; commit: string; alreadyMerged: boolean }
+	| { status: 'conflict'; files: string[] }
+	| { status: 'failed'; error: string };
+
+/**
+ * 把 worktree 的分支合回主工作区（P4-4 原语）。
+ *
+ * 三条硬规矩：
+ *   - **不 force**：合不进去就是冲突，让人决定；
+ *   - 冲突时 `git merge --abort` 把主工作区恢复干净，现场留在 worktree 里；
+ *   - 幂等：分支已经是 HEAD 的祖先就直接算合过，不重复 merge。
+ *
+ * 这里只回答 git 的结果，不决定「要不要合」——那是派活者的事。
+ */
+export async function mergeWorktree(id: string): Promise<WorktreeMergeResult> {
+	await initWorktrees();
+	return withLock(async () => {
+		const worktree = getWorktree(id);
+		if (!worktree) throw new Error(`未知 worktree：${id}`);
+		if (worktree.state === 'removed') throw new Error(`worktree 已删除：${id}`);
+		const workspace = getWorkspace(worktree.workspaceId);
+		if (!workspace) throw new Error(`未知工作区：${worktree.workspaceId}`);
+		if (workspace.readonly) throw new Error(`只读工作区不能合并：${workspace.label}`);
+
+		// 已经合过：幂等。
+		const ancestor = await git(workspace.root, ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'])
+			.then(() => true)
+			.catch(() => false);
+		if (ancestor) {
+			const commit = await git(workspace.root, ['rev-parse', 'HEAD']);
+			process.stdout.write(`[worktrees] ${id} 已经合过（${commit.slice(0, 8)}）\n`);
+			return { status: 'merged', commit, alreadyMerged: true };
+		}
+
+		try {
+			await git(workspace.root, ['merge', '--no-ff', '--no-edit', worktree.branch]);
+			const commit = await git(workspace.root, ['rev-parse', 'HEAD']);
+			process.stdout.write(`[worktrees] 合并 ${worktree.branch} -> ${commit.slice(0, 8)}\n`);
+			return { status: 'merged', commit, alreadyMerged: false };
+		} catch (error) {
+			const files = await git(workspace.root, ['diff', '--name-only', '--diff-filter=U'])
+				.then((out) => out.split('\n').map((line) => line.trim()).filter(Boolean))
+				.catch(() => []);
+			if (files.length) {
+				// 主工作区不能停在半个 merge 上：现场在 worktree，那边才是要人工处理的地方。
+				await git(workspace.root, ['merge', '--abort']).catch(() => undefined);
+				return { status: 'conflict', files };
+			}
+			return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+		}
+	});
+}
+
 export async function removeWorktree(
 	id: string,
 	options: { force?: boolean; allowMissing?: boolean } = {},
