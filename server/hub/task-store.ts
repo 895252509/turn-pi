@@ -560,10 +560,18 @@ export async function patchTask(
 }
 
 /** 进程退出/重启后对账：在跑的和还没起跑的都变成 interrupted，不猜它们有没有跑完。 */
-export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: string[] }> {
+export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: string[]; closing: string[] }> {
 	await ensureLoaded();
 	const interrupted: string[] = [];
+	const closing: string[] = [];
 	for (const task of [...index!.values()]) {
+		// 收尾中（P4-6）：没在等谁就接着跑，别让「验收后重启」永远停在 closing。
+		if (task.status === 'closing') {
+			if (!task.waitingOn) closing.push(task.id);
+			continue;
+		}
+		// 已交卷待验收：worker 那边做完了，重启不该把它判成中断。
+		if (task.status === 'reported') continue;
 		if (task.status !== 'running' && task.status !== 'queued') continue;
 		// 串行队列里排着的任务从没起过会话，重启后仍然有效：留着，等前一个跑完再提上来。
 		if (task.status === 'queued' && task.isolation.blockedBy) continue;
@@ -575,7 +583,7 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 		await transition(task.id, 'interrupted', { error: 'process-restart' }, now);
 		interrupted.push(task.id);
 	}
-	return { interrupted };
+	return { interrupted, closing };
 }
 
 export async function markReportNudged(taskId: string, now = Date.now()): Promise<void> {

@@ -268,6 +268,34 @@ await ok('不认识的游标：从头重跑（步骤按约定幂等）', async (
 	assert.equal(done.status, 'done');
 });
 
+await ok('重启对账：closing 没在等谁要接着跑，reported 不判中断', async () => {
+	const task = await reportedTask('重启续做');
+	await hubStore.transition(task.id, 'closing', { closing: { step: 'memory', retries: 0 } });
+	const waiting = await reportedTask('收尾等人');
+	await hubStore.transition(waiting.id, 'closing', {
+		waitingOn: { kind: 'decision', ref: 'batch-await', owner: 'main', since: Date.now() },
+		closing: { step: 'memory', retries: 0 },
+	});
+	const reported = await reportedTask('待验收');
+	const { interrupted, closing } = await hubStore.reconcileTasks();
+	assert.equal(interrupted.includes(task.id), false, '收尾中的任务不是中断');
+	assert.equal(interrupted.includes(reported.id), false, '待验收的任务不是中断');
+	assert.ok(closing.includes(task.id), '没在等谁的收尾任务要续做');
+	assert.equal(closing.includes(waiting.id), false, '在等决策的先别动，等人答');
+});
+
+await ok('重启续做：从游标跑完并落 done', async () => {
+	const task = await reportedTask('续做完成');
+	await hubStore.transition(task.id, 'closing', { closing: { step: 'memory', retries: 0 } });
+	hubClosing.setClosingSteps(() => [hubClosing.memoryStep]);
+	try {
+		await hubClosing.runClosing(task.id);
+		assert.equal((await hubStore.getTask(task.id)).status, 'done');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
 await ok('不在收尾状态：拒绝执行', async () => {
 	const task = await reportedTask('状态不对');
 	await hubStore.transition(task.id, 'cancelled');

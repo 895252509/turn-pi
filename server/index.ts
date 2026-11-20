@@ -75,6 +75,7 @@ import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listD
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
+import { runClosing } from './hub/closing.ts';
 import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, taskClaim } from './hub/task-store.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
@@ -1639,6 +1640,12 @@ initHub({
 });
 // 重启后先对账：在跑/还没起跑的任务标 interrupted，不猜它们有没有跑完。
 const reconciled = await reconcileTasks();
+// 收尾没在等谁的任务：开机接着跑（步骤幂等，重启不会重复执行已完成的步骤）。
+for (const taskId of reconciled.closing) {
+	void runClosing(taskId).catch((error) => {
+		process.stderr.write(`[hub] 重启后续做收尾失败 ${taskId}：${error instanceof Error ? error.message : String(error)}\n`);
+	});
+}
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
 }
