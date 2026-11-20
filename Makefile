@@ -96,6 +96,7 @@ check:
 	@node scripts/check-hub-budget.mjs
 	@node scripts/check-chat-golden.mjs
 	@node scripts/check-session-claim.mjs
+	@node scripts/check-turn-context.mjs
 	@node scripts/check-server-undefined.mjs
 	@node scripts/check-history.mjs
 

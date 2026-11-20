@@ -53,6 +53,9 @@ const { getRuntime, Chat } = await import(join(root, 'server/chat.ts'));
 const cards = await import(join(root, 'server/agent-cards.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
+// 与生产同一套接线：归属 / 收件箱 / 记忆 / 叫醒节流。
+const { wireSessionContext } = await import(join(root, 'server/engine/wire.ts'));
+wireSessionContext();
 
 const faux = fauxProvider({
 	provider: 'faux',

@@ -27,8 +27,6 @@ import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
 
-import { drainInbox, renderHubResults, restoreInbox } from './hub/inbox.ts';
-import { readMemoryDigest } from './hub/memory.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
@@ -48,7 +46,7 @@ import {
 export { readCodemodeMode, readHubTaskId, readTemplateId } from './chat/session-meta.ts';
 import { createPayloadRecorder } from './chat/payload.ts';
 import { createInjectionHooks } from './chat/injection.ts';
-import { createSessionBridge } from './chat/bridge.ts';
+import { createSessionBridge, type WakeLimits } from './chat/bridge.ts';
 import { buildStepContext, buildTrajectory, clipText, contextBreakdown, contextChars, customMessageText, editPatchOf, historyFromEntries, historyFromMessages, messagesAsEntries, nestedCallsOf, skillListingText, textBlocks, timestampMs, toolArgsFor, userMessageText } from './chat/history.ts';
 import type { HistoryMessage } from './chat/history.ts';
 import {
@@ -532,6 +530,8 @@ export class Chat {
 		hubLocked: () => this.hubLocked,
 		busy: () => this.busy,
 		prompt: (text, mode) => this.prompt(text, mode),
+		inboxSummary: (sessionId) => inboxSummaryProvider(sessionId),
+		limits: wakeLimits,
 	});
 	/** 本轮 @ 会话引用生成的隐藏上下文；prompt 结束后清空 */
 	private pendingReferenceContext?: string;
@@ -983,6 +983,7 @@ export class Chat {
 			referenceContext: () => this.pendingReferenceContext,
 			hubContext: () => this.pendingHubContext,
 			memoryAgentId: () => this.memoryAgentId(),
+			readMemory: (agentId) => memoryDigestProvider(agentId),
 			memoryInjected: () => this.memoryInjected,
 			markMemoryInjected: () => {
 				this.memoryInjected = true;
@@ -1439,18 +1440,18 @@ export class Chat {
 		this.lastActiveAt = Date.now();
 		this.ignoreUserMessages += 1;
 		this.emitStats();
-		let inbox: Awaited<ReturnType<typeof drainInbox>> = [];
+		let pendingContext: TurnContext | null = null;
 		try {
 			this.pendingReferenceContext = references.length
 				? await buildSessionReferenceContext(references, this.sessionId)
 				: undefined;
 			// 子任务结果只在这里排空：打开会话不改上下文，下一次真正发话才注入。
-			inbox = await drainInbox(this.sessionId).catch(() => []);
-			if (inbox.length) this.pendingHubContext = renderHubResults(inbox);
+			pendingContext = await turnContextProvider(this.sessionId).catch(() => null);
+			if (pendingContext?.text) this.pendingHubContext = pendingContext.text;
 			await this.session.prompt(text, images?.length ? { images } : undefined);
 		} catch (error) {
 			// 排空了却没发出去：写回 inbox，别把子任务结果弄丢。
-			if (inbox.length) await restoreInbox(this.sessionId, inbox).catch(() => undefined);
+			if (pendingContext?.rollback) await pendingContext.rollback().catch(() => undefined);
 			this.emit('error', { message: error instanceof Error ? error.message : String(error) });
 		} finally {
 			this.pendingReferenceContext = undefined;
@@ -2083,6 +2084,45 @@ let sessionClaim: (sessionId: string) => SessionClaim | null = () => null;
 
 export function setSessionClaim(fn: (sessionId: string) => SessionClaim | null): void {
 	sessionClaim = fn;
+}
+
+/**
+ * 本轮要带进上下文的文本（S7-3）。
+ *
+ * 内容归 hub（收件箱 / 记忆），时机归 chat（何时开轮、失败回滚）。
+ * chat 只认「一段文本 + 失败时怎么还回去」，不认识 kind / taskId / 消息流。
+ */
+export interface TurnContext {
+	text: string;
+	/** prompt 没发出去时把内容还回去（恰好一次）；不带表示无需回滚。 */
+	rollback?: () => Promise<void>;
+}
+
+export type TurnContextProvider = (sessionId: string) => Promise<TurnContext | null>;
+
+let turnContextProvider: TurnContextProvider = async () => null;
+let memoryDigestProvider: (agentId: string) => Promise<string | undefined> = async () => undefined;
+let inboxSummaryProvider: (sessionId: string) => Promise<string | null> = async () => null;
+let wakeLimits: WakeLimits | undefined;
+
+/** 由 index 注入：收件箱排空 + 渲染（实现在 hub）。 */
+export function setTurnContextProvider(fn: TurnContextProvider): void {
+	turnContextProvider = fn;
+}
+
+/** 由 index 注入：岗位记忆摘要（实现在 hub）。 */
+export function setMemoryDigestProvider(fn: (agentId: string) => Promise<string | undefined>): void {
+	memoryDigestProvider = fn;
+}
+
+/** 由 index 注入：未读摘要（叫醒文案，实现在 hub）。 */
+export function setInboxSummaryProvider(fn: (sessionId: string) => Promise<string | null>): void {
+	inboxSummaryProvider = fn;
+}
+
+/** 由 index 注入：叫醒节流参数（与 hub 的 HUB_LIMITS 同源）。 */
+export function setWakeLimits(limits: WakeLimits): void {
+	wakeLimits = limits;
 }
 
 export class ChatRegistry {

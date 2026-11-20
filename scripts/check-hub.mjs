@@ -36,6 +36,7 @@ const hubPaths = await import(join(root, 'server/paths.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubUtil = await import(join(root, 'server/hub/util.ts'));
+const chatBridge = await import(join(root, 'server/chat/bridge.ts'));
 
 const failures = [];
 let passed = 0;
@@ -341,6 +342,15 @@ await ok('超时扫除：只挑超时的 running，审批中的放过', async ()
 	const swept = await hubSpawn.sweepHubTimeouts(now);
 	assert.ok(swept.includes(task.id));
 	assert.equal((await hubStore.getTask(task.id)).status, 'failed');
+});
+
+await ok('叫醒节流默认值：chat 的兜底与 HUB_LIMITS 同源（防漂移）', async () => {
+	// chat 不再 import hub，兜底值另存了一份；两边一旦不同步，叫醒频率会悄悄变。
+	assert.deepEqual(chatBridge.DEFAULT_WAKE_LIMITS, {
+		minWakeInterval: hubStore.HUB_LIMITS.minWakeInterval ?? 120_000,
+		wakeWindowMs: hubStore.HUB_LIMITS.wakeWindowMs ?? 3_600_000,
+		maxWakesPerHour: hubStore.HUB_LIMITS.maxWakesPerHour ?? 30,
+	});
 });
 
 await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、超长截断', async () => {

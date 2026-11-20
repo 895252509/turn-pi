@@ -8,7 +8,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
-import { ChatRegistry, findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setSessionClaim, setFavoriteTurn, setSessionArchived } from './chat.ts';
+import { ChatRegistry, findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './chat.ts';
 
 import {
 	deleteCustomProvider,
@@ -137,6 +137,7 @@ const HOST = process.env.HOST ?? '0.0.0.0';
 const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 // 前端是 Vite 构建产物：npm run build:web → web/dist
 import { createEngine } from './engine/index.ts';
+import { wireSessionContext } from './engine/wire.ts';
 import { PACKAGE_JSON, WEB_DIR } from './paths.ts';
 /** Turn Pi 自己的版本：读仓库根的 package.json，改版本号重启即生效；读不到就当未知。 */
 const APP_VERSION = readAppVersion();
@@ -153,8 +154,8 @@ function readAppVersion(): string | null {
 const chats = new ChatRegistry();
 // 会话引擎：hub 只认识这个端口（S7-1）。不包装、不复制状态——同一个实例既是路由表也是会话宿主。
 const engine = createEngine(chats);
-// 会话归属倒过来：chat 不认识任务存储，只按 sessionId 问 hub（实现在 task-store）。
-setSessionClaim(taskClaim);
+// 会话层与中枢的接线（归属 / 上下文 / 叫醒节流）只有一处：engine/wire.ts。
+wireSessionContext();
 const clients = new Map<string, Set<ServerResponse>>();
 /**
  * 工作区注册表变了（新增/重载）之后，已打开会话的工具白名单必须重算：

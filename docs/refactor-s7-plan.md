@@ -70,7 +70,7 @@ export interface EnginePolicy {
 | ✅ S7-0 | **行为快照**：`check:chat-golden`（faux provider 跑真会话，2 场景） | S | — | 已落：改坏注入顺序会红（验证过） |
 | ✅ S7-1 | **engine 门面**：`createEngine` 收 `ChatRegistry`，`index.ts` 改成 `initHub({ registry: engine })` | S | S7-0 | 25 个 `check:*` 全绿；真启动 `/api/hub` 200 |
 | ✅ S7-2 | **任务事实回迁**：`taskForSession()` 索引 + `taskClaim()`；`chat` 改成注入的 `setSessionClaim`，不再 import `hub/task-store`；`hub-tools` 按 sessionId 反查 | M | S7-1 | 新 `check:session-claim` 8 项；26 个 `check:*` 全绿；真启动 `/api/{hub,sessions}` 200 |
-| S7-3 | **上下文钩子**：`engine.onBeforeTurn` 取代 `chat` 的 `drainInbox/restoreInbox/renderHubResults/peekInbox/readMemoryDigest` | M | S7-2 | `check:injection`（顺序 + 失败回滚恰好一次）；`check:hub-inbox` 10 |
+| ✅ S7-3 | **上下文钩子**：`engine/wire.ts` 统一接线；chat 只留「文本 + 回滚」，不再 import `hub/inbox`、`hub/memory` | M | S7-2 | 新 `check:turn-context` 5 项；`chat-golden` 快照不变；27 个 `check:*` 全绿 |
 | S7-4 | **执行内迁**：prompt 循环 → 工具闸门 → 事件 → 持久化，逐项搬进 engine | L | S7-3 | 每步跑 `check:chat-golden` + `check:assembly` |
 | S7-5 | **收口**：两条架构规则；删兼容 re-export；`chat` 只剩 SSE/历史/命令翻译 | S | S7-4 | `check:architecture` 8 条规则（6 旧 + 2 新） |
 
