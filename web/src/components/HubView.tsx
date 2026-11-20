@@ -66,6 +66,8 @@ interface HubDecision {
 	from: { taskId: string | null; agent: string | null; sessionId: string };
 	path: { sessionId: string; note?: string }[];
 	createdAt: number;
+	/** 已经等了多久（pending 才有；P3-4）。 */
+	waitedMs?: number;
 }
 
 interface HubSnapshot {
@@ -300,6 +302,8 @@ export function HubView() {
 						const pending = batch.filter((item) => item.status === 'pending');
 						const answeredCount = batch.length - pending.length;
 						const target = batch[0].to === 'user' ? '等你拍板' : '等派活者';
+						const waited = pending.length ? Math.round((pending[0].waitedMs ?? 0) / 60_000) : 0;
+						const waitedLabel = pending.length && waited >= 1 ? ` · 已等 ${waited} 分钟` : '';
 						return (
 							<article className="hub-decision" key={batchId}>
 								<header className="hub-decision-head">
@@ -307,6 +311,7 @@ export function HubView() {
 										<strong>{batch[0].from.agent || '执行者'}</strong>
 										<span className="hub-muted">
 											{batch.length > 1 ? `${batch.length} 题 · ${answeredCount}/${batch.length} 已答` : '1 题'} · {target}
+										{waitedLabel}
 										</span>
 									</div>
 									{batch[0].from.taskId ? <code className="hub-decision-task">{batch[0].from.taskId}</code> : null}

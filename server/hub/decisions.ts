@@ -68,6 +68,8 @@ export interface DecisionRequest {
 	evidence?: DecisionEvidence[];
 	createdAt: number;
 	updatedAt: number;
+	/** aging 提醒过的时刻（P3-4）：一张卡只提醒一次。 */
+	nudgedAt?: number;
 }
 
 /* ------------------------------ 常量与校验 ------------------------------ */
@@ -282,6 +284,7 @@ function normalizeRequest(raw: any): DecisionRequest | undefined {
 		...(Array.isArray(raw.evidence) ? { evidence: normalizeEvidence(raw.evidence) } : {}),
 		createdAt: Number(raw.createdAt) || Date.now(),
 		updatedAt: Number(raw.updatedAt) || Number(raw.createdAt) || Date.now(),
+		...(Number(raw.nudgedAt) ? { nudgedAt: Number(raw.nudgedAt) } : {}),
 	};
 }
 
@@ -420,6 +423,13 @@ export function normalizeAnswer(
 		...(text ? { text } : {}),
 		textBy: 'agent',
 	};
+}
+
+/** 记一次 aging 提醒（P3-4）：只改标记，不动状态与答案。 */
+export async function markRequestNudged(id: string, at = Date.now()): Promise<DecisionRequest | undefined> {
+	const request = await getRequest(id);
+	if (!request || request.nudgedAt) return request;
+	return save({ ...request, nudgedAt: at, updatedAt: Date.now() });
 }
 
 export async function answerRequest(

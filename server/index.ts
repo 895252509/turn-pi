@@ -70,7 +70,7 @@ import {
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import { initHub } from './hub/contracts.ts';
-import { answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
+import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
@@ -1644,7 +1644,11 @@ if (reconciled.interrupted.length) {
 // 技能生效的唯一来源是 CARD.skills；旧版的全局 selection.refs 已在 v1 迁移里搬空，
 // 迁移函数随清理删除，这里不再有启动动作。
 // 决策过期扫描不在 hub/spawn.ts 里（那会与 decisions-flow 成环），从这里注入。
-startHubTicker(60_000, [{ label: '决策过期扫描', run: () => expireDecisions() }]);
+startHubTicker(60_000, [
+	{ label: '决策过期扫描', run: () => expireDecisions() },
+	// 挂满 30 分钟没答的决策：在派活者收件箱里留一条提醒（不叫醒）。
+	{ label: '决策 aging 提醒', run: () => ageDecisions() },
+]);
 registerJob(
 	createWorktreeGcJob({
 		listSessions,

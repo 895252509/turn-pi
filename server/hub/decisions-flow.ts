@@ -22,6 +22,7 @@ import {
 	forwardRequest,
 	answerRequest,
 	getRequest,
+	markRequestNudged,
 	listRequests,
 	normalizeAnswer,
 	renderDecisionResume,
@@ -95,6 +96,8 @@ export interface DecisionView {
 	path: { sessionId: string; agent?: string | null; at: number; note?: string }[];
 	answer?: { optionIds: string[]; text?: string; textBy?: string };
 	createdAt: number;
+	/** 已经等了多久（pending 才算；给列表排序和卡片文案用，P3-4）。 */
+	waitedMs: number;
 }
 
 export function decisionView(request: DecisionRequest): DecisionView {
@@ -113,11 +116,25 @@ export function decisionView(request: DecisionRequest): DecisionView {
 		path: request.path.map((step) => ({ ...step })),
 		...(request.answer ? { answer: { ...request.answer } } : {}),
 		createdAt: request.createdAt,
+		waitedMs: request.status === 'pending' ? Math.max(0, Date.now() - request.createdAt) : 0,
 	};
 }
 
+/**
+ * 决策列表（P3-4）：**等最久的排最前**。
+ *
+ * 以前按创建时间倒序，等于把卡住的往下压；而卡住的才是需要人处理的。
+ * pending 之间按创建升序，其余按创建降序；`limit` 先放宽到 200 再切，避免老的那些被丢掉。
+ */
 export async function listDecisionViews(options: { status?: DecisionStatus; limit?: number } = {}): Promise<DecisionView[]> {
-	return (await listRequests({ status: options.status, limit: options.limit ?? 50 })).map(decisionView);
+	const requests = await listRequests({ status: options.status, limit: 200 });
+	const ordered = requests.sort((a, b) => {
+		const aPending = a.status === 'pending';
+		const bPending = b.status === 'pending';
+		if (aPending !== bPending) return aPending ? -1 : 1;
+		return aPending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt;
+	});
+	return ordered.slice(0, Math.max(1, options.limit ?? 50)).map(decisionView);
 }
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
@@ -450,6 +467,54 @@ export async function forwardDecisions(
 }
 
 /** 过期扫描（ticker）：有默认值自动答，没有标 stale；落定的批次投递回 origin。 */
+/**
+ * 决策 aging（P3-4）：挂满 30 分钟还没答，就在派活者的收件箱里放一条 system 消息。
+ *
+ * 为什么需要：决策没有 `expiresAt` 就永远 pending，而列表又按新到旧排——
+ * 卡住的会悄悄沉底，任务停在 `waiting` 谁也不知道。这条提醒不叫醒、只落收件箱：
+ * 它是一条提醒，不是新指令。
+ *
+ * 一张卡只提醒一次（`nudgedAt` 幂等）；同一批里只要有一条提醒过就整批跳过。
+ */
+export const DECISION_AGING_MS = 30 * 60_000;
+
+export async function ageDecisions(now = Date.now()): Promise<string[]> {
+	const pending = await listRequests({ status: 'pending', limit: 200 });
+	const batches = new Map<string, DecisionRequest[]>();
+	for (const request of pending) {
+		const list = batches.get(request.batchId) ?? [];
+		list.push(request);
+		batches.set(request.batchId, list);
+	}
+	const nudged: string[] = [];
+	for (const [batchId, requests] of batches) {
+		if (requests.every((request) => request.nudgedAt)) continue;
+		const oldest = Math.min(...requests.map((request) => request.createdAt));
+		const waited = now - oldest;
+		if (waited < DECISION_AGING_MS) continue;
+		const taskId = requests[0].from.taskId;
+		const task = taskId ? await getTask(taskId).catch(() => undefined) : undefined;
+		// 派活者优先；没有任务（主脑直接问用户）就退回收件人。
+		const target = task?.parent.sessionId ?? requests[0].toSessionId;
+		const minutes = Math.round(waited / 60_000);
+		if (target) {
+			await appendInbox(target, {
+				v: 2,
+				id: `msg-aging-${batchId}`,
+				kind: 'system',
+				seq: 0,
+				at: now,
+				...(taskId ? { taskId } : {}),
+				...(task ? { agent: task.agent } : {}),
+				text: `${task ? `任务「${task.title || task.id}」` : '一个会话'}的决策已经等了 ${minutes} 分钟还没答：${clip(requests[0].question, 120)}\n自己答、转发给用户，或者取消任务都行；不处理它会一直停在等待。`,
+			}).catch(() => undefined);
+		}
+		for (const request of requests) await markRequestNudged(request.id, now).catch(() => undefined);
+		nudged.push(batchId);
+	}
+	return nudged;
+}
+
 export async function expireDecisions(now = Date.now()): Promise<string[]> {
 	const changed = await expireDue(now);
 	if (!changed.length) return [];
