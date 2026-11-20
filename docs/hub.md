@@ -17,7 +17,8 @@
 
 ```
 queued ──start──▶ running
-running ──hub_report(done|partial)──▶ done
+running ──hub_report(done|partial)──▶ reported ──hub_accept(accept)──▶ closing ──▶ done
+                                              └──hub_accept(reject)──▶ running（rejects++）
 running ──hub_report(blocked)──▶ blocked
 running ──hub_report(failed)──▶ failed
 queued|running|blocked ──cancel──▶ cancelled
@@ -39,7 +40,8 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `hub_status` | 主脑 | 最近 20 个任务，或单个任务 |
 | `hub_roster` | 主脑 | 岗位目录：描述、工具数、在岗数、最近一条记忆 |
 | `hub_cancel` | 主脑 | 取消；在跑先 `abort()` |
-| `hub_report` | 班次 | 收尾自述：写记忆 + 改状态 + 投递结果 |
+| `hub_report` | 班次 | 交卷自述：投递结果 + 状态 → reported（记忆留到验收通过才写） |
+| `hub_accept` | 主脑 | 验收：accept 走收尾流水线，reject 带回反馈退回 running |
 | `hub_memory` | 岗位 | 读写自己的 `MEMORY.md`（方法论）；按 `facts.memoryAgentId` 注入 |
 
 - 中枢工具**默认全关**，不随环境卡下发；主脑卡显式列出来。
