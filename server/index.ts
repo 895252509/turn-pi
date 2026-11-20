@@ -93,6 +93,7 @@ import {
 	taskView,
 	writeMemoryDoc,
 } from './hub.ts';
+import { expireDecisions } from './hub/decisions-flow.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
@@ -1656,7 +1657,8 @@ if (reconciled.interrupted.length) {
 }
 // 技能生效的唯一来源是 CARD.skills；旧版的全局 selection.refs 已在 v1 迁移里搬空，
 // 迁移函数随清理删除，这里不再有启动动作。
-startHubTicker();
+// 决策过期扫描不在 hub/spawn.ts 里（那会与 decisions-flow 成环），从这里注入。
+startHubTicker(60_000, [{ label: '决策过期扫描', run: () => expireDecisions() }]);
 registerJob(
 	createWorktreeGcJob({
 		listSessions,

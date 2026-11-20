@@ -627,7 +627,22 @@ export async function pumpQueuedSerial(): Promise<string[]> {
 
 let ticker: NodeJS.Timeout | undefined;
 
-export function startHubTicker(intervalMs = 60_000): void {
+/** 额外的一跳任务，由 `index.ts` 注入（本模块不能 import decisions-flow：那会成环）。 */
+export interface HubTickJob {
+	label: string;
+	run: () => Promise<unknown>;
+}
+
+/**
+ * 中枢心跳。默认只做本模块自己能做的事（超时扫除、串行队列补跑）；
+ * 需要跨模块的跳（如决策过期扫描）由调用方通过 `extraJobs` 注入。
+ *
+ * 2026-11-20 事故：这里曾经直接调用 `expireDecisions()` 却没 import（它在
+ * decisions-flow.ts，而那个模块反过来 import 本模块，静态加 import 会成环）。
+ * 于是启动 60 秒后第一次 tick 抛 ReferenceError，未捕获 → 整个进程退出，
+ * `node --watch` 停在 "Waiting for file changes"，服务静默停摆。
+ */
+export function startHubTicker(intervalMs = 60_000, extraJobs: HubTickJob[] = []): void {
 	if (ticker) return;
 	ticker = setInterval(() => {
 		void sweepHubTimeouts().catch((error) => {
@@ -636,9 +651,20 @@ export function startHubTicker(intervalMs = 60_000): void {
 		void pumpQueuedSerial().catch((error) => {
 			process.stderr.write(`[hub] 串行队列补跑失败：${error instanceof Error ? error.message : String(error)}\n`);
 		});
-		void expireDecisions().catch((error) => {
-			process.stderr.write(`[hub] 决策过期扫描失败：${error instanceof Error ? error.message : String(error)}\n`);
-		});
+		for (const job of extraJobs) {
+			// 回调抛同步异常（比如标识符不存在）时 Promise 链救不了，必须自己兜住。
+			try {
+				void Promise.resolve(job.run()).catch((error) => {
+					process.stderr.write(
+						`[hub] ${job.label}失败：${error instanceof Error ? error.message : String(error)}\n`,
+					);
+				});
+			} catch (error) {
+				process.stderr.write(
+					`[hub] ${job.label}失败：${error instanceof Error ? error.message : String(error)}\n`,
+				);
+			}
+		}
 	}, intervalMs);
 	ticker.unref?.();
 }
