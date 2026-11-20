@@ -6,27 +6,14 @@
  * 执行器分开放，注册表 / Agent 页 / 预览仍然只有一份 schema。
  *
  * 这里只做「参数 → 中枢调用」的翻译：身份校验（是不是主脑、任务是不是它派的）
- * 在 `server/hub.ts` 里也有一份，工具层先挡一次，错误信息更贴近模型。
+ * 在 `server/hub/util.ts` 里也有一份，工具层先挡一次，错误信息更贴近模型。
  */
 
 import { Type } from 'typebox';
-import {
-	answerDecisions,
-	askDecisions,
-	cancelTask,
-	forwardDecisions,
-	getTask,
-	listTasks,
-	readMemoryBrief,
-	renderRoster,
-	renderStatus,
-	reportTask,
-	roster,
-	sayToTask,
-	sendToTask,
-	spawnTask,
-	writeMemoryDoc,
-} from './hub.ts';
+import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
+import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
+import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
+import { getTask, listTasks } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */

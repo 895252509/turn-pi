@@ -62,14 +62,31 @@ export interface HubDeps {
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision', payload: unknown): void;
 }
 
-let hubDeps: HubDeps | null = null;
+/**
+ * 组合根：`index.ts` 注入一次真实实现；`scripts/check-hub*.mjs` 每个用例注入一份假实现。
+ *
+ * 为什么仍然是模块级单例，而不是把 `HubDeps` 一路透传成参数：
+ * 中枢是单进程单实例的领域（一个 runtime 目录、一份任务索引、一个串行闸门），
+ * 而 `deps()` 在 `spawn.ts` / `decisions-flow.ts` 里有 16 处读取，外部调用点 110 处。
+ * 参数化的收益是「显式」，成本是把这 126 处全部改一遍、并让每个调用方都得自己
+ * 拿到 deps —— 而真正需要换实现的只有测试，测试的注入点也只有一个。
+ *
+ * 守住的边界：
+ *  - **注入后不可变**：`Object.freeze`，防止运行期某个分支悄悄改掉 `emit` / `registry`；
+ *  - **没注入就报错**：`deps()` 抛 `E_NO_HUB`，不静默降级；
+ *  - **允许重复注入**：测试按用例换假实现；生产只有 `index.ts` 一处调用。
+ *
+ * 顺序耦合的真实来源不是这里，而是 `paths.ts` 的模块级常量：测试必须先设
+ * `PI_RUNTIME_DIR` 再 import（见 `scripts/check-hub.mjs` 头部）。
+ */
+let hubDeps: Readonly<HubDeps> | null = null;
 
 export function initHub(next: HubDeps): void {
-	hubDeps = next;
+	hubDeps = Object.freeze({ ...next });
 	initInbox({ emit: next.emit });
 }
 
-export function deps(): HubDeps {
+export function deps(): Readonly<HubDeps> {
 	if (!hubDeps) throw hubError('E_NO_HUB', '中枢未初始化：先调用 initHub()');
 	return hubDeps;
 }

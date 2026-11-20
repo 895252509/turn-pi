@@ -27,14 +27,9 @@ import { forgetSearchSession, type SearchHit } from './search.ts';
 import { forgetSessionContent } from './content-store.ts';
 import type { ReportPayload } from './file-report.ts';
 
-import {
-	drainInbox,
-	getTask,
-	isTerminal,
-	readMemoryDigest,
-	renderHubResults,
-	restoreInbox,
-} from './hub.ts';
+import { drainInbox, renderHubResults, restoreInbox } from './hub/inbox.ts';
+import { readMemoryDigest } from './hub/memory.ts';
+import { getTask, isTerminal } from './hub/task-store.ts';
 import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
 import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
 import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';

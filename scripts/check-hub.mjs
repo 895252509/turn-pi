@@ -28,7 +28,14 @@ process.env.PI_HUB_DIR = join(sandbox, 'hub');
 process.env.PI_HUB_MAX_LIVE = '9';
 process.env.PI_HUB_MAX_CHILDREN = '9';
 
-const hub = await import(join(root, 'server/hub.ts'));
+const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
+const hubFlow = await import(join(root, 'server/hub/decisions-flow.ts'));
+const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
+const hubMemory = await import(join(root, 'server/hub/memory.ts'));
+const hubPaths = await import(join(root, 'server/paths.ts'));
+const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
+const hubStore = await import(join(root, 'server/hub/task-store.ts'));
+const hubUtil = await import(join(root, 'server/hub/util.ts'));
 
 const failures = [];
 let passed = 0;
@@ -57,115 +64,115 @@ async function rejectionCode(fn, code) {
 const parent = { sessionId: 'web-aaaa1111', taskId: null };
 
 await ok('建任务：落 queued、id 合法、文件真的写下去', async () => {
-	const task = await hub.createTask({ goal: '修凭据前缀回退\n第二行', agent: 'agent-ci', parent });
+	const task = await hubStore.createTask({ goal: '修凭据前缀回退\n第二行', agent: 'agent-ci', parent });
 	assert.equal(task.status, 'queued');
 	assert.match(task.id, /^t-[a-z0-9-]{4,40}$/);
 	assert.equal(task.title, '修凭据前缀回退');
 	assert.equal(task.sessionId, null);
 	assert.equal(task.depth, 1);
-	const names = readdirSync(hub.TASKS_DIR);
+	const names = readdirSync(hubPaths.TASKS_DIR);
 	assert.ok(names.includes(`${task.id}.json`), '任务文件应存在');
 });
 
 await ok('空目标 / 空岗位 / 空派活会话都被拒绝', async () => {
-	await rejectionCode(() => hub.createTask({ goal: '   ', agent: 'agent-ci', parent }), 'E_GOAL');
-	await rejectionCode(() => hub.createTask({ goal: 'x', agent: '', parent }), 'E_AGENT');
-	await rejectionCode(() => hub.createTask({ goal: 'x', agent: 'agent-ci', parent: { sessionId: '' } }), 'E_PARENT');
+	await rejectionCode(() => hubStore.createTask({ goal: '   ', agent: 'agent-ci', parent }), 'E_GOAL');
+	await rejectionCode(() => hubStore.createTask({ goal: 'x', agent: '', parent }), 'E_AGENT');
+	await rejectionCode(() => hubStore.createTask({ goal: 'x', agent: 'agent-ci', parent: { sessionId: '' } }), 'E_PARENT');
 });
 
 await ok('状态机：queued → running → done，时间戳跟着走', async () => {
-	const task = await hub.createTask({ goal: '跑一遍', agent: 'agent-ci', parent });
-	const running = await hub.transition(task.id, 'running', { sessionId: 's-1' }, 1000);
+	const task = await hubStore.createTask({ goal: '跑一遍', agent: 'agent-ci', parent });
+	const running = await hubStore.transition(task.id, 'running', { sessionId: 's-1' }, 1000);
 	assert.equal(running.status, 'running');
 	assert.equal(running.startedAt, 1000);
 	assert.equal(running.endedAt, null);
 	assert.equal(running.sessionId, 's-1');
-	const done = await hub.transition(task.id, 'done', { result: { outcome: 'done' } }, 2000);
+	const done = await hubStore.transition(task.id, 'done', { result: { outcome: 'done' } }, 2000);
 	assert.equal(done.status, 'done');
 	assert.equal(done.endedAt, 2000);
 	assert.equal(done.startedAt, 1000, '开始时间不能被覆盖');
 });
 
 await ok('非法跳转被拒绝：done 不能再动，queued 不能直接 done', async () => {
-	const task = await hub.createTask({ goal: '跳转', agent: 'agent-ci', parent });
-	await rejectionCode(() => hub.transition(task.id, 'done'), 'E_TRANSITION');
-	await hub.transition(task.id, 'running');
-	await hub.transition(task.id, 'done');
-	await rejectionCode(() => hub.transition(task.id, 'running'), 'E_TRANSITION');
-	await rejectionCode(() => hub.transition('t-doesnotexist-00', 'running'), 'E_NOT_FOUND');
+	const task = await hubStore.createTask({ goal: '跳转', agent: 'agent-ci', parent });
+	await rejectionCode(() => hubStore.transition(task.id, 'done'), 'E_TRANSITION');
+	await hubStore.transition(task.id, 'running');
+	await hubStore.transition(task.id, 'done');
+	await rejectionCode(() => hubStore.transition(task.id, 'running'), 'E_TRANSITION');
+	await rejectionCode(() => hubStore.transition('t-doesnotexist-00', 'running'), 'E_NOT_FOUND');
 });
 
 await ok('blocked 可以回到 running；interrupted 续跑会清掉 endedAt', async () => {
-	const task = await hub.createTask({ goal: '等人决定', agent: 'agent-ci', parent });
-	await hub.transition(task.id, 'running');
-	await hub.transition(task.id, 'blocked', { error: '需要人决定' });
-	const resumed = await hub.transition(task.id, 'running');
+	const task = await hubStore.createTask({ goal: '等人决定', agent: 'agent-ci', parent });
+	await hubStore.transition(task.id, 'running');
+	await hubStore.transition(task.id, 'blocked', { error: '需要人决定' });
+	const resumed = await hubStore.transition(task.id, 'running');
 	assert.equal(resumed.status, 'running');
 	assert.equal(resumed.endedAt, null);
 });
 
 await ok('取消：queued / running 都能取消，终态不能再取消', async () => {
-	const task = await hub.createTask({ goal: '取消我', agent: 'agent-ci', parent });
-	await hub.transition(task.id, 'cancelled');
-	await rejectionCode(() => hub.transition(task.id, 'cancelled'), 'E_TRANSITION');
+	const task = await hubStore.createTask({ goal: '取消我', agent: 'agent-ci', parent });
+	await hubStore.transition(task.id, 'cancelled');
+	await rejectionCode(() => hubStore.transition(task.id, 'cancelled'), 'E_TRANSITION');
 });
 
 await ok('并发写不会留下 .tmp，也不会写坏文件', async () => {
 	const created = await Promise.all(
-		Array.from({ length: 5 }, (_, index) => hub.createTask({ goal: `并发 ${index}`, agent: 'agent-ci', parent })),
+		Array.from({ length: 5 }, (_, index) => hubStore.createTask({ goal: `并发 ${index}`, agent: 'agent-ci', parent })),
 	);
 	assert.equal(new Set(created.map((task) => task.id)).size, 5, 'id 不能撞');
-	const names = readdirSync(hub.TASKS_DIR);
+	const names = readdirSync(hubPaths.TASKS_DIR);
 	assert.equal(names.filter((name) => name.endsWith('.tmp')).length, 0, '不该留下 .tmp');
-	await hub.loadTasks();
-	for (const task of created) assert.ok(await hub.getTask(task.id), `重载后应还能读到 ${task.id}`);
+	await hubStore.loadTasks();
+	for (const task of created) assert.ok(await hubStore.getTask(task.id), `重载后应还能读到 ${task.id}`);
 });
 
 await ok('列表：新的在前、limit 生效、可按状态过滤', async () => {
-	const all = await hub.listTasks({ limit: 3 });
+	const all = await hubStore.listTasks({ limit: 3 });
 	assert.equal(all.length, 3);
 	for (let index = 1; index < all.length; index += 1) {
 		assert.ok(all[index - 1].createdAt >= all[index].createdAt, '应按 createdAt 倒序');
 	}
-	const done = await hub.listTasks({ status: 'done' });
+	const done = await hubStore.listTasks({ status: 'done' });
 	assert.ok(done.length >= 1 && done.every((task) => task.status === 'done'));
 });
 
 await ok('对账：running / queued 变 interrupted，done 不动，重复对账幂等', async () => {
-	const queued = await hub.createTask({ goal: '还没起跑', agent: 'agent-ci', parent });
-	const running = await hub.createTask({ goal: '跑到一半', agent: 'agent-ci', parent });
-	await hub.transition(running.id, 'running');
-	const done = await hub.createTask({ goal: '已经跑完', agent: 'agent-ci', parent });
-	await hub.transition(done.id, 'running');
-	await hub.transition(done.id, 'done');
+	const queued = await hubStore.createTask({ goal: '还没起跑', agent: 'agent-ci', parent });
+	const running = await hubStore.createTask({ goal: '跑到一半', agent: 'agent-ci', parent });
+	await hubStore.transition(running.id, 'running');
+	const done = await hubStore.createTask({ goal: '已经跑完', agent: 'agent-ci', parent });
+	await hubStore.transition(done.id, 'running');
+	await hubStore.transition(done.id, 'done');
 
-	const first = await hub.reconcileTasks(5000);
+	const first = await hubStore.reconcileTasks(5000);
 	assert.ok(first.interrupted.includes(queued.id), 'queued 应被标记为中断');
 	assert.ok(first.interrupted.includes(running.id), 'running 应被标记为中断');
-	const interrupted = await hub.getTask(running.id);
+	const interrupted = await hubStore.getTask(running.id);
 	assert.equal(interrupted.status, 'interrupted');
 	assert.equal(interrupted.error, 'process-restart');
-	assert.equal((await hub.getTask(done.id)).status, 'done');
+	assert.equal((await hubStore.getTask(done.id)).status, 'done');
 
-	const second = await hub.reconcileTasks(6000);
+	const second = await hubStore.reconcileTasks(6000);
 	assert.deepEqual(second.interrupted, [], '第二次对账不该再改任何东西');
 });
 
 await ok('超时：只有 running 会超时，等审批时不超时', async () => {
-	const task = await hub.createTask({ goal: '超时', agent: 'agent-ci', parent, budget: { maxMs: 1000 } });
-	await hub.transition(task.id, 'running', {}, 10_000);
-	const running = await hub.getTask(task.id);
-	assert.equal(hub.isTaskTimedOut(running, 12_000), true);
-	assert.equal(hub.isTaskTimedOut(running, 12_000, { approvalPending: true }), false);
-	assert.equal(hub.isTaskTimedOut(running, 10_500), false);
+	const task = await hubStore.createTask({ goal: '超时', agent: 'agent-ci', parent, budget: { maxMs: 1000 } });
+	await hubStore.transition(task.id, 'running', {}, 10_000);
+	const running = await hubStore.getTask(task.id);
+	assert.equal(hubSpawn.isTaskTimedOut(running, 12_000), true);
+	assert.equal(hubSpawn.isTaskTimedOut(running, 12_000, { approvalPending: true }), false);
+	assert.equal(hubSpawn.isTaskTimedOut(running, 10_500), false);
 });
 
 await ok('预算：按累计 token 判定，未知用量不误判', async () => {
-	const task = await hub.createTask({ goal: '预算', agent: 'agent-ci', parent, budget: { maxTokens: 100 } });
-	assert.equal(hub.isTaskOverBudget(task), false, '未知用量不能当成超支');
+	const task = await hubStore.createTask({ goal: '预算', agent: 'agent-ci', parent, budget: { maxTokens: 100 } });
+	assert.equal(hubSpawn.isTaskOverBudget(task), false, '未知用量不能当成超支');
 	const used = { ...task, usage: { tokens: 80, calls: 3 } };
-	assert.equal(hub.isTaskOverBudget(used), false);
-	assert.equal(hub.isTaskOverBudget(used, 30), true);
+	assert.equal(hubSpawn.isTaskOverBudget(used), false);
+	assert.equal(hubSpawn.isTaskOverBudget(used, 30), true);
 });
 
 await ok('派活上限：深度 / 全局并发 / 每会话子数 / 岗位 maxActive', async () => {
@@ -174,27 +181,27 @@ await ok('派活上限：深度 / 全局并发 / 每会话子数 / 岗位 maxAct
 		{ status: 'blocked', parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' },
 	];
 	const base = { tasks, parentSessionId: 'web-aaaa1111', agent: 'agent-c', agentMaxActive: 1, depth: 1 };
-	assert.equal(hub.checkSpawnLimits(base, { ...hub.HUB_LIMITS, maxLive: 2 }).code, 'live');
-	assert.equal(hub.checkSpawnLimits(base, { ...hub.HUB_LIMITS, maxLive: 9, maxChildren: 1 }).code, 'children');
-	assert.equal(hub.checkSpawnLimits({ ...base, agent: 'agent-a' }, { ...hub.HUB_LIMITS, maxLive: 9 }).code, 'agent-busy');
-	assert.equal(hub.checkSpawnLimits({ ...base, depth: 2 }, { ...hub.HUB_LIMITS, maxLive: 9 }).code, 'depth');
-	assert.equal(hub.checkSpawnLimits({ ...base, depth: 1 }, { ...hub.HUB_LIMITS, maxLive: 9 }).ok, true);
+	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 2 }).code, 'live');
+	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 9, maxChildren: 1 }).code, 'children');
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, agent: 'agent-a' }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'agent-busy');
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 2 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'depth');
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 1 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).ok, true);
 });
 
 await ok('任务 id 是路径的一部分：非法 id 一律读不到', async () => {
-	assert.equal(hub.isTaskId('../etc/passwd'), false);
-	assert.equal(hub.isTaskId('t-ABC'), false);
-	assert.equal(await hub.getTask('../etc/passwd'), undefined);
-	assert.equal(await hub.getTask('t-nope-0000'), undefined);
+	assert.equal(hubUtil.isTaskId('../etc/passwd'), false);
+	assert.equal(hubUtil.isTaskId('t-ABC'), false);
+	assert.equal(await hubStore.getTask('../etc/passwd'), undefined);
+	assert.equal(await hubStore.getTask('t-nope-0000'), undefined);
 });
 
 await ok('坏任务文件被跳过，不影响其它任务', async () => {
-	writeFileSync(join(hub.TASKS_DIR, 't-corrupt-0000.json'), '{ 这不是 json', 'utf8');
-	writeFileSync(join(hub.TASKS_DIR, 't-wrongid-0000.json'), JSON.stringify({ id: 't-other-1111', status: 'queued' }), 'utf8');
-	await hub.loadTasks();
-	assert.equal(await hub.getTask('t-corrupt-0000'), undefined);
-	assert.equal(await hub.getTask('t-wrongid-0000'), undefined);
-	assert.ok((await hub.listTasks({ limit: 100 })).length > 0, '其它任务仍然读得到');
+	writeFileSync(join(hubPaths.TASKS_DIR, 't-corrupt-0000.json'), '{ 这不是 json', 'utf8');
+	writeFileSync(join(hubPaths.TASKS_DIR, 't-wrongid-0000.json'), JSON.stringify({ id: 't-other-1111', status: 'queued' }), 'utf8');
+	await hubStore.loadTasks();
+	assert.equal(await hubStore.getTask('t-corrupt-0000'), undefined);
+	assert.equal(await hubStore.getTask('t-wrongid-0000'), undefined);
+	assert.ok((await hubStore.listTasks({ limit: 100 })).length > 0, '其它任务仍然读得到');
 });
 
 await ok('派活：起班次、任务转 running、首条消息带任务 id 与目标', async () => {
@@ -214,7 +221,7 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 		'agent-ro': { id: 'agent-ro', kind: 'domain', domain: 'docs', maxActive: 1, tools: ['read'] },
 		'agent-rw': { id: 'agent-rw', kind: 'domain', domain: 'ci', maxActive: 1, tools: ['read', 'bash'] },
 	};
-	hub.initHub({
+	hubContracts.initHub({
 		registry: {
 			async start(options) {
 				fakeChat.lastStart = options;
@@ -237,9 +244,9 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 		emit() {},
 	});
 
-	const readOnly = await hub.spawnTask({ goal: '写一份说明', agent: 'agent-ro' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	const readOnly = await hubSpawn.spawnTask({ goal: '写一份说明', agent: 'agent-ro' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
 	assert.equal(readOnly.status, 'running');
-	const task = await hub.getTask(readOnly.taskId);
+	const task = await hubStore.getTask(readOnly.taskId);
 	assert.equal(task.sessionId, 's-1');
 	assert.equal(task.workspaceId, 'ws');
 	assert.equal(task.depth, 1);
@@ -248,11 +255,11 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 	assert.ok(sent[0].text.includes(readOnly.taskId) && sent[0].text.includes('写一份说明'), sent[0].text);
 	assert.equal(sent[0].mode, 'prompt');
 
-	const write = await hub.spawnTask({ goal: '改代码', agent: 'agent-rw' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
-	assert.equal((await hub.getTask(write.taskId)).status, 'running');
+	const write = await hubSpawn.spawnTask({ goal: '改代码', agent: 'agent-rw' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	assert.equal((await hubStore.getTask(write.taskId)).status, 'running');
 	assert.deepEqual(fakeChat.lastStart.worktree, {}, '有写工具的岗位必须隔离到 worktree');
 
-	const forked = await hub.spawnTask(
+	const forked = await hubSpawn.spawnTask(
 		{ goal: '整理文档', fork: { name: 'docs', domain: 'docs', description: '文档整理', prompt: '你负责文档' } },
 		{ sessionId: 'web-main', taskId: null, workspaceId: 'ws' },
 	);
@@ -261,17 +268,17 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 
 await ok('派活被拒绝：未知岗位 / 环境卡 / base / 既给 agent 又 fork', async () => {
 	const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws' };
-	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'nope' }, caller), 'E_CARD');
-	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'environment' }, caller), 'E_CARD');
-	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'base' }, caller), 'E_CARD');
+	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'nope' }, caller), 'E_CARD');
+	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'environment' }, caller), 'E_CARD');
+	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'base' }, caller), 'E_CARD');
 	await rejectionCode(
-		() => hub.spawnTask({ goal: 'x', agent: 'agent-ro', fork: { name: 'd', domain: 'd', description: 'd', prompt: 'p' } }, caller),
+		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-ro', fork: { name: 'd', domain: 'd', description: 'd', prompt: 'p' } }, caller),
 		'E_ARGS',
 	);
 });
 
 await ok('发话：只能给自己派出的班次；忙时默认 followUp；终态拒绝', async () => {
-	const task = (await hub.listTasks({ status: 'running' }))[0];
+	const task = (await hubStore.listTasks({ status: 'running' }))[0];
 	const fakeChat = {
 		id: 'hub:x',
 		sessionId: task.sessionId,
@@ -280,7 +287,7 @@ await ok('发话：只能给自己派出的班次；忙时默认 followUp；终�
 		async abort() {},
 		setHubLocked() {},
 	};
-	hub.initHub({
+	hubContracts.initHub({
 		...{
 			registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => undefined },
 			wire() {},
@@ -293,21 +300,21 @@ await ok('发话：只能给自己派出的班次；忙时默认 followUp；终�
 			emit() {},
 		},
 	});
-	const sent = await hub.sendToTask({ task: task.id, text: '继续' }, { sessionId: task.parent.sessionId });
+	const sent = await hubSpawn.sendToTask({ task: task.id, text: '继续' }, { sessionId: task.parent.sessionId });
 	assert.equal(sent.mode, 'followUp');
-	await rejectionCode(() => hub.sendToTask({ task: task.id, text: 'x' }, { sessionId: 'web-other' }), 'E_FORBIDDEN');
-	const cancelled = await hub.cancelTask(task.id, { sessionId: task.parent.sessionId });
+	await rejectionCode(() => hubSpawn.sendToTask({ task: task.id, text: 'x' }, { sessionId: 'web-other' }), 'E_FORBIDDEN');
+	const cancelled = await hubSpawn.cancelTask(task.id, { sessionId: task.parent.sessionId });
 	assert.equal(cancelled.status, 'cancelled');
-	await rejectionCode(() => hub.sendToTask({ task: task.id, text: 'x' }, { sessionId: task.parent.sessionId }), 'E_TERMINAL');
+	await rejectionCode(() => hubSpawn.sendToTask({ task: task.id, text: 'x' }, { sessionId: task.parent.sessionId }), 'E_TERMINAL');
 });
 
 await ok('超时扫除：只挑超时的 running，审批中的放过', async () => {
-	const task = await hub.createTask({ goal: '会超时', agent: 'agent-ro', parent: { sessionId: 'web-main' }, budget: { maxMs: 10 } });
-	await hub.transition(task.id, 'running', { sessionId: 's-2' }, 1000);
+	const task = await hubStore.createTask({ goal: '会超时', agent: 'agent-ro', parent: { sessionId: 'web-main' }, budget: { maxMs: 10 } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-2' }, 1000);
 	const now = 2000;
 	const pending = new Set();
 	const fakeChat = { id: 'hub:x', sessionId: 's-2', busy: true, async prompt() {}, async abort() {}, setHubLocked() {} };
-	hub.initHub({
+	hubContracts.initHub({
 		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
 		wire() {},
 		readCard: async () => ({ id: 'agent-ro', kind: 'domain', maxActive: 1, tools: ['read'] }),
@@ -319,11 +326,11 @@ await ok('超时扫除：只挑超时的 running，审批中的放过', async ()
 		emit() {},
 	});
 	pending.add('s-2');
-	assert.deepEqual(await hub.sweepHubTimeouts(now), [], '等审批时不该超时');
+	assert.deepEqual(await hubSpawn.sweepHubTimeouts(now), [], '等审批时不该超时');
 	pending.clear();
-	const swept = await hub.sweepHubTimeouts(now);
+	const swept = await hubSpawn.sweepHubTimeouts(now);
 	assert.ok(swept.includes(task.id));
-	assert.equal((await hub.getTask(task.id)).status, 'failed');
+	assert.equal((await hubStore.getTask(task.id)).status, 'failed');
 });
 
 await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、超长截断', async () => {
@@ -340,57 +347,57 @@ await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、�
 		tools: ['bash'],
 		evidence: [{ kind: 'file', ref: 'a.ts:1' }],
 	};
-	assert.equal(await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), true);
-	assert.equal(await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), false, '同一任务同一结论只写一行');
+	assert.equal(await hubMemory.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), true);
+	assert.equal(await hubMemory.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), false, '同一任务同一结论只写一行');
 	assert.equal(
-		await hub.appendMemoryEntry({ ...base, taskId: 't-mem-0001', outcome: 'blocked', did: '停在这里' }),
+		await hubMemory.appendMemoryEntry({ ...base, taskId: 't-mem-0001', outcome: 'blocked', did: '停在这里' }),
 		true,
 		'同一任务的新结论要追加',
 	);
 	for (let index = 2; index <= 8; index += 1) {
-		await hub.appendMemoryEntry({ ...base, taskId: `t-mem-000${index}`, did: `第 ${index} 件` });
+		await hubMemory.appendMemoryEntry({ ...base, taskId: `t-mem-000${index}`, did: `第 ${index} 件` });
 	}
-	const digest = await hub.readMemoryDigest(agent);
+	const digest = await hubMemory.readMemoryDigest(agent);
 	assert.ok(digest.startsWith('<agent-memory>') && digest.includes('第 8 件'), digest);
 	assert.ok(!digest.includes('做了 A'), '摘要只取最近 6 条');
-	assert.equal((await hub.readMemoryEntries(agent)).length, 9);
+	assert.equal((await hubMemory.readMemoryEntries(agent)).length, 9);
 	await rejectionCode(
-		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-1', did: 'key sk-abcdefghijklmnop1234' }),
+		() => hubMemory.appendMemoryEntry({ ...base, taskId: 't-secret-1', did: 'key sk-abcdefghijklmnop1234' }),
 		'E_SECRET',
 	);
 	await rejectionCode(
-		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-2', pitfalls: ['token ghp_abcdefghijklmnopqrstuvwx'] }),
+		() => hubMemory.appendMemoryEntry({ ...base, taskId: 't-secret-2', pitfalls: ['token ghp_abcdefghijklmnopqrstuvwx'] }),
 		'E_SECRET',
 	);
 	await rejectionCode(
-		() => hub.appendMemoryEntry({ ...base, taskId: 't-secret-3', evidence: [{ kind: 'cmd', ref: 'Bearer abcdefghijklmnopqrstuvwx' }] }),
+		() => hubMemory.appendMemoryEntry({ ...base, taskId: 't-secret-3', evidence: [{ kind: 'cmd', ref: 'Bearer abcdefghijklmnopqrstuvwx' }] }),
 		'E_SECRET',
 	);
-	await hub.appendMemoryEntry({ ...base, taskId: 't-long-1', did: 'x'.repeat(5000) });
-	const entries = await hub.readMemoryEntries(agent);
+	await hubMemory.appendMemoryEntry({ ...base, taskId: 't-long-1', did: 'x'.repeat(5000) });
+	const entries = await hubMemory.readMemoryEntries(agent);
 	assert.equal(entries.at(-1).did.length, 2000, '超长截断');
 });
 
 await ok('MEMORY.md：写读、覆盖留 .bak、空/超长/密钥拒绝', async () => {
 	const agent = 'agent-memdoc';
-	assert.equal(await hub.readMemoryDoc(agent), undefined, '还没写');
+	assert.equal(await hubMemory.readMemoryDoc(agent), undefined, '还没写');
 	const first = '## 方法论\n- 改前端先跑 typecheck';
-	const r1 = await hub.writeMemoryDoc(agent, first);
+	const r1 = await hubMemory.writeMemoryDoc(agent, first);
 	assert.equal(r1.chars, first.length);
-	assert.equal(await hub.readMemoryDoc(agent), first);
-	assert.equal(existsSync(join(hub.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak')), false, '第一版没有 .bak');
+	assert.equal(await hubMemory.readMemoryDoc(agent), first);
+	assert.equal(existsSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak')), false, '第一版没有 .bak');
 	const second = '## 方法论\n- 改前端先跑 typecheck\n- EADDRINUSE 先用 ss 找 PID';
-	await hub.writeMemoryDoc(agent, second);
-	assert.equal(await hub.readMemoryDoc(agent), second);
+	await hubMemory.writeMemoryDoc(agent, second);
+	assert.equal(await hubMemory.readMemoryDoc(agent), second);
 	assert.equal(
-		readFileSync(join(hub.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak'), 'utf8').trim(),
+		readFileSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak'), 'utf8').trim(),
 		first,
 		'上一版留 .bak',
 	);
-	await rejectionCode(() => hub.writeMemoryDoc(agent, '   '), 'E_EMPTY');
-	await rejectionCode(() => hub.writeMemoryDoc(agent, 'x'.repeat(hub.MEMORY_DOC_MAX + 1)), 'E_MEMORY_LONG');
-	await rejectionCode(() => hub.writeMemoryDoc(agent, 'token ghp_abcdefghijklmnopqrstuvwx'), 'E_SECRET');
-	assert.equal(await hub.readMemoryDoc(agent), second, '被拒绝的写入不改文件');
+	await rejectionCode(() => hubMemory.writeMemoryDoc(agent, '   '), 'E_EMPTY');
+	await rejectionCode(() => hubMemory.writeMemoryDoc(agent, 'x'.repeat(hubMemory.MEMORY_DOC_MAX + 1)), 'E_MEMORY_LONG');
+	await rejectionCode(() => hubMemory.writeMemoryDoc(agent, 'token ghp_abcdefghijklmnopqrstuvwx'), 'E_SECRET');
+	assert.equal(await hubMemory.readMemoryDoc(agent), second, '被拒绝的写入不改文件');
 });
 
 await ok('记忆摘要：方法论在前、最近任务在后；没有 MEMORY.md 时退回旧格式', async () => {
@@ -407,9 +414,9 @@ await ok('记忆摘要：方法论在前、最近任务在后；没有 MEMORY.md
 		tools: [],
 		evidence: [],
 	};
-	await hub.appendMemoryEntry({ ...base, taskId: 't-md-1' });
-	await hub.appendMemoryEntry({ ...base, taskId: 't-md-2', did: '第二条' });
-	const digest = await hub.readMemoryDigest(agent);
+	await hubMemory.appendMemoryEntry({ ...base, taskId: 't-md-1' });
+	await hubMemory.appendMemoryEntry({ ...base, taskId: 't-md-2', did: '第二条' });
+	const digest = await hubMemory.readMemoryDigest(agent);
 	assert.ok(digest.startsWith('<agent-memory>'));
 	const docAt = digest.indexOf('## 方法论');
 	const recentAt = digest.indexOf('## 最近任务');
@@ -417,20 +424,20 @@ await ok('记忆摘要：方法论在前、最近任务在后；没有 MEMORY.md
 	assert.ok(digest.includes('EADDRINUSE'), '带 MEMORY.md 内容');
 	assert.ok(digest.includes('t-md-2') && digest.includes('第二条'), '带最近任务');
 
-	const brief = await hub.readMemoryBrief(agent);
+	const brief = await hubMemory.readMemoryBrief(agent);
 	assert.ok(brief.includes('MEMORY.md（') && brief.includes('最近任务'), brief);
 
 	const onlyJournal = 'agent-memdoc-journal';
-	await hub.appendMemoryEntry({ ...base, agent: onlyJournal, taskId: 't-md-3' });
-	const fallback = await hub.readMemoryDigest(onlyJournal);
+	await hubMemory.appendMemoryEntry({ ...base, agent: onlyJournal, taskId: 't-md-3' });
+	const fallback = await hubMemory.readMemoryDigest(onlyJournal);
 	assert.ok(!fallback.includes('## 方法论'), '没有 MEMORY.md 时不造方法论段');
 	assert.ok(fallback.includes('t-md-3'));
-	assert.equal(await hub.readMemoryDigest('agent-no-memory'), undefined);
+	assert.equal(await hubMemory.readMemoryDigest('agent-no-memory'), undefined);
 });
 
 await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解锁班次', async () => {
-	const task = await hub.createTask({ goal: '写报告', agent: 'agent-report', parent: { sessionId: 'web-parent' } });
-	await hub.transition(task.id, 'running', { sessionId: 's-report' }, 1000);
+	const task = await hubStore.createTask({ goal: '写报告', agent: 'agent-report', parent: { sessionId: 'web-parent' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-report' }, 1000);
 	let unlocked = null;
 	const fakeChat = {
 		id: 'hub:x',
@@ -445,7 +452,7 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 			return { usage: { total: 500 }, toolCalls: 2 };
 		},
 	};
-	hub.initHub({
+	hubContracts.initHub({
 		registry: { start: async () => fakeChat, open: async () => fakeChat, find: (key) => (key === 's-report' ? fakeChat : undefined) },
 		wire() {},
 		readCard: async () => ({ id: 'agent-report', kind: 'domain', domain: 'docs', maxActive: 1, tools: ['read'] }),
@@ -457,7 +464,7 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 		emit() {},
 	});
 
-	const result = await hub.reportTask(
+	const result = await hubSpawn.reportTask(
 		{
 			outcome: 'done',
 			did: '写完了',
@@ -469,7 +476,7 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 		{ sessionId: 's-report', taskId: task.id },
 	);
 	assert.equal(result.status, 'done');
-	const done = await hub.getTask(task.id);
+	const done = await hubStore.getTask(task.id);
 	assert.equal(done.status, 'done');
 	assert.equal(done.result.outcome, 'done');
 	assert.ok(done.inboxedAt > 0);
@@ -477,61 +484,61 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 	assert.equal(done.usage.calls, 2);
 	assert.equal(unlocked, false, '收尾后要解锁，让空闲回收生效');
 
-	const inbox = await hub.drainInbox('web-parent');
+	const inbox = await hubInbox.drainInbox('web-parent');
 	assert.equal(inbox.length, 1);
 	assert.ok(inbox[0].text.includes(task.id) && inbox[0].text.includes('写完了'), inbox[0].text);
-	assert.equal((await hub.drainInbox('web-parent')).length, 0, '排空后文件删除');
-	assert.ok((await hub.readMemoryEntries('agent-report')).some((entry) => entry.taskId === task.id));
+	assert.equal((await hubInbox.drainInbox('web-parent')).length, 0, '排空后文件删除');
+	assert.ok((await hubMemory.readMemoryEntries('agent-report')).some((entry) => entry.taskId === task.id));
 
-	await rejectionCode(() => hub.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: task.id }), 'E_TERMINAL');
+	await rejectionCode(() => hubSpawn.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: task.id }), 'E_TERMINAL');
 
-	const other = await hub.createTask({ goal: '别人的任务', agent: 'agent-report', parent: { sessionId: 'web-other' } });
-	await hub.transition(other.id, 'running', { sessionId: 's-other' }, 1000);
-	await rejectionCode(() => hub.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: other.id }), 'E_FORBIDDEN');
+	const other = await hubStore.createTask({ goal: '别人的任务', agent: 'agent-report', parent: { sessionId: 'web-other' } });
+	await hubStore.transition(other.id, 'running', { sessionId: 's-other' }, 1000);
+	await rejectionCode(() => hubSpawn.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: other.id }), 'E_FORBIDDEN');
 });
 
 await ok('收尾提交点：inbox 写失败 → 状态不提交、可重试、记忆不重复', async () => {
-	const task = await hub.createTask({ goal: '失败注入', agent: 'agent-fail', parent: { sessionId: 'web-fail-parent' } });
-	await hub.transition(task.id, 'running', { sessionId: 's-fail' }, 1000);
+	const task = await hubStore.createTask({ goal: '失败注入', agent: 'agent-fail', parent: { sessionId: 'web-fail-parent' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-fail' }, 1000);
 
 	// 故障注入：把 inbox 文件本该在的位置做成目录，appendFile 会撞 EISDIR。
 	// 这正是「投递失败」的真实形状，不需要给生产代码开测试钩子。
 	const inboxPath = join(process.env.PI_HUB_DIR, 'inbox', 'web-fail-parent.jsonl');
 	mkdirSync(inboxPath, { recursive: true });
 	await assert.rejects(
-		() => hub.reportTask({ outcome: 'done', did: '第一次' }, { sessionId: 's-fail', taskId: task.id }),
+		() => hubSpawn.reportTask({ outcome: 'done', did: '第一次' }, { sessionId: 's-fail', taskId: task.id }),
 		'投递失败必须抛出，而不是假装收尾成功',
 	);
-	const still = await hub.getTask(task.id);
+	const still = await hubStore.getTask(task.id);
 	assert.equal(still.status, 'running', 'inbox 写失败时状态不能提交（否则重试被 E_TERMINAL 拒绝）');
 	assert.equal(
-		(await hub.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
+		(await hubMemory.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
 		1,
 		'提交前的记忆写入已经发生，但只写一次',
 	);
 
 	rmSync(inboxPath, { recursive: true, force: true });
-	const result = await hub.reportTask({ outcome: 'done', did: '第一次' }, { sessionId: 's-fail', taskId: task.id });
+	const result = await hubSpawn.reportTask({ outcome: 'done', did: '第一次' }, { sessionId: 's-fail', taskId: task.id });
 	assert.equal(result.status, 'done', '修复投递后重试成功');
 	assert.equal(
-		(await hub.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
+		(await hubMemory.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
 		1,
 		'重试不能写第二份记忆（按 taskId+outcome 去重）',
 	);
-	const inbox = await hub.drainInbox('web-fail-parent');
+	const inbox = await hubInbox.drainInbox('web-fail-parent');
 	assert.equal(inbox.length, 1);
 });
 
 await ok('收件箱：hasInbox 不消费、restoreInbox 原样写回', async () => {
 	const entry = { v: 1, taskId: 't-restore-1', agent: 'agent-ci', outcome: 'done', text: '结果', at: Date.now() };
-	assert.equal(await hub.hasInbox('web-restore'), false);
-	await hub.appendInbox('web-restore', entry);
-	assert.equal(await hub.hasInbox('web-restore'), true, '有内容');
-	const drained = await hub.drainInbox('web-restore');
+	assert.equal(await hubInbox.hasInbox('web-restore'), false);
+	await hubInbox.appendInbox('web-restore', entry);
+	assert.equal(await hubInbox.hasInbox('web-restore'), true, '有内容');
+	const drained = await hubInbox.drainInbox('web-restore');
 	assert.equal(drained.length, 1);
-	assert.equal(await hub.hasInbox('web-restore'), false, '排空后没有');
-	await hub.restoreInbox('web-restore', drained);
-	assert.equal((await hub.drainInbox('web-restore')).length, 1, '写回后还能再排一次');
+	assert.equal(await hubInbox.hasInbox('web-restore'), false, '排空后没有');
+	await hubInbox.restoreInbox('web-restore', drained);
+	assert.equal((await hubInbox.drainInbox('web-restore')).length, 1, '写回后还能再排一次');
 });
 
 await ok('收尾叫醒派活会话：记下 parent.agent，report 后 wake 一次', async () => {
@@ -555,7 +562,7 @@ await ok('收尾叫醒派活会话：记下 parent.agent，report 后 wake 一�
 		async abort() {},
 		setHubLocked() {},
 	};
-	hub.initHub({
+	hubContracts.initHub({
 		registry: {
 			start: async () => workerChat,
 			open: async (options) => {
@@ -574,28 +581,28 @@ await ok('收尾叫醒派活会话：记下 parent.agent，report 后 wake 一�
 		emit() {},
 	});
 
-	const task = await hub.createTask({
+	const task = await hubStore.createTask({
 		goal: '叫醒测试',
 		agent: 'agent-wake',
 		parent: { sessionId: 'web-wake', agent: 'main', domain: 'general' },
 	});
-	await hub.transition(task.id, 'running', { sessionId: 's-wake' }, 1000);
-	const stored = await hub.getTask(task.id);
+	await hubStore.transition(task.id, 'running', { sessionId: 's-wake' }, 1000);
+	const stored = await hubStore.getTask(task.id);
 	assert.equal(stored.parent.agent, 'main');
 	assert.equal(stored.parent.domain, 'general');
 
-	await hub.reportTask({ outcome: 'done', did: '做完了' }, { sessionId: 's-wake', taskId: task.id });
+	await hubSpawn.reportTask({ outcome: 'done', did: '做完了' }, { sessionId: 's-wake', taskId: task.id });
 	await new Promise((resolve) => setTimeout(resolve, 10));
 	assert.equal(wakeCalls, 1, 'report 后要叫醒父会话');
 	assert.equal(opened?.agentId, 'main', '父会话不在内存时按 parent.agent 重开');
 	assert.equal(opened?.sessionId, 'web-wake');
-	await hub.drainInbox('web-wake');
+	await hubInbox.drainInbox('web-wake');
 
 	// 老任务没记 agent：不自动重开，结果仍在 inbox。
-	const legacy = await hub.createTask({ goal: '老任务', agent: 'agent-wake', parent: { sessionId: 'web-legacy' } });
-	await hub.transition(legacy.id, 'running', { sessionId: 's-legacy' }, 1000);
+	const legacy = await hubStore.createTask({ goal: '老任务', agent: 'agent-wake', parent: { sessionId: 'web-legacy' } });
+	await hubStore.transition(legacy.id, 'running', { sessionId: 's-legacy' }, 1000);
 	const legacyWorker = { ...workerChat, sessionId: 's-legacy' };
-	hub.initHub({
+	hubContracts.initHub({
 		registry: {
 			start: async () => legacyWorker,
 			open: async () => {
@@ -612,16 +619,16 @@ await ok('收尾叫醒派活会话：记下 parent.agent，report 后 wake 一�
 		isApprovalPending: () => false,
 		emit() {},
 	});
-	await hub.reportTask({ outcome: 'done', did: '也做完了' }, { sessionId: 's-legacy', taskId: legacy.id });
+	await hubSpawn.reportTask({ outcome: 'done', did: '也做完了' }, { sessionId: 's-legacy', taskId: legacy.id });
 	await new Promise((resolve) => setTimeout(resolve, 10));
-	assert.equal((await hub.drainInbox('web-legacy')).length, 1, '结果仍要进 inbox');
+	assert.equal((await hubInbox.drainInbox('web-legacy')).length, 1, '结果仍要进 inbox');
 });
 
 await ok('收尾 blocked：任务停在 blocked，可被 hub_send 续跑', async () => {
-	const task = await hub.createTask({ goal: '要人决定', agent: 'agent-blocked', parent: { sessionId: 'web-parent' } });
-	await hub.transition(task.id, 'running', { sessionId: 's-blocked' }, 1000);
+	const task = await hubStore.createTask({ goal: '要人决定', agent: 'agent-blocked', parent: { sessionId: 'web-parent' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-blocked' }, 1000);
 	const fakeChat = { id: 'hub:x', sessionId: 's-blocked', busy: false, async prompt() {}, async abort() {}, setHubLocked() {} };
-	hub.initHub({
+	hubContracts.initHub({
 		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
 		wire() {},
 		readCard: async () => ({ id: 'agent-blocked', kind: 'domain', maxActive: 1, tools: ['read'] }),
@@ -632,14 +639,14 @@ await ok('收尾 blocked：任务停在 blocked，可被 hub_send 续跑', async
 		isApprovalPending: () => false,
 		emit() {},
 	});
-	const result = await hub.reportTask({ outcome: 'blocked', did: '需要选 A 还是 B', how: '停在分支点' }, { sessionId: 's-blocked', taskId: task.id });
+	const result = await hubSpawn.reportTask({ outcome: 'blocked', did: '需要选 A 还是 B', how: '停在分支点' }, { sessionId: 's-blocked', taskId: task.id });
 	assert.equal(result.status, 'blocked');
-	const sent = await hub.sendToTask({ task: task.id, text: '选 A' }, { sessionId: 'web-parent' });
+	const sent = await hubSpawn.sendToTask({ task: task.id, text: '选 A' }, { sessionId: 'web-parent' });
 	assert.equal(sent.status, 'running');
-	const resumed = await hub.getTask(task.id);
+	const resumed = await hubStore.getTask(task.id);
 	assert.equal(resumed.status, 'running');
 	assert.equal(resumed.result, null, '续跑要清掉上一次的 blocked 结论');
-	assert.ok((await hub.drainInbox('web-parent')).some((entry) => entry.taskId === task.id));
+	assert.ok((await hubInbox.drainInbox('web-parent')).some((entry) => entry.taskId === task.id));
 });
 
 await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的也标出来', async () => {
@@ -651,7 +658,7 @@ await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的�
 		{ id: 'base', kind: 'base', domain: 'general', description: '基线', maxActive: 0, tools: ['read'] },
 		{ id: 'environment', kind: 'environment', domain: 'general', description: '环境', maxActive: 0, tools: ['read'] },
 	];
-	hub.initHub({
+	hubContracts.initHub({
 		registry: { start: async () => ({}), open: async () => ({}), find: () => undefined },
 		wire() {},
 		readCard: async () => undefined,
@@ -663,14 +670,14 @@ await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的�
 		isApprovalPending: () => false,
 		emit() {},
 	});
-	const all = await hub.roster();
+	const all = await hubFlow.roster();
 	assert.ok(all.some((entry) => entry.id === 'agent-ci' && entry.spawnable && entry.tools === 2));
 	assert.ok(!all.some((entry) => entry.id === 'base' || entry.id === 'environment'), '原型和环境卡不进目录');
 	assert.equal(all.find((entry) => entry.id === 'main').spawnable, false, '主脑不可派活');
-	assert.deepEqual((await hub.roster('agent-docs')).map((entry) => entry.id), ['agent-docs']);
+	assert.deepEqual((await hubFlow.roster('agent-docs')).map((entry) => entry.id), ['agent-docs']);
 	const reported = all.find((entry) => entry.id === 'agent-report');
 	assert.equal(reported?.lastMemory?.did, '写完了', '目录带最近一条记忆');
-	assert.ok(hub.renderRoster(all).includes('agent-ci'));
+	assert.ok(hubFlow.renderRoster(all).includes('agent-ci'));
 });
 
 const inboxEntry = (id, text, overrides = {}) => ({
@@ -686,22 +693,22 @@ const inboxEntry = (id, text, overrides = {}) => ({
 });
 
 await ok('未读计数：按消息条数算，不是按任务去重', async () => {
-	await hub.appendInbox('web-unread', inboxEntry('msg-a', '进度一', { taskId: 't-unread-1' }));
-	await hub.appendInbox('web-unread', inboxEntry('msg-b', '进度二', { taskId: 't-unread-2' }));
-	await hub.appendInbox('web-unread', inboxEntry('msg-c', '进度三', { taskId: 't-unread-1' }));
-	assert.equal(await hub.countInbox(), 3, '同一任务的两条 say 要算两条');
-	const counts = await hub.inboxCounts();
+	await hubInbox.appendInbox('web-unread', inboxEntry('msg-a', '进度一', { taskId: 't-unread-1' }));
+	await hubInbox.appendInbox('web-unread', inboxEntry('msg-b', '进度二', { taskId: 't-unread-2' }));
+	await hubInbox.appendInbox('web-unread', inboxEntry('msg-c', '进度三', { taskId: 't-unread-1' }));
+	assert.equal(await hubInbox.countInbox(), 3, '同一任务的两条 say 要算两条');
+	const counts = await hubInbox.inboxCounts();
 	assert.equal(counts['web-unread'], 3);
-	assert.equal((await hub.drainInbox('web-unread')).length, 3, 'say 一条都不许合并');
-	assert.equal(await hub.countInbox(), 0);
+	assert.equal((await hubInbox.drainInbox('web-unread')).length, 3, 'say 一条都不许合并');
+	assert.equal(await hubInbox.countInbox(), 0);
 });
 
 await ok('inbox 按消息 id 去重：report 重投幂等，say 不被吞', async () => {
 	const report = { v: 2, id: 'msg-report-t-dup-1-done', kind: 'report', seq: 0, at: Date.now(), taskId: 't-dup-1', agent: 'agent-ci', outcome: 'done', text: '结果' };
-	await hub.appendInbox('web-dup', report);
-	await hub.appendInbox('web-dup', report);
-	await hub.appendInbox('web-dup', inboxEntry('msg-say-1', '还在跑', { taskId: 't-dup-1' }));
-	await hub.appendInbox('web-dup', {
+	await hubInbox.appendInbox('web-dup', report);
+	await hubInbox.appendInbox('web-dup', report);
+	await hubInbox.appendInbox('web-dup', inboxEntry('msg-say-1', '还在跑', { taskId: 't-dup-1' }));
+	await hubInbox.appendInbox('web-dup', {
 		v: 2,
 		id: 'msg-report-t-dup-1-blocked',
 		kind: 'report',
@@ -712,9 +719,9 @@ await ok('inbox 按消息 id 去重：report 重投幂等，say 不被吞', asyn
 		outcome: 'blocked',
 		text: '卡住了',
 	});
-	const before = await hub.peekInbox('web-dup', 10);
+	const before = await hubInbox.peekInbox('web-dup', 10);
 	assert.equal(before.filter((entry) => entry.kind === 'report').length, 2, '同 id 重投只留一条（done 重投被吞，blocked 是新消息）');
-	const drained = await hub.drainInbox('web-dup');
+	const drained = await hubInbox.drainInbox('web-dup');
 	assert.equal(drained.length, 2, 'report 按任务合并成一条，say 保留');
 	assert.equal(drained.filter((entry) => entry.kind === 'report').length, 1);
 	assert.equal(drained.find((entry) => entry.kind === 'report').outcome, 'blocked', 'report 合并取最新结论');
@@ -722,30 +729,30 @@ await ok('inbox 按消息 id 去重：report 重投幂等，say 不被吞', asyn
 });
 
 await ok('inbox v1 旧行仍然可读：补 legacy id，当 report', async () => {
-	await hub.appendInbox('web-legacy-inbox', { v: 1, taskId: 't-old-1', agent: 'agent-ci', outcome: 'done', text: '老结果', at: 1 });
-	const peeked = await hub.peekInbox('web-legacy-inbox', 5);
+	await hubInbox.appendInbox('web-legacy-inbox', { v: 1, taskId: 't-old-1', agent: 'agent-ci', outcome: 'done', text: '老结果', at: 1 });
+	const peeked = await hubInbox.peekInbox('web-legacy-inbox', 5);
 	assert.equal(peeked.length, 1);
 	assert.equal(peeked[0].kind, 'report');
 	assert.ok(peeked[0].id, '要补出 id');
-	assert.equal(await hub.countInbox() > 0, true, '旧行也要算未读');
-	await hub.drainInbox('web-legacy-inbox');
+	assert.equal(await hubInbox.countInbox() > 0, true, '旧行也要算未读');
+	await hubInbox.drainInbox('web-legacy-inbox');
 });
 
 await ok('用量：按累计 token 记录，终态也能补记（settled 可能晚于 report）', async () => {
-	const task = await hub.createTask({ goal: '用量', agent: 'agent-ro', parent: { sessionId: 'web-main' } });
-	await hub.transition(task.id, 'running', { sessionId: 's-usage' }, 1000);
-	await hub.recordUsage(task.id, 1234.6, 3);
-	let current = await hub.getTask(task.id);
+	const task = await hubStore.createTask({ goal: '用量', agent: 'agent-ro', parent: { sessionId: 'web-main' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-usage' }, 1000);
+	await hubStore.recordUsage(task.id, 1234.6, 3);
+	let current = await hubStore.getTask(task.id);
 	assert.equal(current.usage.tokens, 1235);
 	assert.equal(current.usage.calls, 3);
-	await hub.transition(task.id, 'done');
-	await hub.recordUsage(task.id, 9999, 9);
-	current = await hub.getTask(task.id);
+	await hubStore.transition(task.id, 'done');
+	await hubStore.recordUsage(task.id, 9999, 9);
+	current = await hubStore.getTask(task.id);
 	assert.equal(current.usage.tokens, 9999, '终态仍可补记用量');
 });
 
 await ok('有写工具的岗位不能关 worktree', async () => {
-	hub.initHub({
+	hubContracts.initHub({
 		registry: { start: async () => ({}), open: async () => ({}), find: () => undefined },
 		wire() {},
 		readCard: async () => ({ id: 'agent-wt', kind: 'domain', domain: 'ci', maxActive: 1, tools: ['bash'] }),
@@ -758,13 +765,13 @@ await ok('有写工具的岗位不能关 worktree', async () => {
 		emit() {},
 	});
 	await rejectionCode(
-		() => hub.spawnTask({ goal: 'x', agent: 'agent-wt', worktree: false }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' }),
+		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-wt', worktree: false }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' }),
 		'E_WORKTREE',
 	);
 });
 
 await ok('只读工作区不接写任务', async () => {
-	hub.initHub({
+	hubContracts.initHub({
 		registry: { start: async () => ({}), open: async () => ({}), find: () => undefined },
 		wire() {},
 		readCard: async () => ({ id: 'agent-ro-write', kind: 'domain', domain: 'ci', maxActive: 1, tools: ['bash'] }),
@@ -777,7 +784,7 @@ await ok('只读工作区不接写任务', async () => {
 		emit() {},
 	});
 	await rejectionCode(
-		() => hub.spawnTask({ goal: 'x', agent: 'agent-ro-write' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ro' }),
+		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-ro-write' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ro' }),
 		'E_READONLY',
 	);
 });
@@ -802,7 +809,7 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 			return () => {};
 		},
 	};
-	hub.initHub({
+	hubContracts.initHub({
 		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
 		wire() {},
 		readCard: async () => ({ id: 'agent-nudge', kind: 'domain', maxActive: 1, tools: ['read'] }),
@@ -814,17 +821,17 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 		isApprovalPending: () => false,
 		emit() {},
 	});
-	const result = await hub.spawnTask({ goal: '测试兜底', agent: 'agent-nudge' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	const result = await hubSpawn.spawnTask({ goal: '测试兜底', agent: 'agent-nudge' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
 	await new Promise((resolve) => setTimeout(resolve, 10));
 	assert.equal(listeners.length, 2, 'spawn 注册了两个 settled 监听（用量 + 兜底）');
 	listeners[1]();
 	await new Promise((resolve) => setTimeout(resolve, 30));
-	let task = await hub.getTask(result.taskId);
+	let task = await hubStore.getTask(result.taskId);
 	assert.ok(task.nudgedAt, '第一次要记提醒');
 	assert.ok(prompts.some((text) => text.includes('hub_report')), '提醒要明确要求 hub_report');
 	listeners[1]();
 	await new Promise((resolve) => setTimeout(resolve, 30));
-	task = await hub.getTask(result.taskId);
+	task = await hubStore.getTask(result.taskId);
 	assert.equal(task.status, 'blocked');
 	assert.equal(task.error, 'worker 未调用 hub_report');
 });
@@ -875,7 +882,7 @@ function isolationHub(options = {}) {
 			return chats.find((chat) => chat.sessionId === sessionId);
 		},
 	};
-	hub.initHub({
+	hubContracts.initHub({
 		registry,
 		wire() {},
 		readCard: async (id) => cards[id],
@@ -899,51 +906,51 @@ await ok('P0 隔离自证：非 git 工作区如实报 shared，git 工作区报
 	const { registry, state } = isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0', taskId: null, workspaceId: 'ws' };
 
-	const shared = await hub.spawnTask({ goal: '改代码', agent: 'agent-p0rw' }, caller);
+	const shared = await hubSpawn.spawnTask({ goal: '改代码', agent: 'agent-p0rw' }, caller);
 	assert.equal(shared.queued, false);
 	assert.equal(shared.isolation.mode, 'shared');
 	assert.ok(shared.isolation.reason.includes('不是 git'), shared.isolation.reason);
 	assert.equal(shared.worktreeId, null);
 	assert.equal(registry.starts[0].opts.worktree, undefined, '非 git 不该传 worktree');
-	assert.equal((await hub.getTask(shared.taskId)).isolation.mode, 'shared', '落盘也要带隔离实况');
-	await hub.cancelTask(shared.taskId, { sessionId: caller.sessionId });
+	assert.equal((await hubStore.getTask(shared.taskId)).isolation.mode, 'shared', '落盘也要带隔离实况');
+	await hubSpawn.cancelTask(shared.taskId, { sessionId: caller.sessionId });
 
 	// 用户中途把目录变成 git：实时判定要让下一次派活立刻拿到 worktree，不需要重启/刷新缓存。
 	state.git = true;
-	const isolated = await hub.spawnTask({ goal: '改另一个文件', agent: 'agent-p0rw' }, caller);
+	const isolated = await hubSpawn.spawnTask({ goal: '改另一个文件', agent: 'agent-p0rw' }, caller);
 	assert.equal(isolated.isolation.mode, 'worktree');
 	assert.deepEqual(registry.starts.at(-1).opts.worktree, {}, 'git 工作区要给 worktree');
-	await hub.cancelTask(isolated.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(isolated.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('P0 非 git 工作区显式 worktree:true 不再静默 no-op', async () => {
 	isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0b', taskId: null, workspaceId: 'ws' };
-	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'agent-p0rw', worktree: true }, caller), 'E_NO_WORKTREE');
+	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0rw', worktree: true }, caller), 'E_NO_WORKTREE');
 });
 
 await ok('P0 串行队列：第二个写任务排队，前一个收尾后自动起，不报错', async () => {
 	const { registry } = isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0c', taskId: null, workspaceId: 'ws' };
 
-	const first = await hub.spawnTask({ goal: '第一个写任务', agent: 'agent-p0rw' }, caller);
+	const first = await hubSpawn.spawnTask({ goal: '第一个写任务', agent: 'agent-p0rw' }, caller);
 	assert.equal(first.isolation.mode, 'shared');
 
-	const second = await hub.spawnTask({ goal: '第二个写任务', agent: 'agent-p0rw' }, caller);
+	const second = await hubSpawn.spawnTask({ goal: '第二个写任务', agent: 'agent-p0rw' }, caller);
 	assert.equal(second.queued, true, '同工作区的第二个写任务要排队而不是报错');
 	assert.equal(second.isolation.blockedBy, first.taskId);
-	const queued = await hub.getTask(second.taskId);
+	const queued = await hubStore.getTask(second.taskId);
 	assert.equal(queued.status, 'queued');
 	assert.equal(queued.sessionId, null, '排队任务还没起会话');
 	const startsBefore = registry.starts.length;
 
 	// 第一个收尾 → 队列自动提上来。
-	await hub.reportTask(
+	await hubSpawn.reportTask(
 		{ outcome: 'done', did: '改完', how: 'edit', pitfalls: [], tools: ['bash'] },
 		{ sessionId: first.sessionId, taskId: first.taskId },
 	);
 	await new Promise((resolve) => setTimeout(resolve, 20));
-	const promoted = await hub.getTask(second.taskId);
+	const promoted = await hubStore.getTask(second.taskId);
 	assert.equal(promoted.status, 'running', '前一个收尾后，排队的要自动起');
 	assert.ok(promoted.sessionId, '提上来的任务要有自己的会话');
 	assert.equal(promoted.isolation.blockedBy, null);
@@ -953,87 +960,87 @@ await ok('P0 串行队列：第二个写任务排队，前一个收尾后自动�
 await ok('P0 队列兜底不影响读任务：只读岗位可以并发', async () => {
 	isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0d', taskId: null, workspaceId: 'ws' };
-	const a = await hub.spawnTask({ goal: '读一读', agent: 'agent-p0ro' }, caller);
-	const b = await hub.spawnTask({ goal: '再读一读', agent: 'agent-p0ro' }, caller);
+	const a = await hubSpawn.spawnTask({ goal: '读一读', agent: 'agent-p0ro' }, caller);
+	const b = await hubSpawn.spawnTask({ goal: '再读一读', agent: 'agent-p0ro' }, caller);
 	assert.equal(a.queued, false);
 	assert.equal(b.queued, false, '只读任务不写盘，不该排队');
-	assert.equal((await hub.getTask(b.taskId)).status, 'running');
-	await hub.cancelTask(a.taskId, { sessionId: caller.sessionId });
-	await hub.cancelTask(b.taskId, { sessionId: caller.sessionId });
+	assert.equal((await hubStore.getTask(b.taskId)).status, 'running');
+	await hubSpawn.cancelTask(a.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(b.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('P0 allowShared 绕过串行（显式授权才真并发）', async () => {
 	isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0e', taskId: null, workspaceId: 'ws' };
-	const first = await hub.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
-	const forced = await hub.spawnTask({ goal: '写 B', agent: 'agent-p0rw', allowShared: true }, caller);
+	const first = await hubSpawn.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
+	const forced = await hubSpawn.spawnTask({ goal: '写 B', agent: 'agent-p0rw', allowShared: true }, caller);
 	assert.equal(forced.queued, false);
 	assert.equal(forced.status, 'running');
-	await hub.cancelTask(first.taskId, { sessionId: caller.sessionId });
-	await hub.cancelTask(forced.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(first.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(forced.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('P0 目标工作区：未知 / 非 git / 只读都拒绝，git 才放行', async () => {
 	const { state } = isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0f', taskId: null, workspaceId: 'ws' };
-	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'nope' }, caller), 'E_WORKSPACE');
-	await rejectionCode(() => hub.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller), 'E_NO_WORKTREE');
+	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'nope' }, caller), 'E_WORKSPACE');
+	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller), 'E_NO_WORKTREE');
 
 	state.git = true;
 	state.kind = 'git';
-	const okTask = await hub.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller);
+	const okTask = await hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller);
 	assert.equal(okTask.status, 'running');
-	await hub.cancelTask(okTask.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(okTask.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('P0 串行队列不会把同一个排队任务起两个会话', async () => {
 	const { registry } = isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0g', taskId: null, workspaceId: 'ws-race' };
-	const first = await hub.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
-	const second = await hub.spawnTask({ goal: '写 B', agent: 'agent-p0rw' }, caller);
+	const first = await hubSpawn.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
+	const second = await hubSpawn.spawnTask({ goal: '写 B', agent: 'agent-p0rw' }, caller);
 	assert.equal(second.queued, true);
 	const before = registry.starts.length;
 	// 取消、ticker、显式补跑同时来推队列：只能起一个。
-	await hub.cancelTask(first.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(first.taskId, { sessionId: caller.sessionId });
 	const [, , ] = await Promise.all([
-		hub.pumpSerialWorkspace('ws-race'),
-		hub.pumpSerialWorkspace('ws-race'),
-		hub.pumpSerialWorkspace('ws-race'),
+		hubSpawn.pumpSerialWorkspace('ws-race'),
+		hubSpawn.pumpSerialWorkspace('ws-race'),
+		hubSpawn.pumpSerialWorkspace('ws-race'),
 	]);
 	await new Promise((resolve) => setTimeout(resolve, 30));
-	const promoted = await hub.getTask(second.taskId);
+	const promoted = await hubStore.getTask(second.taskId);
 	assert.equal(promoted.status, 'running');
 	assert.equal(registry.starts.length, before + 1, '三个并发 pump 只该起一个会话');
-	await hub.cancelTask(second.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(second.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('P0 取消与新派活并发：队列 FIFO，新任务不插队、不多起会话', async () => {
 	const { registry } = isolationHub({ git: false });
 	const caller = { sessionId: 'web-p0h', taskId: null, workspaceId: 'ws-fifo' };
-	const running = await hub.spawnTask({ goal: '写 1', agent: 'agent-p0rw' }, caller);
-	const queued = await hub.spawnTask({ goal: '写 2', agent: 'agent-p0rw' }, caller);
+	const running = await hubSpawn.spawnTask({ goal: '写 1', agent: 'agent-p0rw' }, caller);
+	const queued = await hubSpawn.spawnTask({ goal: '写 2', agent: 'agent-p0rw' }, caller);
 	assert.equal(queued.queued, true);
 
 	const before = registry.starts.length;
 	// 同一瞬间：取消第一个（会推队列）+ 新派第三个（也可能抢到闸门）。
 	const [, third] = await Promise.all([
-		hub.cancelTask(running.taskId, { sessionId: caller.sessionId }),
-		hub.spawnTask({ goal: '写 3', agent: 'agent-p0rw' }, caller),
+		hubSpawn.cancelTask(running.taskId, { sessionId: caller.sessionId }),
+		hubSpawn.spawnTask({ goal: '写 3', agent: 'agent-p0rw' }, caller),
 	]);
 	await new Promise((resolve) => setTimeout(resolve, 40));
 
-	assert.equal((await hub.getTask(queued.taskId)).status, 'running', '本来排队的要先起');
+	assert.equal((await hubStore.getTask(queued.taskId)).status, 'running', '本来排队的要先起');
 	assert.equal(third.queued, true, '后来的写任务要排在已有队列后面');
 	// 队首换人后，排队任务的「在等谁」要跟着改，不能指向已取消的任务。
-	assert.equal((await hub.getTask(third.taskId)).isolation.blockedBy, queued.taskId, '新任务不能插队');
+	assert.equal((await hubStore.getTask(third.taskId)).isolation.blockedBy, queued.taskId, '新任务不能插队');
 	assert.equal(registry.starts.length, before + 1, '这一刻只该多起一个会话');
-	await hub.cancelTask(queued.taskId, { sessionId: caller.sessionId });
-	await hub.cancelTask(third.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(queued.taskId, { sessionId: caller.sessionId });
+	await hubSpawn.cancelTask(third.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('旧任务文件没有 isolation：读出来有默认值，不当成 worktree', async () => {
 	writeFileSync(
-		join(hub.TASKS_DIR, 't-legacy-0001.json'),
+		join(hubPaths.TASKS_DIR, 't-legacy-0001.json'),
 		JSON.stringify({
 			v: 1,
 			id: 't-legacy-0001',
@@ -1050,11 +1057,11 @@ await ok('旧任务文件没有 isolation：读出来有默认值，不当成 wo
 		}),
 		'utf8',
 	);
-	await hub.loadTasks();
-	const legacy = await hub.getTask('t-legacy-0001');
+	await hubStore.loadTasks();
+	const legacy = await hubStore.getTask('t-legacy-0001');
 	assert.equal(legacy.isolation.mode, 'shared');
 	assert.equal(legacy.isolation.write, false);
-	assert.equal(hub.taskView(legacy).isolation.mode, 'shared', 'taskView 也要带出去，UI 不用猜');
+	assert.equal(hubSpawn.taskView(legacy).isolation.mode, 'shared', 'taskView 也要带出去，UI 不用猜');
 });
 
 /* ------------------------------ P2：决策 ------------------------------ */
@@ -1087,7 +1094,7 @@ function decisionHub() {
 		chats.set(sessionId, chat);
 		return chat;
 	};
-	hub.initHub({
+	hubContracts.initHub({
 		registry: {
 			async start() {
 				throw new Error('not used');
@@ -1114,13 +1121,13 @@ function decisionHub() {
 }
 
 async function runningTask(parentSessionId = 's-lead') {
-	const task = await hub.createTask({
+	const task = await hubStore.createTask({
 		goal: '需要授权的活',
 		agent: 'agent-ci',
 		parent: { sessionId: parentSessionId, agent: 'main' },
 	});
-	await hub.transition(task.id, 'running', { sessionId: 's-worker' });
-	return hub.getTask(task.id);
+	await hubStore.transition(task.id, 'running', { sessionId: 's-worker' });
+	return hubStore.getTask(task.id);
 }
 
 await ok('P2 ask：任务转 waiting、闸门关闭、派活者收到 ask 消息并被立刻叫醒', async () => {
@@ -1128,18 +1135,18 @@ await ok('P2 ask：任务转 waiting、闸门关闭、派活者收到 ask 消息
 	const worker = makeChat('s-worker');
 	const lead = makeChat('s-lead');
 	const task = await runningTask();
-	const result = await hub.askDecisions(
+	const result = await hubFlow.askDecisions(
 		{ questions: [{ question: '用 main 还是 dev？', options: [{ id: 'main', label: 'main' }, { id: 'dev', label: 'dev' }] }] },
 		{ sessionId: 's-worker', taskId: task.id },
 	);
-	const after = await hub.getTask(task.id);
+	const after = await hubStore.getTask(task.id);
 	assert.equal(after.status, 'waiting');
 	assert.equal(after.waitingOn.kind, 'decision', '零号原则：要说得出在等什么');
 	assert.equal(after.waitingOn.owner, 'main');
 	assert.equal(worker.gate, true, 'hub_ask 之后本轮闸门要关');
 	assert.ok(lead.wakes.length >= 1, '派活者要被叫醒');
 	assert.equal(lead.wakes[0].urgent, true, '交棒不受前导节流');
-	const inbox = await hub.peekInbox('s-lead', 10);
+	const inbox = await hubInbox.peekInbox('s-lead', 10);
 	assert.equal(inbox.at(-1).kind, 'ask');
 	assert.ok(inbox.at(-1).text.includes(result.batchId) === false, '文案不塞整个 batchId');
 	assert.ok(inbox.at(-1).text.includes('用 main 还是 dev？'), inbox.at(-1).text);
@@ -1150,9 +1157,9 @@ await ok('P2 answer：一批落定后投递回 origin，只 resume 一次', asyn
 	const worker = makeChat('s-worker');
 	makeChat('s-lead');
 	const task = await runningTask();
-	const asked = await hub.askDecisions({ questions: [{ question: '走哪条？' }] }, { sessionId: 's-worker', taskId: task.id });
-	await hub.answerDecisions({ ids: asked.ids, text: '走 main，别动别的项目' }, { sessionId: 's-lead', kind: 'agent' });
-	const after = await hub.getTask(task.id);
+	const asked = await hubFlow.askDecisions({ questions: [{ question: '走哪条？' }] }, { sessionId: 's-worker', taskId: task.id });
+	await hubFlow.answerDecisions({ ids: asked.ids, text: '走 main，别动别的项目' }, { sessionId: 's-lead', kind: 'agent' });
+	const after = await hubStore.getTask(task.id);
 	assert.equal(after.status, 'running');
 	assert.equal(after.waitingOn, null);
 	assert.equal(worker.gate, false, '答案到了要把闸门打开');
@@ -1160,7 +1167,7 @@ await ok('P2 answer：一批落定后投递回 origin，只 resume 一次', asyn
 	assert.ok(delivered.text.startsWith('<decision>') && delivered.text.includes('不是新任务'), delivered.text);
 	assert.ok(delivered.text.includes('别动别的项目'), 'text 必须原样回传');
 	await rejectionCode(
-		() => hub.answerDecisions({ ids: asked.ids, text: '再改一次' }, { sessionId: 's-lead', kind: 'agent' }),
+		() => hubFlow.answerDecisions({ ids: asked.ids, text: '再改一次' }, { sessionId: 's-lead', kind: 'agent' }),
 		'E_DECISION_STATE',
 	);
 });
@@ -1168,17 +1175,17 @@ await ok('P2 answer：一批落定后投递回 origin，只 resume 一次', asyn
 await ok('P2 ACL：不是 to 指向的会话不能答，agent 不能替用户答', async () => {
 	decisionHub();
 	const task = await runningTask();
-	const asked = await hub.askDecisions({ questions: [{ question: 'q' }] }, { sessionId: 's-worker', taskId: task.id });
+	const asked = await hubFlow.askDecisions({ questions: [{ question: 'q' }] }, { sessionId: 's-worker', taskId: task.id });
 	await rejectionCode(
-		() => hub.answerDecisions({ ids: asked.ids, text: '越权' }, { sessionId: 's-other', kind: 'agent' }),
+		() => hubFlow.answerDecisions({ ids: asked.ids, text: '越权' }, { sessionId: 's-other', kind: 'agent' }),
 		'E_FORBIDDEN',
 	);
-	const toUser = await hub.askDecisions(
+	const toUser = await hubFlow.askDecisions(
 		{ to: 'user', questions: [{ question: '问用户' }] },
 		{ sessionId: 'web-main', taskId: null },
 	);
 	await rejectionCode(
-		() => hub.answerDecisions({ ids: toUser.ids, text: '代理答' }, { sessionId: 's-lead', kind: 'agent' }),
+		() => hubFlow.answerDecisions({ ids: toUser.ids, text: '代理答' }, { sessionId: 's-lead', kind: 'agent' }),
 		'E_FORBIDDEN',
 	);
 });
@@ -1188,9 +1195,9 @@ await ok('P2 defer：显式不决定，批次仍能落定并 resume', async () =
 	const worker = makeChat('s-worker');
 	makeChat('s-lead');
 	const task = await runningTask();
-	const asked = await hub.askDecisions({ questions: [{ question: '要不要动生产库？' }] }, { sessionId: 's-worker', taskId: task.id });
-	await hub.answerDecisions({ ids: asked.ids, defer: true }, { sessionId: 's-lead', kind: 'agent' });
-	assert.equal((await hub.getTask(task.id)).status, 'running', 'defer 也把球交回去');
+	const asked = await hubFlow.askDecisions({ questions: [{ question: '要不要动生产库？' }] }, { sessionId: 's-worker', taskId: task.id });
+	await hubFlow.answerDecisions({ ids: asked.ids, defer: true }, { sessionId: 's-lead', kind: 'agent' });
+	assert.equal((await hubStore.getTask(task.id)).status, 'running', 'defer 也把球交回去');
 	assert.ok(worker.delivered.at(-1).text.includes('暂不决定'), worker.delivered.at(-1).text);
 });
 
@@ -1199,16 +1206,16 @@ await ok('P2 forward：主脑没有派活者时直接上浮给用户，path 留�
 	const worker = makeChat('s-worker');
 	makeChat('s-lead');
 	const task = await runningTask();
-	const asked = await hub.askDecisions({ questions: [{ question: '要合并吗？' }] }, { sessionId: 's-worker', taskId: task.id });
+	const asked = await hubFlow.askDecisions({ questions: [{ question: '要合并吗？' }] }, { sessionId: 's-worker', taskId: task.id });
 	// 派活者（main）没有 task，也没有父会话 → 上浮给用户
-	const forwarded = await hub.forwardDecisions(
+	const forwarded = await hubFlow.forwardDecisions(
 		{ ids: asked.ids, note: '这条得你拍板' },
 		{ sessionId: 's-lead', taskId: null, agent: 'main' },
 	);
 	assert.equal(forwarded.to, 'user');
 	// 用户从非模型通道回答
-	await hub.answerDecisions({ ids: asked.ids, optionIds: [], text: '合并，但先跑测试' }, { sessionId: 'web', kind: 'user' });
-	assert.equal((await hub.getTask(task.id)).status, 'running');
+	await hubFlow.answerDecisions({ ids: asked.ids, optionIds: [], text: '合并，但先跑测试' }, { sessionId: 'web', kind: 'user' });
+	assert.equal((await hubStore.getTask(task.id)).status, 'running');
 	assert.ok(worker.delivered.at(-1).text.includes('合并，但先跑测试'));
 });
 
@@ -1217,7 +1224,7 @@ await ok('P2 过期：有默认值自动答并 resume；没默认标 stale 但�
 	const worker = makeChat('s-worker');
 	makeChat('s-lead');
 	const withDefault = await runningTask();
-	const asked = await hub.askDecisions(
+	const asked = await hubFlow.askDecisions(
 		{
 			questions: [{ question: '超时用哪个？', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], defaultOptionId: 'b' }],
 			expiresAt: Date.now() + 50,
@@ -1225,33 +1232,33 @@ await ok('P2 过期：有默认值自动答并 resume；没默认标 stale 但�
 		{ sessionId: 's-worker', taskId: withDefault.id },
 	);
 	await new Promise((resolve) => setTimeout(resolve, 80));
-	const expiredIds = await hub.expireDecisions(Date.now() + 200);
+	const expiredIds = await hubFlow.expireDecisions(Date.now() + 200);
 	assert.ok(expiredIds.includes(asked.ids[0]));
-	assert.equal((await hub.getTask(withDefault.id)).status, 'running', '有默认值就自动答并继续');
+	assert.equal((await hubStore.getTask(withDefault.id)).status, 'running', '有默认值就自动答并继续');
 	assert.ok(worker.delivered.at(-1).text.includes('自动回答'), worker.delivered.at(-1).text);
 
-	const noDefault = await hub.createTask({ goal: '另一件事', agent: 'agent-ci', parent: { sessionId: 's-lead', agent: 'main' } });
-	await hub.transition(noDefault.id, 'running', { sessionId: 's-worker-2' });
-	const askedNoDefault = await hub.askDecisions(
+	const noDefault = await hubStore.createTask({ goal: '另一件事', agent: 'agent-ci', parent: { sessionId: 's-lead', agent: 'main' } });
+	await hubStore.transition(noDefault.id, 'running', { sessionId: 's-worker-2' });
+	const askedNoDefault = await hubFlow.askDecisions(
 		{ questions: [{ question: '没人答怎么办' }], expiresAt: Date.now() + 50 },
 		{ sessionId: 's-worker-2', taskId: noDefault.id },
 	);
 	await new Promise((resolve) => setTimeout(resolve, 80));
-	await hub.expireDecisions(Date.now() + 200);
-	assert.equal((await hub.getTask(noDefault.id)).status, 'waiting', '沉默不等于同意：没有默认值就继续等');
-	const stale = (await hub.listDecisionViews({ status: 'stale' })).map((item) => item.id);
+	await hubFlow.expireDecisions(Date.now() + 200);
+	assert.equal((await hubStore.getTask(noDefault.id)).status, 'waiting', '沉默不等于同意：没有默认值就继续等');
+	const stale = (await hubFlow.listDecisionViews({ status: 'stale' })).map((item) => item.id);
 	assert.ok(stale.includes(askedNoDefault.ids[0]), '要标 stale 让人看见');
 });
 
 await ok('P2 主脑直接问用户：用户答完开它新一轮（不依赖任务）', async () => {
 	const { makeChat } = decisionHub();
 	const main = makeChat('s-main');
-	const asked = await hub.askDecisions(
+	const asked = await hubFlow.askDecisions(
 		{ to: 'user', questions: [{ question: '这个目录要不要纳入 git？', options: [{ id: 'yes', label: '要' }, { id: 'no', label: '不要' }] }] },
 		{ sessionId: 's-main', taskId: null },
 	);
 	assert.equal(asked.to, 'user');
-	await hub.answerDecisions({ ids: asked.ids, optionIds: ['yes'] }, { sessionId: 'web', kind: 'user' });
+	await hubFlow.answerDecisions({ ids: asked.ids, optionIds: ['yes'] }, { sessionId: 'web', kind: 'user' });
 	const delivered = main.delivered.at(-1);
 	assert.ok(delivered, '主脑要收到答复');
 	assert.ok(delivered.text.includes('<decision>') && delivered.text.includes('要'), delivered.text);

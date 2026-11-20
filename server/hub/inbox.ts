@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { INBOX_DIR } from '../paths.ts';
 import { clip, hubError, SAFE_SESSION_ID } from './util.ts';
 import { SECRET_RE } from './memory.ts';
-import type { TaskOutcome } from '../hub.ts';
+import type { TaskOutcome } from './task-store.ts';
 
 export type InboxKind = 'say' | 'ask' | 'answer' | 'report' | 'system';
 

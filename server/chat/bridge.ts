@@ -4,7 +4,8 @@
  * 计时器是这里最容易被拆坏的东西：节流窗口、积压补醒、dispose 清理必须落在同一处。
  * 所以队列字段（wakePending / wakeTimes / wakeTimer）跟着 bridge 走，Chat 只留一个委托。
  */
-import { HUB_LIMITS, peekInbox, renderInboxSummary } from '../hub.ts';
+import { peekInbox, renderInboxSummary } from '../hub/inbox.ts';
+import { HUB_LIMITS } from '../hub/task-store.ts';
 
 export interface SessionBridgeContext {
 	sessionId(): string;

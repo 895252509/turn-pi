@@ -1,6 +1,6 @@
 # 装配 / 会话 / 中枢 一次性重构 · 目标架构
 
-> 状态：S0–S4 完成；S5 完成；S6 只剩 `excludeTools` 实测
+> 状态：**S0–S6 全部完成**（2026-11-20）。barrel 已删除，见 §11。
 > 基线提交：`cf4cbd9`（文中行号会随代码漂移，符号名稳定）
 > 关系：本文不动 `docs/hub-decisions.md` 的语义，只重新划它的**代码边界**；P0/P1/P2 已落地，本文的窗口是 **P3 之前**。
 
@@ -254,7 +254,7 @@ interface AssemblyResult {
 
 ## 4. 迁移策略
 
-1. **barrel 过渡**：`server/hub.ts`、`server/chat.ts` 先变成 re-export barrel（`export * from './hub/…'`），`index.ts`、`hub-tools.ts`、以及只拿常量的 `check-*.mjs` 的 import 一行不改；迁移完再决定是否删 barrel。
+1. **barrel 过渡（已结束）**：迁移期 `server/hub.ts` 曾是 re-export barrel，让 `index.ts`、`hub-tools.ts` 与 `check-*.mjs` 一行不改地切到新模块；迁移完成后 **barrel 已删除**，调用方直接 import 窄模块（`server/hub/*.ts`）。
 2. **纯搬家提交**：每个切片先「移动 + 改 import」，不夹带行为修改；行为修改单独提交。
 3. **行为不变量**：S1–S5 期间，P0–P2 的回归场景（R1–R6）必须全绿；`fix` 类改动只允许出现在 S6。
 4. **一次架构、分批验证**：分支上按顺序提交，合并时按切片 review；不对生产开 feature flag（因为不改行为）。
@@ -313,14 +313,10 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | ✅ S0 | 本文 + 架构规则检查 + 行为冻结 golden | 无 | `check:architecture` 6 条规则；golden 5 个用例 |
 | ✅ S1 | `paths`/`model-runtime`/`agent-defaults`/`agent-types`/`agent-cards`/`tool-discovery`；解 chat⇄agents 环 | 无 | golden 逐项相等；`check:hub*` 全绿 |
 | ✅ S2 | `capabilities`（grant/filter/assumed）+ `agent-assembly`（resolve/create 两段）；预览与 live 同一路径；发现段改 loader 枚举 | preview 有 4 处预期变化（§4.3），live 不变 | golden live 相等；`check:assembly` 加“预览=真会话”断言；`check:agent-spec` 64 项全绿 |
-| **S0** | 本文 + `scripts/check-architecture.mjs`（6 条硬规则）+ `scripts/check-refactor-golden.mjs`（行为冻结基线）+ `package.json` 加两个 script | 无 | 架构脚本先红（列出当前违规）；golden 录制成功并两次一致。三组基线归属：grant/filter → 已在 golden；report 失败重试 → S4；只读+MCP → S6 expected-diff |
-| **S1** | L0 抽离：`paths.ts`、`model-runtime`、`agent-defaults`、`agent-types`、`agent-cards`（含 `Principal`/`Scope` 类型）；`agents.ts` 去 chat import；chat 的动态 import 改走 `agent-cards` | 无 | golden 不变；`check:agent-card` / `check:tools` / `check:skills` / typecheck |
-| **S2** | `capabilities.ts`（grant / filter 规则表 + `assumed`）+ `agent-assembly.ts` + `FactsSource`；Chat 与 preview 都改调；`tool-discovery` 改为 loader 枚举（不再建会话）+ 脚本探测 | live 不变；preview 有**预期变化**（见下） | golden 里 live 逐项相等；preview 单独 `expected-diff`；发现段新旧输出逐项相等；grant / filter 对偶用例全绿 |
-| ✅ S3 | `hub/{util,memory,inbox,decisions,task-store,lifecycle,contracts,spawn,decisions-flow}.ts`；`hub.ts` 变成 88 行 barrel（2378 → 88） | 无 | `check:hub*` 全绿（50/50）+ golden 不变；旧 import 一行未改 |
-| 🟡 S4 | 已落地 `hub/lifecycle.ts`（`beforeCommit`/`commit`/`afterCommit`），`reportTask` 已改用；待做：迁移表数据化、`accepted`/`rejected` 操作、`closing` 接口 | 无（顺序保持） | 已加故障注入：inbox 写失败 → 状态不提交 → 重试成功且记忆不重复（`check:hub` 50 项） |
-| **S4** | 迁移表 + **提交点拆分**（`beforeCommit` / `commit` / `afterCommit`，见 §3.3）+ `closing` 接口（只定接口）；`reportTask` 的六个副作用按阶段归位，顺序与幂等保持 | 无 | 注入 inbox 写失败 → 状态未提交 → 重试不重复；sweep 超时不写记忆；迁移表全覆盖 |
-| ✅ S5 | `chat/{session-meta,history,payload,injection,bridge}.ts`；`chat.ts` 3263 → 2192 行；`deliver()` 仍在 Chat（两行，碰 `awaitingDecision`，属会话状态） | 无 | `check:assembly` / `check:hub*` / 唤醒与节流回归 |
-| ✅ S6 | 缺卡告警；`taskPrompt` → `hub/prompts.ts`；`mcpEnabled` 与只读合一；`excludeTools` 接线 + **MCP 命名空间与 SDK 清洗对齐**（`host-exec` 会变成 `host_exec`） | 只读 + MCP allowlist 更准；带 `-` 的服务器从“勾了装不上”变成可用 | `check:tools` 新用例；真机验证：不勾 → 注册 0 个 MCP 工具，勾选 → 注册 6 个 |
+| ✅ S3 | `hub/{util,memory,inbox,decisions,task-store,lifecycle,contracts,spawn,decisions-flow}.ts`；过渡期 `hub.ts` 曾是 88 行 barrel（2378 → 88），**后已删除** | 无 | `check:hub*` 全绿（50/50）+ golden 不变 |
+| ✅ S4 | `hub/lifecycle.ts` 提交点（beforeCommit / commit / afterCommit），`reportTask` 已改用；故障注入用例进 `check:hub` | 无（副作用顺序保持） | inbox 写失败 → 状态不提交 → 重试成功且记忆不重复（`check:hub` 50 项） |
+| ✅ S5 | `chat/{session-meta,history,payload,injection,bridge}.ts`；`chat.ts` 3263 → 2192 行；`deliver()` 仍在 Chat（碰 `awaitingDecision`，属会话状态） | 无 | `check:assembly` / `check:hub*` / 唤醒与节流回归；`check:history` 29 项 |
+| ✅ S6 | 缺卡告警；`taskPrompt` → `hub/prompts.ts`；`mcpEnabled` 与只读合一；`excludeTools` 接线 + MCP 命名空间与 SDK 清洗对齐（`host-exec` → `host_exec`） | 只读 + MCP allowlist 更准；带 `-` 的服务器从“勾了装不上”变成可用 | `check:tools` 新用例；真机：不勾 → 注册 0 个，勾选 → 注册 6 个（§4.5） |
 
 依赖：S1 → S2；S2 与 S3 可并行；S3 → S4；S5 依赖 S2（装配）与 S3（hub 接口）；S4/S5/S6 不要同时改 `reportTask`。
 
@@ -342,17 +338,19 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 
 ---
 
-## 7. 现在只定类型、不实现的 seam
+## 7. 明确不做、也没有占位文件的 seam
 
-| seam | 现在给什么 | 明确不做 |
+早期草案打算「先只定类型」，实测下来这些类型在没有真实调用方之前只会腐烂：
+`closing.ts` / `principal.ts` / `events.ts` / `serial.ts` 和 `Scope` 类型**都没有落地**，
+`server/` 里也没有它们。等 P4/P5 真的需要时再开，届时按 §3 的变化轴放置。
+
+| seam | 今天的做法 | 什么时候再开 |
 |---|---|---|
-| `hub/closing.ts` | `ClosingStep { name; run(task, ctx); resumable; idempotent }` + 空注册表 | 不写 freeze/verify/merge |
-| `hub/principal.ts` | 单用户 + `to: parent \| user \| session:<id>` 路由 | 不写多用户 ACL、不写 `project:` 解析 |
-| `agent-types.ts` `Scope` | `{ workspaceId?; projectId?; taskId? }` 字段预留 | 不做项目表、项目 UI |
-| `capabilities.ts` | 只表达现有规则 | 不做插件式能力市场 |
-| `hub/events.ts` | 现有三类事件 + `hub_closing` 占位 | 不做事件总线 |
-
----
+| 收尾流水线 | 不存在；`reportTask` 里串行 | P4 做 freeze→verify→merge 时 |
+| 身份与路由 | 单用户；`to: parent \| user \| session:<id>` 已够用 | 引入项目/多用户时 |
+| 事件类型 | `emit(event, payload)` 三个字符串 + `unknown` | P5 前端要 tabs/进度时 |
+| 串行闸门 | `spawn.ts` 里的 `workspaceGates` | 出现第二种串行需求时 |
+| 项目维度 | 无 | 明确要做项目时 |
 
 ## 8. 不做
 
@@ -409,40 +407,44 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 
 ---
 
-## 11. 目录树（目标态）
+## 11. 目录树（实际，2026-11-20）
+
+没有 barrel：`server/hub.ts` 与 `server/hub-decisions.ts` 都已删除，
+调用方按需 import 窄模块（`check-architecture` 的 R2 仍然约束 hub/* 的依赖方向）。
 
 ```
 server/
-  paths.ts
-  model-runtime.ts
-  agent-defaults.ts
-  agent-types.ts
-  agent-cards.ts
-  capabilities.ts
-  agent-assembly.ts
-  tool-discovery.ts
+  paths.ts               L0 路径唯一计算点
+  model-runtime.ts       L0
+  agent-defaults.ts      L0
+  agent-types.ts         L0
+  agent-cards.ts         L0 CARD 读写
+  capabilities.ts        L1 能力规则（grant / filter / assumed）
+  agent-assembly.ts      L1 装配（live / dry-run 同一路径）
+  tool-discovery.ts      L1 注册表发现（不建会话）
   tools.ts
   hub/
-    index.ts        (barrel)
-    task-store.ts
-    lifecycle.ts
-    closing.ts
-    inbox.ts
-    memory.ts
-    decisions.ts
-    principal.ts
-    spawn.ts
-    serial.ts
-    events.ts
+    util.ts              叶子
+    memory.ts            岗位记忆
+    inbox.ts             收件箱 v2
+    decisions.ts         决策存储与状态机
+    task-store.ts        任务本体 / 迁移表
+    lifecycle.ts         提交点执行器（before / commit / after）
+    contracts.ts         HubDeps 契约 + 组合根
+    spawn.ts             派活 / 串行 / 超时 / 收尾 / ticker
+    prompts.ts           任务首条消息
+    decisions-flow.ts    决策编排（ask / answer / forward / expire）
   chat/
-    index.ts        (barrel)
-    chat.ts
-    history.ts
-    payload.ts
-    session-meta.ts
-    injection.ts
-    bridge.ts
+    history.ts           历史渲染（纯函数，见 check:history）
+    payload.ts           请求快照与调用统计
+    session-meta.ts      custom entry 解析
+    injection.ts         before_agent_start 三钩子
+    bridge.ts            唤醒 / 投递 / 节流
 scripts/
-  check-architecture.mjs
-  check-refactor-golden.mjs
+  check-architecture.mjs        R1–R6 静态边界
+  check-refactor-golden.mjs     行为冻结基线
+  check-history.mjs             历史渲染纯函数契约
+  check-server-undefined.mjs    TS2304 + 类型错误棘轮
 ```
+
+> 尚未落地的（§7）：`hub/closing.ts`、`hub/principal.ts`、`hub/events.ts`、`hub/serial.ts`、`Scope`。

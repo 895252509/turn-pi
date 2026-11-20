@@ -69,31 +69,12 @@ import {
 } from './workspaces.ts';
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
-import {
-	answerDecisions,
-	cancelTask,
-	clearMemoryDoc,
-	countInbox,
-	forwardDecisions,
-	inboxCounts,
-	listDecisionViews,
-	getTask,
-	HUB_LIMITS,
-	initHub,
-	isTerminal,
-	listTasks,
-	MEMORY_DOC_MAX,
-	readMemoryDoc,
-	readMemoryEntries,
-	reconcileTasks,
-	roster,
-	sendToTask,
-	startHubTicker,
-	stopHubTicker,
-	taskView,
-	writeMemoryDoc,
-} from './hub.ts';
-import { expireDecisions } from './hub/decisions-flow.ts';
+import { initHub } from './hub/contracts.ts';
+import { answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
+import { countInbox, inboxCounts } from './hub/inbox.ts';
+import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
+import { cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
+import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks } from './hub/task-store.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {

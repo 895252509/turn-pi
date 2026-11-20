@@ -24,7 +24,7 @@ import { MCP_ENABLED } from './mcp.ts';
 import { getRuntime } from './model-runtime.ts';
 import { cachedToolSpecs } from './tool-discovery.ts';
 import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
-import { taskPrompt } from './hub.ts';
+import { taskPrompt } from './hub/prompts.ts';
 import { asString, asStringList, asTextMap } from './agent-cards.ts';
 
 export { availableSkills };

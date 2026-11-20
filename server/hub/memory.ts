@@ -8,7 +8,7 @@ import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/
 import { join } from 'node:path';
 import { AGENTS_DIR } from '../paths.ts';
 import { clip, hubError, isTaskId } from './util.ts';
-import type { TaskEvidence, TaskOutcome } from '../hub.ts';
+import type { TaskEvidence, TaskOutcome } from './task-store.ts';
 
 /* ------------------------------ 岗位记忆与收尾（S3） ------------------------------ */
 

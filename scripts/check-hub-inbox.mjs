@@ -23,7 +23,10 @@ const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-inbox-'));
 process.env.PI_RUNTIME_DIR = sandbox;
 process.env.PI_HUB_DIR = join(sandbox, 'hub');
 
-const hub = await import(join(root, 'server/hub.ts'));
+const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
+const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
+const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
+const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 
 const failures = [];
 let passed = 0;
@@ -52,10 +55,10 @@ const say = (id, text, overrides = {}) => ({
 });
 
 await ok('消息按 id 去重，seq 单调递增', async () => {
-	await hub.appendInbox('s-inbox-1', say('msg-1', '第一句'));
-	await hub.appendInbox('s-inbox-1', say('msg-1', '重复投递'));
-	await hub.appendInbox('s-inbox-1', say('msg-2', '第二句'));
-	const entries = await hub.peekInbox('s-inbox-1', 10);
+	await hubInbox.appendInbox('s-inbox-1', say('msg-1', '第一句'));
+	await hubInbox.appendInbox('s-inbox-1', say('msg-1', '重复投递'));
+	await hubInbox.appendInbox('s-inbox-1', say('msg-2', '第二句'));
+	const entries = await hubInbox.peekInbox('s-inbox-1', 10);
 	assert.equal(entries.length, 2, '同 id 只留一条');
 	assert.deepEqual(
 		entries.map((entry) => entry.seq),
@@ -67,9 +70,9 @@ await ok('消息按 id 去重，seq 单调递增', async () => {
 });
 
 await ok('drain 全量返回，只有 report 按任务合并', async () => {
-	await hub.appendInbox('s-inbox-2', say('msg-a', '进度一'));
-	await hub.appendInbox('s-inbox-2', say('msg-b', '进度二'));
-	await hub.appendInbox('s-inbox-2', {
+	await hubInbox.appendInbox('s-inbox-2', say('msg-a', '进度一'));
+	await hubInbox.appendInbox('s-inbox-2', say('msg-b', '进度二'));
+	await hubInbox.appendInbox('s-inbox-2', {
 		v: 2,
 		id: 'msg-report-t-inbox-1-blocked',
 		kind: 'report',
@@ -80,7 +83,7 @@ await ok('drain 全量返回，只有 report 按任务合并', async () => {
 		outcome: 'blocked',
 		text: '卡住了',
 	});
-	await hub.appendInbox('s-inbox-2', {
+	await hubInbox.appendInbox('s-inbox-2', {
 		v: 2,
 		id: 'msg-report-t-inbox-1-done',
 		kind: 'report',
@@ -91,33 +94,33 @@ await ok('drain 全量返回，只有 report 按任务合并', async () => {
 		outcome: 'done',
 		text: '做完了',
 	});
-	const drained = await hub.drainInbox('s-inbox-2');
+	const drained = await hubInbox.drainInbox('s-inbox-2');
 	assert.equal(drained.length, 3, '两条 say 都要在，report 合成一条');
 	assert.deepEqual(
 		drained.filter((entry) => entry.kind === 'say').map((entry) => entry.text),
 		['进度一', '进度二'],
 	);
 	assert.equal(drained.find((entry) => entry.kind === 'report').outcome, 'done', 'report 取最新');
-	assert.equal((await hub.inboxCounts())['s-inbox-2'], undefined, '排空后这个会话归零');
+	assert.equal((await hubInbox.inboxCounts())['s-inbox-2'], undefined, '排空后这个会话归零');
 });
 
 await ok('peek 不消费；未读按条数算', async () => {
-	await hub.appendInbox('s-inbox-3', say('msg-x', '一'));
-	await hub.appendInbox('s-inbox-3', say('msg-y', '二'));
-	const peeked = await hub.peekInbox('s-inbox-3', 1);
+	await hubInbox.appendInbox('s-inbox-3', say('msg-x', '一'));
+	await hubInbox.appendInbox('s-inbox-3', say('msg-y', '二'));
+	const peeked = await hubInbox.peekInbox('s-inbox-3', 1);
 	assert.equal(peeked.length, 1, 'limit 生效');
 	assert.equal(peeked[0].text, '二', 'peek 取最近的');
-	assert.equal((await hub.inboxCounts())['s-inbox-3'], 2, 'peek 不能标记成已读');
-	await hub.drainInbox('s-inbox-3');
+	assert.equal((await hubInbox.inboxCounts())['s-inbox-3'], 2, 'peek 不能标记成已读');
+	await hubInbox.drainInbox('s-inbox-3');
 });
 
 await ok('v1 旧行：补 legacy id、当 report、仍然算未读', async () => {
-	await hub.appendInbox('s-inbox-4', { v: 1, taskId: 't-old', agent: 'agent-ci', outcome: 'done', text: '老结果', at: 1 });
-	const [entry] = await hub.peekInbox('s-inbox-4', 5);
+	await hubInbox.appendInbox('s-inbox-4', { v: 1, taskId: 't-old', agent: 'agent-ci', outcome: 'done', text: '老结果', at: 1 });
+	const [entry] = await hubInbox.peekInbox('s-inbox-4', 5);
 	assert.equal(entry.kind, 'report');
 	assert.match(entry.id, /^legacy-/);
-	assert.equal((await hub.inboxCounts())['s-inbox-4'], 1);
-	await hub.drainInbox('s-inbox-4');
+	assert.equal((await hubInbox.inboxCounts())['s-inbox-4'], 1);
+	await hubInbox.drainInbox('s-inbox-4');
 });
 
 /* ------------------------------- hub_say ------------------------------- */
@@ -139,7 +142,7 @@ const parentChat = {
 };
 
 function initSayHub() {
-	hub.initHub({
+	hubContracts.initHub({
 		registry: {
 			async start() {
 				throw new Error('not used');
@@ -166,90 +169,90 @@ function initSayHub() {
 
 await ok('hub_say：进父会话 inbox、默认不叫醒、不动任务状态', async () => {
 	initSayHub();
-	const task = await hub.createTask({
+	const task = await hubStore.createTask({
 		goal: '写点东西',
 		agent: 'agent-ci',
 		parent: { sessionId: 's-parent', agent: 'main' },
 		workspaceId: 'ws',
 	});
-	await hub.transition(task.id, 'running', { sessionId: 's-worker' });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-worker' });
 	const before = wakes;
-	const result = await hub.sayToTask({ text: '找到了：问题在 parser' }, { sessionId: 's-worker', taskId: task.id });
+	const result = await hubSpawn.sayToTask({ text: '找到了：问题在 parser' }, { sessionId: 's-worker', taskId: task.id });
 	assert.equal(result.notify, 'later');
 	assert.equal(wakes, before, 'later 不该叫醒');
-	const entries = await hub.peekInbox('s-parent', 10);
+	const entries = await hubInbox.peekInbox('s-parent', 10);
 	assert.equal(entries.length, 1);
 	assert.equal(entries[0].kind, 'say');
 	assert.equal(entries[0].taskId, task.id);
-	assert.equal((await hub.getTask(task.id)).status, 'running', 'say 不改任务状态');
-	await hub.drainInbox('s-parent');
+	assert.equal((await hubStore.getTask(task.id)).status, 'running', 'say 不改任务状态');
+	await hubInbox.drainInbox('s-parent');
 });
 
 await ok('hub_say：2 分钟窗口内合并成一条（保留最新 + 计数）', async () => {
 	initSayHub();
-	const task = await hub.createTask({ goal: '写点东西', agent: 'agent-ci', parent: { sessionId: 's-parent', agent: 'main' } });
-	await hub.transition(task.id, 'running', { sessionId: 's-worker' });
-	const first = await hub.sayToTask({ text: '第一步' }, { sessionId: 's-worker', taskId: task.id });
-	const second = await hub.sayToTask({ text: '第二步' }, { sessionId: 's-worker', taskId: task.id });
+	const task = await hubStore.createTask({ goal: '写点东西', agent: 'agent-ci', parent: { sessionId: 's-parent', agent: 'main' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-worker' });
+	const first = await hubSpawn.sayToTask({ text: '第一步' }, { sessionId: 's-worker', taskId: task.id });
+	const second = await hubSpawn.sayToTask({ text: '第二步' }, { sessionId: 's-worker', taskId: task.id });
 	assert.equal(second.merged, true);
 	assert.equal(second.id, first.id, '窗口内是同一条消息');
-	const entries = await hub.peekInbox('s-parent', 10);
+	const entries = await hubInbox.peekInbox('s-parent', 10);
 	assert.equal(entries.length, 1, '不该堆成两条');
 	assert.equal(entries[0].text, '第二步', '保留最新内容');
 	assert.equal(entries[0].merged, 2);
-	await hub.drainInbox('s-parent');
+	await hubInbox.drainInbox('s-parent');
 });
 
 await ok('hub_say：notify=now 立刻叫醒，配额用完降级成 later', async () => {
 	initSayHub();
-	const task = await hub.createTask({ goal: '写点东西', agent: 'agent-ci', parent: { sessionId: 's-parent', agent: 'main' } });
-	await hub.transition(task.id, 'running', { sessionId: 's-worker' });
+	const task = await hubStore.createTask({ goal: '写点东西', agent: 'agent-ci', parent: { sessionId: 's-parent', agent: 'main' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-worker' });
 	const before = wakes;
 	const results = [];
-	for (let index = 0; index < hub.HUB_LIMITS.nowQuota + 2; index += 1) {
-		results.push(await hub.sayToTask({ text: `第 ${index} 条`, notify: 'now' }, { sessionId: 's-worker', taskId: task.id }));
+	for (let index = 0; index < hubStore.HUB_LIMITS.nowQuota + 2; index += 1) {
+		results.push(await hubSpawn.sayToTask({ text: `第 ${index} 条`, notify: 'now' }, { sessionId: 's-worker', taskId: task.id }));
 	}
 	await new Promise((resolve) => setTimeout(resolve, 30));
-	assert.equal(wakes, before + hub.HUB_LIMITS.nowQuota, '只有配额内的会叫醒');
+	assert.equal(wakes, before + hubStore.HUB_LIMITS.nowQuota, '只有配额内的会叫醒');
 	assert.equal(results.at(-1).notify, 'later', '配额用完自动降级');
-	await hub.drainInbox('s-parent');
+	await hubInbox.drainInbox('s-parent');
 });
 
 await ok('hub_say：限长、限证据条数、密钥拒发', async () => {
 	initSayHub();
-	const task = await hub.createTask({ goal: '写点东西', agent: 'agent-ci', parent: { sessionId: 's-parent', agent: 'main' } });
-	await hub.transition(task.id, 'running', { sessionId: 's-worker' });
+	const task = await hubStore.createTask({ goal: '写点东西', agent: 'agent-ci', parent: { sessionId: 's-parent', agent: 'main' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-worker' });
 	const long = 'x'.repeat(900);
-	await hub.sayToTask(
+	await hubSpawn.sayToTask(
 		{
 			text: long,
 			evidence: Array.from({ length: 20 }, (_, index) => ({ kind: 'file', ref: `server/f${index}.ts` })),
 		},
 		{ sessionId: 's-worker', taskId: task.id },
 	);
-	const peeked = await hub.peekInbox('s-parent', 5);
+	const peeked = await hubInbox.peekInbox('s-parent', 5);
 	assert.equal(peeked.length, 1, `应该只有一条消息，实际 ${peeked.map((item) => `${item.id}:${item.text.slice(0, 20)}`).join(' | ')}`);
 	const [entry] = peeked;
 	assert.ok(entry.text.length <= 500, `文本要截到 500 字内，实际 ${entry.text.length}`);
 	assert.equal(entry.evidence.length, 8, '证据最多 8 条');
 	assert.equal(entry.evidence[0].kind, 'file');
 	await assert.rejects(
-		() => hub.sayToTask({ text: 'token 是 sk-abcdefghijklmnopqrstuvwx' }, { sessionId: 's-worker', taskId: task.id }),
+		() => hubSpawn.sayToTask({ text: 'token 是 sk-abcdefghijklmnopqrstuvwx' }, { sessionId: 's-worker', taskId: task.id }),
 		(error) => error?.code === 'E_SECRET',
 	);
-	await hub.drainInbox('s-parent');
+	await hubInbox.drainInbox('s-parent');
 });
 
 await ok('hub_say：不在班次里调用会被拒（身份零参数，但不是谁都能发）', async () => {
 	initSayHub();
 	await assert.rejects(
-		() => hub.sayToTask({ text: '我是谁' }, { sessionId: 's-other', taskId: null }),
+		() => hubSpawn.sayToTask({ text: '我是谁' }, { sessionId: 's-other', taskId: null }),
 		(error) => error?.code === 'E_NO_TASK',
 	);
 });
 
 await ok('唤醒文案是摘要：说清几条、谁发的，完整内容仍在 inbox', async () => {
-	const summary = hub.renderInboxSummary(
+	const summary = hubInbox.renderInboxSummary(
 		[
 			say('msg-s1', '第一行\n第二行不该出现', { taskId: 't-a' }),
 			{ v: 2, id: 'msg-r1', kind: 'report', seq: 2, at: Date.now(), taskId: 't-b', text: '做完了', outcome: 'done' },

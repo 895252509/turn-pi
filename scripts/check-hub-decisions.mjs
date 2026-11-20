@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 回归检查：决策请求的存储与状态机（`server/hub-decisions.ts`）。
+ * 回归检查：决策请求的存储与状态机（`server/hub/decisions.ts`）。
  *
  *   node scripts/check-hub-decisions.mjs
  *
@@ -22,7 +22,7 @@ const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-decisions-'));
 process.env.PI_RUNTIME_DIR = sandbox;
 process.env.PI_HUB_DECISIONS_DIR = join(sandbox, 'hub', 'decisions');
 
-const decisions = await import(join(root, 'server/hub-decisions.ts'));
+const decisions = await import(join(root, 'server/hub/decisions.ts'));
 
 const failures = [];
 let passed = 0;

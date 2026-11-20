@@ -5,7 +5,7 @@
  * 以前和 tool_call 闸门、payload 记录混在一个闭包里。这里只保留「决定注入什么」，
  * 是否注入、注入几次由 Chat 的状态决定（通过 InjectionState 传入）。
  */
-import { readMemoryDigest } from '../hub.ts';
+import { readMemoryDigest } from '../hub/memory.ts';
 import { customMessageText } from './history.ts';
 
 export interface InjectionState {

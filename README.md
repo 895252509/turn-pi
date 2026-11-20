@@ -173,6 +173,9 @@ npm run check:server-undefined # server 里用了但没导入的标识符（tsc 
 
 ## 文档
 
+- `GLOSSARY.md` —— 领域术语表（写代码/写文档前先对一遍说法）
+- `docs/adr/` —— 架构决策记录（为什么这么切边界）
+
 | 文档 | 内容 |
 |---|---|
 | [`docs/mcp.md`](docs/mcp.md) | MCP 接入与管理面 |

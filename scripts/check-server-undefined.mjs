@@ -14,8 +14,9 @@
  * 共同点：`scripts/check-server.mjs` 只做语法检查（Node 的 strip-types），看不见"标识符不存在"；
  * 而这类错误只有真的执行到那一行才会抛。tsc 的 TS2304 是唯一能在合并前抓住它的手段。
  *
- * 其余类型错误（TS2322 赋值不匹配、TS2345 参数签名等）是历史遗留，运行时不炸，
- * 这里只打印计数、不阻断 —— 免得一上来就把 CI 全红掉，反而没人看。
+ * 其余类型错误（TS2322 赋值不匹配、TS2345 参数签名等）是历史遗留，运行时不炸。
+ * 它们**不阻断**，但走棘轮（ratchet）：预算写死在 MAX_OTHER，只许降不许升。
+ * 没有棘轮的话「今天 30、明天 45」也没人发现，预算就会慢慢变成装饰。
  */
 
 import { spawnSync } from 'node:child_process';
@@ -23,6 +24,12 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+/**
+ * 历史类型错误预算：当前数量。修好一批就把这个数字调小（只降不升）。
+ * 调大的唯一理由是「新增的错误必须存在」，那种情况应该先讨论要不要它。
+ */
+const MAX_OTHER = 30;
 
 const args = [
 	'--noEmit',
@@ -62,6 +69,17 @@ if (undefinedLines.length) {
 	process.exit(1);
 }
 
+if (otherCount > MAX_OTHER) {
+	console.error(
+		`历史类型错误从 ${MAX_OTHER} 涨到 ${otherCount}：新增的 ${otherCount - MAX_OTHER} 条要修掉，` +
+			'或者说明为什么它必须存在（预算只降不升，见 MAX_OTHER）',
+	);
+	const added = lines.filter((line) => !/error TS(2304|2552)/.test(line));
+	for (const line of added.slice(0, 10)) console.error('  ' + line.trim());
+	process.exit(1);
+}
+
 console.log(
-	'ok: server 没有未定义标识符' + (otherCount ? `（另有 ${otherCount} 个历史类型错误，不阻断）` : ''),
+	'ok: server 没有未定义标识符' +
+		(otherCount ? `（历史类型错误 ${otherCount}/${MAX_OTHER}，预算只降不升）` : ''),
 );

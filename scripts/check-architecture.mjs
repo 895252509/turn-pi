@@ -81,7 +81,7 @@ function lineOf(text, index) {
 
 // ── R2：hub/* 不得 import chat/* / agents.ts ────────────────────────────────
 {
-	const hubFiles = files.filter((file) => rel(file).startsWith('server/hub/') || rel(file) === 'server/hub.ts');
+	const hubFiles = files.filter((file) => rel(file).startsWith('server/hub/'));
 	let violated = 0;
 	for (const file of hubFiles) {
 		const text = source.get(file);
