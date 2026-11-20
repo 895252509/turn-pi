@@ -257,6 +257,8 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 
 ### P4 交卷 / 验收 / 收尾（L）
 
+> 进度：P4-1 ✅、P4-2 ✅、P4-5 ✅（`check:hub-accept` 7 项）；P4-3 只有骨架（记忆 → done，**不删 worktree**——没有 merge 就删等于丢活）；P4-4 merge 原语、P4-6 reconcile 扩展待做。
+
 - P4-1 `hub_report` → `reported`（可多次，最后一次为准）；终态后 late report 标 `late`，不改状态。
 - P4-2 `hub_accept`：accept → `closing`；reject → `running` + 反馈，`rejects++`。
 - P4-3 `closing` 流水线（freeze → verify → merge → remove → memory → archive）+ `task.closing` 记账 + 幂等。

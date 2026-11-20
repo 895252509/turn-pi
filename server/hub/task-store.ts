@@ -16,6 +16,10 @@ export type TaskStatus =
 	| 'blocked'
 	/** 预算用尽：停在这里等用户决定（加时 / 收尾 / 放弃），不是失败。 */
 	| 'exhausted'
+	/** 已交卷，等验收（P4-1）：worker 认为做完了，但还没被接受。 */
+	| 'reported'
+	/** 验收通过、正在收尾（P4-2/P4-3）：merge / 清理 / 写记忆，幂等可续。 */
+	| 'closing'
 	| 'done'
 	| 'failed'
 	| 'cancelled'
@@ -48,6 +52,8 @@ export interface TaskResult {
 	tools: string[];
 	evidence: TaskEvidence[];
 	cost?: { tokens?: number; ms?: number };
+	/** 终态之后才到的交卷（P4-1）：记下来但不改状态。 */
+	late?: boolean;
 }
 
 export type IsolationMode = 'worktree' | 'shared';
@@ -99,6 +105,8 @@ export interface Task {
 	endedAt: number | null;
 	budget: TaskBudget;
 	usage: TaskUsage;
+	/** 被打回重做的次数（P4-2）；验收时用来判断是不是反复不过。 */
+	rejects: number;
 	result: TaskResult | null;
 	/** 结果进收件箱的时间；null = 还没投递。 */
 	inboxedAt: number | null;
@@ -133,6 +141,8 @@ const STATUSES: readonly TaskStatus[] = [
 	'waiting',
 	'blocked',
 	'exhausted',
+	'reported',
+	'closing',
 	'done',
 	'failed',
 	'cancelled',
@@ -142,14 +152,18 @@ const STATUSES: readonly TaskStatus[] = [
 /** 终态：不可再变；任务文件保留，会话文件也保留。 */
 const TERMINAL: readonly TaskStatus[] = ['done', 'failed', 'cancelled'];
 /** 活班次：占并发额度。interrupted 不算 —— 进程已经没了。 */
-const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked', 'exhausted'];
+const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked', 'exhausted', 'closing'];
 
 /** 只允许这些边；其余一律 E_TRANSITION（状态机写死，避免「顺手」跳状态）。 */
 const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	queued: ['running', 'cancelled', 'interrupted'],
-	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted'],
+	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted', 'reported'],
 	// exhausted = 等用户决定：加时回 running，放弃走 cancelled；也能被进程重启打断。
 	exhausted: ['running', 'cancelled', 'interrupted'],
+	// reported = 交卷待验收：可重复交卷（最后一次为准），也可被打回重做。
+	reported: ['reported', 'closing', 'running', 'cancelled', 'interrupted', 'failed'],
+	// closing = 收尾流水线：每步幂等，重启后能接着做；失败就落到 failed。
+	closing: ['closing', 'done', 'failed', 'cancelled', 'interrupted'],
 	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
 	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
 	blocked: ['running', 'cancelled', 'failed'],
@@ -279,6 +293,7 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 			tokens: Number.isFinite(raw.usage?.tokens) ? Number(raw.usage.tokens) : null,
 			calls: Number(raw.usage?.calls) || 0,
 		},
+		rejects: Number(raw.rejects) || 0,
 		result: raw.result && typeof raw.result === 'object' ? (raw.result as TaskResult) : null,
 		inboxedAt: Number(raw.inboxedAt) || null,
 		nudgedAt: Number(raw.nudgedAt) || null,
@@ -430,6 +445,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 			maxTokens: positiveInt(input.budget?.maxTokens, HUB_LIMITS.taskMaxTokens),
 		},
 		usage: { tokens: null, calls: 0 },
+		rejects: 0,
 		result: null,
 		inboxedAt: null,
 		nudgedAt: null,

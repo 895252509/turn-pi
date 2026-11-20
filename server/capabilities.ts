@@ -89,6 +89,12 @@ const RULES: Rule[] = [
 	},
 	{
 		mode: 'grant',
+		tool: 'hub_accept',
+		when: (facts) => facts.cardKind === 'orchestrator',
+		reason: 'no-task',
+	},
+	{
+		mode: 'grant',
 		tool: 'hub_ask',
 		when: (facts) => Boolean(facts.taskId) || facts.cardKind === 'orchestrator',
 		reason: 'no-task',

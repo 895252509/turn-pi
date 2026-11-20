@@ -805,14 +805,40 @@ function usageTotal(usage: number | { total?: number } | undefined): number | un
 export async function reportTask(
 	input: ReportInput,
 	caller: { sessionId: string; taskId: string },
-): Promise<{ taskId: string; status: TaskStatus }> {
+): Promise<{ taskId: string; status: TaskStatus; late?: boolean }> {
 	const { registry, emit } = deps();
 	const task = await getTask(caller.taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${caller.taskId}`);
 	if (task.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己的班次收尾');
-	if (isTerminal(task.status)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再 report`);
 	const result = normalizeReport(input);
-	const status: TaskStatus = result.outcome === 'blocked' ? 'blocked' : result.outcome === 'failed' ? 'failed' : 'done';
+
+	// 终态之后的迟到交卷（P4-1）：记下来、通知派活者，但不改状态。
+	// 以前这里抛 E_TERMINAL，结果直接丢掉——人看到的还是取消前的旧结论。
+	if (isTerminal(task.status)) {
+		const late = await patchTask(task.id, {
+			result: { ...(task.result ?? result), late: true },
+		}).catch(() => undefined);
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-late-${task.id}-${Date.now()}`,
+			kind: 'system',
+			seq: 0,
+			at: Date.now(),
+			taskId: task.id,
+			agent: task.agent,
+			text: `迟到的交卷（任务已 ${task.status}）：${clip(result.did, 300)}`,
+		}).catch(() => undefined);
+		if (late) {
+			emit('hub_task', { type: 'late_report', task: taskView(late) });
+			return { taskId: late.id, status: late.status, late: true };
+		}
+		return { taskId: task.id, status: task.status, late: true };
+	}
+
+	// 交卷 ≠ 验收（P4-1）：done/partial 交给 `hub_accept` 决定是否收尾；
+	// blocked/failed 是 worker 自己认输，仍然是终态。
+	const status: TaskStatus =
+		result.outcome === 'blocked' ? 'blocked' : result.outcome === 'failed' ? 'failed' : 'reported';
 	const now = Date.now();
 
 	const chat = registry.find(caller.sessionId);
@@ -828,7 +854,9 @@ export async function reportTask(
 		// 提交前必须成功的写入：失败时任务仍在 running，worker 可以重试。
 		// journal 按 taskId+outcome 去重，inbox 按 message id 去重，重试不会写两遍。
 		beforeCommit: async () => {
-			await appendMemoryEntry({
+			// 记忆只记「真正结束」的失败/阻塞；正常交卷的记忆在验收通过时写（P4-5），
+			// 打回的稿子不该进岗位记忆。
+			if (result.outcome === 'blocked' || result.outcome === 'failed') await appendMemoryEntry({
 				v: 1,
 				ts: now,
 				taskId: task.id,

@@ -53,6 +53,7 @@ jobs:
           npm run --silent check:hub-budget
           npm run --silent check:hub-exhausted
           npm run --silent check:hub-aging
+          npm run --silent check:hub-accept
           npm run --silent check:chat-golden
           npm run --silent check:session-claim
           npm run --silent check:turn-context

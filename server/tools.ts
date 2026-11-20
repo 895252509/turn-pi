@@ -285,6 +285,8 @@ export function applyToolFacts(
 		{ name: 'hub_ask', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_answer', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_forward', allow: Boolean(facts.taskId) || isOrchestrator },
+		// 验收只有主脑能做：它是「谁派的活谁验收」的那一方。
+		{ name: 'hub_accept', allow: isOrchestrator },
 	];
 	for (const { name, allow } of taskFacts) {
 		if (!byName.has(name)) continue;
