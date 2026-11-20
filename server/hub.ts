@@ -62,6 +62,7 @@ export { isTaskId, newTaskId } from './hub/util.ts';
 import { deps, initHub } from './hub/contracts.ts';
 import { emitTask, taskView, wakeSession } from './hub/spawn.ts';
 export * from './hub/spawn.ts';
+export * from './hub/prompts.ts';
 export * from './hub/contracts.ts';
 import {
 	HUB_LIMITS,

@@ -21,6 +21,7 @@ import {
 import type { Task, TaskStatus } from './task-store.ts';
 import { deps } from './contracts.ts';
 import { clip, hubError } from './util.ts';
+import { taskPrompt } from './prompts.ts';
 import { randomBytes } from 'node:crypto';
 import { SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
 import { commitTask } from './lifecycle.ts';
@@ -162,18 +163,6 @@ export function taskView(task: Task): TaskView {
 }
 
 /** 班次的首条消息：任务本身 + 收尾要求。预览靠它展示"派活时模型到底看到什么"。 */
-export function taskPrompt(task: Pick<Task, 'id' | 'title' | 'goal'>): string {
-	return [
-		`任务 ${task.id}：${task.title}`,
-		'',
-		task.goal,
-		'',
-		'你是这个任务的执行者：只做这件事，不顺手扩大范围；需要人决定就停下来说明原因。',
-		'收尾必须调用 hub_report：写下结论、做法、踩过的坑和用到的工具组合；不调用任务会一直停在 running。',
-		'如果这次学到可复用的做法/坑，收尾前用 hub_memory 更新 MEMORY.md；它只对下一个班次生效。',
-	].join('\n');
-}
-
 function clipError(error: unknown): string {
 	return clip(error instanceof Error ? error.message : String(error), 500);
 }

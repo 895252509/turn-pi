@@ -794,10 +794,13 @@ export class Chat {
 
 	/** facts 的唯一求值点：热刷新与建会话用的是同一份，不再各写一遍。 */
 	private capabilityFacts(): CapabilityFacts {
+		const readonly = this.readonlyWorkspace();
 		return {
-			readonly: this.readonlyWorkspace(),
+			readonly,
 			codemode: this.codemode,
-			mcpEnabled: MCP_ENABLED,
+			// MCP 与只读是同一个事实：只读工作区不接 MCP（会绕开 WRITE_TOOLS 过滤），
+			// 所以 allowlist 也不该留 MCP 工具名。以前 loader 与 facts 各算一次，会不一致。
+			mcpEnabled: MCP_ENABLED && !readonly,
 			taskId: this.taskId,
 			cardKind: this.card?.kind,
 			memoryAgentId: this.memoryAgentId(),
@@ -1110,12 +1113,12 @@ export class Chat {
 			facts: {
 				readonly: this.readonlyWorkspace(),
 				codemode: this.codemode,
-				mcpEnabled: MCP_ENABLED,
+				mcpEnabled: MCP_ENABLED && !this.readonlyWorkspace(),
 				taskId: this.taskId,
 				cardKind: this.card?.kind,
 				memoryAgentId: this.memoryAgentId(),
 			},
-			// 只读工作区里 MCP 会绕开 WRITE_TOOLS 过滤（server/workspaces.ts:501），直接整块不接。
+			// 与会话事实同一个判断，别再各算一次。
 			mcpEnabled: MCP_ENABLED && !this.readonlyWorkspace(),
 			customToolsHost,
 			sessionManager,
