@@ -5,7 +5,7 @@
  * 所以它依赖 spawn 的 `wakeSession` 与 task-store，而不反过来。
  */
 import type { Task, TaskOutcome } from './task-store.ts';
-import { HUB_LIMITS, getTask, isActive, isTerminal, listTasks, transition } from './task-store.ts';
+import { HUB_LIMITS, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
@@ -13,6 +13,7 @@ import { readMemoryEntries } from './memory.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask, taskView, wakeSession } from './spawn.ts';
 import { BUDGET_EXTEND_MS, budgetChoice } from './budget.ts';
+import { runClosing } from './closing.ts';
 import {
 	DECISIONS_DIR,
 	assertCanAnswer,
@@ -421,7 +422,11 @@ export async function answerDecisions(
 			// 预算是「人替任务做的决定」：任务在 exhausted，不是等待交棒，走自己的恢复路径。
 			const task = await getTask(requests[0].from.taskId);
 			if (task?.status === 'exhausted') await resumeExhausted(task, requests);
-			else await deliverBatch(requests);
+			else if (task?.status === 'closing') {
+				// 收尾步骤问的问题：答案落定后清掉等待，重跑同一步（P4-3）。
+				await patchTask(task.id, { waitingOn: null });
+				await runClosing(task.id);
+			} else await deliverBatch(requests);
 		} else {
 			// 没有任务的会话（主脑）问的问题：答案直接开它新一轮。
 			await deliverToSession(requests[0].from.sessionId, requests[0].from.agent, renderDecisionResume(requests));

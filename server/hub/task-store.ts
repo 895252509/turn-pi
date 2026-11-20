@@ -44,6 +44,16 @@ export interface TaskEvidence {
 }
 
 /** 收尾自述；S3 由 `hub_report` 写入，S1 只保留结构。 */
+/** 收尾游标：只记「做到哪了」，步骤自己怎么实现不在这里。 */
+export interface TaskClosing {
+	/** 下一步要跑的步骤名；等于步骤表末尾之后表示只剩终态。 */
+	step: string;
+	/** 当前步骤已经重试几次（成功推进就清零）。 */
+	retries: number;
+	/** 步骤之间的交接数据（merge commit、冲突文件…）。 */
+	data?: Record<string, unknown>;
+}
+
 export interface TaskResult {
 	outcome: TaskOutcome;
 	did: string;
@@ -107,6 +117,8 @@ export interface Task {
 	usage: TaskUsage;
 	/** 被打回重做的次数（P4-2）；验收时用来判断是不是反复不过。 */
 	rejects: number;
+	/** 收尾流水线的游标（P4-3）：停在哪一步、重试了几次、步骤留下的数据。 */
+	closing: TaskClosing | null;
 	result: TaskResult | null;
 	/** 结果进收件箱的时间；null = 还没投递。 */
 	inboxedAt: number | null;
@@ -166,7 +178,7 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	closing: ['closing', 'done', 'failed', 'cancelled', 'interrupted'],
 	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
 	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
-	blocked: ['running', 'cancelled', 'failed'],
+	blocked: ['running', 'closing', 'cancelled', 'failed'],
 	interrupted: ['running', 'cancelled'],
 	done: [],
 	failed: [],
@@ -294,6 +306,14 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 			calls: Number(raw.usage?.calls) || 0,
 		},
 		rejects: Number(raw.rejects) || 0,
+		closing:
+			raw.closing && typeof raw.closing === 'object' && typeof raw.closing.step === 'string'
+				? {
+						step: raw.closing.step,
+						retries: Number(raw.closing.retries) || 0,
+						...(raw.closing.data && typeof raw.closing.data === 'object' ? { data: raw.closing.data } : {}),
+					}
+				: null,
 		result: raw.result && typeof raw.result === 'object' ? (raw.result as TaskResult) : null,
 		inboxedAt: Number(raw.inboxedAt) || null,
 		nudgedAt: Number(raw.nudgedAt) || null,
@@ -446,6 +466,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		},
 		usage: { tokens: null, calls: 0 },
 		rejects: 0,
+		closing: null,
 		result: null,
 		inboxedAt: null,
 		nudgedAt: null,

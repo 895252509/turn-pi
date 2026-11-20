@@ -97,6 +97,7 @@ check:
 	@node scripts/check-hub-exhausted.mjs
 	@node scripts/check-hub-aging.mjs
 	@node scripts/check-hub-accept.mjs
+	@node scripts/check-closing-driver.mjs
 	@node scripts/check-chat-golden.mjs
 	@node scripts/check-session-claim.mjs
 	@node scripts/check-turn-context.mjs

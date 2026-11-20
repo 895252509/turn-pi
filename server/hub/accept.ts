@@ -16,7 +16,7 @@
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { appendInbox } from './inbox.ts';
-import { appendMemoryEntry } from './memory.ts';
+import { runClosing } from './closing.ts';
 import { emitTask } from './task-view.ts';
 import { getTask, transition } from './task-store.ts';
 import type { Task } from './task-store.ts';
@@ -51,47 +51,21 @@ function assertParent(task: Task, caller: { sessionId: string }): void {
 	}
 }
 
-/** 收尾流水线：每步幂等，失败就落 failed（P4-3 再加 freeze/verify/merge）。 */
-async function closingPipeline(task: Task): Promise<Task> {
-	// 1. 记忆（P4-5）：只写验收通过的那一版；打回过的稿子不进岗位记忆。
-	if (task.result) {
-		await appendMemoryEntry({
-			v: 1,
-			ts: Date.now(),
-			taskId: task.id,
-			agent: task.agent,
-			workspaceId: task.workspaceId,
-			outcome: task.result.outcome,
-			did: task.result.did,
-			how: task.result.how,
-			pitfalls: task.result.pitfalls,
-			tools: task.result.tools,
-			evidence: task.result.evidence,
-			...(task.result.cost ? { cost: task.result.cost } : {}),
-		}).catch(() => undefined);
-	}
-	// 2. 终态。
-	const done = await transition(task.id, 'done', { endedAt: Date.now(), waitingOn: null });
-	emitTask(done, 'done');
-	return done;
-}
-
 /** 验收通过：reported → closing → done。重复调用直接返回已完成的任务（幂等）。 */
 export async function acceptTask(taskId: string, caller: { sessionId: string }): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	assertParent(task, caller);
 	if (task.status === 'done') return task;
-	if (task.status === 'closing') return closingPipeline(task);
+	if (task.status === 'closing') return runClosing(task.id);
 	if (task.status !== 'reported') {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能验收`);
 	}
-	const closing = await transition(task.id, 'closing', { waitingOn: null });
-	emitTask(closing, 'closing');
 	try {
-		return await closingPipeline(closing);
+		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。
+		return await runClosing(task.id);
 	} catch (error) {
-		const failed = await transition(closing.id, 'failed', {
+		const failed = await transition(task.id, 'failed', {
 			error: `收尾失败：${clip(error instanceof Error ? error.message : String(error), 300)}`,
 		}).catch(() => undefined);
 		if (failed) emitTask(failed, 'failed');
