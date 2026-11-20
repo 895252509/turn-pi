@@ -187,6 +187,32 @@ await ok('放弃：任务取消，派活者收到系统消息', async () => {
 	);
 });
 
+await ok('重启后：已有的卡不重建（P3-5）', async () => {
+	const task = await running('重启后有卡', 's-restart-card');
+	await hubSpawn.sweepHubTimeouts(Date.now());
+	const first = (await hubStore.getTask(task.id)).waitingOn.ref;
+	// 模拟重启：重新扫盘，内存索引按磁盘重建。
+	await hubStore.loadTasks();
+	const reloaded = await hubStore.getTask(task.id);
+	assert.equal(reloaded.status, 'exhausted');
+	assert.equal(reloaded.activeMs, 5_000, 'activeMs 要留着，不能重启就清零');
+	assert.equal(reloaded.waitingOn?.ref, first, 'batchId 要留着');
+	// 重启后的 sweep 只补建缺失的卡，不会再造一张。
+	await hubSpawn.sweepHubTimeouts(Date.now());
+	assert.equal((await hubStore.getTask(task.id)).waitingOn.ref, first);
+});
+
+await ok('重启后：旧卡还能答，答案照样生效（P3-5）', async () => {
+	const task = await running('重启后答题', 's-restart-answer');
+	await hubSpawn.sweepHubTimeouts(Date.now());
+	const { requests } = await batchOf(task.id);
+	await hubStore.loadTasks();
+	await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['extend'] }, { sessionId: 'web-user', kind: 'user' });
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'running');
+	assert.equal(after.budget.maxMs, 1_000 + hubBudget.BUDGET_EXTEND_MS);
+});
+
 await ok('重启对账：exhausted 不算中断，activeMs 保留', async () => {
 	const task = await running('重启', 's-restart');
 	await hubStore.transition(task.id, 'exhausted', { error: 'budget' });
