@@ -181,6 +181,21 @@ try {
 	}
 	ok('预览：没钉技能 = 没有按需技能（全局组合已拆）', asWorker.compositionSkills.length === 0, JSON.stringify(asWorker.compositionSkills));
 	ok('预览：技能不注入正文（skills 桶恒 0）', asWorker.tokens.skills === 0 && asWorker.chars.skills === 0, JSON.stringify(asWorker.tokens));
+	// 岗位被删 / CARD 读不到：重开不能假成功，必须回落并且留痕（chat.ts 的 stderr 告警）。
+	const ghost = await Chat.create({
+		id: `assembly-ghost-${Date.now()}`,
+		agentId: 'ghost-agent',
+		domain: 'general',
+		card: { id: 'ghost-template', tools: ['read'], prompt: 'ghost' },
+	});
+	const ghostPath = ghost.sessionPath;
+	ghost.dispose('check-assembly');
+	const reopened = await Chat.create({ id: `assembly-ghost-open-${Date.now()}`, agentId: 'ghost-agent', domain: 'general', sessionPath: ghostPath });
+	try {
+		ok('缺卡重开：回落到环境工具集且不抛错', reopened.card === undefined, JSON.stringify(reopened.card?.id ?? null));
+	} finally {
+		reopened.dispose('check-assembly');
+	}
 } catch (error) {
 	const message = error instanceof Error ? error.message : String(error);
 	if (/Model not available|credential|runtime|未知工作区|不可用/i.test(message)) {

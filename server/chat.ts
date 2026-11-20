@@ -664,6 +664,13 @@ export class Chat {
 			const templateId = await readTemplateId(options.sessionPath);
 			if (templateId && !options.card) {
 				chat.card = (await cardById(templateId).catch(() => undefined)) ?? undefined;
+				// 岗位被删 / CARD 坏了：不能静默退回环境工具集。会话会照常打开，但
+				// hub_memory、技能、段表全部消失——必须留下可见的痕迹。
+				if (!chat.card) {
+					process.stderr.write(
+						`[chat ${options.id}] 模板 ${templateId} 不存在或读取失败：本会话按环境默认工具集装载（技能/记忆/段表不会生效）\n`,
+					);
+				}
 			}
 			// 没有 template entry（默认会话 / 统一前的旧会话）= 环境工具集。
 			if (!templateId && !options.card) {
