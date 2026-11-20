@@ -368,7 +368,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 
 | 检查 | 现象 | 归属 |
 |---|---|---|
-| `check-tools` | 环境卡 `model/thinking` 断言失败（宿主机 runtime 里已有 environment CARD） | 重构前就红（S1 前已验证） |
+| `check-tools` | ~~环境卡 model/thinking 断言失败~~ → 已修：检查改用临时 `PI_RUNTIME_DIR`，不再读宿主机 runtime | S6 已修 |
 | `check-workspace-tools` | `chat.setTools is not a function`（脚本引用了已移除的 API） | 重构前就红，S6 一并修 |
 | `check-hub` | “P0 取消与新派活并发”偶发失败（FIFO 时序），重跑稳定通过 | 既有 flake，与重构无关 |
 

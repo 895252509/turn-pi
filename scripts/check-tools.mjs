@@ -14,6 +14,14 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+// 隔离运行态：environmentCard() 会读 <runtime>/agents/environment/CARD.md。
+// 宿主机上如果已经存过一张环境卡，检查就会读到它而不是代码默认值 —— 这不是回归，是脏环境。
+process.env.PI_RUNTIME_DIR = await (async () => {
+	const { mkdtemp } = await import('node:fs/promises');
+	const { tmpdir } = await import('node:os');
+	return mkdtemp(join(tmpdir(), 'turn-pi-tools-'));
+})();
 const {
 	CUSTOM_TOOL_META,
 	CUSTOM_TOOL_META_RAW,
