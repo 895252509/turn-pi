@@ -11,7 +11,7 @@
  */
 
 import { CUSTOM_TOOL_META } from './custom-tools.ts';
-import type { ToolMeta, ToolSpec, ToolTag } from './tool-types.ts';
+import type { ToolKind, ToolMeta, ToolSpec, ToolTag } from './tool-types.ts';
 
 /**
  * 内置基础工具。名字与 SDK 的 base tools 一致；`defaultOn` 只表示代码默认值，

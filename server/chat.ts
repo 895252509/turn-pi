@@ -55,7 +55,8 @@ export { readCodemodeMode, readHubTaskId, readTemplateId } from './chat/session-
 import { createPayloadRecorder } from './chat/payload.ts';
 import { createInjectionHooks } from './chat/injection.ts';
 import { createSessionBridge } from './chat/bridge.ts';
-import { buildStepContext, buildTrajectory, contextBreakdown, contextChars, customMessageText, historyFromEntries, historyFromMessages, messagesAsEntries, skillListingText } from './chat/history.ts';
+import { buildStepContext, buildTrajectory, clipText, contextBreakdown, contextChars, customMessageText, editPatchOf, historyFromEntries, historyFromMessages, messagesAsEntries, nestedCallsOf, skillListingText, textBlocks, timestampMs, toolArgsFor, userMessageText } from './chat/history.ts';
+import type { HistoryMessage } from './chat/history.ts';
 import {
 	bindWorktreeSession,
 	createWorktree,

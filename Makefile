@@ -80,12 +80,15 @@ docker-cli:
 # check-routes：语法没问题但路由被删（页面报 405），只有它能抓到。
 # check-hub-ticker：语法没问题但 ticker 里调了未定义的函数（启动 60 秒后崩），
 # 只有真的跑一跳才能发现。
+# check-server-undefined：语法没问题但用了没导入的标识符（重构搬函数时的经典漏项），
+# 只有 tsc 的 TS2304 能提前抓到。
 check:
 	@node --experimental-strip-types --no-warnings scripts/check-server.mjs
 	@node --experimental-strip-types --no-warnings scripts/check-search.mjs
 	@node scripts/check-shared-sections.mjs
 	@node scripts/check-routes.mjs
 	@node scripts/check-hub-ticker.mjs
+	@node scripts/check-server-undefined.mjs
 
 check-web:
 	@npm run check:web

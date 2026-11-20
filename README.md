@@ -150,6 +150,7 @@ npm run check:git-panel     # Git tab 数据装配 + diff 接口
 npm run check:diff          # unified diff 解析（行号/增删/二进制）
 npm run check:worktree-deps # worktree 依赖共享
 npm run check:hub-ticker    # 中枢心跳真跑一跳（抓 ticker 里调未定义函数这类只在运行时才炸的 bug）
+npm run check:server-undefined # server 里用了但没导入的标识符（tsc TS2304，重构搬函数必查）
 ```
 
 ## 已知限制

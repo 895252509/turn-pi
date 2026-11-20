@@ -32,6 +32,10 @@ jobs:
       - name: 路由表
         run: node scripts/check-routes.mjs
 
+      # 用了但没导入的标识符（TS2304）：重构搬函数时的经典漏项，运行时才抛 ReferenceError
+      - name: 未定义标识符
+        run: node scripts/check-server-undefined.mjs
+
       - name: 联网搜索/抓取离线回归
         run: node scripts/check-search.mjs
 

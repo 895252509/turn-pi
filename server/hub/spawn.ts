@@ -18,14 +18,26 @@ import {
 	saveTask,
 	transition,
 } from './task-store.ts';
-import type { Task, TaskStatus } from './task-store.ts';
+import type {
+	IsolationMode,
+	Task,
+	TaskBudget,
+	TaskIsolation,
+	TaskOutcome,
+	TaskResult,
+	TaskStatus,
+	TaskUsage,
+	TaskWaitingOn,
+} from './task-store.ts';
 import { deps } from './contracts.ts';
+import type { HubCard, HubChat } from './contracts.ts';
 import { clip, hubError } from './util.ts';
 import { taskPrompt } from './prompts.ts';
 import { randomBytes } from 'node:crypto';
 import { SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
 import { commitTask } from './lifecycle.ts';
 import { appendInbox, normalizeEvidence, upsertInboxEntry } from './inbox.ts';
+import type { InboxEntry } from './inbox.ts';
 
 /* ------------------------------ 纯判定 ------------------------------ */
 

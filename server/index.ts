@@ -555,7 +555,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				const agentsWithFlags = agents.map((agent) => ({
 					...agent,
 					// 配置里找不到的服务器按 codemode 处理：宁可多要求脚本，也不要"选上了却调不到"。
-					requiresCodemode: (agent.mcp ?? []).some((name) => exposure.get(name) ?? true),
+					requiresCodemode: (agent.mcp ?? []).some((name) => needsCodemode.get(name) ?? true),
 				}));
 				return json(res, 200, {
 					agents: agentsWithFlags,

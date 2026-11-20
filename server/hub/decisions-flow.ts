@@ -4,7 +4,7 @@
  * 存储与状态机在 `hub/decisions.ts`；这里只做「把落定的答案送回 origin」这一层编排，
  * 所以它依赖 spawn 的 `wakeSession` 与 task-store，而不反过来。
  */
-import type { Task } from './task-store.ts';
+import type { Task, TaskOutcome } from './task-store.ts';
 import { HUB_LIMITS, getTask, isActive, isTerminal, listTasks, transition } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 import { deps } from './contracts.ts';
