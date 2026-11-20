@@ -51,6 +51,7 @@ jobs:
           # 2026-11-20 PR #100 就是这样在合并后 60 秒把服务搞崩的
           npm run --silent check:hub-ticker
           npm run --silent check:hub-budget
+          npm run --silent check:chat-golden
           npm run --silent check:history
           npm run --silent check:credentials
           npm run --silent check:workspace-tools
