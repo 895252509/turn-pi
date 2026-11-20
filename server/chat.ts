@@ -56,6 +56,7 @@ import {
 } from './chat/session-meta.ts';
 export { readCodemodeMode, readHubTaskId, readTemplateId } from './chat/session-meta.ts';
 import { createPayloadRecorder } from './chat/payload.ts';
+import { createInjectionHooks } from './chat/injection.ts';
 import { buildStepContext, buildTrajectory, contextBreakdown, contextChars, customMessageText, historyFromEntries, historyFromMessages, messagesAsEntries, skillListingText } from './chat/history.ts';
 import {
 	bindWorktreeSession,
@@ -978,6 +979,17 @@ export class Chat {
 			this.workspaceId = (workspaceForCwd(this.cwd) ?? (await ensureWorkspaceForCwd(this.cwd)))?.id;
 		}
 
+		const inject = createInjectionHooks({
+			referenceContext: () => this.pendingReferenceContext,
+			hubContext: () => this.pendingHubContext,
+			memoryAgentId: () => this.memoryAgentId(),
+			memoryInjected: () => this.memoryInjected,
+			markMemoryInjected: () => {
+				this.memoryInjected = true;
+			},
+			messages: () => this.session?.messages ?? [],
+		});
+
 		const injector = (pi: any) => {
 			// worktree 共享主工作区依赖：在这里安装会写穿到主工作区，先拦住（见 docs/worktree-deps.md）。
 			pi.on('tool_call', async (event: any) => {
@@ -1018,42 +1030,10 @@ export class Chat {
 				}
 				this.emitStats();
 			});
-			// @ 会话引用：隐藏 custom_message，不计入可见历史，但会进入本轮模型上下文。
-			pi.on('before_agent_start', async () => {
-				const content = this.pendingReferenceContext;
-				if (!content) return;
-				return {
-					message: {
-						customType: 'session-references',
-						display: false,
-						content,
-					},
-				};
-			});
-			// 岗位记忆：一个会话只注入一次（会话开始时的快照）；中途 hub_memory 写的内容
-			// 靠工具结果本身进上下文，不再重复注入。重开后如果内容变了，会再注入一版。
-			pi.on('before_agent_start', async () => {
-				if (this.memoryInjected) return;
-				this.memoryInjected = true;
-				const agentId = this.memoryAgentId();
-				if (!agentId) return;
-				const content = await readMemoryDigest(agentId).catch(() => undefined);
-				if (!content) return;
-				const already = (this.session?.messages ?? []).some(
-					(message: any) =>
-						message?.role === 'custom' &&
-						message?.customType === 'agent-memory' &&
-						customMessageText(message.content) === content,
-				);
-				if (already) return;
-				return { message: { customType: 'agent-memory', display: false, content } };
-			});
-			// 子任务结果：资料，不是指令；只在有 inbox 内容的那一轮注入一次。
-			pi.on('before_agent_start', async () => {
-				const content = this.pendingHubContext;
-				if (!content) return;
-				return { message: { customType: 'hub-result', display: false, content } };
-			});
+			// 首轮注入：引用 / 记忆 / inbox。顺序即行为，别调换。
+			pi.on('before_agent_start', inject.reference);
+			pi.on('before_agent_start', inject.memory);
+			pi.on('before_agent_start', inject.hubResult);
 		};
 
 		let skillPaths: string[] = [];
