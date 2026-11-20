@@ -12,7 +12,7 @@
  * `null` 表示「调用方不知道」（预览还没选工作区），不是 false：
  * 未知的 filter 不执行，但会被记进 `assumed`，UI 可以标成「按假设」。
  */
-import { resolveToolSelection, type OmitReason, type OmittedTool, type ResolveInput } from './tools.ts';
+import { resolveToolSelection, staticToolSpecs, type OmitReason, type OmittedTool, type ResolveInput } from './tools.ts';
 import type { ToolSpec } from './tool-types.ts';
 
 export type FactValue<T> = T | null;
@@ -125,10 +125,12 @@ const RULES: Rule[] = [
 export function resolveCapabilities(
 	input: ResolveInput,
 	facts: CapabilityFacts,
-	registry: ToolSpec[],
+	registry?: ToolSpec[],
 ): CapabilityResult {
-	const selection = resolveToolSelection({ ...input, registry });
-	const byName = new Map(registry.map((tool) => [tool.name, tool]));
+	// 注册表还没发现时（热刷新早于 init）退回静态段：与 resolveToolSelection 的默认一致。
+	const specs = registry ?? staticToolSpecs();
+	const selection = resolveToolSelection({ ...input, registry: specs });
+	const byName = new Map(specs.map((tool) => [tool.name, tool]));
 	const omitted: OmittedTool[] = [...selection.omitted];
 	const assumed: OmittedTool[] = [];
 	let tools = [...selection.tools];

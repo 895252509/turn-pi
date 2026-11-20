@@ -369,7 +369,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | 检查 | 现象 | 归属 |
 |---|---|---|
 | `check-tools` | ~~环境卡 model/thinking 断言失败~~ → 已修：检查改用临时 `PI_RUNTIME_DIR`，不再读宿主机 runtime | S6 已修 |
-| `check-workspace-tools` | `chat.setTools is not a function`（脚本引用了已移除的 API） | 重构前就红，S6 一并修 |
+| `check-workspace-tools` | ~~`chat.setTools is not a function`~~ → 已修：该 API 在 3acaf32 随「设置里的 session tools」一起删除；脚本删掉两步死测试（8/8），并补上 `resolveCapabilities` 的注册表默认值 | S6 已修 |
 | `check-hub` | “P0 取消与新派活并发”偶发失败（FIFO 时序），重跑稳定通过 | 既有 flake，与重构无关 |
 
 ### 4.5 MCP 实测结论（2026-XX，host-exec 服务器）

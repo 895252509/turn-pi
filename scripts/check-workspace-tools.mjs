@@ -101,26 +101,13 @@ chat.busy = false;
 chat.applyToolAllowlist();
 check(!has('bash'), '下一轮开始前应已收缩');
 
-// 5. 只读期间客户端回传的工具集缺写工具 → 解除只读后仍能恢复
-chat.setTools(['read', 'grep', 'find', 'ls', 'cred_list']);
-await writeRegistry(false);
-await workspaces.reloadWorkspaces();
-chat.refreshToolAllowlist();
-check(has('bash') && has('write'), '只读期间 setTools 不该丢掉写工具');
-
-// 6. 可写状态下用户主动关掉 bash → 只读再恢复后仍尊重用户选择
-chat.setTools(['read', 'grep', 'find', 'ls', 'edit', 'write', 'cred_list']);
-await writeRegistry(true);
-await workspaces.reloadWorkspaces();
-chat.refreshToolAllowlist();
-await writeRegistry(false);
-await workspaces.reloadWorkspaces();
-chat.refreshToolAllowlist();
-check(!has('bash'), '用户主动关掉的 bash 不该被补回');
+// 5. 客户端回传工具集的能力已随「设置里的 session tools」一起删除（3acaf32）：
+// 工具集现在只由 CARD 决定，重启/只读切换都从同一份 desiredTools 重算。
+// 对应场景改由 check:assembly 的「卡片子集 + 固定出口」与只读工作区用例覆盖。
 
 await rm(root, { recursive: true, force: true });
 if (failed) {
 	console.error(`workspace-tools check: ${failed} 项失败`);
 	process.exit(1);
 }
-console.log('workspace-tools check: ok (6/6)');
+console.log('workspace-tools check: ok (8/8)');
