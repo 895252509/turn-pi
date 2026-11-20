@@ -50,6 +50,7 @@
 		"check:chat-golden": "node scripts/check-chat-golden.mjs",
 		"check:session-claim": "node scripts/check-session-claim.mjs",
 		"check:turn-context": "node scripts/check-turn-context.mjs",
+		"check:gate-golden": "node scripts/check-gate-golden.mjs",
 		"check:history": "node scripts/check-history.mjs",
 		"check:server-undefined": "node scripts/check-server-undefined.mjs",
 		"check:architecture": "node scripts/check-architecture.mjs",
