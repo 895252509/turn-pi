@@ -98,6 +98,14 @@ export const mergeStep: ClosingStep = {
 		if (!task.worktreeId) return { kind: 'done', data: { merge: 'no-worktree' } };
 		const choice = answer?.optionIds?.[0];
 		if (choice === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
+		if (choice === 'delegate') {
+			const files = Array.isArray(data.conflictFiles) ? (data.conflictFiles as string[]) : [];
+			return {
+				kind: 'needs-worker',
+				goal: `合并 ${task.worktreeId} 有冲突（${files.join('、') || '未知文件'}）：在这个 worktree 里解决冲突，不要 force、不要改主工作区；改完运行测试并调用 hub_report，写清楚保留了哪边的实现和为什么。`,
+				agent: task.agent,
+			};
+		}
 		if (choice === 'manual') {
 			return { kind: 'blocked', reason: 'merge 冲突待人工处理；worktree 保留，处理完再验收' };
 		}
@@ -113,6 +121,7 @@ export const mergeStep: ClosingStep = {
 				question: `合并 ${task.worktreeId} 有冲突：${files}`,
 				details: '主工作区已经恢复到合并前；冲突现场在 worktree 里，不会被自动清理。',
 				options: [
+					{ id: 'delegate', label: '起一个解冲突任务（同一个 worktree）' },
 					{ id: 'manual', label: '保留 worktree，我手动处理' },
 					{ id: 'abandon', label: '放弃合并（worktree 保留）' },
 					{ id: 'retry', label: '再试一次' },
@@ -130,6 +139,16 @@ export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [mergeStep, memoryStep];
  * 那些恢复路径拿不到当初调用者的参数。所以默认表用注入的方式给（检查脚本会临时换掉它）。
  */
 let stepsProvider: () => ClosingStep[] = () => DEFAULT_CLOSING_STEPS;
+
+/**
+ * 委托入口也是应用配置：决策答完的恢复路径拿不到调用者参数，只能走注入。
+ * accept.ts 在加载时注册「同 worktree 起子任务」。
+ */
+let delegateProvider: ClosingOptions['delegate'];
+
+export function setClosingDelegate(fn: ClosingOptions['delegate']): void {
+	delegateProvider = fn;
+}
 
 export function setClosingSteps(provider: () => ClosingStep[]): void {
 	stepsProvider = provider;
@@ -253,12 +272,13 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		}
 
 		// needs-worker：委托出去，父任务等它交卷后重跑同一步。
-		if (!options.delegate) {
+		if (!(options.delegate ?? delegateProvider)) {
 			const failed = await transition(task.id, 'failed', { error: '收尾需要执行者，但没有可用的委托入口' });
 			emitTask(failed, 'failed');
 			return failed;
 		}
-		const child = await options.delegate({ task, step: step.name, goal: outcome.goal, agent: outcome.agent });
+		const delegate = options.delegate ?? delegateProvider;
+		const child = await delegate({ task, step: step.name, goal: outcome.goal, agent: outcome.agent });
 		const waiting = await patchTask(task.id, {
 			waitingOn: { kind: 'worker', ref: child.taskId, owner: 'worker', since: Date.now() },
 		});

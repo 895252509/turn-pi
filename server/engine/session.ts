@@ -450,6 +450,8 @@ export class Session {
 		workspaceId?: string;
 		/** 新会话在隔离 worktree 中创建；已有会话忽略。 */
 		worktree?: { baseRef?: string };
+		/** 复用已有 worktree（收尾冲突处理用）：不新建分支，直接在那个目录里开会话。 */
+		worktreeId?: string;
 		/** 新会话的 codemode 策略；已有会话按自己的工具集来。 */
 		codemode?: CodemodeMode;
 		/** 选中的 AgentTemplate（CARD）。已有会话从 session 里的 custom entry 恢复。 */
@@ -472,7 +474,13 @@ export class Session {
 		const workspace = requested ?? fallback;
 
 		let worktree: Awaited<ReturnType<typeof createWorktree>> | undefined;
-		if (options.worktree && !options.sessionPath) {
+		const reused = options.worktreeId ? getWorktree(options.worktreeId) : undefined;
+		if (options.worktreeId && !reused) throw new Error(`未知 worktree：${options.worktreeId}`);
+		if (reused && (reused.state === 'removed' || reused.state === 'missing')) {
+			throw new Error(`worktree 不可用：${reused.id}（${reused.state}）`);
+		}
+		if (reused && !options.sessionPath) worktree = reused;
+		else if (options.worktree && !options.sessionPath) {
 			worktree = await createWorktree({
 				workspaceId: workspace.id,
 				baseRef: options.worktree.baseRef,
@@ -480,7 +488,7 @@ export class Session {
 		}
 
 		const chat = new Session(options.id, options.agentId, options.domain, worktree?.path ?? workspace.root);
-		chat.workspaceId = workspace.id;
+		chat.workspaceId = worktree?.workspaceId ?? workspace.id;
 		chat.worktreeId = worktree?.id;
 		chat.sessionPath = options.sessionPath;
 		if (options.card) chat.card = options.card;
@@ -547,7 +555,7 @@ export class Session {
 				chat.persistHubTask();
 				chat.persistAssembly();
 			}
-			if (worktree) await bindWorktreeSession(worktree.id, chat.sessionId);
+			if (worktree && !reused) await bindWorktreeSession(worktree.id, chat.sessionId);
 		} catch (error) {
 			if (worktree) {
 				const sessionPath = options.sessionPath ? undefined : chat.sessionPathNow();

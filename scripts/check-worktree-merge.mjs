@@ -13,6 +13,7 @@
  * 退出码：断言失败 → 1。
  */
 import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -43,6 +44,10 @@ writeFileSync(
 	}),
 );
 
+const hubContracts = await import(join(serverDir, 'hub/contracts.ts'));
+const hubSpawn = await import(join(serverDir, 'hub/spawn.ts'));
+const hubStore = await import(join(serverDir, 'hub/task-store.ts'));
+const hubClosing = await import(join(serverDir, 'hub/closing.ts'));
 const workspaces = await import(join(serverDir, 'workspaces.ts'));
 await workspaces.initWorkspaces();
 const worktrees = await import(join(serverDir, 'worktrees.ts'));
@@ -95,6 +100,117 @@ await ok('冲突：不 force，主工作区恢复原样，worktree 保留', asyn
 	if (readFileSync(join(repo, 'README.md'), 'utf8') !== '# base\nmain change\n') throw new Error('主工作区内容被改了');
 	if (!existsSync(worktree.path)) throw new Error('worktree 不能被删：现场还在那里');
 	if (git(repo, ['status', '--porcelain'])) throw new Error('主工作区应恢复干净');
+});
+
+await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲突文件', async () => {
+	// 造一个真冲突的 worktree。
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'README.md', '# base\n解决冲突任务\n', 'conflict setup');
+	commitIn(repo, 'README.md', '# base\n主工作区又改了\n', 'main moves again');
+
+	hubContracts.initHub({
+		registry: { start: async () => undefined, open: async () => undefined, find: () => undefined },
+		wire() {},
+		readCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false }),
+		isWriteTool: () => true,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+
+	const task = await hubStore.createTask({
+		goal: '合并冲突',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: 's-parent-task' });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: '做完了', how: '按计划', pitfalls: [], tools: [], evidence: [] },
+	});
+
+	// 第一步：merge 真冲突 → 挂决策卡，卡片里要有「起解冲突任务」这个选项。
+	hubClosing.setClosingSteps(() => [hubClosing.mergeStep]);
+	const delegated = [];
+	hubClosing.setClosingDelegate(async (input) => {
+		delegated.push(input);
+		return { taskId: 't-conflict-child' };
+	});
+	try {
+		const waiting = await hubClosing.runClosing(task.id);
+		assert.equal(waiting.waitingOn?.kind, 'decision');
+		const requests = await (await import(join(serverDir, 'hub/decisions.ts'))).batchRequests(waiting.waitingOn.ref);
+		assert.ok(requests[0].options.some((option) => option.id === 'delegate'), '卡片要给出解冲突任务选项');
+		assert.match(requests[0].question, /README\.md/, '冲突文件要写进问题');
+
+		// 第二步：答「delegate」→ 驱动委托出去，父任务等执行者。
+		const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+		await flow.answerDecisions({ ids: [requests[0].id], optionIds: ['delegate'] }, { sessionId: 'web-parent', kind: 'agent' });
+		const after = await hubStore.getTask(task.id);
+		assert.equal(delegated.length, 1, '要真的委托出去');
+		assert.match(delegated[0].goal, /有冲突/);
+		assert.match(delegated[0].goal, /README\.md/);
+		assert.equal(after.waitingOn?.kind, 'worker');
+		assert.equal(after.waitingOn.ref, 't-conflict-child');
+		assert.equal(after.status, 'closing');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+		hubClosing.setClosingDelegate(undefined);
+	}
+});
+
+await ok('委派收尾：复用同一个 worktree，不新建树', async () => {
+	// 收尾冲突时「起一个解冲突任务」必须落在同一棵树里，否则冲突现场就没了。
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	const started = [];
+	let sessionSeq = 0;
+	const makeChat = (options) => {
+		const sessionId = `s-reuse-${++sessionSeq}`;
+		return {
+			id: `hub:${sessionId}`,
+			sessionId,
+			worktreeId: options.worktreeId ?? null,
+			busy: false,
+			async prompt() {},
+			async abort() {},
+			setHubLocked() {},
+			stats: () => ({ usage: 0, toolCalls: 0 }),
+		};
+	};
+	hubContracts.initHub({
+		registry: {
+			start: async (options) => {
+				started.push(options);
+				return makeChat(options);
+			},
+			open: async (options) => makeChat(options),
+			find: () => undefined,
+		},
+		wire() {},
+		readCard: async () => ({ id: 'agent-wt', kind: 'domain', domain: 'general', maxActive: 2, tools: ['read', 'edit'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false }),
+		isWriteTool: () => true,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const before = worktrees.listWorktrees().length;
+	const result = await hubSpawn.spawnTask(
+		{ goal: '解冲突：README.md', agent: 'agent-wt', intoWorktree: worktree.id },
+		{ sessionId: 'web-parent', taskId: null, workspaceId: 'workspace' },
+	);
+	assert.equal(result.isolation.mode, 'worktree');
+	const task = await hubStore.getTask(result.taskId);
+	assert.equal(task.worktreeId, worktree.id, '任务要挂到同一棵树');
+	assert.equal(started.at(-1)?.worktreeId, worktree.id, '起会话时传的是复用 id 而不是新建');
+	assert.equal(started.at(-1)?.worktree, undefined, '不能同时要求新建 worktree');
+	assert.equal(worktrees.listWorktrees().length, before, '不该多出一棵树');
 });
 
 await ok('未知 worktree：直接报错', async () => {

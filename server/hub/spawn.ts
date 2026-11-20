@@ -32,6 +32,7 @@ import type {
 	TaskUsage,
 	TaskWaitingOn,
 } from './task-store.ts';
+import { getWorktree } from '../worktrees.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
 import { ensureExhaustedDecision, exhaustTask } from './budget.ts';
@@ -120,6 +121,8 @@ export interface SpawnInput {
 	agent?: string;
 	fork?: { from?: string; name: string; domain: string; description: string; prompt: string };
 	worktree?: boolean;
+	/** 复用已有 worktree（收尾冲突处理）：不新建树，在原来的隔离目录里跑。 */
+	intoWorktree?: string;
 	/** 目标工作区；不给 = 跟派活者一样。给了就必须是 git 且非只读。 */
 	workspaceId?: string;
 	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
@@ -317,9 +320,20 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	const workspace = task.workspaceId ? workspaceInfo(task.workspaceId) : undefined;
 	const git = await workspaceIsGit(workspace);
 	const wantsWrite = card.tools.some((name) => isWriteTool(name));
+	// 收尾冲突任务：复用派活者那棵树，不新建（否则冲突现场就没了）。
+	const reuseWorktree = task.worktreeId ?? undefined;
 	// 排队期间工作区可能被用户初始化成 git 了：这里实时重算，排队任务也能升级成 worktree。
-	const mode: IsolationMode = git && (wantsWrite || task.isolation.mode === 'worktree') ? 'worktree' : 'shared';
-	const isolation: TaskIsolation = { mode, reason: isolationReason(workspace, git), write: wantsWrite, blockedBy: null };
+	const mode: IsolationMode = reuseWorktree
+		? 'worktree'
+		: git && (wantsWrite || task.isolation.mode === 'worktree')
+			? 'worktree'
+			: 'shared';
+	const isolation: TaskIsolation = {
+		mode,
+		reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git),
+		write: wantsWrite,
+		blockedBy: null,
+	};
 
 	let chat: HubChat;
 	try {
@@ -328,7 +342,8 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 			agentId: card.id,
 			domain: card.domain || 'general',
 			workspaceId: workspace?.id,
-			worktree: mode === 'worktree' ? {} : undefined,
+			worktree: mode === 'worktree' && !reuseWorktree ? {} : undefined,
+			worktreeId: reuseWorktree,
 			card,
 			hub: { taskId: task.id, parentSessionId: task.parent.sessionId, depth: task.depth },
 		});
@@ -434,9 +449,24 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 	if (input.worktree === false && wantsWrite && git) {
 		throw hubError('E_WORKTREE', '有写工具的岗位必须在 worktree 里跑：去掉 worktree:false，或换只读岗位');
 	}
+	if (input.intoWorktree) {
+		const target = getWorktree(input.intoWorktree);
+		if (!target) throw hubError('E_WORKTREE', `未知 worktree：${input.intoWorktree}`);
+		if (target.state === 'removed' || target.state === 'missing') {
+			throw hubError('E_WORKTREE', `worktree 不可用：${target.id}（${target.state}）`);
+		}
+		if (target.workspaceId !== (workspace?.id ?? target.workspaceId)) {
+			throw hubError('E_WORKTREE', `worktree ${target.id} 属于工作区 ${target.workspaceId}，不是 ${workspace?.id}`);
+		}
+	}
 
 	// 有写工具的岗位默认隔离；非 git 工作区开不了 worktree，如实退回成 shared。
-	const mode: IsolationMode = git && (wantsWrite || input.worktree === true) ? 'worktree' : 'shared';
+	// 复用已有 worktree 时一定是隔离模式（那棵树已经存在，不需要再判断 git）。
+	const mode: IsolationMode = input.intoWorktree
+		? 'worktree'
+		: git && (wantsWrite || input.worktree === true)
+			? 'worktree'
+			: 'shared';
 
 	const runSpawn = async (): Promise<SpawnResult> => {
 		// 共享目录的写权是独占的：在跑的写任务、或者还排着队的写任务，都算「有人占着」。
@@ -467,9 +497,10 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 			},
 			depth,
 			workspaceId: workspace?.id ?? null,
+			worktreeId: input.intoWorktree ?? null,
 			isolation: {
 				mode,
-				reason: isolationReason(workspace, git),
+				reason: input.intoWorktree ? `复用 worktree ${input.intoWorktree}` : isolationReason(workspace, git),
 				write: wantsWrite,
 				blockedBy,
 			},

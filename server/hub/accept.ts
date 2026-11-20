@@ -16,9 +16,10 @@
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { appendInbox } from './inbox.ts';
-import { runClosing } from './closing.ts';
+import { runClosing, setClosingDelegate } from './closing.ts';
 import { emitTask } from './task-view.ts';
-import { getTask, transition } from './task-store.ts';
+import { getTask, patchTask, transition } from './task-store.ts';
+import { spawnTask } from './spawn.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -51,6 +52,46 @@ function assertParent(task: Task, caller: { sessionId: string }): void {
 	}
 }
 
+/**
+ * 子任务交卷并被验收后，把父任务从「等执行者」里放出来，接着跑它停下的那一步。
+ *
+ * 这就是 merge 冲突选「起一个解冲突任务」的闭环：子任务在同一个 worktree 里改完，
+ * 父任务的 merge step 重跑一次——不需要任何 merge 专用状态。
+ */
+async function resumeParentOf(task: Task): Promise<void> {
+	const parentId = task.parent.taskId;
+	if (!parentId) return;
+	const parent = await getTask(parentId);
+	if (!parent || parent.status !== 'closing') return;
+	if (parent.waitingOn?.kind !== 'worker' || parent.waitingOn.ref !== task.id) return;
+	await patchTask(parent.id, { waitingOn: null });
+	await runClosing(parent.id);
+}
+
+/** 收尾需要执行者时：在同一个 worktree 里派一个子任务，交卷后父任务接着收尾。 */
+async function delegateClosingWorker(input: { task: Task; step: string; goal: string; agent?: string }): Promise<{ taskId: string }> {
+	const { task } = input;
+	const result = await spawnTask(
+		{
+			goal: input.goal,
+			agent: input.agent ?? task.agent,
+			intoWorktree: task.worktreeId ?? undefined,
+			workspaceId: task.workspaceId ?? undefined,
+		},
+		{
+			sessionId: task.parent.sessionId,
+			taskId: task.id,
+			workspaceId: task.workspaceId,
+			agent: task.parent.agent,
+			domain: task.parent.domain,
+		},
+	);
+	return { taskId: result.taskId };
+}
+
+/** 恢复路径（决策答完）也要能委托：注册一次，驱动自己取。 */
+setClosingDelegate(delegateClosingWorker);
+
 /** 验收通过：reported → closing → done。重复调用直接返回已完成的任务（幂等）。 */
 export async function acceptTask(taskId: string, caller: { sessionId: string }): Promise<Task> {
 	const task = await getTask(taskId);
@@ -63,7 +104,9 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 	}
 	try {
 		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。
-		return await runClosing(task.id);
+		const done = await runClosing(task.id, { delegate: delegateClosingWorker });
+		if (done.status === 'done') await resumeParentOf(done);
+		return done;
 	} catch (error) {
 		const failed = await transition(task.id, 'failed', {
 			error: `收尾失败：${clip(error instanceof Error ? error.message : String(error), 300)}`,

@@ -153,6 +153,34 @@ await ok('reject：回 running、rejects++、反馈投递给 worker', async () =
 	assert.match(feedback.text, /hub_report/);
 });
 
+await ok('子任务交卷被验收后，父任务从「等执行者」里放出来继续收尾', async () => {
+	// 父任务在收尾，merge 冲突选了「起解冲突任务」：等一个子任务。
+	const parentTask = await hubStore.createTask({ goal: '父任务收尾', agent: 'agent-accept', parent });
+	await hubStore.transition(parentTask.id, 'running', { sessionId: 's-parent-flow' });
+	await hubStore.transition(parentTask.id, 'reported', {
+		result: { outcome: 'done', did: '父稿', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	// 子任务：同一个派活者。
+	const child = await hubStore.createTask({
+		goal: '解冲突：README.md',
+		agent: 'agent-accept',
+		parent: { sessionId: 'web-accept-parent', taskId: parentTask.id },
+	});
+	await hubStore.transition(child.id, 'running', { sessionId: 's-child-flow' });
+	await hubStore.transition(parentTask.id, 'closing', {
+		waitingOn: { kind: 'worker', ref: child.id, owner: 'worker', since: Date.now() },
+		closing: { step: 'memory', retries: 0 },
+	});
+
+	await hubSpawn.reportTask({ outcome: 'done', did: '冲突解决了' }, { sessionId: 's-child-flow', taskId: child.id });
+	await hubAccept.acceptTask(child.id, { sessionId: 'web-accept-parent' });
+
+	const parentAfter = await hubStore.getTask(parentTask.id);
+	assert.equal(child.id, child.id);
+	assert.equal(parentAfter.status, 'done', '父任务应该接着跑完收尾');
+	assert.equal(parentAfter.waitingOn, null);
+});
+
 await ok('非派活者不能验收', async () => {
 	const task = await runningTask('越权', 's-accept-5');
 	await hubSpawn.reportTask({ outcome: 'done', did: 'x' }, { sessionId: 's-accept-5', taskId: task.id });

@@ -27,6 +27,8 @@ export class ChatRegistry {
 		domain: string;
 		workspaceId?: string;
 		worktree?: { baseRef?: string };
+		/** 复用已有 worktree（收尾冲突处理）。 */
+		worktreeId?: string;
 		codemode?: CodemodeMode;
 		card?: AgentCardSpec;
 		/** 中枢派活：班次归属。 */
@@ -42,6 +44,7 @@ export class ChatRegistry {
 			domain: options.domain,
 			workspaceId: options.workspaceId,
 			worktree: options.worktree,
+			worktreeId: options.worktreeId,
 			codemode: options.codemode,
 			card: options.card,
 			hub: options.hub,

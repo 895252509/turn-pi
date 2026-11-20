@@ -257,7 +257,7 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 
 ### P4 交卷 / 验收 / 收尾（L）
 
-> 进度：P4-1 ✅、P4-2 ✅、P4-5 ✅（`check:hub-accept` 7 项）；P4-3 ✅ 驱动与游标（`check:closing-driver` 11 项：四种结果 + 答案回传 + 重启续跑）；P4-4 ✅ 原语与 merge 步骤（`check:worktree-merge` 3 项：干净合入/冲突不 force/主工作区 abort 回干净），**同 worktree 的 needs-worker 委托与 P4-6 reconcile 待做**。
+> 进度：P4-1 ✅、P4-2 ✅、P4-5 ✅（`check:hub-accept` 7 项）；P4-3 ✅ 驱动与游标（`check:closing-driver` 11 项：四种结果 + 答案回传 + 重启续跑）；P4-4 ✅ 原语与 merge 步骤（`check:worktree-merge` 5 项）；P4-6 ✅ 重启续做收尾；**同 worktree 委托 ✅**（冲突卡片第三条路：子任务在同一棵树里解冲突，交卷验收后父任务接着 merge）。剩 freeze / verify / remove / archive 四个步骤。
 
 - P4-1 `hub_report` → `reported`（可多次，最后一次为准）；终态后 late report 标 `late`，不改状态。
 - P4-2 `hub_accept`：accept → `closing`；reject → `running` + 反馈，`rejects++`。
