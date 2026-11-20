@@ -35,7 +35,7 @@ mkdirSync(process.env.PI_WORKSPACE, { recursive: true });
 
 const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
 const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', name: 'Faux', contextWindow: 128000, maxTokens: 4096 }] });
-const chatModule = await import(join(root, 'server/chat.ts'));
+const chatModule = await import(join(root, 'server/engine/session.ts'));
 const { setSessionClaim } = chatModule;
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 
@@ -106,7 +106,7 @@ await ok('重开班次会话：认领 taskId 并上锁', async () => {
 	// 真实顺序：先有任务，再用它的 id 起会话，最后把 sessionId 写回任务。
 	const task = await hubStore.createTask({ goal: '认领', agent: 'agent-claim', parent });
 	await hubStore.transition(task.id, 'running');
-	const chat = await chatModule.Chat.create({
+	const chat = await chatModule.Session.create({
 		id: 'claim-reopen-1',
 		agentId: 'agent-claim',
 		domain: 'general',
@@ -117,7 +117,7 @@ await ok('重开班次会话：认领 taskId 并上锁', async () => {
 	const sessionPath = chat.sessionPathNow();
 	await hubStore.patchTask(task.id, { sessionId: chat.sessionId });
 	await chat.dispose('claim');
-	const reopened = await chatModule.Chat.create({
+	const reopened = await chatModule.Session.create({
 		id: 'claim-reopen-1b',
 		agentId: 'agent-claim',
 		domain: 'general',
@@ -136,7 +136,7 @@ await ok('别人的任务不认领（fork 继承 entry 的场景）', async () =
 	const owner = await hubStore.createTask({ goal: '别人的', agent: 'agent-claim', parent });
 	await hubStore.transition(owner.id, 'running', { sessionId: 's-somebody-else' });
 	// 这个会话的 entry 指向 owner，但 owner 的 sessionId 是别人的（fork 继承 entry）。
-	const chat = await chatModule.Chat.create({
+	const chat = await chatModule.Session.create({
 		id: 'claim-fork-1',
 		agentId: 'agent-claim',
 		domain: 'general',
@@ -146,7 +146,7 @@ await ok('别人的任务不认领（fork 继承 entry 的场景）', async () =
 	await say(chat);
 	const sessionPath = chat.sessionPathNow();
 	await chat.dispose('claim');
-	const reopened = await chatModule.Chat.create({
+	const reopened = await chatModule.Session.create({
 		id: 'claim-fork-1b',
 		agentId: 'agent-claim',
 		domain: 'general',
@@ -164,7 +164,7 @@ await ok('别人的任务不认领（fork 继承 entry 的场景）', async () =
 await ok('会话列表：班次带 taskId / taskStatus / taskLocked', async () => {
 	const task = await hubStore.createTask({ goal: '列表', agent: 'agent-claim', parent });
 	await hubStore.transition(task.id, 'running');
-	const chat = await chatModule.Chat.create({
+	const chat = await chatModule.Session.create({
 		id: 'claim-list-1',
 		agentId: 'agent-claim',
 		domain: 'general',

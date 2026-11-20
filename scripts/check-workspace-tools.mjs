@@ -36,7 +36,7 @@ await writeRegistry(false);
 
 const workspaces = await import(join(serverDir, 'workspaces.ts'));
 await workspaces.initWorkspaces();
-const { Chat } = await import(join(serverDir, 'chat.ts'));
+const { Session } = await import(join(serverDir, 'engine/session.ts'));
 
 /** 只实现白名单 + stats 需要的最小表面。 */
 const fakeSession = () => ({

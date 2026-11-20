@@ -71,7 +71,7 @@ let previewAgent;
 let ensureWorkspaceForCwd;
 let workspaceId;
 try {
-	({ Chat } = await import(join(root, 'server/chat.ts')));
+	({ Session } = await import(join(root, 'server/engine/session.ts')));
 	({ previewAgent } = await import(join(root, 'server/agents.ts')));
 	({ ensureWorkspaceForCwd } = await import(join(root, 'server/workspaces.ts')));
 	const workspace = await ensureWorkspaceForCwd(WORKSPACE);
@@ -133,7 +133,7 @@ let seq = 0;
 async function runCase(spec) {
 	seq += 1;
 	const id = `golden-${spec.name}`;
-	const chat = await Chat.create({
+	const chat = await Session.create({
 		id,
 		agentId: spec.card?.id ?? 'web-golden',
 		domain: spec.card?.domain ?? 'general',

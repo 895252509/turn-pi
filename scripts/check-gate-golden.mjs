@@ -38,7 +38,7 @@ mkdirSync(process.env.PI_WORKSPACE, { recursive: true });
 
 const { fauxAssistantMessage, fauxProvider, fauxToolCall } = await import('@earendil-works/pi-ai');
 const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', name: 'Faux', contextWindow: 128000, maxTokens: 4096 }] });
-const chatModule = await import(join(root, 'server/chat.ts'));
+const chatModule = await import(join(root, 'server/engine/session.ts'));
 const { wireSessionContext } = await import(join(root, 'server/engine/wire.ts'));
 
 const runtime = await chatModule.getRuntime();
@@ -64,7 +64,7 @@ async function ok(name, fn) {
  * `onFirstCall` 在模型第一次回答前执行——hub_ask 就是在这一刻关闸门的。
  */
 async function turn({ id, marker, onFirstCall }) {
-	const chat = await chatModule.Chat.create({
+	const chat = await chatModule.Session.create({
 		id,
 		agentId: 'agent-gate',
 		domain: 'general',

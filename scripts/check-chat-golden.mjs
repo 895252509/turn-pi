@@ -49,7 +49,7 @@ function sandbox() {
 
 const dir = sandbox();
 const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
-const { getRuntime, Chat } = await import(join(root, 'server/chat.ts'));
+const { getRuntime, Session } = await import(join(root, 'server/engine/session.ts'));
 const cards = await import(join(root, 'server/agent-cards.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
@@ -142,7 +142,7 @@ const scenarios = {
 	/** 主脑会话：无卡、无 hub、无记忆。 */
 	async main() {
 		const sink = { events: [], contexts: [] };
-		const chat = await Chat.create({ id: 'golden-main', agentId: 'web-golden-main', domain: 'general', model: 'faux/faux-1' });
+		const chat = await Session.create({ id: 'golden-main', agentId: 'web-golden-main', domain: 'general', model: 'faux/faux-1' });
 		try {
 			observe(chat, sink);
 			capture(sink);
@@ -160,7 +160,7 @@ const scenarios = {
 		assert.ok(card, '测试卡应能读回');
 		await hubMemory.writeMemoryDoc('agent-golden', '搬函数前先跑 check:architecture。');
 		const sink = { events: [], contexts: [] };
-		const chat = await Chat.create({
+		const chat = await Session.create({
 			id: 'golden-worker',
 			agentId: 'agent-golden',
 			domain: 'general',

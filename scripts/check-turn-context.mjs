@@ -35,7 +35,7 @@ mkdirSync(process.env.PI_WORKSPACE, { recursive: true });
 
 const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
 const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', name: 'Faux', contextWindow: 128000, maxTokens: 4096 }] });
-const chatModule = await import(join(root, 'server/chat.ts'));
+const chatModule = await import(join(root, 'server/engine/session.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
 const { wireSessionContext } = await import(join(root, 'server/engine/wire.ts'));
@@ -107,7 +107,7 @@ await ok('发话失败：恰好回滚一次，内容回到盘上', async () => {
 			},
 		};
 	});
-	const chat = await chatModule.Chat.create({
+	const chat = await chatModule.Session.create({
 		id: 'ctx-fail',
 		agentId: 'agent-ctx',
 		domain: 'general',
@@ -136,7 +136,7 @@ await ok('发话失败：恰好回滚一次，内容回到盘上', async () => {
 });
 
 await ok('成功发话：上下文进了模型，盘上不再留', async () => {
-	const chat = await chatModule.Chat.create({
+	const chat = await chatModule.Session.create({
 		id: 'ctx-ok',
 		agentId: 'agent-ctx',
 		domain: 'general',

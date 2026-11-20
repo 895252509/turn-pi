@@ -13,7 +13,7 @@ import {
 	setSessionClaim,
 	setTurnContextProvider,
 	setWakeLimits,
-} from '../chat.ts';
+} from './session.ts';
 import { drainInbox, peekInbox, renderHubResults, renderInboxSummary, restoreInbox } from '../hub/inbox.ts';
 import { readMemoryDigest } from '../hub/memory.ts';
 import { HUB_LIMITS, taskClaim } from '../hub/task-store.ts';

@@ -17,21 +17,21 @@ import {
 	PINNED_CUSTOM_TOOLS,
 	resolveAgentSpec,
 	specSections,
-} from './agent-spec.ts';
-import { appendToolAudit } from './tool-audit.ts';
-import type { CodemodeMode } from './session-config.ts';
-import { MCP_ENABLED, readMcpFile, reportMcpFileState } from './mcp.ts';
-import { revokeSessionCredentials, type ApprovalRequestEvent } from './credentials.ts';
-import { forgetSearchSession, type SearchHit } from './search.ts';
-import { forgetSessionContent } from './content-store.ts';
-import type { ReportPayload } from './file-report.ts';
+} from '../agent-spec.ts';
+import { appendToolAudit } from '../tool-audit.ts';
+import type { CodemodeMode } from '../session-config.ts';
+import { MCP_ENABLED, readMcpFile, reportMcpFileState } from '../mcp.ts';
+import { revokeSessionCredentials, type ApprovalRequestEvent } from '../credentials.ts';
+import { forgetSearchSession, type SearchHit } from '../search.ts';
+import { forgetSessionContent } from '../content-store.ts';
+import type { ReportPayload } from '../file-report.ts';
 
-import { registerLiveCwd, unregisterLiveCwd } from './session-lookup.ts';
-import { getSessionSnapshot, listSessionSnapshots } from './session-snapshots.ts';
-import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from './workspaces.ts';
-import { staticToolSpecs, type ToolSpec } from './tools.ts';
-import { resolveCapabilities, type CapabilityFacts } from './capabilities.ts';
-import { loadSkillComposition, type SkillCompositionItem } from './skills.ts';
+import { registerLiveCwd, unregisterLiveCwd } from '../session-lookup.ts';
+import { getSessionSnapshot, listSessionSnapshots } from '../session-snapshots.ts';
+import { defaultWorkspace, ensureWorkspaceForCwd, getWorkspace, workspaceForCwd } from '../workspaces.ts';
+import { staticToolSpecs, type ToolSpec } from '../tools.ts';
+import { resolveCapabilities, type CapabilityFacts } from '../capabilities.ts';
+import { loadSkillComposition, type SkillCompositionItem } from '../skills.ts';
 import {
 	CODEMODE_ENTRY_TYPE,
 	HUB_TASK_ENTRY_TYPE,
@@ -41,15 +41,15 @@ import {
 	readHubTaskId,
 	readSessionEntries,
 	readTemplateId,
-} from './chat/session-meta.ts';
-export { readCodemodeMode, readHubTaskId, readTemplateId } from './chat/session-meta.ts';
-import { createPayloadRecorder } from './chat/payload.ts';
-import { createInjectionHooks } from './chat/injection.ts';
-import { createSessionBridge, type WakeLimits } from './chat/bridge.ts';
-import { createEventBus } from './engine/events.ts';
-import { createToolGates } from './engine/gates.ts';
-import { buildStepContext, buildTrajectory, clipText, contextBreakdown, contextChars, customMessageText, editPatchOf, historyFromEntries, historyFromMessages, messagesAsEntries, nestedCallsOf, skillListingText, textBlocks, timestampMs, toolArgsFor, userMessageText } from './chat/history.ts';
-import type { HistoryMessage } from './chat/history.ts';
+} from '../chat/session-meta.ts';
+export { readCodemodeMode, readHubTaskId, readTemplateId } from '../chat/session-meta.ts';
+import { createPayloadRecorder } from '../chat/payload.ts';
+import { createInjectionHooks } from '../chat/injection.ts';
+import { createSessionBridge, type WakeLimits } from '../chat/bridge.ts';
+import { createEventBus } from './events.ts';
+import { createToolGates } from './gates.ts';
+import { buildStepContext, buildTrajectory, clipText, contextBreakdown, contextChars, customMessageText, editPatchOf, historyFromEntries, historyFromMessages, messagesAsEntries, nestedCallsOf, skillListingText, textBlocks, timestampMs, toolArgsFor, userMessageText } from '../chat/history.ts';
+import type { HistoryMessage } from '../chat/history.ts';
 import {
 	bindWorktreeSession,
 	createWorktree,
@@ -58,15 +58,15 @@ import {
 	removeWorktree,
 	touchWorktree,
 	worktreeForCwd,
-} from './worktrees.ts';
-import { worktreeSections } from './worktree-guidance.ts';
-import { AGENT_DIR, ARCHIVE_DIR, FAVORITES_DIR, SESSION_DIR } from './paths.ts';
-import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
-import { getRuntime, listModels, type ModelInfo } from './model-runtime.ts';
-import { cardById, environmentCard } from './agent-cards.ts';
-import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
-import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from './tool-discovery.ts';
-import type { AgentCardSpec } from './agent-types.ts';
+} from '../worktrees.ts';
+import { worktreeSections } from '../worktree-guidance.ts';
+import { AGENT_DIR, ARCHIVE_DIR, FAVORITES_DIR, SESSION_DIR } from '../paths.ts';
+import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from '../agent-defaults.ts';
+import { getRuntime, listModels, type ModelInfo } from '../model-runtime.ts';
+import { cardById, environmentCard } from '../agent-cards.ts';
+import { createAssemblySession, resolveAssembly } from '../agent-assembly.ts';
+import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from '../tool-discovery.ts';
+import type { AgentCardSpec } from '../agent-types.ts';
 
 export { AGENT_DIR, getRuntime, listModels, TOOLS };
 export type { AgentCardSpec, ModelInfo };
@@ -495,7 +495,7 @@ export async function buildSessionReferenceContext(
 		: joined;
 }
 
-export class Chat {
+export class Session {
 	/** 浏览器侧标识（SSE 订阅键），与 pi sessionId 一一对应 */
 	readonly id: string;
 	readonly agentId: string;
@@ -515,7 +515,7 @@ export class Chat {
 	lastActiveAt = Date.now();
 	private session: any;
 	private unsubscribe?: () => void;
-	/** 事件总线住在 engine（S7-4b）；Chat 只负责在正确的时机 emit。 */
+	/** 事件总线住在 engine（S7-4b）；Session 只负责在正确的时机 emit。 */
 	private readonly bus = createEventBus<ChatEvents>();
 	/** 岗位记忆只注入一次：注入的是"会话开始时的快照"，不是实时同步。 */
 	private memoryInjected = false;
@@ -576,7 +576,7 @@ export class Chat {
 	private pendingCall?: { startedAt: number; firstTokenAt?: number; model?: string };
 	/** SDK 当前排定的自动重试；成功/失败/取消后清空 */
 	private retry?: RetryState;
-	/** 调用统计 / payload 的串行写盘；队列跟着记录器走，不散在 Chat 里 */
+	/** 调用统计 / payload 的串行写盘；队列跟着记录器走，不散在 Session 里 */
 	private readonly payloads = createPayloadRecorder({
 		sessionId: () => this.sessionId,
 		sessionPath: () => this.sessionPathNow() ?? this.sessionPath,
@@ -612,7 +612,7 @@ export class Chat {
 		model?: string;
 		/** 首条消息前在 UI 选定的思考等级；新会话用它覆盖模板默认。 */
 		thinking?: string;
-	}): Promise<Chat> {
+	}): Promise<Session> {
 		const requested = options.workspaceId ? getWorkspace(options.workspaceId) : undefined;
 		if (options.workspaceId && !requested) throw new Error(`未知工作区：${options.workspaceId}`);
 		if (requested?.available === false)
@@ -631,7 +631,7 @@ export class Chat {
 			});
 		}
 
-		const chat = new Chat(options.id, options.agentId, options.domain, worktree?.path ?? workspace.root);
+		const chat = new Session(options.id, options.agentId, options.domain, worktree?.path ?? workspace.root);
 		chat.workspaceId = workspace.id;
 		chat.worktreeId = worktree?.id;
 		chat.sessionPath = options.sessionPath;
@@ -2031,7 +2031,7 @@ export async function sessionSnapshotStats(idOrPath: string): Promise<any | unde
 	};
 }
 
-/** 不打开 Chat 也能量历史（首屏加载与 /api/session/open 并行）。 */
+/** 不打开 Session 也能量历史（首屏加载与 /api/session/open 并行）。 */
 export async function historyPageForSession(
 	idOrPath: string,
 	options: { turns?: number; before?: number } = {},

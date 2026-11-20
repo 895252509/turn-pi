@@ -36,7 +36,7 @@ const {
 	staticToolSpecs,
 	toolNamesWithTag,
 } = await import(join(root, 'server/tools.ts'));
-const { TOOLS } = await import(join(root, 'server/chat.ts'));
+const { TOOLS } = await import(join(root, 'server/engine/session.ts'));
 const { PINNED_TOOLS } = await import(join(root, 'server/agents.ts'));
 const { CUSTOM_TOOLS, DEFAULT_CUSTOM_TOOLS, PINNED_CUSTOM_TOOLS } = await import(
 	join(root, 'server/agent-spec.ts')

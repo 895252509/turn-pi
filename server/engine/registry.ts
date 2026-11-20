@@ -9,14 +9,14 @@
  */
 import type { AgentCardSpec } from '../agent-types.ts';
 import type { CodemodeMode } from '../session-config.ts';
-import { Chat, findSessionInfo } from '../chat.ts';
+import { Session, findSessionInfo } from './session.ts';
 
 export class ChatRegistry {
 	/** 键是 pi sessionId：同一段对话无论谁在看都只有一份，切走不销毁。 */
-	private chats = new Map<string, Chat>();
+	private chats = new Map<string, Session>();
 	private clientIds = new Map<string, string>();
 	/** 正在按磁盘会话捞回来的 Chat：并发请求共用同一个 Promise，别建两份。 */
-	private resuming = new Map<string, Promise<Chat | undefined>>();
+	private resuming = new Map<string, Promise<Session | undefined>>();
 	private sweeper?: NodeJS.Timeout;
 
 	/** 新建对话：还没有 sessionId，先建再用 chat.sessionId 登记 */
@@ -34,8 +34,8 @@ export class ChatRegistry {
 		model?: string;
 		/** 首条消息前在 UI 选定的思考等级；新会话用它覆盖模板默认。 */
 		thinking?: string;
-	}): Promise<Chat> {
-		const chat = await Chat.create({
+	}): Promise<Session> {
+		const chat = await Session.create({
 			id: options.clientId,
 			agentId: options.agentId,
 			domain: options.domain,
@@ -52,7 +52,7 @@ export class ChatRegistry {
 	}
 
 	/** 打开已有对话：按 sessionId 找文件 */
-	async open(options: { clientId: string; agentId: string; domain: string; sessionId: string; card?: AgentCardSpec }): Promise<Chat> {
+	async open(options: { clientId: string; agentId: string; domain: string; sessionId: string; card?: AgentCardSpec }): Promise<Session> {
 		const existing = this.chats.get(options.sessionId);
 		if (existing) {
 			this.clientIds.set(options.clientId, options.sessionId);
@@ -60,7 +60,7 @@ export class ChatRegistry {
 		}
 		const entry = await findSessionInfo(options.sessionId);
 		if (!entry) throw new Error(`session not found: ${options.sessionId}`);
-		const chat = await Chat.create({
+		const chat = await Session.create({
 			id: options.clientId,
 			agentId: options.agentId,
 			domain: options.domain,
@@ -76,7 +76,7 @@ export class ChatRegistry {
 	 * 或者服务重启后内存里根本没建过。这两件事用户都看不见，所以按磁盘会话把 Chat 捞回来，
 	 * 而不是把 "session not found" 抛给 UI（rename 早就是这么兜的，这里补齐）。
 	 */
-	async resume(options: { sessionId: string; agentId?: string; domain?: string }): Promise<Chat | undefined> {
+	async resume(options: { sessionId: string; agentId?: string; domain?: string }): Promise<Session | undefined> {
 		const existing = this.chats.get(options.sessionId);
 		if (existing) return existing;
 		const inflight = this.resuming.get(options.sessionId);
@@ -98,14 +98,14 @@ export class ChatRegistry {
 		return task;
 	}
 
-	private register(clientId: string, chat: Chat) {
+	private register(clientId: string, chat: Session) {
 		this.chats.set(chat.sessionId, chat);
 		this.clientIds.set(clientId, chat.sessionId);
 		this.chats.set(clientId, chat); // 兼容按 clientId 查找（同一 chat 实例）
 		this.startSweeper();
 	}
 
-	find(clientIdOrSessionId: string): Chat | undefined {
+	find(clientIdOrSessionId: string): Session | undefined {
 		return this.chats.get(clientIdOrSessionId);
 	}
 
@@ -124,7 +124,7 @@ export class ChatRegistry {
 		this.sweeper.unref?.();
 	}
 
-	all(): Chat[] {
+	all(): Session[] {
 		return [...new Set(this.chats.values())];
 	}
 
