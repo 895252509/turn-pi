@@ -8,7 +8,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
-import { ChatRegistry, findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './chat.ts';
+import { findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './chat.ts';
 
 import {
 	deleteCustomProvider,
@@ -151,9 +151,8 @@ function readAppVersion(): string | null {
 	}
 }
 
-const chats = new ChatRegistry();
-// 会话引擎：hub 只认识这个端口（S7-1）。不包装、不复制状态——同一个实例既是路由表也是会话宿主。
-const engine = createEngine(chats);
+// 会话引擎：路由与 hub 共用同一个实例（S7-4d 起 registry 已搬进 engine）。
+const chats = createEngine();
 // 会话层与中枢的接线（归属 / 上下文 / 叫醒节流）只有一处：engine/wire.ts。
 wireSessionContext();
 const clients = new Map<string, Set<ServerResponse>>();
@@ -1619,7 +1618,7 @@ await initSharedSections();
 // 中枢只拿到形状，不 import chat/agents：避免 hub ⇄ chat ⇄ agents 的环。
 const writeTools = new Set(toolNamesWithTag('write'));
 initHub({
-	registry: engine,
+	registry: chats,
 	wire,
 	readCard: (id) => cardById(id),
 	listCards: () => listAgents(),
