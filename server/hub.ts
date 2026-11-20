@@ -33,6 +33,8 @@ import { join, resolve } from 'node:path';
 export { AGENTS_DIR, HUB_DIR, INBOX_DIR, TASKS_DIR } from './paths.ts';
 import { AGENTS_DIR, HUB_DIR, INBOX_DIR, TASKS_DIR } from './paths.ts';
 import { clip, hubError, isTaskId, newTaskId, positiveInt, SAFE_SESSION_ID } from './hub/util.ts';
+import { commitTask } from './hub/lifecycle.ts';
+export { commitTask } from './hub/lifecycle.ts';
 import {
 	appendInbox,
 	upsertInboxEntry,
@@ -1390,23 +1392,6 @@ export async function reportTask(
 	const status: TaskStatus = result.outcome === 'blocked' ? 'blocked' : result.outcome === 'failed' ? 'failed' : 'done';
 	const now = Date.now();
 
-	await appendMemoryEntry({
-		v: 1,
-		ts: now,
-		taskId: task.id,
-		agent: task.agent,
-		workspaceId: task.workspaceId,
-		outcome: result.outcome,
-		did: result.did,
-		how: result.how,
-		pitfalls: result.pitfalls,
-		tools: result.tools,
-		evidence: result.evidence,
-		...(result.cost ? { cost: result.cost } : {}),
-	});
-
-	// 先投递再改状态：投递失败时任务还在 running，worker 可以重试；
-	// journal 与 inbox 都按 taskId 去重，所以重试不会写两遍。
 	const chat = registry.find(caller.sessionId);
 	const stats = chat?.stats?.();
 	const tokens = usageTotal(stats?.usage);
@@ -1415,42 +1400,67 @@ export async function reportTask(
 			? { tokens: Math.round(tokens), calls: Number(stats?.toolCalls) || task.usage.calls }
 			: task.usage;
 	const preview: Task = { ...task, status, result, endedAt: now, usage };
-	await appendInbox(task.parent.sessionId, {
-		v: 2,
-		// report 用 task+outcome 拼 id：重投同一条时幂等，不会出现两份「done」。
-		id: `msg-report-${task.id}-${result.outcome}`,
-		kind: 'report',
-		seq: 0,
-		at: now,
-		taskId: task.id,
-		agent: task.agent,
-		outcome: result.outcome,
-		text: reportText(preview),
-		evidence: result.evidence,
-	});
-	const next = await transition(
-		task.id,
-		status,
-		{
-			result,
-			error: result.outcome === 'failed' ? 'worker reported failure' : null,
-			inboxedAt: now,
-			usage,
+
+	const next = await commitTask({
+		// 提交前必须成功的写入：失败时任务仍在 running，worker 可以重试。
+		// journal 按 taskId+outcome 去重，inbox 按 message id 去重，重试不会写两遍。
+		beforeCommit: async () => {
+			await appendMemoryEntry({
+				v: 1,
+				ts: now,
+				taskId: task.id,
+				agent: task.agent,
+				workspaceId: task.workspaceId,
+				outcome: result.outcome,
+				did: result.did,
+				how: result.how,
+				pitfalls: result.pitfalls,
+				tools: result.tools,
+				evidence: result.evidence,
+				...(result.cost ? { cost: result.cost } : {}),
+			});
+			await appendInbox(task.parent.sessionId, {
+				v: 2,
+				// report 用 task+outcome 拼 id：重投同一条时幂等，不会出现两份「done」。
+				id: `msg-report-${task.id}-${result.outcome}`,
+				kind: 'report',
+				seq: 0,
+				at: now,
+				taskId: task.id,
+				agent: task.agent,
+				outcome: result.outcome,
+				text: reportText(preview),
+				evidence: result.evidence,
+			});
 		},
-		now,
-	);
-	chat?.setHubLocked?.(false);
-	emit('hub_task', { type: 'reported', task: taskView(next) });
-	// 串行队列：这个写任务结束了，把同工作区排队最久的那个提上来。
-	void pumpSerialWorkspace(next.workspaceId ?? null).catch(() => undefined);
-	// 叫醒是"顺手推一下"：不能阻塞 report，也不能因为父会话打不开就让收尾失败。
-	void wakeSession(task.parent.sessionId, { agent: task.parent.agent, domain: task.parent.domain }).catch(
-		(error) => {
-			process.stderr.write(
-				`[hub] 叫醒 ${task.parent.sessionId} 失败：${error instanceof Error ? error.message : String(error)}\n`,
+		commit: () =>
+			transition(
+				task.id,
+				status,
+				{
+					result,
+					error: result.outcome === 'failed' ? 'worker reported failure' : null,
+					inboxedAt: now,
+					usage,
+				},
+				now,
+			),
+		// 提交后的通知：只记日志，不回滚（回滚会把已送达的报告再撤回）。
+		afterCommit: (committed) => {
+			chat?.setHubLocked?.(false);
+			emit('hub_task', { type: 'reported', task: taskView(committed) });
+			// 串行队列：这个写任务结束了，把同工作区排队最久的那个提上来。
+			void pumpSerialWorkspace(committed.workspaceId ?? null).catch(() => undefined);
+			// 叫醒是"顺手推一下"：不能阻塞 report，也不能因为父会话打不开就让收尾失败。
+			void wakeSession(task.parent.sessionId, { agent: task.parent.agent, domain: task.parent.domain }).catch(
+				(error) => {
+					process.stderr.write(
+						`[hub] 叫醒 ${task.parent.sessionId} 失败：${error instanceof Error ? error.message : String(error)}\n`,
+					);
+				},
 			);
 		},
-	);
+	});
 	return { taskId: next.id, status: next.status };
 }
 
