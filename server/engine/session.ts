@@ -53,8 +53,8 @@ export { setSessionClaim } from './claims.ts';
 import { findSessionInfo, pageHistory } from '../chat/catalog.ts';
 import type { TurnOverview } from '../chat/catalog.ts';
 import { createToolGates } from './gates.ts';
-import { buildSessionReferenceContext } from '../chat/reference.ts';
-import type { SessionPromptReference } from '../chat/reference.ts';
+import { buildReferenceContext } from '../chat/reference.ts';
+import type { PromptReference } from '../chat/reference.ts';
 import { buildStepContext, buildTrajectory, clipText, contextBreakdown, contextChars, customMessageText, editPatchOf, historyFromEntries, historyFromMessages, messagesAsEntries, nestedCallsOf, skillListingText, textBlocks, timestampMs, toolArgsFor, userMessageText } from '../chat/history.ts';
 import type { HistoryMessage } from '../chat/history.ts';
 import {
@@ -902,11 +902,11 @@ export class Session {
 		text: string,
 		mode: PromptMode = 'prompt',
 		images?: PromptImage[],
-		references: readonly SessionPromptReference[] = [],
+		references: readonly PromptReference[] = [],
 	) {
 		if (this.worktreeId) void touchWorktree(this.worktreeId);
 		if (references.length && mode !== 'prompt') {
-			throw new Error('会话引用只支持普通发送');
+			throw new Error('引用只支持普通发送');
 		}
 		// 生成中：steer 插到当前轮次的下一个 step，followUp 等本轮结束
 		if (this.busy && mode !== 'prompt') {
@@ -932,7 +932,7 @@ export class Session {
 		let pendingContext: TurnContext | null = null;
 		try {
 			this.pendingReferenceContext = references.length
-				? await buildSessionReferenceContext(references, this.sessionId)
+				? await buildReferenceContext(references, this.sessionId)
 				: undefined;
 			// 子任务结果只在这里排空：打开会话不改上下文，下一次真正发话才注入。
 			pendingContext = await turnContextProvider(this.sessionId).catch(() => null);
