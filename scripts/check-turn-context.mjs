@@ -36,11 +36,13 @@ mkdirSync(process.env.PI_WORKSPACE, { recursive: true });
 const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
 const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', name: 'Faux', contextWindow: 128000, maxTokens: 4096 }] });
 const chatModule = await import(join(root, 'server/engine/session.ts'));
+const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
+const { listSessions } = await import(join(root, 'server/chat/catalog.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
 const { wireSessionContext } = await import(join(root, 'server/engine/wire.ts'));
 
-const runtime = await chatModule.getRuntime();
+const runtime = await getRuntime();
 runtime.registerNativeProvider(faux.provider);
 const wired = wireSessionContext();
 

@@ -313,7 +313,9 @@ await ok('未知 worktree：直接报错', async () => {
 	if (!threw) throw new Error('未知 worktree 应该抛错');
 });
 
-rmSync(root, { recursive: true, force: true });
+// 后台还有 fire-and-forget 的任务启动（委派出去的子任务），进程活着就可能落盘；
+// 退出时再删临时目录，避免写队列撞上已删除的目录（会变成 unhandled 假红）。
+process.on('exit', () => rmSync(root, { recursive: true, force: true }));
 if (failures.length) {
 	console.error(`worktree-merge check: ${failures.length} 项失败`);
 	process.exit(1);

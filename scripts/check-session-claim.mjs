@@ -36,10 +36,12 @@ mkdirSync(process.env.PI_WORKSPACE, { recursive: true });
 const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
 const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', name: 'Faux', contextWindow: 128000, maxTokens: 4096 }] });
 const chatModule = await import(join(root, 'server/engine/session.ts'));
+const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
+const { listSessions } = await import(join(root, 'server/chat/catalog.ts'));
 const { setSessionClaim } = chatModule;
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 
-const runtime = await chatModule.getRuntime();
+const runtime = await getRuntime();
 runtime.registerNativeProvider(faux.provider);
 setSessionClaim(hubStore.taskClaim);
 
@@ -175,7 +177,7 @@ await ok('会话列表：班次带 taskId / taskStatus / taskLocked', async () =
 	await say(chat);
 	await hubStore.patchTask(task.id, { sessionId });
 	await chat.dispose('claim');
-	const list = await chatModule.listSessions();
+	const list = await listSessions();
 	const row = list.find((item) => item.id === sessionId);
 	assert.ok(row, '会话列表里要有这个班次');
 	assert.equal(row.taskId, task.id);

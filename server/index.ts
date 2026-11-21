@@ -1631,7 +1631,9 @@ initHub({
 	countAgents: async () => (await listAgents()).filter((card) => card.kind !== 'environment').length,
 	workspaceInfo: (id) => {
 		const workspace = id ? getWorkspace(id) : defaultWorkspace();
-		return workspace ? { id: workspace.id, kind: workspace.kind, readonly: Boolean(workspace.readonly) } : undefined;
+		return workspace
+			? { id: workspace.id, kind: workspace.kind, readonly: Boolean(workspace.readonly), root: workspace.root }
+			: undefined;
 	},
 	isGitWorkspace: (id) => workspaceIsGit(id),
 	isWriteTool: (name) => writeTools.has(name),

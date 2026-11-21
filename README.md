@@ -151,6 +151,7 @@ npm run check:diff          # unified diff 解析（行号/增删/二进制）
 npm run check:worktree-deps # worktree 依赖共享
 npm run check:worktree-merge # worktree 合并：不 force、冲突保留现场、合过才删
 npm run check:closing-driver  # 收尾流水线驱动：四种结果都走通（假步骤，不碰 git）
+npm run check:e2e           # 真模型端到端（需网络/凭据，上线前手跑）
 npm run check:hub-ticker    # 中枢心跳真跑一跳（抓 ticker 里调未定义函数这类只在运行时才炸的 bug）
 npm run check:server-undefined # server 里用了但没导入的标识符（tsc TS2304，重构搬函数必查）
 ```
