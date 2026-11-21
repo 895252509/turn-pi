@@ -66,7 +66,7 @@ function sorted(values) {
 	return [...values].sort();
 }
 
-let Chat;
+let Session;
 let previewAgent;
 let ensureWorkspaceForCwd;
 let workspaceId;
@@ -78,6 +78,13 @@ try {
 	workspaceId = workspace?.id;
 	if (!workspaceId) throw new Error('临时工作区登记失败');
 } catch (error) {
+	// 跳过只覆盖「环境不具备」：模型运行时/工作区不可用。
+	// 脚本自身的 bug（未定义标识符、类型错误）必须红，不能被当成 skip ——
+	// 2026-11-21 就是这样把 `let Chat` 改名漏掉的 ReferenceError 藏了一整天。
+	if (error instanceof ReferenceError || error instanceof TypeError) {
+		console.error('检查脚本自身有错（不是环境问题）：' + (error instanceof Error ? error.stack : String(error)));
+		process.exit(1);
+	}
 	console.log(`跳过：模型运行时或工作区不可用（${error instanceof Error ? error.message : String(error)}）`);
 	process.exit(0);
 }

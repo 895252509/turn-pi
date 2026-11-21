@@ -363,6 +363,19 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 
 ---
 
+### 4.3b P3–P5 的预期行为变化（2026-11-21 重录）
+
+P3/P4/P5 是**产品变化**，不是重构漂移。golden 从 live 侧报了三处差异，逐条核对后重录：
+
+| 差异 | 原因 | 结论 |
+|---|---|---|
+| `orchestrator.tools` 多 `hub_accept` | P4-2 新增验收工具，CARD 里也加了 | 有意 |
+| `orchestrator.systemSha` | 主脑 CARD 补了三条验收/冲突职责（`hub_accept` 的判据、note 怎么写、冲突不自己动手） | 有意 |
+| `task.systemSha` | `hub_report` 文案从「写的是记忆」改成「是交卷，不是完成；reject 会带反馈回到 running」 | 有意 |
+
+重录流程按 ADR 0003：先人工比对 system prompt 逐行差异（只多出上面那几条），
+再 `--record`，然后 `--self-check` 确认两次装配一致。
+
 ### 4.4 已知基线问题（不是本次重构引入）
 
 | 检查 | 现象 | 归属 |

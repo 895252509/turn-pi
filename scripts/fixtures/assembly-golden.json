@@ -43,12 +43,13 @@
 			"tools": [
 				"cred_list",
 				"cred_use",
+				"hub_accept",
 				"hub_answer",
 				"hub_ask",
 				"hub_forward",
 				"read"
 			],
-			"systemSha": "44c5e00476dccd250c5fb94dc1c4c605e350b3bea9d0831319c4088560a8e31f",
+			"systemSha": "2532d4e6e9679f7c714921b0c3e4122169916509814fc70ced923bf58ced7644",
 			"specHash": "06bbb04990850cb80ef23e1941f6b5f91040668b436780c7431a8dc8bcf0e6e8",
 			"omitted": [
 				"hub_report:no-task",
@@ -69,7 +70,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "7943bcd3920569111e7d08f703293c5633faa97ae59e9a5b087adeff4591bd63",
+			"systemSha": "0d3c47296a8267a3e8cbeae50cb9a1fa9dd960d67f50f2bd637fe34e27201f72",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"no_such_tool:unknown"
