@@ -958,19 +958,40 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				}));
 			if (!text.trim() && !images.length) return json(res, 400, { error: 'text or image required' });
 			const references = (Array.isArray(body.references) ? body.references : [])
-				.filter(
-					(ref: any) =>
-						ref?.kind === 'session' &&
-						typeof ref.id === 'string' &&
-						/^[A-Za-z0-9._-]+$/.test(ref.id),
-				)
-				.slice(0, 3)
-				.map((ref: any) => ({
-					kind: 'session' as const,
-					id: String(ref.id),
-					...(typeof ref.title === 'string' && ref.title.trim() ? { title: String(ref.title).slice(0, 200) } : {}),
-					...(Number.isInteger(Number(ref.turn)) && Number(ref.turn) > 0 ? { turn: Number(ref.turn) } : {}),
-				}));
+				.flatMap((ref: any) => {
+					if (ref?.kind === 'session' && typeof ref.id === 'string' && /^[A-Za-z0-9._-]+$/.test(ref.id)) {
+						return [{
+							kind: 'session' as const,
+							id: String(ref.id),
+							...(typeof ref.title === 'string' && ref.title.trim() ? { title: String(ref.title).slice(0, 200) } : {}),
+							...(Number.isInteger(Number(ref.turn)) && Number(ref.turn) > 0 ? { turn: Number(ref.turn) } : {}),
+						}];
+					}
+					if (
+						ref?.kind === 'file' &&
+						typeof ref.root === 'string' &&
+						/^[A-Za-z0-9._-]+$/.test(ref.root) &&
+						typeof ref.path === 'string' &&
+						ref.path.trim() &&
+						!ref.path.includes('\0')
+					) {
+						const line = Number(ref.line);
+						const endLine = Number(ref.endLine);
+						const start = Number.isSafeInteger(line) && line > 0 ? line : undefined;
+						const end = start !== undefined && Number.isSafeInteger(endLine) && endLine > start ? endLine : undefined;
+						const symbol = typeof ref.symbol === 'string' ? ref.symbol.replace(/\s+/gu, ' ').trim().slice(0, 120) : '';
+						return [{
+							kind: 'file' as const,
+							root: String(ref.root),
+							path: String(ref.path).slice(0, 1024),
+							...(start !== undefined ? { line: start } : {}),
+							...(end !== undefined ? { endLine: end } : {}),
+							...(symbol ? { symbol } : {}),
+						}];
+					}
+					return [];
+				})
+				.slice(0, 8);
 			const clientId = body.clientId ?? body.sid ?? `web-${Math.random().toString(16).slice(2, 8)}`;
 			// 选了 AgentTemplate 就用它；没选 = 环境工具集（磁盘或合成卡）。
 			// 选了但不存在直接报错，不静默回退到 web-xxx：那会让“页面配了但没生效”变成默认行为。

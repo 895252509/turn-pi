@@ -1138,13 +1138,14 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 .files-btn.icon { width: 26px; justify-content: center; padding: 4px; }
 .files-btn.spinning svg, .preview-btn.spinning svg { animation: panelSpin 0.9s linear infinite; }
 .files-body { flex: 1 1 auto; min-height: 0; padding: 4px 4px 20px; }
-.file-node { display: block; }
+.file-node { display: block; position: relative; }
 .file-row {
 	display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px;
 	padding: 5px 8px; border: 0; border-radius: 6px; background: transparent;
 	color: var(--text); font: 12.5px var(--sans); text-align: left; cursor: pointer;
 }
 .file-row:hover { background: rgba(255, 255, 255, 0.045); }
+.file-node.has-ref .file-row { padding-right: 32px; }
 .file-row.disabled { opacity: 0.42; cursor: default; }
 .file-row.disabled:hover { background: transparent; }
 .file-chevron { width: 14px; height: 14px; flex: 0 0 14px; display: grid; place-items: center; color: var(--muted); }
@@ -1162,6 +1163,16 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 .file-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-name.dotfile { opacity: 0.52; }
 .file-row:hover .file-name.dotfile { opacity: 0.82; }
+/* 文件行右侧的 @：点击把文件作为引用插进输入框；目录不显示。 */
+.file-ref {
+	position: absolute; right: 3px; top: 50%; transform: translateY(-50%);
+	display: inline-flex; align-items: center; justify-content: center;
+	width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px;
+	background: transparent; color: var(--muted); cursor: pointer; opacity: 0.62;
+	transition: opacity 0.12s, color 0.12s, background 0.12s;
+}
+.file-ref svg { width: 13px; height: 13px; }
+.file-ref:hover, .file-ref:focus-visible { opacity: 1; color: var(--accent); background: var(--panel-2); }
 .file-link { width: 13px; height: 13px; flex: 0 0 13px; color: var(--muted); }
 .file-help { padding: 6px 10px 6px 26px; color: var(--muted); font-size: 11.5px; }
 .file-error { display: flex; align-items: center; gap: 8px; padding: 6px 10px; color: var(--err); font-size: 11.5px; flex-wrap: wrap; }
@@ -1220,6 +1231,8 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 .code-preview .cm-host { flex: 1 1 auto; min-height: 0; }
 .code-preview .cm-editor { height: 100%; }
 .code-preview .cm-scroller { overscroll-behavior: contain; scrollbar-width: thin; }
+/* 长按引用时不要弹出 iOS 的系统选择菜单 */
+.code-preview .cm-content { -webkit-touch-callout: none; }
 .code-preview .cm-foldPlaceholder {
 	background: rgba(122, 162, 247, 0.1); border: 1px solid var(--line);
 	border-radius: 4px; color: var(--muted); padding: 0 5px; margin: 0 3px;
@@ -2739,6 +2752,8 @@ body.drawer-open { overflow: hidden; }
 	.panel-head { padding-top: env(safe-area-inset-top); }
 	.panel-tab { height: 32px; padding: 0 9px; }
 	.file-row { min-height: 40px; padding-top: 8px; padding-bottom: 8px; }
+	.file-node.has-ref .file-row { padding-right: 42px; }
+	.file-ref { right: 2px; width: 30px; height: 30px; opacity: 1; }
 	.files-body { padding-bottom: calc(20px + env(safe-area-inset-bottom)); }
 	.preview-toolbar { padding: 6px 8px; }
 	.preview-path { display: none; }

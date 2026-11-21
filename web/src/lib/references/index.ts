@@ -6,4 +6,11 @@ export {
 	sessionReferenceLabel,
 } from './session';
 export { createSessionReferenceSource, sessionCandidate } from './sessionSource';
-export type { SessionReference } from '@/lib/input-trigger/types';
+export {
+	fileReferenceLabel,
+	formatFileReference,
+	MAX_FILE_REFERENCES,
+	parseFileReferences,
+	parseReferences,
+} from './file';
+export type { FileReference, PromptReference, SessionReference } from '@/lib/input-trigger/types';

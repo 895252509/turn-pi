@@ -4,7 +4,9 @@ export { detectTrigger, parseCommandLine } from './detect';
 export type {
 	CandidateRequest,
 	InputTriggerSource,
+	FileReference,
 	PickOutcome,
+	PromptReference,
 	SessionReference,
 	TriggerCandidate,
 	TriggerChar,

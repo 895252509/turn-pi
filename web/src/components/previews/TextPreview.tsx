@@ -24,6 +24,7 @@ import { languages } from '@codemirror/language-data';
 import { tags } from '@lezer/highlight';
 import { useStore } from '@/lib/store';
 import { resolveTheme } from '@/lib/theme';
+import { resolveCodeSymbol, type CodeSymbolKind } from '@/lib/codeSymbol';
 
 const setHitLine = StateEffect.define<number | null>();
 
@@ -163,23 +164,42 @@ function themeExtensions(dark: boolean) {
 }
 
 /** 只读代码预览：CodeMirror 6 高亮 + 折叠 + 行号 + 行跳转。 */
+export interface PreviewReference {
+	startLine: number;
+	endLine: number;
+	symbol?: string;
+	kind?: CodeSymbolKind;
+}
+
 export function TextPreview({
 	text,
 	path,
 	line,
 	nav,
 	wrap,
+	onReference,
 }: {
 	text: string;
 	path: string;
 	line?: number;
 	nav: number;
 	wrap: boolean;
+	/** 长按/右键代码行：把行范围（或方法/变量）交给上层插入 @ 引用。 */
+	onReference?: (reference: PreviewReference) => void;
 }) {
 	const themeMode = useStore((s) => s.theme);
 	const [darkTheme, setDarkTheme] = useState(() => resolveTheme(themeMode) === 'dark');
 	const host = useRef<HTMLDivElement>(null);
 	const viewRef = useRef<EditorView | null>(null);
+	const referenceRef = useRef(onReference);
+	referenceRef.current = onReference;
+	const longPressRef = useRef<{
+		timer: number;
+		x: number;
+		y: number;
+		target: EventTarget | null;
+	} | null>(null);
+	const suppressContextUntil = useRef(0);
 	const themeCompartment = useRef(new Compartment()).current;
 	const languageCompartment = useRef(new Compartment()).current;
 	const wrapCompartment = useRef(new Compartment()).current;
@@ -230,6 +250,108 @@ export function TextPreview({
 		};
 		// 只在挂载时创建；正文变化走下面的 doc 更新 effect。
 		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, []);
+
+	// 长按（触屏 / 鼠标按住）和右键：命中方法/变量时带符号名，否则退化成行引用。
+	useEffect(() => {
+		const view = viewRef.current;
+		if (!view) return;
+		const content = view.contentDOM;
+
+		const clearPress = () => {
+			if (!longPressRef.current) return;
+			window.clearTimeout(longPressRef.current.timer);
+			longPressRef.current = null;
+		};
+
+		const positionAt = (target: EventTarget | null, x: number, y: number): number | null => {
+			let lineStart: number | null = null;
+			if (target instanceof Element) {
+				const lineEl = target.closest('.cm-line');
+				if (lineEl && content.contains(lineEl)) {
+					try {
+						lineStart = view.posAtDOM(lineEl, 0);
+					} catch {
+						lineStart = null;
+					}
+				}
+			}
+			const at = view.posAtCoords({ x, y }, false);
+			if (lineStart == null) return at;
+			const line = view.state.doc.lineAt(lineStart);
+			if (at == null || at < line.from || at > line.to) return line.from;
+			return at;
+		};
+
+		const emitReference = (x: number, y: number, target: EventTarget | null, suppressContext = false) => {
+			if (!referenceRef.current) return;
+			const pos = positionAt(target, x, y);
+			if (pos == null) return;
+			const line = view.state.doc.lineAt(pos).number;
+			const symbol = resolveCodeSymbol(view.state, pos);
+			if (suppressContext) suppressContextUntil.current = Date.now() + 900;
+			// 长按会顺带选中文字；引用完把原生选区收掉，别让页面留一条高亮。
+			try {
+				window.getSelection?.()?.removeAllRanges();
+			} catch {
+				/* 老浏览器没有 Selection API */
+			}
+			referenceRef.current({
+				startLine: symbol?.startLine ?? line,
+				endLine: symbol?.endLine ?? line,
+				...(symbol?.name ? { symbol: symbol.name } : {}),
+				...(symbol?.kind ? { kind: symbol.kind } : {}),
+			});
+		};
+
+		const onPointerDown = (event: PointerEvent) => {
+			if (!referenceRef.current || event.button !== 0) return;
+			clearPress();
+			const timer = window.setTimeout(() => {
+				longPressRef.current = null;
+				emitReference(event.clientX, event.clientY, event.target, true);
+			}, 460);
+			longPressRef.current = { timer, x: event.clientX, y: event.clientY, target: event.target };
+		};
+		const onPointerMove = (event: PointerEvent) => {
+			const press = longPressRef.current;
+			if (!press) return;
+			if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 8) clearPress();
+		};
+		const onPointerEnd = () => clearPress();
+		const onContextMenu = (event: MouseEvent) => {
+			if (!referenceRef.current) return;
+			if (Date.now() < suppressContextUntil.current) {
+				event.preventDefault();
+				return;
+			}
+			const target = event.target instanceof Element ? event.target : null;
+			if (!target?.closest('.cm-line')) return;
+			const selection = view.state.selection.main;
+			const native = window.getSelection?.();
+			if (!selection.empty || (native && !native.isCollapsed && Boolean(native.toString()))) return;
+			event.preventDefault();
+			clearPress();
+			emitReference(event.clientX, event.clientY, target);
+		};
+
+		content.addEventListener('pointerdown', onPointerDown);
+		content.addEventListener('pointermove', onPointerMove);
+		content.addEventListener('pointerup', onPointerEnd);
+		content.addEventListener('pointercancel', onPointerEnd);
+		content.addEventListener('pointerleave', onPointerEnd);
+		content.addEventListener('contextmenu', onContextMenu);
+		view.scrollDOM.addEventListener('scroll', onPointerEnd, { passive: true });
+		return () => {
+			clearPress();
+			content.removeEventListener('pointerdown', onPointerDown);
+			content.removeEventListener('pointermove', onPointerMove);
+			content.removeEventListener('pointerup', onPointerEnd);
+			content.removeEventListener('pointercancel', onPointerEnd);
+			content.removeEventListener('pointerleave', onPointerEnd);
+			content.removeEventListener('contextmenu', onContextMenu);
+			view.scrollDOM.removeEventListener('scroll', onPointerEnd);
+		};
 	}, []);
 
 	useEffect(() => {

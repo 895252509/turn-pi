@@ -9,6 +9,7 @@ Composer
   └─ useInputTriggers
        ├─ /  → createSlashCommandSource() → commandRegistry
        └─ @  → createSessionReferenceSource()
+                 （文件引用由右栏按钮 / 长按直接插入，不再额外弹一层 @ 菜单）
 ```
 
 - `web/src/lib/input-trigger/`：token 检测、source 注册表、菜单状态、键盘、光标恢复。
@@ -59,12 +60,28 @@ const dispose = registerCommand({
 - 发送时客户端解析 token，`/api/chat` 的 `references` 字段带 `{ kind: 'session', id, title?, turn? }`。
 - Server 读取目标 session 的文本轮次，作为 `session-references` 隐藏 custom message 注入本轮上下文，不进入可见历史。
 
+### 3.1 @ 文件引用
+
+右栏文件树每个文件行右侧有一个 `@` 按钮；代码/文本预览里长按代码行（触屏或鼠标按住）或右键也可以直接引用：
+
+```text
+@[src/app.ts](file:workspace/src/app.ts)
+@[src/app.ts:12](file:workspace/src/app.ts#L12)
+@[demo · src/app.ts:1-4](file:workspace/src/app.ts#L1-L4)
+```
+
+- token 里的 `root` 是文件 API 的 root id（workspace / worktree / tmp），path 是 root 内相对路径。
+- 长按/右键会优先解析命中的方法、函数、类或变量：方法/函数/类引用整个声明范围，变量精确到变量所在行；找不到符号时退化为纯行号引用。
+- 文件树按钮只出现在普通文件上，目录不显示。
+- 发送时客户端解析 token，`/api/chat` 的 `references` 字段带 `{ kind: 'file', root, path, line?, endLine?, symbol? }`。
+- Server 按 root + 相对路径做 realpath containment，读取对应行附近的内容作为隐藏参考材料注入；文件不存在或越界时注入“无法读取”的说明，不阻断整次发送。
+
 ### 20k 硬顶
 
 `server/chat.ts` 的 `MAX_REFERENCE_CONTEXT_TOKENS = 20_000`（字符预算 `MAX_REFERENCE_CONTEXT_CHARS` 取同一数值）：
 
 - 按“1 字符 ≤ 1 token”的保守上界计算，因此实际注入不会超过 20k token。
-- 最多 3 个引用，重复 `id + turn` 去重。
+- 会话引用最多 3 个、文件引用最多 8 个；一次发送总共最多注入 8 条，重复引用去重。
 - 单个引用超预算时截断并标注 `[引用内容已截断]`。
 
 ## 4. 交互约定
@@ -77,6 +94,7 @@ const dispose = registerCommand({
 
 ## 5. 后续扩展
 
-- `@文件` / `@工作区`：新增一个 `InputTriggerSource`，注册到 `inputTriggerRegistry`。
+- `@工作区`：新增一个 `InputTriggerSource`，注册到 `inputTriggerRegistry`。
+- `@文件` 的菜单式搜索：复用 `web/src/lib/references/file.ts` 的 token 编解码，补一个候选 source 即可。
 - 轮次选择 UI：调用 `formatSessionReference({ id, title, turn })` 生成 token；server 已按 `turn` 读取。
 - 后端模块命令：在 `CommandDefinition` 上增加 `source: 'server'` 和 HTTP 执行通道；当前 v1 只跑客户端命令。
