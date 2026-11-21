@@ -420,7 +420,7 @@ export async function sharedDepsInstallBlock(cwd: string, command: string): Prom
 export async function createWorktree(input: {
 	workspaceId: string;
 	baseRef?: string;
-	/** 仅用于恢复/测试；正常新会话在 Chat.init 后绑定。 */
+	/** 仅用于恢复/测试；正常新会话在 Session.init 后绑定。 */
 	sessionId?: string;
 }): Promise<Worktree> {
 	await initWorktrees();
@@ -555,6 +555,98 @@ export async function touchWorktree(id: string): Promise<void> {
 		if (!worktree || worktree.state === 'removed') return;
 		worktree.lastUsedAt = new Date().toISOString();
 		await save().catch(() => undefined);
+	});
+}
+
+/**
+ * 冻结 worktree：把未提交的改动落成一笔（P4-3 的 freeze）。
+ *
+ * 为什么要冻结：merge 只看提交；worker 忘记 commit 的改动会凭空消失。
+ * 幂等：已经干净就返回 `{ commit: null, dirty: false }`，不造空提交。
+ */
+export async function freezeWorktree(
+	id: string,
+	message?: string,
+): Promise<{ commit: string | null; dirty: boolean }> {
+	await initWorktrees();
+	return withLock(async () => {
+		const worktree = getWorktree(id);
+		if (!worktree) throw new Error(`未知 worktree：${id}`);
+		if (worktree.state === 'removed') throw new Error(`worktree 已删除：${id}`);
+		if (!(await pathExists(worktree.path))) throw new Error(`worktree 目录不存在：${worktree.path}`);
+		const status = withoutLinkNoise(await git(worktree.path, ['status', '--porcelain']), worktree.links);
+		if (!status.trim()) return { commit: null, dirty: false };
+		await git(worktree.path, ['add', '-A']);
+		// 依赖符号链接不是干活内容：万一没被 exclude 盖住，别让它混进冻结提交。
+		const links = (worktree.links ?? []).map((link) => link.path);
+		if (links.length) await git(worktree.path, ['reset', '-q', '--', ...links]).catch(() => undefined);
+		await git(worktree.path, [
+			'-c',
+			'user.name=turn-pi',
+			'-c',
+			'user.email=dev@turn-pi.local',
+			'commit',
+			'-q',
+			'-m',
+			message?.trim() || `hub: freeze ${id}`,
+		]);
+		const commit = await git(worktree.path, ['rev-parse', 'HEAD']);
+		process.stdout.write(`[worktrees] 冻结 ${id} -> ${commit.slice(0, 8)}\n`);
+		return { commit, dirty: true };
+	});
+}
+
+export type WorktreeMergeResult =
+	| { status: 'merged'; commit: string; alreadyMerged: boolean }
+	| { status: 'conflict'; files: string[] }
+	| { status: 'failed'; error: string };
+
+/**
+ * 把 worktree 的分支合回主工作区（P4-4 原语）。
+ *
+ * 三条硬规矩：
+ *   - **不 force**：合不进去就是冲突，让人决定；
+ *   - 冲突时 `git merge --abort` 把主工作区恢复干净，现场留在 worktree 里；
+ *   - 幂等：分支已经是 HEAD 的祖先就直接算合过，不重复 merge。
+ *
+ * 这里只回答 git 的结果，不决定「要不要合」——那是派活者的事。
+ */
+export async function mergeWorktree(id: string): Promise<WorktreeMergeResult> {
+	await initWorktrees();
+	return withLock(async () => {
+		const worktree = getWorktree(id);
+		if (!worktree) throw new Error(`未知 worktree：${id}`);
+		if (worktree.state === 'removed') throw new Error(`worktree 已删除：${id}`);
+		const workspace = getWorkspace(worktree.workspaceId);
+		if (!workspace) throw new Error(`未知工作区：${worktree.workspaceId}`);
+		if (workspace.readonly) throw new Error(`只读工作区不能合并：${workspace.label}`);
+
+		// 已经合过：幂等。
+		const ancestor = await git(workspace.root, ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'])
+			.then(() => true)
+			.catch(() => false);
+		if (ancestor) {
+			const commit = await git(workspace.root, ['rev-parse', 'HEAD']);
+			process.stdout.write(`[worktrees] ${id} 已经合过（${commit.slice(0, 8)}）\n`);
+			return { status: 'merged', commit, alreadyMerged: true };
+		}
+
+		try {
+			await git(workspace.root, ['merge', '--no-ff', '--no-edit', worktree.branch]);
+			const commit = await git(workspace.root, ['rev-parse', 'HEAD']);
+			process.stdout.write(`[worktrees] 合并 ${worktree.branch} -> ${commit.slice(0, 8)}\n`);
+			return { status: 'merged', commit, alreadyMerged: false };
+		} catch (error) {
+			const files = await git(workspace.root, ['diff', '--name-only', '--diff-filter=U'])
+				.then((out) => out.split('\n').map((line) => line.trim()).filter(Boolean))
+				.catch(() => []);
+			if (files.length) {
+				// 主工作区不能停在半个 merge 上：现场在 worktree，那边才是要人工处理的地方。
+				await git(workspace.root, ['merge', '--abort']).catch(() => undefined);
+				return { status: 'conflict', files };
+			}
+			return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+		}
 	});
 }
 

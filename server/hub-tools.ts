@@ -13,7 +13,8 @@ import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
-import { getTask, listTasks } from './hub/task-store.ts';
+import { acceptTask, rejectTask } from './hub/accept.ts';
+import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */
@@ -317,8 +318,8 @@ const hubRosterMeta = {
 const REPORT_GUIDELINES = [
 	'hub_report 收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
 	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
-	'hub_report 写的是记忆，不是能力变更：它不会改你的工具、技能或模型，也不能替你升级权限。',
-	'hub_report 里不确定的事实不要写成结论；证据给文件路径、命令或链接。',
+	'hub_report 是交卷，不是完成：状态落在 reported 等主脑验收；被 reject 会带着反馈回到 running。',
+	'hub_report 里不确定的事实不要写成结论；证据给文件路径、命令或链接，验收的人会核对。',
 ];
 
 const hubReportMeta = {
@@ -350,6 +351,33 @@ const hubReportMeta = {
 	tags: ['meta'],
 	defaultOn: false,
 	requiresTask: true,
+} satisfies ToolMeta;
+
+const ACCEPT_GUIDELINES = [
+	'hub_accept：worker 交卷后是 reported，不是完成；accept 才收尾，reject 要写清楚改什么。',
+	'hub_accept 要看证据：报告里的文件、命令、链接要能对上目标；对不上就 reject，不要替它补结论。',
+	'hub_accept 的 note 是 worker 唯一能看到的反馈：写要求、写判据，不写情绪。',
+];
+
+const hubAcceptMeta = {
+	name: 'hub_accept',
+	label: 'Accept or reject a reported task',
+	description:
+		'Review a task that a worker reported: accept to run the closing pipeline (memory, cleanup, done), or reject with a note to send it back to running.',
+	promptSnippet: 'accept or reject a reported task',
+	promptGuidelines: ACCEPT_GUIDELINES,
+	parameters: Type.Object({
+		task: Type.String({ description: 'Task id to review.' }),
+		decision: Type.Union([Type.Literal('accept'), Type.Literal('reject')], {
+			description: 'accept = 收尾进 done；reject = 打回 running 并带上反馈。',
+		}),
+		note: Type.Optional(
+			Type.String({ description: 'Reject 时必填：要改什么、按什么判据；worker 只能看到这段。' }),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
 } satisfies ToolMeta;
 
 const MEMORY_GUIDELINES = [
@@ -384,6 +412,7 @@ export const HUB_TOOL_META: ToolMeta[] = [
 	hubRosterMeta,
 	hubCancelMeta,
 	hubReportMeta,
+	hubAcceptMeta,
 	hubSayMeta,
 	hubAskMeta,
 	hubAnswerMeta,
@@ -404,6 +433,11 @@ function text(value: string) {
 }
 
 export function createHubTools(host: HubToolHost) {
+	/**
+	 * 本会话领的任务：按 sessionId 反查，不再让 Session 转交 taskId。
+	 * 反过来也成立——fork 出来的会话查不到，不用额外校验。
+	 */
+	const claimed = () => taskForSession(host.sessionId);
 	const spawn = {
 		...hubSpawnMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -424,7 +458,7 @@ export function createHubTools(host: HubToolHost) {
 				},
 				{
 					sessionId: host.sessionId,
-					taskId: host.taskId ?? null,
+					taskId: claimed()?.id ?? null,
 					workspaceId: host.workspaceId ?? null,
 					agent: host.agentId ?? null,
 					domain: host.domain ?? null,
@@ -459,14 +493,15 @@ export function createHubTools(host: HubToolHost) {
 	const say = {
 		...hubSayMeta,
 		async execute(_toolCallId: string, params: any) {
-			if (!host.taskId) throw new Error('这个会话没有领任务；hub_say 只给班次会话用');
+			const task = claimed();
+			if (!task) throw new Error('这个会话没有领任务；hub_say 只给班次会话用');
 			const result = await sayToTask(
 				{
 					text: String(params?.text ?? ''),
 					notify: params?.notify === 'now' ? 'now' : 'later',
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId },
+				{ sessionId: host.sessionId, taskId: task.id },
 			);
 			const tail =
 				result.notify === 'now'
@@ -487,7 +522,7 @@ export function createHubTools(host: HubToolHost) {
 					expiresAt: typeof params?.expiresAt === 'number' ? params.expiresAt : undefined,
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId ?? null },
+				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null },
 			);
 			return text(
 				[
@@ -525,7 +560,7 @@ export function createHubTools(host: HubToolHost) {
 					note: typeof params?.note === 'string' ? params.note : undefined,
 					optionIds: Array.isArray(params?.optionIds) ? params.optionIds.map(String) : undefined,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId ?? null, agent: host.agentId ?? null },
+				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null, agent: host.agentId ?? null },
 			);
 			return text(`已转发：${result.ids.join('、')} → ${result.to === 'user' ? '用户' : '派活者'}。`);
 		},
@@ -562,7 +597,8 @@ export function createHubTools(host: HubToolHost) {
 	const report = {
 		...hubReportMeta,
 		async execute(_toolCallId: string, params: any) {
-			if (!host.taskId) {
+			const task = claimed();
+			if (!task) {
 				throw new Error('这个会话没有领任务；hub_report 只给班次会话用');
 			}
 			const result = await reportTask(
@@ -574,9 +610,29 @@ export function createHubTools(host: HubToolHost) {
 					tools: params?.tools,
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: host.taskId },
+				{ sessionId: host.sessionId, taskId: task.id },
 			);
-			return text(`已收尾：${result.taskId}（${result.status}）。记忆已写入本岗位。`);
+			return text(
+				result.status === 'reported'
+					? `已交卷：${result.taskId}（reported）。主脑验收通过后才写记忆；被 reject 会收到反馈。`
+					: `已收尾：${result.taskId}（${result.status}）。记忆已写入本岗位。`,
+			);
+		},
+	};
+
+	const accept = {
+		...hubAcceptMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const taskId = String(params?.task ?? '').trim();
+			if (!taskId) throw new Error('要给出任务 id');
+			const note = typeof params?.note === 'string' ? params.note : undefined;
+			if (params?.decision === 'reject') {
+				const task = await rejectTask(taskId, { sessionId: host.sessionId }, note);
+				return text(`已打回：${task.id}（第 ${task.rejects} 次），反馈已投递给 worker。`);
+			}
+			const task = await acceptTask(taskId, { sessionId: host.sessionId });
+			return text(`已验收：${task.id}（${task.status}）。记忆已写入本岗位。`);
 		},
 	};
 
@@ -615,5 +671,5 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, send, status, listRoster, cancel, report, say, ask, answer, forward, memory];
+	return [spawn, send, status, listRoster, cancel, report, accept, say, ask, answer, forward, memory];
 }

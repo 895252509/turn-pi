@@ -1,7 +1,7 @@
 /**
  * 会话 cwd 查询：给文件引用解析用。
  *
- * 活着的 Chat 在 init 时登记 cwd；会话被回收/进程重启后，退回读会话 JSONL header。
+ * 活着的 Session 在 init 时登记 cwd；会话被回收/进程重启后，退回读会话 JSONL header。
  * 这样 `/api/files/resolve` 不依赖 ChatRegistry，也不会和 chat.ts 形成循环依赖。
  */
 

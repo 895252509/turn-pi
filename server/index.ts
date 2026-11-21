@@ -8,7 +8,8 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
-import { ChatRegistry, findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listModels, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './chat.ts';
+import { findSessionInfo, forkSession, HISTORY_PAGE_TURNS, historyPageForSession, listSessions, readArchivedSessionRecords, readFavorites, renameSession, sessionSnapshotStats, setFavoriteTurn, setSessionArchived } from './chat/catalog.ts';
+import { listModels } from './model-runtime.ts';
 
 import {
 	deleteCustomProvider,
@@ -70,11 +71,12 @@ import {
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import { initHub } from './hub/contracts.ts';
-import { answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
+import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
-import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks } from './hub/task-store.ts';
+import { runClosing } from './hub/closing.ts';
+import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, taskClaim } from './hub/task-store.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
@@ -136,6 +138,8 @@ const HOST = process.env.HOST ?? '0.0.0.0';
 /** 代理允许的 HTTP 方法；实际能用哪些还要过凭据的 allowedMethods。 */
 const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 // 前端是 Vite 构建产物：npm run build:web → web/dist
+import { createEngine } from './engine/index.ts';
+import { wireSessionContext } from './engine/wire.ts';
 import { PACKAGE_JSON, WEB_DIR } from './paths.ts';
 /** Turn Pi 自己的版本：读仓库根的 package.json，改版本号重启即生效；读不到就当未知。 */
 const APP_VERSION = readAppVersion();
@@ -149,7 +153,10 @@ function readAppVersion(): string | null {
 	}
 }
 
-const chats = new ChatRegistry();
+// 会话引擎：路由与 hub 共用同一个实例（S7-4d 起 registry 已搬进 engine）。
+const chats = createEngine();
+// 会话层与中枢的接线（归属 / 上下文 / 叫醒节流）只有一处：engine/wire.ts。
+wireSessionContext();
 const clients = new Map<string, Set<ServerResponse>>();
 /**
  * 工作区注册表变了（新增/重载）之后，已打开会话的工具白名单必须重算：
@@ -164,7 +171,7 @@ function refreshChatTools(): number {
 	return changed;
 }
 /**
- * 已经接过线的 Chat 实例：监听器只能挂一次，否则第 N 条消息会被广播 N 次。
+ * 已经接过线的 Session 实例：监听器只能挂一次，否则第 N 条消息会被广播 N 次。
  * 不能按 chat.id 记：同一个浏览器打开多个会话时 clientId 相同，按 id 去重会把
  * 后打开的会话误判成“已接线”，导致那个会话的 SSE 永远收不到增量。
  */
@@ -967,7 +974,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const clientId = body.clientId ?? body.sid ?? `web-${Math.random().toString(16).slice(2, 8)}`;
 			// 选了 AgentTemplate 就用它；没选 = 环境工具集（磁盘或合成卡）。
 			// 选了但不存在直接报错，不静默回退到 web-xxx：那会让“页面配了但没生效”变成默认行为。
-			// 已有会话不在这里解析默认卡：由 Chat 按 session 里的 template entry 恢复（没有 entry = 环境卡）。
+			// 已有会话不在这里解析默认卡：由 Session 按 session 里的 template entry 恢复（没有 entry = 环境卡）。
 			const openingSession = Boolean(body.sessionId);
 			const requestedAgent = typeof body.agentId === 'string' ? body.agentId.trim() : '';
 			const card = requestedAgent
@@ -1417,7 +1424,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 					presentedByTurn: await readReportedByTurn(chat.sessionId),
 				});
 			}
-			// 首屏历史加载可能和 /api/session/open 并行：Chat 还没建好时直接从文件读。
+			// 首屏历史加载可能和 /api/session/open 并行：Session 还没建好时直接从文件读。
 			try {
 				const page = await historyPageForSession(key, options);
 				return json(res, 200, {
@@ -1565,7 +1572,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			const key = String(body.sessionId ?? body.sid ?? '');
 			if (!key) return json(res, 400, { error: 'sessionId required' });
-			// 空闲会话会被 sweeper 回收（重启后内存也是空的）：切模型/改思考等级前先把 Chat
+			// 空闲会话会被 sweeper 回收（重启后内存也是空的）：切模型/改思考等级前先把 Session
 			// 按磁盘会话捞回来，否则 UI 上明明开着的会话会收到 "session not found"。
 			const chat = await chats.resume({
 				sessionId: key,
@@ -1583,7 +1590,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			const key = String(body.sessionId ?? body.sid ?? '');
 			if (!key) return json(res, 400, { error: 'sessionId required' });
-			// 同上：压缩也是会话级操作，别因为 Chat 被回收就报找不到。
+			// 同上：压缩也是会话级操作，别因为 Session 被回收就报找不到。
 			const chat = await chats.resume({
 				sessionId: key,
 				domain: typeof body.domain === 'string' ? body.domain : undefined,
@@ -1624,22 +1631,35 @@ initHub({
 	countAgents: async () => (await listAgents()).filter((card) => card.kind !== 'environment').length,
 	workspaceInfo: (id) => {
 		const workspace = id ? getWorkspace(id) : defaultWorkspace();
-		return workspace ? { id: workspace.id, kind: workspace.kind, readonly: Boolean(workspace.readonly) } : undefined;
+		return workspace
+			? { id: workspace.id, kind: workspace.kind, readonly: Boolean(workspace.readonly), root: workspace.root }
+			: undefined;
 	},
 	isGitWorkspace: (id) => workspaceIsGit(id),
 	isWriteTool: (name) => writeTools.has(name),
+	archiveSession: async (sessionId) => setSessionArchived(sessionId, true),
 	isApprovalPending: (sessionId) => pendingApprovalSessionIds().includes(sessionId),
 	emit: (event, payload) => broadcast('hub', event, payload),
 });
 // 重启后先对账：在跑/还没起跑的任务标 interrupted，不猜它们有没有跑完。
 const reconciled = await reconcileTasks();
+// 收尾没在等谁的任务：开机接着跑（步骤幂等，重启不会重复执行已完成的步骤）。
+for (const taskId of reconciled.closing) {
+	void runClosing(taskId).catch((error) => {
+		process.stderr.write(`[hub] 重启后续做收尾失败 ${taskId}：${error instanceof Error ? error.message : String(error)}\n`);
+	});
+}
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
 }
 // 技能生效的唯一来源是 CARD.skills；旧版的全局 selection.refs 已在 v1 迁移里搬空，
 // 迁移函数随清理删除，这里不再有启动动作。
 // 决策过期扫描不在 hub/spawn.ts 里（那会与 decisions-flow 成环），从这里注入。
-startHubTicker(60_000, [{ label: '决策过期扫描', run: () => expireDecisions() }]);
+startHubTicker(60_000, [
+	{ label: '决策过期扫描', run: () => expireDecisions() },
+	// 挂满 30 分钟没答的决策：在派活者收件箱里留一条提醒（不叫醒）。
+	{ label: '决策 aging 提醒', run: () => ageDecisions() },
+]);
 registerJob(
 	createWorktreeGcJob({
 		listSessions,

@@ -99,7 +99,7 @@ ok('卡钉了不存在的技能 = 空组合 + 冲突记录', unknown.paths.lengt
 
 // ── 2. 两条装配路径都从卡取 refs（静态扫描） ──────────────────────────────
 for (const [file, expected] of [
-	['server/chat.ts', 'this.card?.skills'],
+	['server/engine/session.ts', 'this.card?.skills'],
 	['server/agents.ts', 'skills'],
 ]) {
 	const text = await source(file);
@@ -108,7 +108,7 @@ for (const [file, expected] of [
 }
 
 // ── 2b. 只有一条投递通道：不再有"全文注入一条消息" ─────────────────────────
-const chatSrc = await source('server/chat.ts');
+const chatSrc = await source('server/engine/session.ts');
 ok('chat.ts 不再注入 template-skills 消息', !chatSrc.includes('template-skills'));
 ok('chat.ts 不再有文章注入工具函数', !/skillInjectionText|skillContextText|agentSkillBlocks/.test(chatSrc));
 ok('chat.ts 的上下文视图把 skills 记成 0 token', /contextChars\(built\.system, built\.tools, '', built\.messages\)/.test(chatSrc));

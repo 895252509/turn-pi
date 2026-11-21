@@ -14,6 +14,12 @@ export type TaskStatus =
 	| 'running'
 	| 'waiting'
 	| 'blocked'
+	/** 预算用尽：停在这里等用户决定（加时 / 收尾 / 放弃），不是失败。 */
+	| 'exhausted'
+	/** 已交卷，等验收（P4-1）：worker 认为做完了，但还没被接受。 */
+	| 'reported'
+	/** 验收通过、正在收尾（P4-2/P4-3）：merge / 清理 / 写记忆，幂等可续。 */
+	| 'closing'
 	| 'done'
 	| 'failed'
 	| 'cancelled'
@@ -38,6 +44,16 @@ export interface TaskEvidence {
 }
 
 /** 收尾自述；S3 由 `hub_report` 写入，S1 只保留结构。 */
+/** 收尾游标：只记「做到哪了」，步骤自己怎么实现不在这里。 */
+export interface TaskClosing {
+	/** 下一步要跑的步骤名；等于步骤表末尾之后表示只剩终态。 */
+	step: string;
+	/** 当前步骤已经重试几次（成功推进就清零）。 */
+	retries: number;
+	/** 步骤之间的交接数据（merge commit、冲突文件…）。 */
+	data?: Record<string, unknown>;
+}
+
 export interface TaskResult {
 	outcome: TaskOutcome;
 	did: string;
@@ -46,6 +62,8 @@ export interface TaskResult {
 	tools: string[];
 	evidence: TaskEvidence[];
 	cost?: { tokens?: number; ms?: number };
+	/** 终态之后才到的交卷（P4-1）：记下来但不改状态。 */
+	late?: boolean;
 }
 
 export type IsolationMode = 'worktree' | 'shared';
@@ -90,9 +108,17 @@ export interface Task {
 	waitingOn: TaskWaitingOn | null;
 	createdAt: number;
 	startedAt: number | null;
+	/** 累计「真在跑」的毫秒：只算模型 turn 执行期间，等答案 / 等审批 / 停机都不算。 */
+	activeMs: number;
+	/** 当前 turn 起跑的墙钟；null = 没在跑（settle 清零，重启对账也清零）。 */
+	turnStartedAt: number | null;
 	endedAt: number | null;
 	budget: TaskBudget;
 	usage: TaskUsage;
+	/** 被打回重做的次数（P4-2）；验收时用来判断是不是反复不过。 */
+	rejects: number;
+	/** 收尾流水线的游标（P4-3）：停在哪一步、重试了几次、步骤留下的数据。 */
+	closing: TaskClosing | null;
 	result: TaskResult | null;
 	/** 结果进收件箱的时间；null = 还没投递。 */
 	inboxedAt: number | null;
@@ -106,7 +132,9 @@ export interface Task {
  * 「能派活」和「能无限派活」是两件事，后者不该是默认。
  */
 export const HUB_LIMITS = {
-	maxDepth: positiveInt(process.env.PI_HUB_MAX_DEPTH, 1),
+	// 2 层：主脑 → 执行者 → 收尾委托（merge 冲突时起一个同 worktree 的解冲突任务）。
+	// 再深就不批了：委托只该为「收尾必须有人动手」存在，不该变成无限套娃。
+	maxDepth: positiveInt(process.env.PI_HUB_MAX_DEPTH, 2),
 	maxLive: positiveInt(process.env.PI_HUB_MAX_LIVE, 2),
 	maxChildren: positiveInt(process.env.PI_HUB_MAX_CHILDREN, 5),
 	maxAgents: positiveInt(process.env.PI_HUB_MAX_AGENTS, 50),
@@ -126,6 +154,9 @@ const STATUSES: readonly TaskStatus[] = [
 	'running',
 	'waiting',
 	'blocked',
+	'exhausted',
+	'reported',
+	'closing',
 	'done',
 	'failed',
 	'cancelled',
@@ -135,15 +166,21 @@ const STATUSES: readonly TaskStatus[] = [
 /** 终态：不可再变；任务文件保留，会话文件也保留。 */
 const TERMINAL: readonly TaskStatus[] = ['done', 'failed', 'cancelled'];
 /** 活班次：占并发额度。interrupted 不算 —— 进程已经没了。 */
-const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked'];
+const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked', 'exhausted', 'closing'];
 
 /** 只允许这些边；其余一律 E_TRANSITION（状态机写死，避免「顺手」跳状态）。 */
 const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	queued: ['running', 'cancelled', 'interrupted'],
-	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted'],
+	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted', 'reported'],
+	// exhausted = 等用户决定：加时回 running，放弃走 cancelled；也能被进程重启打断。
+	exhausted: ['running', 'cancelled', 'interrupted'],
+	// reported = 交卷待验收：可重复交卷（最后一次为准），也可被打回重做。
+	reported: ['reported', 'closing', 'running', 'cancelled', 'interrupted', 'failed'],
+	// closing = 收尾流水线：每步幂等，重启后能接着做；失败就落到 failed。
+	closing: ['closing', 'blocked', 'done', 'failed', 'cancelled', 'interrupted'],
 	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
 	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
-	blocked: ['running', 'cancelled', 'failed'],
+	blocked: ['running', 'closing', 'cancelled', 'failed'],
 	interrupted: ['running', 'cancelled'],
 	done: [],
 	failed: [],
@@ -258,6 +295,9 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		waitingOn: normalizeWaitingOn(raw),
 		createdAt: Number(raw.createdAt) || Date.now(),
 		startedAt: Number(raw.startedAt) || null,
+		// 旧任务没有这两个字段：按「没跑过」补，别把历史任务的墙钟时间误算成 active。
+		activeMs: Number.isFinite(raw.activeMs) && Number(raw.activeMs) > 0 ? Number(raw.activeMs) : 0,
+		turnStartedAt: Number(raw.turnStartedAt) || null,
 		endedAt: Number(raw.endedAt) || null,
 		budget: {
 			maxMs: positiveInt(raw.budget?.maxMs, HUB_LIMITS.taskMaxMs),
@@ -267,6 +307,15 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 			tokens: Number.isFinite(raw.usage?.tokens) ? Number(raw.usage.tokens) : null,
 			calls: Number(raw.usage?.calls) || 0,
 		},
+		rejects: Number(raw.rejects) || 0,
+		closing:
+			raw.closing && typeof raw.closing === 'object' && typeof raw.closing.step === 'string'
+				? {
+						step: raw.closing.step,
+						retries: Number(raw.closing.retries) || 0,
+						...(raw.closing.data && typeof raw.closing.data === 'object' ? { data: raw.closing.data } : {}),
+					}
+				: null,
 		result: raw.result && typeof raw.result === 'object' ? (raw.result as TaskResult) : null,
 		inboxedAt: Number(raw.inboxedAt) || null,
 		nudgedAt: Number(raw.nudgedAt) || null,
@@ -297,6 +346,42 @@ export async function loadTasks(): Promise<void> {
 		}
 	}
 	index = next;
+	bySession.clear();
+	for (const task of next.values()) indexSession(task);
+}
+
+/**
+ * sessionId → taskId 的反查索引（内存形态）。
+ *
+ * 为什么要有它：会话层不该认识任务存储。它只问「我这个 session 属于哪个任务」，
+ * 由 hub 回答（`taskClaim`）；反过来 hub 的工具也不再需要会话替它转交 taskId。
+ * 索引是 derived state：只在 `loadTasks` / `saveTask` 时重建，查询不落盘、不缓存结果。
+ */
+const bySession = new Map<string, string>();
+
+function indexSession(task: Task): void {
+	for (const [sessionId, taskId] of bySession) {
+		if (taskId === task.id && sessionId !== task.sessionId) bySession.delete(sessionId);
+	}
+	if (task.sessionId) bySession.set(task.sessionId, task.id);
+}
+
+/** 按会话反查任务；进程还没加载任务时返回 undefined（查询永不等 IO）。 */
+export function taskForSession(sessionId: string): Task | undefined {
+	if (!sessionId || !index) return undefined;
+	const taskId = bySession.get(sessionId);
+	return taskId ? index.get(taskId) : undefined;
+}
+
+/** 会话层要的唯一事实：这个会话领了哪个任务、任务还活着吗。 */
+/**
+ * 会话层要的事实：领了哪个任务、状态字符串（只用于展示）、还活着吗。
+ * `status` 故意保留成 string：会话层不该 import 任务状态机。
+ */
+export function taskClaim(sessionId: string): { taskId: string; status: string; live: boolean } | null {
+	const task = taskForSession(sessionId);
+	if (!task) return null;
+	return { taskId: task.id, status: task.status, live: !isTerminal(task.status) };
 }
 
 export async function ensureLoaded(): Promise<void> {
@@ -321,10 +406,24 @@ export async function saveTask(task: Task): Promise<Task> {
 		await rename(tmp, taskPath(task.id));
 	});
 	index?.set(snapshot.id, snapshot);
+	if (index) indexSession(snapshot);
 	return snapshot;
 }
 
 /* ------------------------------ 读写 API ------------------------------ */
+
+/**
+ * 这棵 worktree 上还有哪些活任务（不含自己）。
+ *
+ * 为什么单独一个函数而不是 `listTasks()` 再过滤：`listTasks` 有 50 条上限，
+ * 老任务会被截掉——而「树还有人用」恰恰可能是更早的父任务，漏判就会把现场删了。
+ */
+export async function activeTasksInWorktree(worktreeId: string, exceptId?: string): Promise<Task[]> {
+	await ensureLoaded();
+	return [...index!.values()].filter(
+		(task) => task.id !== exceptId && task.worktreeId === worktreeId && !isTerminal(task.status) && task.status !== 'interrupted',
+	);
+}
 
 export interface CreateTaskInput {
 	goal: string;
@@ -373,12 +472,16 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		waitingOn: null,
 		createdAt: now,
 		startedAt: null,
+		activeMs: 0,
+		turnStartedAt: null,
 		endedAt: null,
 		budget: {
 			maxMs: positiveInt(input.budget?.maxMs, HUB_LIMITS.taskMaxMs),
 			maxTokens: positiveInt(input.budget?.maxTokens, HUB_LIMITS.taskMaxTokens),
 		},
 		usage: { tokens: null, calls: 0 },
+		rejects: 0,
+		closing: null,
 		result: null,
 		inboxedAt: null,
 		nudgedAt: null,
@@ -434,6 +537,32 @@ export async function transition(
 	return saveTask(task);
 }
 
+/** 当前累计 active 时间：已结算 + 这一轮正在跑的部分。 */
+export function activeMsOf(task: Pick<Task, 'activeMs' | 'turnStartedAt'>, now = Date.now()): number {
+	const inFlight = task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0;
+	return Math.max(0, task.activeMs ?? 0) + inFlight;
+}
+
+/** 一轮开始：记起跑时间。重复调用忽略（同一轮不会有两个 turn 事件）。 */
+export async function startTurn(taskId: string, at = Date.now()): Promise<void> {
+	await ensureLoaded();
+	const task = index!.get(taskId);
+	if (!task || task.turnStartedAt) return;
+	await saveTask({ ...task, turnStartedAt: at });
+}
+
+/** 一轮结束：把这一轮的时长并进 activeMs。没在跑就什么都不做。 */
+export async function endTurn(taskId: string, at = Date.now()): Promise<void> {
+	await ensureLoaded();
+	const task = index!.get(taskId);
+	if (!task || !task.turnStartedAt) return;
+	await saveTask({
+		...task,
+		activeMs: task.activeMs + Math.max(0, at - task.turnStartedAt),
+		turnStartedAt: null,
+	});
+}
+
 /** 只改字段、不动状态；给 waitingOn 这类「不是状态迁移」的补齐用。 */
 export async function patchTask(
 	id: string,
@@ -446,19 +575,30 @@ export async function patchTask(
 }
 
 /** 进程退出/重启后对账：在跑的和还没起跑的都变成 interrupted，不猜它们有没有跑完。 */
-export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: string[] }> {
+export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: string[]; closing: string[] }> {
 	await ensureLoaded();
 	const interrupted: string[] = [];
+	const closing: string[] = [];
 	for (const task of [...index!.values()]) {
+		// 收尾中（P4-6）：没在等谁就接着跑，别让「验收后重启」永远停在 closing。
+		if (task.status === 'closing') {
+			if (!task.waitingOn) closing.push(task.id);
+			continue;
+		}
+		// 已交卷待验收：worker 那边做完了，重启不该把它判成中断。
+		if (task.status === 'reported') continue;
 		if (task.status !== 'running' && task.status !== 'queued') continue;
 		// 串行队列里排着的任务从没起过会话，重启后仍然有效：留着，等前一个跑完再提上来。
 		if (task.status === 'queued' && task.isolation.blockedBy) continue;
 		// waiting 是「等答案」，答案在盘上，重启后照样能答 —— 不能判成中断。
 		if (task.status === 'waiting') continue;
+		// 停机时正在跑的那一轮没法算清跑了多久：丢掉这一段，保留已经结算的 activeMs，
+		// 否则重启前的停机时间会被当成「在干活」。
+		if (task.turnStartedAt) await saveTask({ ...task, turnStartedAt: null });
 		await transition(task.id, 'interrupted', { error: 'process-restart' }, now);
 		interrupted.push(task.id);
 	}
-	return { interrupted };
+	return { interrupted, closing };
 }
 
 export async function markReportNudged(taskId: string, now = Date.now()): Promise<void> {

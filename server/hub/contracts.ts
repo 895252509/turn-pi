@@ -23,6 +23,8 @@ export interface HubChat {
 	setHubLocked?(locked: boolean): void;
 	/** 用量：`usage` 是会话累计 token（数字或 SDK 的 totals 对象），不是上下文占用。 */
 	stats?(): { usage?: number | { total?: number }; toolCalls?: number };
+	/** 中枢只关心两个边界：一轮开始（turn）和一轮结束（settled）。 */
+	on?(event: 'turn', listener: (payload: { at: number }) => void): () => void;
 	on?(event: 'settled', listener: () => void): () => void;
 	/** 中枢叫醒：有子任务结果就起一轮；忙时只记 pending。urgent = 跳过前导节流。 */
 	wake?(options?: { urgent?: boolean }): Promise<void>;
@@ -54,11 +56,13 @@ export interface HubDeps {
 	forkCard(input: { from: 'base'; name: string; domain: string; description: string; prompt: string }): Promise<HubCard>;
 	countAgents(): Promise<number>;
 	/** 不给 id = 默认工作区。 */
-	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean } | undefined;
+	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean; root?: string } | undefined;
 	/** 实时判定：工作区此刻是不是 git。缓存里的 `kind` 会过期（用户刚初始化过仓库）。 */
 	isGitWorkspace?(id?: string): Promise<boolean>;
 	isWriteTool(name: string): boolean;
 	isApprovalPending(sessionId: string): boolean;
+	/** 收尾归档：写会话侧的 UI 元数据（hub 不认识 catalog）。 */
+	archiveSession?(sessionId: string): Promise<unknown>;
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision', payload: unknown): void;
 }
 

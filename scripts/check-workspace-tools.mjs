@@ -1,7 +1,7 @@
 /**
  * 回归检查：工作区运行期改 readonly（reload）后，已打开会话的工具白名单必须重算。
  *
- * 直接用假 session 驱动 Chat，不连模型、不起服务：
+ * 直接用假 session 驱动 Session，不连模型、不起服务：
  *   node scripts/check-workspace-tools.mjs
  *
  * 背景见 docs/issues/workspace-readonly-tools-stale.md。
@@ -36,7 +36,7 @@ await writeRegistry(false);
 
 const workspaces = await import(join(serverDir, 'workspaces.ts'));
 await workspaces.initWorkspaces();
-const { Chat } = await import(join(serverDir, 'chat.ts'));
+const { Session } = await import(join(serverDir, 'engine/session.ts'));
 
 /** 只实现白名单 + stats 需要的最小表面。 */
 const fakeSession = () => ({
@@ -59,7 +59,7 @@ const fakeSession = () => ({
 	},
 });
 
-const chat = Object.create(Chat.prototype);
+const chat = Object.create(Session.prototype);
 chat.cwd = join(wsRoot, 'sub');
 chat.busy = false;
 chat.desiredTools = ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'cred_list'];

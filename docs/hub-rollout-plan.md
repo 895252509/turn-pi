@@ -70,7 +70,7 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 
 断言（新 `scripts/check-hub-inbox.mjs`，沿用 `PI_RUNTIME_DIR` 沙箱手法）：连续 5 条 `say` 全可见；同 task 两条 `report` 合并且不互相覆盖 `say`；旧格式文件可读；窗口节流不吞最后一条。
 
-兼容：`PI_HUB_WAKE_POLICY=legacy|v2` 开关，默认 `v2`，P5 后删。
+兼容：~~`PI_HUB_WAKE_POLICY=legacy|v2`~~ —— P5 已删除，语义固定为 v2。
 
 ### P2 决策（L，4–6d，整条链路最重）· 已实现
 
@@ -115,7 +115,7 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 | P4-5 | 记忆写入点 | 从 `reportTask` 移到 accept；rejected 不写 |
 | P4-6 | `reconcileTasks` | 覆盖 `interrupted` / `waiting` / `closing`；非终态任务补齐 `waitingOn`（缺失则按状态推断，别留空） |
 
-开关：`PI_HUB_REPORT_MODE=terminal|review`，默认 `review`（新语义），`terminal` 保留旧行为以便回滚。
+开关：~~`PI_HUB_REPORT_MODE=terminal|review`~~ —— P5 已删除，语义固定为 review（`reported` + `hub_accept`）。
 
 「无感」的验收口径（P4 的硬指标）：
 
@@ -137,7 +137,7 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 | P5-5 | 主脑 CARD / guidelines：单写者、无隔离不并行、forward 判据、aging、验收职责 |
 | P5-6 | README 与 `docs/hub.md` 同步 |
 
-收尾：删 `PI_HUB_WAKE_POLICY`、`PI_HUB_REPORT_MODE` 两个开关。
+收尾：~~删 `PI_HUB_WAKE_POLICY`、`PI_HUB_REPORT_MODE`~~ 已删。
 
 ## 3. 横切不变量（每个 PR 自查）
 
@@ -154,7 +154,7 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 | inbox schema 迁移写坏旧文件 | 只读时归一化，写只 append 新行；不批量重写 |
 | 唤醒策略变更导致"又派又醒"风暴 | `PI_HUB_WAKE_POLICY=legacy` 一键回退；节流参数走 env |
 | `report → reported` 改变现有工作流 | `PI_HUB_REPORT_MODE=terminal` 回退；先在 P2 决策页提供"直接 accept"一键收尾 |
-| 自动 merge 是最危险的一步 | 默认 `auto`（按你的决定）；留一个 env 熔断 `PI_HUB_CLOSING_MERGE=auto\|off`，`off` 时只做 freeze+记账、不合并不删，用任务详情排查 |
+| 自动 merge 是最危险的一步 | 默认合（合并是流水线的一步）；熔断 `PI_HUB_CLOSING_MERGE=off` 时只做 freeze+记账、不合并不删，现场留给人（已实现，`check:worktree-merge` 钉住） |
 | task / decision 双写漂移 | 以 decisions 文件为真相，`waiting` 由扫描派生；断言里加"人工改 task 文件后重启仍自洽" |
 
 ## 5. 已定与待定

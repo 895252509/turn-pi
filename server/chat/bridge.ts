@@ -2,10 +2,23 @@
  * 会话桥：中枢叫醒（前导节流 + 每小时窗口）与决策投递的计时状态。
  *
  * 计时器是这里最容易被拆坏的东西：节流窗口、积压补醒、dispose 清理必须落在同一处。
- * 所以队列字段（wakePending / wakeTimes / wakeTimer）跟着 bridge 走，Chat 只留一个委托。
+ * 所以队列字段（wakePending / wakeTimes / wakeTimer）跟着 bridge 走，Session 只留一个委托。
  */
-import { peekInbox, renderInboxSummary } from '../hub/inbox.ts';
-import { HUB_LIMITS } from '../hub/task-store.ts';
+export interface WakeLimits {
+	minWakeInterval: number;
+	wakeWindowMs: number;
+	maxWakesPerHour: number;
+}
+
+/**
+ * 未注入时的兜底：与 hub 的默认值一致（check:hub 会比对两者，防止悄悄漂移）。
+ * 生产路径由 index 注入真实值；这里只是让不带 hub 的测试会话也能叫醒。
+ */
+export const DEFAULT_WAKE_LIMITS: WakeLimits = {
+	minWakeInterval: 120_000,
+	wakeWindowMs: 3_600_000,
+	maxWakesPerHour: 30,
+};
 
 export interface SessionBridgeContext {
 	sessionId(): string;
@@ -13,11 +26,13 @@ export interface SessionBridgeContext {
 	hubLocked(): boolean;
 	busy(): boolean;
 	prompt(text: string, mode?: 'prompt' | 'steer' | 'followUp'): Promise<void>;
-	limits?: typeof HUB_LIMITS;
+	/** 未读摘要（谁、几条）；没有未读返回 null。内容由 hub 渲染，chat 只负责发出去。 */
+	inboxSummary(sessionId: string): Promise<string | null>;
+	limits?: WakeLimits;
 }
 
 export function createSessionBridge(ctx: SessionBridgeContext) {
-	const limits = ctx.limits ?? HUB_LIMITS;
+	const limits = ctx.limits ?? DEFAULT_WAKE_LIMITS;
 	let wakePending = false;
 	let waking = false;
 	let wakeTimes: number[] = [];
@@ -51,11 +66,11 @@ export function createSessionBridge(ctx: SessionBridgeContext) {
 		if (wakeTimes.length >= limits.maxWakesPerHour) return;
 		waking = true;
 		try {
-			const entries = await peekInbox(ctx.sessionId(), 50);
-			if (!entries.length) return;
+			const summary = await ctx.inboxSummary(ctx.sessionId());
+			if (!summary) return;
 			wakeTimes.push(Date.now());
 			lastWakeAt = Date.now();
-			void ctx.prompt(renderInboxSummary(entries.slice(-3), entries.length), 'prompt').catch(() => undefined);
+			void ctx.prompt(summary, 'prompt').catch(() => undefined);
 		} finally {
 			waking = false;
 		}

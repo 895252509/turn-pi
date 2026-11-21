@@ -154,7 +154,7 @@ L4  接口
     tools/*              hub-tools、memory-tool 等只做「参数 → 领域调用」翻译
 ```
 
-### 3.1 六条硬规则（用 `check-architecture.mjs` 钉死）
+### 3.1 七条硬规则（用 `check-architecture.mjs` 钉死）
 
 1. L0 不许 import L1–L4。
 2. `hub/*` 不许 import `chat/*`、`agents/*`；只能依赖 `HubChat` / `HubDeps` 形状。
@@ -162,6 +162,7 @@ L4  接口
 4. `createAgentSession` 在 `server/` 里只允许出现在 `agent-assembly.ts`；`scripts/` 允许一个对比探针（工具注册表真值），且只能是脚本。
 5. `applyToolFacts` / 事实规则只允许 `capabilities.ts` 定义一次；任何 `facts` 字面量只允许 `chat` 里的 `chatToolFacts()` 构造一次。
 6. 路径只允许 `paths.ts` 计算：其他模块不得出现 `import.meta.dirname` + `..`（现有 8 处都要收编，否则移目录就会把 `runtime/` 指到 `server/runtime`）。
+7. `chat/*` 不许 import `hub/*`（S7-3 后成立）：归属走 `setSessionClaim`，收件箱/记忆走 `setTurnContextProvider` 等钩子，唯一接线处是 `server/engine/wire.ts`。
 
 ### 3.2 接口草案
 
@@ -310,7 +311,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 
 | 切片 | 内容 | 行为变化 | 验收 |
 |---|---|---|---|
-| ✅ S0 | 本文 + 架构规则检查 + 行为冻结 golden | 无 | `check:architecture` 6 条规则；golden 5 个用例 |
+| ✅ S0 | 本文 + 架构规则检查 + 行为冻结 golden | 无 | `check:architecture` 7 条规则（R7 于 S7-3 补）；golden 5 个用例 |
 | ✅ S1 | `paths`/`model-runtime`/`agent-defaults`/`agent-types`/`agent-cards`/`tool-discovery`；解 chat⇄agents 环 | 无 | golden 逐项相等；`check:hub*` 全绿 |
 | ✅ S2 | `capabilities`（grant/filter/assumed）+ `agent-assembly`（resolve/create 两段）；预览与 live 同一路径；发现段改 loader 枚举 | preview 有 4 处预期变化（§4.3），live 不变 | golden live 相等；`check:assembly` 加“预览=真会话”断言；`check:agent-spec` 64 项全绿 |
 | ✅ S3 | `hub/{util,memory,inbox,decisions,task-store,lifecycle,contracts,spawn,decisions-flow}.ts`；过渡期 `hub.ts` 曾是 88 行 barrel（2378 → 88），**后已删除** | 无 | `check:hub*` 全绿（50/50）+ golden 不变 |

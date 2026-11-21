@@ -1,0 +1,399 @@
+/**
+ * 收尾流水线（P4-3）。
+ *
+ * 一个任务验收通过后要走若干步：freeze → verify → merge → remove → memory → archive。
+ * 关键设计：**步骤只回答「做完了 / 失败 / 需要谁」，不认识状态机**。
+ *
+ *   done            → 记下交接数据，继续下一步
+ *   failed          → 可重试就重试，超过次数落 failed
+ *   needs-decision  → 挂 `waitingOn: decision` + 建卡，等人答完**重跑这一步**
+ *   needs-worker    → 委托一个子任务（同一个 worktree），挂 `waitingOn: worker`，交卷后重跑
+ *
+ * 为什么不是状态钩子：merge、删 worktree 都有副作用，必须能重试、能续跑；
+ * 钩子失败一次就会把任务卡在半个终态（见 hub-decisions.md §3.3）。
+ *
+ * 为什么不是通用插件框架：步骤表是固定数组。要的只是「同一流程装不同步骤」，
+ * 不是「步骤可以来自任何地方」。
+ */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { deps } from './contracts.ts';
+import { askBatch } from './decisions.ts';
+import { appendMemoryEntry } from './memory.ts';
+import { emitTask } from './task-view.ts';
+import { activeTasksInWorktree, getTask, patchTask, transition } from './task-store.ts';
+import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
+import type { Task } from './task-store.ts';
+import { clip, hubError } from './util.ts';
+
+const execFileAsync = promisify(execFile);
+
+export type StepOutcome =
+	| { kind: 'done'; data?: Record<string, unknown> }
+	| { kind: 'failed'; error: string; retryable?: boolean }
+	| {
+			kind: 'needs-decision';
+			question: string;
+			details?: string;
+			options: { id: string; label: string; hint?: string }[];
+	  }
+	| { kind: 'needs-worker'; goal: string; agent?: string }
+	/** 停下来等人动手（例如 merge 冲突要人工处理）：任务进 blocked，worktree 保留。 */
+	| { kind: 'blocked'; reason: string };
+
+export interface ClosingContext {
+	task: Task;
+	step: string;
+	/** 前面步骤留下的交接数据（只读拷贝）。 */
+	data: Record<string, unknown>;
+	/** 上一次 `needs-decision` 的答案；没有就是 undefined（第一次跑）。 */
+	answer?: { optionIds: string[]; text?: string };
+	/** 写交接数据；下一步能读到。 */
+	setData(patch: Record<string, unknown>): Promise<void>;
+}
+
+export interface ClosingStep {
+	name: string;
+	run(ctx: ClosingContext): Promise<StepOutcome>;
+}
+
+/** 一个步骤最多重试几次；超过就落 failed，别无限重试掩盖问题。 */
+export const MAX_STEP_RETRIES = 2;
+
+export interface ClosingOptions {
+	steps: ClosingStep[];
+	/** 决策答完后的重跑：把答案带进来，让步骤知道人选了什么。 */
+	answer?: { optionIds: string[]; text?: string };
+	/** `needs-worker` 的落点：默认由 accept.ts 起一个同 worktree 的子任务。 */
+	delegate?: (input: { task: Task; step: string; goal: string; agent?: string }) => Promise<{ taskId: string }>;
+}
+
+/** 交卷那一版进岗位记忆；打回过的稿子不会走到这里。 */
+export const memoryStep: ClosingStep = {
+	name: 'memory',
+	async run({ task }) {
+		if (!task.result) return { kind: 'done' };
+		await appendMemoryEntry({
+			v: 1,
+			ts: Date.now(),
+			taskId: task.id,
+			agent: task.agent,
+			workspaceId: task.workspaceId,
+			outcome: task.result.outcome,
+			did: task.result.did,
+			how: task.result.how,
+			pitfalls: task.result.pitfalls,
+			tools: task.result.tools,
+			evidence: task.result.evidence,
+			...(task.result.cost ? { cost: task.result.cost } : {}),
+		}).catch(() => undefined);
+		return { kind: 'done' };
+	},
+};
+
+/** 冻结未提交改动：merge 只看提交，worker 忘 commit 的改动会凭空消失。 */
+export const freezeStep: ClosingStep = {
+	name: 'freeze',
+	async run({ task, setData }) {
+		if (!task.worktreeId) return { kind: 'done', data: { freeze: 'no-worktree' } };
+		const result = await freezeWorktree(task.worktreeId, `hub: freeze ${task.title || task.id}`).catch((error) => {
+			throw new Error(`冻结 worktree 失败：${error instanceof Error ? error.message : String(error)}`);
+		});
+		if (result.dirty) await setData({ freezeCommit: result.commit });
+		return { kind: 'done', data: { freeze: result.dirty ? 'committed' : 'clean' } };
+	},
+};
+
+/**
+ * 验证（P4-3）：跑一条命令，默认不跑。
+ *
+ * 为什么默认关：验证命令是项目自己的事，服务端猜不到；猜错会给出假的安全感。
+ * 设 `PI_HUB_VERIFY_CMD` 才启用，在 worktree（没有就主工作区）里跑。
+ */
+export const verifyStep: ClosingStep = {
+	name: 'verify',
+	async run({ task, answer }) {
+		const command = process.env.PI_HUB_VERIFY_CMD?.trim();
+		if (!command) return { kind: 'done', data: { verify: 'skipped' } };
+		const choice = answer?.optionIds?.[0];
+		if (choice === 'manual') return { kind: 'blocked', reason: '验证未通过，等人工处理' };
+		if (choice === 'abandon') return { kind: 'failed', error: '验证未通过，按用户选择放弃', retryable: false };
+		const { workspaceInfo } = deps();
+		const worktree = task.worktreeId ? getWorktree(task.worktreeId) : undefined;
+		const cwd = worktree?.path ?? workspaceInfo(task.workspaceId ?? undefined)?.root;
+		if (!cwd) return { kind: 'failed', error: '找不到验证目录（工作区/ worktree 都没了）', retryable: false };
+		try {
+			await execFileAsync('bash', ['-lc', command], { cwd, timeout: 10 * 60_000, maxBuffer: 10 * 1024 * 1024 });
+			return { kind: 'done', data: { verify: 'passed' } };
+		} catch (error: any) {
+			const detail = String(error?.stderr || error?.stdout || error?.message || error).trim();
+			return {
+				kind: 'needs-decision',
+				question: `验证命令失败：${clip(detail || command, 200)}`,
+				details: `命令：${command}\n目录：${cwd}\n修完再选「再跑一次」；也可以保留现场人工处理。`,
+				options: [
+					{ id: 'retry', label: '再跑一次' },
+					{ id: 'manual', label: '保留现场，我人工处理' },
+					{ id: 'abandon', label: '放弃这个任务' },
+				],
+			};
+		}
+	},
+};
+
+/**
+ * 清理 worktree（P4-3）：**只有真合过才删**。
+ *
+ * 没合过就删等于把活干没了；merge 被放弃时保留现场，让人还能进去看。
+ */
+export const removeStep: ClosingStep = {
+	name: 'remove',
+	async run({ task, data }) {
+		if (!task.worktreeId) return { kind: 'done', data: { remove: 'no-worktree' } };
+		const merged = Boolean(data.mergeCommit);
+		if (!merged) return { kind: 'done', data: { remove: 'kept（未合并）' } };
+		// 这棵树可能还归别人：委托出去的解冲突任务和父任务共用一个 worktree，
+		// 子任务先收尾时不能把父任务还要用的现场删了。
+		const shared = await activeTasksInWorktree(task.worktreeId, task.id);
+		if (shared.length) {
+			return { kind: 'done', data: { remove: `kept（共享给 ${shared.map((other) => other.id).join('、')}）` } };
+		}
+		try {
+			await removeWorktree(task.worktreeId);
+		} catch (error) {
+			// 合并已经成功，回收失败不该把「活干完了」打成 failed：leave it to GC，
+			// 但把原因留在交接数据里，别静默。
+			const message = error instanceof Error ? error.message : String(error);
+			process.stderr.write(`[hub] worktree 回收失败 ${task.worktreeId}：${message}（交给 GC）\n`);
+			return { kind: 'done', data: { remove: `kept: ${clip(message, 160)}` } };
+		}
+		return { kind: 'done', data: { remove: 'removed' } };
+	},
+};
+
+/** 归档会话（P4-3）：只是 UI 元数据，失败不影响任务终态。 */
+export const archiveStep: ClosingStep = {
+	name: 'archive',
+	async run({ task }) {
+		if (!task.sessionId) return { kind: 'done', data: { archive: 'no-session' } };
+		await deps().archiveSession?.(task.sessionId).catch(() => undefined);
+		return { kind: 'done', data: { archive: 'ok' } };
+	},
+};
+
+/**
+ * 合并 worktree（P4-4）：干净合入就继续，冲突就让人决定。
+ *
+ * 它只说「我需要一个决定」，不写状态、不建卡——怎么问、问到哪一层是驱动的事。
+ */
+export const mergeStep: ClosingStep = {
+	name: 'merge',
+	async run({ task, data, answer, setData }) {
+		if (!task.worktreeId) return { kind: 'done', data: { merge: 'no-worktree' } };
+		// 熔断：`PI_HUB_CLOSING_MERGE=off` 时只冻结与记账，不合并不删，现场留给人。
+		if (process.env.PI_HUB_CLOSING_MERGE === 'off') {
+			return { kind: 'done', data: { merge: 'skipped（PI_HUB_CLOSING_MERGE=off）' } };
+		}
+		const choice = answer?.optionIds?.[0];
+		if (choice === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
+		if (choice === 'delegate') {
+			const files = Array.isArray(data.conflictFiles) ? (data.conflictFiles as string[]) : [];
+			return {
+				kind: 'needs-worker',
+				goal: `合并 ${task.worktreeId} 有冲突（${files.join('、') || '未知文件'}）：先把主工作区的当前分支合进这棵 worktree（git merge 主分支）再解冲突——只在树上改文件不够，回到主工作区还会再冲一次。不要 force、不要改主工作区；改完运行测试并调用 hub_report，写清楚保留了哪边的实现和为什么。`,
+				agent: task.agent,
+			};
+		}
+		if (choice === 'manual') {
+			return { kind: 'blocked', reason: 'merge 冲突待人工处理；worktree 保留，处理完再验收' };
+		}
+		const result = await mergeWorktree(task.worktreeId);
+		if (result.status === 'merged') {
+			return { kind: 'done', data: { mergeCommit: result.commit, alreadyMerged: result.alreadyMerged } };
+		}
+		if (result.status === 'conflict') {
+			await setData({ conflictFiles: result.files });
+			const files = result.files.join('、') || '（git 没给出文件名）';
+			return {
+				kind: 'needs-decision',
+				question: `合并 ${task.worktreeId} 有冲突：${files}`,
+				details: '主工作区已经恢复到合并前；冲突现场在 worktree 里，不会被自动清理。',
+				options: [
+					{ id: 'delegate', label: '起一个解冲突任务（同一个 worktree）' },
+					{ id: 'manual', label: '保留 worktree，我手动处理' },
+					{ id: 'abandon', label: '放弃合并（worktree 保留）' },
+					{ id: 'retry', label: '再试一次' },
+				],
+			};
+		}
+		return { kind: 'failed', error: result.error, retryable: true };
+	},
+};
+
+export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [freezeStep, verifyStep, mergeStep, removeStep, memoryStep, archiveStep];
+
+/**
+ * 步骤表是**应用配置**，不是每次调用传进来的参数：决策答完、子任务交卷后要「重跑同一步」，
+ * 那些恢复路径拿不到当初调用者的参数。所以默认表用注入的方式给（检查脚本会临时换掉它）。
+ */
+let stepsProvider: () => ClosingStep[] = () => DEFAULT_CLOSING_STEPS;
+
+/**
+ * 委托入口也是应用配置：决策答完的恢复路径拿不到调用者参数，只能走注入。
+ * accept.ts 在加载时注册「同 worktree 起子任务」。
+ */
+let delegateProvider: ClosingOptions['delegate'];
+
+export function setClosingDelegate(fn: ClosingOptions['delegate']): void {
+	delegateProvider = fn;
+}
+
+export function setClosingSteps(provider: () => ClosingStep[]): void {
+	stepsProvider = provider;
+}
+
+export function closingSteps(): ClosingStep[] {
+	return stepsProvider();
+}
+
+function nextStepName(steps: readonly ClosingStep[], current: string): string {
+	const index = steps.findIndex((step) => step.name === current);
+	if (index === -1) return steps[0]?.name ?? 'done';
+	return steps[index + 1]?.name ?? 'done';
+}
+
+/**
+ * 跑收尾。幂等：已在 done 直接返回；从游标处接着跑（重启也成立）。
+ *
+ * `steps` 由调用方给——生产用 `DEFAULT_CLOSING_STEPS`，检查用假步骤证明机制不是 merge 形状。
+ */
+export async function runClosing(taskId: string, options: Partial<ClosingOptions> = {}): Promise<Task> {
+	const steps = options.steps ?? stepsProvider();
+	if (!steps.length) throw hubError('E_ARGS', '收尾步骤不能为空');
+	let task = await getTask(taskId);
+	let pendingAnswer = options.answer;
+	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
+	if (task.status === 'done') return task;
+	if (task.status === 'reported') {
+		task = await transition(task.id, 'closing', {
+			waitingOn: null,
+			closing: { step: steps[0].name, retries: 0 },
+		});
+		emitTask(task, 'closing');
+	}
+	if (task.status !== 'closing') throw hubError('E_STATE', `任务在 ${task.status}，不能在收尾`);
+
+	for (;;) {
+		const cursor = task.closing ?? { step: steps[0].name, retries: 0 };
+		const index = steps.findIndex((step) => step.name === cursor.step);
+
+		// `done` 是游标的终点（不是步骤名）；步骤名不认识（旧版本步骤表）→ 从头重跑，步骤按约定必须幂等。
+		if (cursor.step === 'done') break;
+		if (index === -1) {
+			task = await patchTask(task.id, { closing: { step: steps[0].name, retries: 0, ...(cursor.data ? { data: cursor.data } : {}) } });
+			continue;
+		}
+
+		const step = steps[index];
+		const data: Record<string, unknown> = { ...(cursor.data ?? {}) };
+		const ctx: ClosingContext = {
+			task,
+			step: step.name,
+			data,
+			...(pendingAnswer ? { answer: pendingAnswer } : {}),
+			async setData(patch) {
+				Object.assign(data, patch);
+				task = await patchTask(task.id, { closing: { ...cursor, data: { ...data } } });
+			},
+		};
+
+		let outcome: StepOutcome;
+		try {
+			outcome = await step.run(ctx);
+		} catch (error) {
+			// 抛异常（git 失败、目录没了）和 `failed` 走同一条重试路：绕过游标重试会让
+			// 一次临时故障直接卡死收尾，只能靠人改磁盘。
+			const message = error instanceof Error ? error.message : String(error);
+			process.stderr.write(`[hub] 收尾步骤 ${step.name} 抛错（${task.id}）：${message}\n`);
+			outcome = { kind: 'failed', error: clip(message, 300), retryable: true };
+		}
+		// 答案只对「刚问过的那一步」有效，别带给后面的步骤。
+		pendingAnswer = undefined;
+		if (outcome.kind === 'done') {
+			task = await patchTask(task.id, {
+				closing: {
+					step: nextStepName(steps, step.name),
+					retries: 0,
+					...(Object.keys(data).length || outcome.data ? { data: { ...data, ...(outcome.data ?? {}) } } : {}),
+				},
+			});
+			continue;
+		}
+
+		if (outcome.kind === 'failed') {
+			const retries = cursor.retries + 1;
+			if (outcome.retryable !== false && retries <= MAX_STEP_RETRIES) {
+				task = await patchTask(task.id, { closing: { ...cursor, retries } });
+				continue;
+			}
+			const failed = await transition(task.id, 'failed', { error: clip(outcome.error, 500) });
+			emitTask(failed, 'failed');
+			return failed;
+		}
+
+		if (outcome.kind === 'blocked') {
+			const blocked = await transition(task.id, 'blocked', {
+				waitingOn: { kind: 'user', owner: 'user', since: Date.now() },
+				error: clip(outcome.reason, 300),
+			});
+			emitTask(blocked, 'blocked');
+			return blocked;
+		}
+
+		if (outcome.kind === 'needs-decision') {
+			const { registry } = deps();
+			const asked = await askBatch(
+				{
+					to: 'parent',
+					questions: [
+						{
+							question: clip(outcome.question, 300),
+							...(outcome.details ? { details: outcome.details } : {}),
+							options: outcome.options,
+						},
+					],
+				},
+				{
+					sessionId: task.sessionId ?? `task-${task.id}`,
+					taskId: task.id,
+					agent: task.agent,
+					depth: task.depth,
+					parentSessionId: task.parent.sessionId,
+				},
+			);
+			const waiting = await patchTask(task.id, {
+				waitingOn: { kind: 'decision', ref: asked.batchId, owner: 'main', since: Date.now() },
+			});
+			emitTask(waiting, 'waiting');
+			return waiting;
+		}
+
+		// needs-worker：委托出去，父任务等它交卷后重跑同一步。
+		if (!(options.delegate ?? delegateProvider)) {
+			const failed = await transition(task.id, 'failed', { error: '收尾需要执行者，但没有可用的委托入口' });
+			emitTask(failed, 'failed');
+			return failed;
+		}
+		const delegate = options.delegate ?? delegateProvider;
+		const child = await delegate({ task, step: step.name, goal: outcome.goal, agent: outcome.agent });
+		const waiting = await patchTask(task.id, {
+			waitingOn: { kind: 'worker', ref: child.taskId, owner: 'worker', since: Date.now() },
+		});
+		emitTask(waiting, 'waiting');
+		return waiting;
+	}
+
+	const done = await transition(task.id, 'done', { waitingOn: null, endedAt: Date.now() });
+	emitTask(done, 'done');
+	return done;
+}

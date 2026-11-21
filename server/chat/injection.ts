@@ -3,15 +3,16 @@
  *
  * 三个钩子都是 before_agent_start，顺序有意义（引用 → 记忆 → inbox），
  * 以前和 tool_call 闸门、payload 记录混在一个闭包里。这里只保留「决定注入什么」，
- * 是否注入、注入几次由 Chat 的状态决定（通过 InjectionState 传入）。
+ * 是否注入、注入几次由 Session 的状态决定（通过 InjectionState 传入）。
  */
-import { readMemoryDigest } from '../hub/memory.ts';
 import { customMessageText } from './history.ts';
 
 export interface InjectionState {
 	referenceContext(): string | undefined;
 	hubContext(): string | undefined;
 	memoryAgentId(): string | undefined;
+	/** 岗位记忆摘要；内容由 hub 给，chat 只决定「什么时候注入、注入几次」。 */
+	readMemory(agentId: string): Promise<string | undefined>;
 	memoryInjected(): boolean;
 	markMemoryInjected(): void;
 	messages(): any[];
@@ -35,7 +36,7 @@ export function createInjectionHooks(state: InjectionState) {
 			state.markMemoryInjected();
 			const agentId = state.memoryAgentId();
 			if (!agentId) return;
-			const content = await readMemoryDigest(agentId).catch(() => undefined);
+			const content = await state.readMemory(agentId).catch(() => undefined);
 			if (!content) return;
 			const already = state.messages().some(
 				(message: any) =>

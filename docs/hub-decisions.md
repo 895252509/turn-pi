@@ -244,6 +244,9 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 
 ### P3 预算（M）
 
+> 进度：P3-1 ✅（`activeMs` / `turnStartedAt` + `check:hub-budget` 13 项）；P3-2 ✅、P3-3 ✅、P3-5 ✅（`exhausted` + 加时/收尾/放弃 + 重启后卡不重建，`check:hub-exhausted` 9 项）；P3-4 ✅（30 分钟提醒 + 列表按等待排序，`check:hub-aging` 5 项）。**P3 全部完成。**
+> sweep 不再写 `failed`：预算用尽 = `exhausted` + 一张给用户的决策卡。
+
 - P3-1 active time 累计：turn 开始 / settle 记 `activeMs`；`waiting` / `exhausted` 不计。
 - P3-2 sweep：超时 → `exhausted`（不再 `failed`）；直接对用户建决策（加时 / 收尾 / 放弃）。
 - P3-3 加时：无上限，用户同意 → 增加 `budget`，回 `running`。
@@ -253,6 +256,8 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 验收：R2；连续加时 3 次仍正确；重启不重复计时。
 
 ### P4 交卷 / 验收 / 收尾（L）
+
+> 进度：P4-1 ✅、P4-2 ✅、P4-5 ✅（`check:hub-accept` 7 项）；P4-3 ✅ 驱动与游标（`check:closing-driver` 11 项：四种结果 + 答案回传 + 重启续跑）；P4-4 ✅ 原语与 merge 步骤（`check:worktree-merge` 5 项）；P4-6 ✅ 重启续做收尾；**同 worktree 委托 ✅**（冲突卡片第三条路：子任务在同一棵树里解冲突，交卷验收后父任务接着 merge）。P4-3 六个步骤齐了：freeze（未提交改动落一笔）、verify（`PI_HUB_VERIFY_CMD` 可选，失败挂决策）、merge、remove（**只有合过才删**）、memory、archive（会话侧 UI 元数据，由 index 注入）。`check:worktree-merge` 10 项（含共享 worktree、合入熔断、验证失败挂决策）。
 
 - P4-1 `hub_report` → `reported`（可多次，最后一次为准）；终态后 late report 标 `late`，不改状态。
 - P4-2 `hub_accept`：accept → `closing`；reject → `running` + 反馈，`rejects++`。
@@ -264,6 +269,8 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 验收：拒绝后重做；冲突走决策；重启续做 `closing`。
 
 ### P5 UI + 提示词（M）
+
+> 进度：P5-1 ✅（HubView 四个 tab：任务 / 团队 / 决策 / 收件箱）；P5-2 ✅（batch 计数、逐题输入、defer、只读态、aging 等待时长）；P5-3 ✅（`POST /api/hub/decision` 已是非模型通道）；P5-4 ✅（任务行显示 activeMs / rejects / closing 步骤 / isolation）；P5-5 ✅（`hub_accept` guidelines + 主脑 CARD 补验收与冲突职责）；P5-6 本文档与 README 同步。
 
 - P5-1 HubView 分 tab：任务 / 团队 / 决策 / 收件箱。
 - P5-2 决策卡组件：batch、`2/3 已答`、逐题输入、defer、只读态、aging、出处分区。
@@ -277,7 +284,7 @@ freeze writes → verify → merge → remove worktree → write memory → arch
 ### 兼容与开关
 
 - 状态迁移：`blocked` → `idle`（带 reason）；历史 `failed` 保持；新超时走 `exhausted`。
-- 两个临时开关，P5 后删除：`PI_HUB_WAKE_POLICY=legacy|v2`、`PI_HUB_REPORT_MODE=terminal|review`。
+- 两个临时开关已删除（P5）：`PI_HUB_WAKE_POLICY`、`PI_HUB_REPORT_MODE`——语义已定，没有回滚分支。
 - 旧 inbox 行兼容读取；旧任务文件加载时归一化。
 
 ### 回归场景（必须复现上次故障）

@@ -1,0 +1,193 @@
+#!/usr/bin/env node
+/**
+ * 回归检查：会话归属（S7-2）。
+ *
+ *   node scripts/check-session-claim.mjs
+ *
+ * 为什么需要它：以前 `chat.ts` 直接 `getTask()` 去比 `task.sessionId`，等于会话层
+ * 认识任务存储。S7-2 把判定倒过来——chat 只问注入的 `sessionClaim(sessionId)`，
+ * 实现在 hub（`taskClaim`）。这个检查锁三件事：
+ *
+ *   1. `taskClaim` 按 sessionId 反查，状态只给不透明字符串，活没活着由 hub 判定；
+ *   2. 重启后索引从磁盘重建，不需要额外注册；
+ *   3. 重开会话时认领（taskId + hubLocked），别人的任务不认领（fork 场景）。
+ *
+ * 退出码：断言失败 → 1。
+ */
+
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const dir = mkdtempSync(join(tmpdir(), 'turnpi-claim-'));
+process.env.PI_SESSION_DIR = join(dir, 'sessions');
+process.env.PI_WORKSPACE = join(dir, 'ws');
+process.env.PI_RUNTIME_DIR = join(dir, 'runtime');
+process.env.PI_AGENT_DIR = join(dir, 'runtime', 'agents');
+process.env.PI_TOOLS_CACHE_FILE = join(dir, 'tools-cache.json');
+process.env.PI_TOOL_AUDIT_FILE = join(dir, 'tool-audit.jsonl');
+process.env.PI_MCP = '0';
+mkdirSync(process.env.PI_SESSION_DIR, { recursive: true });
+mkdirSync(process.env.PI_WORKSPACE, { recursive: true });
+
+const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
+const faux = fauxProvider({ provider: 'faux', models: [{ id: 'faux-1', name: 'Faux', contextWindow: 128000, maxTokens: 4096 }] });
+const chatModule = await import(join(root, 'server/engine/session.ts'));
+const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
+const { listSessions } = await import(join(root, 'server/chat/catalog.ts'));
+const { setSessionClaim } = chatModule;
+const hubStore = await import(join(root, 'server/hub/task-store.ts'));
+
+const runtime = await getRuntime();
+runtime.registerNativeProvider(faux.provider);
+setSessionClaim(hubStore.taskClaim);
+
+const failures = [];
+let passed = 0;
+async function ok(name, fn) {
+	try {
+		await fn();
+		passed += 1;
+		console.log('ok  :', name);
+	} catch (error) {
+		failures.push(name);
+		console.error('FAIL:', name);
+		console.error('     ', error instanceof Error ? error.message : String(error));
+	}
+}
+
+const parent = { sessionId: 'web-parent', taskId: null };
+
+/** 会话文件要发过一轮才有：空会话只在内存里，盘上没有 header。 */
+async function say(chat, text = 'ping') {
+	faux.setResponses([fauxAssistantMessage('ok')]);
+	await chat.prompt(text);
+}
+
+async function taskWithSession(goal, sessionId, budget) {
+	const task = await hubStore.createTask({ goal, agent: 'agent-claim', parent, budget });
+	await hubStore.transition(task.id, 'running', { sessionId }, Date.now());
+	return hubStore.getTask(task.id);
+}
+
+await ok('未知会话：没有归属', async () => {
+	assert.equal(hubStore.taskClaim('nope-session'), null);
+});
+
+await ok('running 任务：算出 taskId + live=true', async () => {
+	const task = await taskWithSession('归属', 's-claim-1');
+	const claim = hubStore.taskClaim('s-claim-1');
+	assert.deepEqual(claim, { taskId: task.id, status: 'running', live: true });
+});
+
+await ok('终态任务：仍然有归属，但 live=false', async () => {
+	await taskWithSession('终态', 's-claim-2');
+	const task = hubStore.taskClaim('s-claim-2').taskId;
+	await hubStore.transition(task, 'cancelled');
+	assert.deepEqual(hubStore.taskClaim('s-claim-2'), { taskId: task, status: 'cancelled', live: false });
+});
+
+await ok('sessionId 改绑：旧会话查不到，新会话命中', async () => {
+	const task = await taskWithSession('改绑', 's-old');
+	await hubStore.patchTask(task.id, { sessionId: 's-new' });
+	assert.equal(hubStore.taskForSession('s-old'), undefined);
+	assert.equal(hubStore.taskForSession('s-new')?.id, task.id);
+});
+
+await ok('重启：索引从磁盘重建，不需要注册', async () => {
+	// 模拟「新进程」：清空内存索引后重新扫盘。
+	await hubStore.loadTasks();
+	assert.equal(hubStore.taskForSession('s-new')?.id, (await hubStore.taskForSession('s-new'))?.id);
+	assert.ok(hubStore.taskClaim('s-new'), '重新加载后仍然能反查');
+});
+
+await ok('重开班次会话：认领 taskId 并上锁', async () => {
+	// 真实顺序：先有任务，再用它的 id 起会话，最后把 sessionId 写回任务。
+	const task = await hubStore.createTask({ goal: '认领', agent: 'agent-claim', parent });
+	await hubStore.transition(task.id, 'running');
+	const chat = await chatModule.Session.create({
+		id: 'claim-reopen-1',
+		agentId: 'agent-claim',
+		domain: 'general',
+		model: 'faux/faux-1',
+		hub: { taskId: task.id, parentSessionId: 'web-parent', depth: 1 },
+	});
+	await say(chat);
+	const sessionPath = chat.sessionPathNow();
+	await hubStore.patchTask(task.id, { sessionId: chat.sessionId });
+	await chat.dispose('claim');
+	const reopened = await chatModule.Session.create({
+		id: 'claim-reopen-1b',
+		agentId: 'agent-claim',
+		domain: 'general',
+		model: 'faux/faux-1',
+		sessionPath,
+	});
+	try {
+		assert.equal(reopened.taskId, task.id, '重开要认领回任务');
+		assert.equal(reopened.hubLocked, true, '班次会话重开后仍然锁住');
+	} finally {
+		await reopened.dispose('claim');
+	}
+});
+
+await ok('别人的任务不认领（fork 继承 entry 的场景）', async () => {
+	const owner = await hubStore.createTask({ goal: '别人的', agent: 'agent-claim', parent });
+	await hubStore.transition(owner.id, 'running', { sessionId: 's-somebody-else' });
+	// 这个会话的 entry 指向 owner，但 owner 的 sessionId 是别人的（fork 继承 entry）。
+	const chat = await chatModule.Session.create({
+		id: 'claim-fork-1',
+		agentId: 'agent-claim',
+		domain: 'general',
+		model: 'faux/faux-1',
+		hub: { taskId: owner.id, parentSessionId: 'web-parent', depth: 1 },
+	});
+	await say(chat);
+	const sessionPath = chat.sessionPathNow();
+	await chat.dispose('claim');
+	const reopened = await chatModule.Session.create({
+		id: 'claim-fork-1b',
+		agentId: 'agent-claim',
+		domain: 'general',
+		model: 'faux/faux-1',
+		sessionPath,
+	});
+	try {
+		assert.equal(reopened.taskId, undefined, '不是自己的任务不能认领');
+		assert.equal(reopened.hubLocked, false);
+	} finally {
+		await reopened.dispose('claim');
+	}
+});
+
+await ok('会话列表：班次带 taskId / taskStatus / taskLocked', async () => {
+	const task = await hubStore.createTask({ goal: '列表', agent: 'agent-claim', parent });
+	await hubStore.transition(task.id, 'running');
+	const chat = await chatModule.Session.create({
+		id: 'claim-list-1',
+		agentId: 'agent-claim',
+		domain: 'general',
+		model: 'faux/faux-1',
+		hub: { taskId: task.id, parentSessionId: 'web-parent', depth: 1 },
+	});
+	const sessionId = chat.sessionId;
+	await say(chat);
+	await hubStore.patchTask(task.id, { sessionId });
+	await chat.dispose('claim');
+	const list = await listSessions();
+	const row = list.find((item) => item.id === sessionId);
+	assert.ok(row, '会话列表里要有这个班次');
+	assert.equal(row.taskId, task.id);
+	assert.equal(row.taskStatus, 'running');
+	assert.equal(row.taskLocked, true);
+});
+
+rmSync(dir, { recursive: true, force: true });
+if (failures.length) {
+	console.error(`session-claim check: ${failures.length} 项失败`);
+	process.exit(1);
+}
+console.log(`session-claim check: ok (${passed}/${passed})`);

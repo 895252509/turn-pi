@@ -13,7 +13,7 @@
  *   组装结果逐字节相同（见 docs/agent-spec.md §3.2）。
  *
  * 注入条件仍是**会话事实**：cwd 落在已登记 worktree 里就注入，否则完全静默。
- * 判定只在建会话时做一次（`Chat.init` 那时 cwd 已定稿）。worktree 状态后续变化
+ * 判定只在建会话时做一次（`Session.init` 那时 cwd 已定稿）。worktree 状态后续变化
  * （ready → missing / 被删）**不反映进段**：提示词中途变会让模型前后矛盾，
  * 要提醒就发尾部 custom message。
  *

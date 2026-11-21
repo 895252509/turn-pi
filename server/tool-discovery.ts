@@ -105,7 +105,7 @@ function withFreshMcp(specs: ToolSpec[]): ToolSpec[] {
 	return [...specs.filter((tool) => tool.kind !== 'mcp'), ...mcpServerSpecs()];
 }
 
-/** 同步读：磁盘缓存 / 内存缓存 / 静态段。给 `Chat.init` 用。 */
+/** 同步读：磁盘缓存 / 内存缓存 / 静态段。给 `Session.init` 用。 */
 export function cachedToolSpecs(): ToolSpec[] {
 	ensureSpecCacheFromDisk();
 	return withFreshMcp(specCache?.specs ?? staticToolSpecs());

@@ -158,7 +158,7 @@ export async function peekInbox(sessionId: string, limit = 5): Promise<InboxEntr
 	return entries.slice(-size);
 }
 
-/** 排空收件箱：返回后文件即删除；调用点是 `Chat.prompt` 开头，不在打开会话时。 */
+/** 排空收件箱：返回后文件即删除；调用点是 `Session.prompt` 开头，不在打开会话时。 */
 export async function drainInbox(sessionId: string): Promise<InboxEntry[]> {
 	const file = inboxFile(sessionId);
 	if (!file) return [];

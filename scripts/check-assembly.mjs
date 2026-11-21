@@ -40,7 +40,10 @@ function ok(name, condition, detail) {
 }
 
 try {
-	const { AGENT_DIR, Chat, TOOLS, getRuntime } = await import(join(root, 'server/chat.ts'));
+	const { Session } = await import(join(root, 'server/engine/session.ts'));
+	const { AGENT_DIR } = await import(join(root, 'server/paths.ts'));
+	const { TOOLS } = await import(join(root, 'server/agent-defaults.ts'));
+	const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
 	const {
 		DEFAULT_CUSTOM_TOOLS,
 		PINNED_CUSTOM_TOOLS,
@@ -55,7 +58,7 @@ try {
 	const { createAgentSession, SessionManager } = await import('@earendil-works/pi-coding-agent');
 
 	const expectedDefault = [...new Set([...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_CUSTOM_TOOLS])].sort();
-	const defaultChat = await Chat.create({ id: `assembly-default-${Date.now()}`, agentId: 'web-assembly', domain: 'general' });
+	const defaultChat = await Session.create({ id: `assembly-default-${Date.now()}`, agentId: 'web-assembly', domain: 'general' });
 	try {
 		const active = [...chatTools(defaultChat)].sort();
 		ok('默认会话的工具集 = PI_TOOLS + 默认自定义 + 固定出口', JSON.stringify(active) === JSON.stringify(expectedDefault), `${JSON.stringify(active)} vs ${JSON.stringify(expectedDefault)}`);
@@ -63,7 +66,7 @@ try {
 		defaultChat.dispose('check-assembly');
 	}
 
-	const cardChat = await Chat.create({
+	const cardChat = await Session.create({
 		id: `assembly-card-${Date.now()}`,
 		agentId: 'web-assembly',
 		domain: 'general',
@@ -138,7 +141,7 @@ try {
 		cardChat.dispose('check-assembly');
 	}
 
-	const excludedChat = await Chat.create({
+	const excludedChat = await Session.create({
 		id: `assembly-excluded-${Date.now()}`,
 		agentId: 'web-assembly',
 		domain: 'general',
@@ -163,7 +166,7 @@ try {
 	ok('预览（班次）：首条消息是任务 + 收尾要求', Boolean(asWorker.taskPrompt?.includes('hub_report')), String(asWorker.taskPrompt));
 	// 预览的生效集必须等于真会话的生效集（同一张卡、同一批事实）。
 	// 事实里 domain 卡有岗位记忆 → 两边都该有 hub_memory；这正是修复前的分叉点。
-	const previewChat = await Chat.create({
+	const previewChat = await Session.create({
 		id: `assembly-preview-${Date.now()}`,
 		agentId: previewCard.id,
 		domain: previewCard.domain,
@@ -182,7 +185,7 @@ try {
 	ok('预览：没钉技能 = 没有按需技能（全局组合已拆）', asWorker.compositionSkills.length === 0, JSON.stringify(asWorker.compositionSkills));
 	ok('预览：技能不注入正文（skills 桶恒 0）', asWorker.tokens.skills === 0 && asWorker.chars.skills === 0, JSON.stringify(asWorker.tokens));
 	// 岗位被删 / CARD 读不到：重开不能假成功，必须回落并且留痕（chat.ts 的 stderr 告警）。
-	const ghost = await Chat.create({
+	const ghost = await Session.create({
 		id: `assembly-ghost-${Date.now()}`,
 		agentId: 'ghost-agent',
 		domain: 'general',
@@ -190,7 +193,7 @@ try {
 	});
 	const ghostPath = ghost.sessionPath;
 	ghost.dispose('check-assembly');
-	const reopened = await Chat.create({ id: `assembly-ghost-open-${Date.now()}`, agentId: 'ghost-agent', domain: 'general', sessionPath: ghostPath });
+	const reopened = await Session.create({ id: `assembly-ghost-open-${Date.now()}`, agentId: 'ghost-agent', domain: 'general', sessionPath: ghostPath });
 	try {
 		ok('缺卡重开：回落到环境工具集且不抛错', reopened.card === undefined, JSON.stringify(reopened.card?.id ?? null));
 	} finally {

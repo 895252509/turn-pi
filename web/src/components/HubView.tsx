@@ -24,6 +24,13 @@ interface HubTask {
 	error: string | null;
 	busy: boolean;
 	approvalPending: boolean;
+	/** 真正在跑的累计时长（P3-1）；0/缺省 = 还没跑过。 */
+	activeMs?: number;
+	budget?: { maxMs: number; maxTokens: number };
+	/** 被打回重做的次数（P4-2）。 */
+	rejects?: number;
+	/** 收尾进度（P4-3）：停在哪一步、重试几次。 */
+	closing?: { step: string; retries: number } | null;
 	workspaceId?: string | null;
 	worktreeId?: string | null;
 	isolation?: { mode: 'worktree' | 'shared'; reason: string; write: boolean; blockedBy?: string | null };
@@ -66,6 +73,8 @@ interface HubDecision {
 	from: { taskId: string | null; agent: string | null; sessionId: string };
 	path: { sessionId: string; note?: string }[];
 	createdAt: number;
+	/** 已经等了多久（pending 才有；P3-4）。 */
+	waitedMs?: number;
 }
 
 interface HubSnapshot {
@@ -83,6 +92,10 @@ const STATUS_LABELS: Record<string, string> = {
 	running: '在跑',
 	waiting: '等决策',
 	blocked: '等决定',
+	// 预算用尽：等人选「加时 / 收尾 / 放弃」，不是失败。
+	exhausted: '预算用尽',
+	reported: '待验收',
+	closing: '收尾中',
 	done: '完成',
 	failed: '失败',
 	cancelled: '已取消',
@@ -126,6 +139,8 @@ export function HubView() {
 	const [busyId, setBusyId] = useState<string | null>(null);
 	/** 决策卡上每题当前的选择与补充输入：reqId -> { optionIds, text }。 */
 	const [draft, setDraft] = useState<Record<string, { optionIds: string[]; text: string }>>({});
+	/** P5-1：任务 / 团队 / 决策 / 收件箱分 tab，别把四块内容堆成一列。 */
+	const [tab, setTab] = useState<'tasks' | 'team' | 'decisions' | 'inbox'>('tasks');
 	const mounted = useRef(true);
 	const showToast = useStore((s) => s.showToast);
 	const openSession = useStore((s) => s.openSession);
@@ -206,7 +221,30 @@ export function HubView() {
 
 				{error ? <div className="hub-error">{error}</div> : null}
 
-				<section className="hub-section" aria-labelledby="hub-inbox-title">
+				<nav className="hub-tabs" role="tablist" aria-label="中枢分区">
+					{(
+						[
+							['tasks', '任务', tasks.length],
+							['team', '团队', agents.length],
+							['decisions', '决策', decisions.filter((item) => item.status === 'pending').length],
+							['inbox', '收件箱', unread],
+						] as const
+					).map(([key, label, count]) => (
+						<button
+							key={key}
+							type="button"
+							role="tab"
+							aria-selected={tab === key}
+							className={`hub-tab${tab === key ? ' is-active' : ''}`}
+							onClick={() => setTab(key)}
+						>
+							{label}
+							{count ? <span className="hub-badge">{count}</span> : null}
+						</button>
+					))}
+				</nav>
+
+				<section className="hub-section" aria-labelledby="hub-inbox-title" style={{ display: tab === 'inbox' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-inbox-title">收件箱</h2>
 						{unread || approvals.length ? (
@@ -285,7 +323,7 @@ export function HubView() {
 					) : null}
 				</section>
 
-				<section className="hub-section" aria-labelledby="hub-decide-title">
+				<section className="hub-section" aria-labelledby="hub-decide-title" style={{ display: tab === 'decisions' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-decide-title">等你决定</h2>
 						{decisions.length ? (
@@ -298,6 +336,8 @@ export function HubView() {
 						const pending = batch.filter((item) => item.status === 'pending');
 						const answeredCount = batch.length - pending.length;
 						const target = batch[0].to === 'user' ? '等你拍板' : '等派活者';
+						const waited = pending.length ? Math.round((pending[0].waitedMs ?? 0) / 60_000) : 0;
+						const waitedLabel = pending.length && waited >= 1 ? ` · 已等 ${waited} 分钟` : '';
 						return (
 							<article className="hub-decision" key={batchId}>
 								<header className="hub-decision-head">
@@ -305,6 +345,7 @@ export function HubView() {
 										<strong>{batch[0].from.agent || '执行者'}</strong>
 										<span className="hub-muted">
 											{batch.length > 1 ? `${batch.length} 题 · ${answeredCount}/${batch.length} 已答` : '1 题'} · {target}
+										{waitedLabel}
 										</span>
 									</div>
 									{batch[0].from.taskId ? <code className="hub-decision-task">{batch[0].from.taskId}</code> : null}
@@ -423,7 +464,7 @@ export function HubView() {
 					})}
 				</section>
 
-				<section className="hub-section" aria-labelledby="hub-tasks-title">
+				<section className="hub-section" aria-labelledby="hub-tasks-title" style={{ display: tab === 'tasks' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-tasks-title">任务</h2>
 						<span className="hub-muted">{tasks.length} 条</span>
@@ -447,7 +488,15 @@ export function HubView() {
 										{task.busy ? ' · 生成中' : ''}
 										{task.approvalPending ? ' · 等审批' : ''}
 										{task.isolation?.mode === 'shared' ? ' · 共享目录' : ''}
+										{task.activeMs ? ` · 已跑 ${Math.max(1, Math.round(task.activeMs / 60_000))} 分钟` : ''}
+										{task.rejects ? ` · 打回 ${task.rejects} 次` : ''}
 									</span>
+									{task.status === 'closing' && task.closing ? (
+										<span className="hub-muted">
+											收尾：{task.closing.step}
+											{task.closing.retries ? `（重试 ${task.closing.retries} 次）` : ''}
+										</span>
+									) : null}
 									{task.status === 'queued' && task.isolation?.blockedBy ? (
 										<span className="hub-muted">排队：等 {task.isolation.blockedBy} 收尾</span>
 									) : null}
@@ -493,7 +542,7 @@ export function HubView() {
 					)}
 				</section>
 
-				<section className="hub-section" aria-labelledby="hub-team-title">
+				<section className="hub-section" aria-labelledby="hub-team-title" style={{ display: tab === 'team' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-team-title">团队</h2>
 						<Button variant="unstyled" className="ghost" onClick={() => setView('agents')}>

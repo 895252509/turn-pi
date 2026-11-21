@@ -107,7 +107,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | worktree | 新会话可开在隔离 worktree 里；共享依赖用符号链接，装依赖会写穿到主工作区时直接拦住 |
 | Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情、提交/工作区 diff |
 | 右栏 | 文件树（多 root，含只读 `/tmp`）+ Markdown / 代码 / 图片 / SVG / PDF 预览；检索面板按批次列出 `web_search` 来源 |
-| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`），班次收尾用 `hub_report` 自述；任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页看团队 / 任务 / 待审批。见 [`docs/hub.md`](docs/hub.md) |
+| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`）；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（冻结 / 验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/hub.md`](docs/hub.md) |
 | 定时任务 | 进程内调度器，状态落 `runtime/jobs/` |
 | codemode | `codemode` 工具让模型写一段 JS 在 QuickJS 沙箱里批量调工具，中间结果不进上下文；脚本内每次工具调用在工具行下实时展开 |
 
@@ -149,6 +149,9 @@ npm run check:mcp           # MCP 管理 API（会去连服务器，离线环境
 npm run check:git-panel     # Git tab 数据装配 + diff 接口
 npm run check:diff          # unified diff 解析（行号/增删/二进制）
 npm run check:worktree-deps # worktree 依赖共享
+npm run check:worktree-merge # worktree 合并：不 force、冲突保留现场、合过才删
+npm run check:closing-driver  # 收尾流水线驱动：四种结果都走通（假步骤，不碰 git）
+npm run check:e2e           # 真模型端到端（需网络/凭据，上线前手跑）
 npm run check:hub-ticker    # 中枢心跳真跑一跳（抓 ticker 里调未定义函数这类只在运行时才炸的 bug）
 npm run check:server-undefined # server 里用了但没导入的标识符（tsc TS2304，重构搬函数必查）
 ```

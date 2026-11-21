@@ -34,8 +34,10 @@ const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
 const hubPaths = await import(join(root, 'server/paths.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
+const hubAccept = await import(join(root, 'server/hub/accept.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubUtil = await import(join(root, 'server/hub/util.ts'));
+const chatBridge = await import(join(root, 'server/chat/bridge.ts'));
 
 const failures = [];
 let passed = 0;
@@ -158,13 +160,22 @@ await ok('对账：running / queued 变 interrupted，done 不动，重复对账
 	assert.deepEqual(second.interrupted, [], '第二次对账不该再改任何东西');
 });
 
-await ok('超时：只有 running 会超时，等审批时不超时', async () => {
+await ok('超时：只算 active time，等审批 / 没在跑都不超时', async () => {
+	// 预算读的是 activeMs（模型真在跑的时长），不是墙钟：startedAt 早一万毫秒也没关系。
 	const task = await hubStore.createTask({ goal: '超时', agent: 'agent-ci', parent, budget: { maxMs: 1000 } });
 	await hubStore.transition(task.id, 'running', {}, 10_000);
+	await hubStore.patchTask(task.id, { activeMs: 1200 });
 	const running = await hubStore.getTask(task.id);
 	assert.equal(hubSpawn.isTaskTimedOut(running, 12_000), true);
 	assert.equal(hubSpawn.isTaskTimedOut(running, 12_000, { approvalPending: true }), false);
-	assert.equal(hubSpawn.isTaskTimedOut(running, 10_500), false);
+
+	const idle = await hubStore.createTask({ goal: '没在跑', agent: 'agent-ci', parent, budget: { maxMs: 1000 } });
+	await hubStore.transition(idle.id, 'running', {}, 10_000);
+	await hubStore.patchTask(idle.id, { activeMs: 500 });
+	assert.equal(hubSpawn.isTaskTimedOut(await hubStore.getTask(idle.id), 3_600_000), false, '墙钟再久，没跑就不超时');
+	// 收尾：别让这两条 running 留到后面的 sweep 用例里（active 是绝对值，sweep 的 now 挡不住）。
+	await hubStore.transition(task.id, 'cancelled', {}, 20_000);
+	await hubStore.transition(idle.id, 'cancelled', {}, 20_000);
 });
 
 await ok('预算：按累计 token 判定，未知用量不误判', async () => {
@@ -184,8 +195,10 @@ await ok('派活上限：深度 / 全局并发 / 每会话子数 / 岗位 maxAct
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 2 }).code, 'live');
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 9, maxChildren: 1 }).code, 'children');
 	assert.equal(hubSpawn.checkSpawnLimits({ ...base, agent: 'agent-a' }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'agent-busy');
-	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 2 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'depth');
-	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 1 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).ok, true);
+	// 默认 2 层：主脑 → 执行者 → 收尾委托；第 3 层才拦。
+	assert.equal(hubStore.HUB_LIMITS.maxDepth, 2, '默认深度要够收尾委托用');
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 3 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'depth');
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 2 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).ok, true);
 });
 
 await ok('任务 id 是路径的一部分：非法 id 一律读不到', async () => {
@@ -311,6 +324,7 @@ await ok('发话：只能给自己派出的班次；忙时默认 followUp；终�
 await ok('超时扫除：只挑超时的 running，审批中的放过', async () => {
 	const task = await hubStore.createTask({ goal: '会超时', agent: 'agent-ro', parent: { sessionId: 'web-main' }, budget: { maxMs: 10 } });
 	await hubStore.transition(task.id, 'running', { sessionId: 's-2' }, 1000);
+	await hubStore.patchTask(task.id, { activeMs: 100 });
 	const now = 2000;
 	const pending = new Set();
 	const fakeChat = { id: 'hub:x', sessionId: 's-2', busy: true, async prompt() {}, async abort() {}, setHubLocked() {} };
@@ -330,7 +344,19 @@ await ok('超时扫除：只挑超时的 running，审批中的放过', async ()
 	pending.clear();
 	const swept = await hubSpawn.sweepHubTimeouts(now);
 	assert.ok(swept.includes(task.id));
-	assert.equal((await hubStore.getTask(task.id)).status, 'failed');
+	// 预算用尽不再是 failed：停成 exhausted，并挂一张「加时 / 收尾 / 放弃」的卡（见 check:hub-exhausted）。
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'exhausted');
+	assert.equal(after.waitingOn?.kind, 'budget');
+});
+
+await ok('叫醒节流默认值：chat 的兜底与 HUB_LIMITS 同源（防漂移）', async () => {
+	// chat 不再 import hub，兜底值另存了一份；两边一旦不同步，叫醒频率会悄悄变。
+	assert.deepEqual(chatBridge.DEFAULT_WAKE_LIMITS, {
+		minWakeInterval: hubStore.HUB_LIMITS.minWakeInterval ?? 120_000,
+		wakeWindowMs: hubStore.HUB_LIMITS.wakeWindowMs ?? 3_600_000,
+		maxWakesPerHour: hubStore.HUB_LIMITS.maxWakesPerHour ?? 30,
+	});
 });
 
 await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、超长截断', async () => {
@@ -475,9 +501,9 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 		},
 		{ sessionId: 's-report', taskId: task.id },
 	);
-	assert.equal(result.status, 'done');
+	assert.equal(result.status, 'reported', '交卷先落在 reported，等验收');
 	const done = await hubStore.getTask(task.id);
-	assert.equal(done.status, 'done');
+	assert.equal(done.status, 'reported');
 	assert.equal(done.result.outcome, 'done');
 	assert.ok(done.inboxedAt > 0);
 	assert.equal(done.usage.tokens, 500, '收尾时从会话累计 token 记用量');
@@ -488,9 +514,28 @@ await ok('收尾：写记忆 + 任务 done + 结果进父会话收件箱 + 解�
 	assert.equal(inbox.length, 1);
 	assert.ok(inbox[0].text.includes(task.id) && inbox[0].text.includes('写完了'), inbox[0].text);
 	assert.equal((await hubInbox.drainInbox('web-parent')).length, 0, '排空后文件删除');
-	assert.ok((await hubMemory.readMemoryEntries('agent-report')).some((entry) => entry.taskId === task.id));
+	// 交卷不写记忆：只有验收通过才写（P4-5）。
+	assert.equal(
+		(await hubMemory.readMemoryEntries('agent-report')).filter((entry) => entry.taskId === task.id).length,
+		0,
+		'交卷不该写岗位记忆',
+	);
+	const accepted = await hubAccept.acceptTask(task.id, { sessionId: 'web-parent' });
+	assert.equal(accepted.status, 'done', '验收通过才收尾');
+	assert.ok(
+		(await hubMemory.readMemoryEntries('agent-report')).some((entry) => entry.taskId === task.id),
+		'验收写记忆',
+	);
 
-	await rejectionCode(() => hubSpawn.reportTask({ did: 'x' }, { sessionId: 's-report', taskId: task.id }), 'E_TERMINAL');
+	// 终态之后的迟到交卷：记下来、标 late，不改状态（P4-1）。
+	const late = await hubSpawn.reportTask({ outcome: 'partial', did: '补充一下' }, { sessionId: 's-report', taskId: task.id });
+	assert.equal(late.late, true);
+	assert.equal(late.status, 'done');
+	assert.equal((await hubStore.getTask(task.id)).result.late, true, '迟到交卷要标 late');
+	assert.ok(
+		(await hubInbox.drainInbox('web-parent')).some((entry) => /迟到/.test(entry.text)),
+		'迟到交卷要通知派活者',
+	);
 
 	const other = await hubStore.createTask({ goal: '别人的任务', agent: 'agent-report', parent: { sessionId: 'web-other' } });
 	await hubStore.transition(other.id, 'running', { sessionId: 's-other' }, 1000);
@@ -513,17 +558,25 @@ await ok('收尾提交点：inbox 写失败 → 状态不提交、可重试、�
 	assert.equal(still.status, 'running', 'inbox 写失败时状态不能提交（否则重试被 E_TERMINAL 拒绝）');
 	assert.equal(
 		(await hubMemory.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
-		1,
-		'提交前的记忆写入已经发生，但只写一次',
+		0,
+		'交卷不写记忆，验收才写',
 	);
 
 	rmSync(inboxPath, { recursive: true, force: true });
 	const result = await hubSpawn.reportTask({ outcome: 'done', did: '第一次' }, { sessionId: 's-fail', taskId: task.id });
-	assert.equal(result.status, 'done', '修复投递后重试成功');
+	assert.equal(result.status, 'reported', '修复投递后重试成功');
+	await hubAccept.acceptTask(task.id, { sessionId: 'web-fail-parent' });
 	assert.equal(
 		(await hubMemory.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
 		1,
-		'重试不能写第二份记忆（按 taskId+outcome 去重）',
+		'验收写一份记忆（按 taskId+outcome 去重）',
+	);
+	// 重复验收幂等：不会写第二份，也不会改状态。
+	await hubAccept.acceptTask(task.id, { sessionId: 'web-fail-parent' });
+	assert.equal(
+		(await hubMemory.readMemoryEntries('agent-fail')).filter((entry) => entry.taskId === task.id).length,
+		1,
+		'重复验收不能写第二份记忆',
 	);
 	const inbox = await hubInbox.drainInbox('web-fail-parent');
 	assert.equal(inbox.length, 1);
@@ -823,13 +876,13 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 	});
 	const result = await hubSpawn.spawnTask({ goal: '测试兜底', agent: 'agent-nudge' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
 	await new Promise((resolve) => setTimeout(resolve, 10));
-	assert.equal(listeners.length, 2, 'spawn 注册了两个 settled 监听（用量 + 兜底）');
-	listeners[1]();
+	assert.equal(listeners.length, 3, 'spawn 注册了三个 settled 监听（active + 用量 + 兜底）');
+	listeners[2]();
 	await new Promise((resolve) => setTimeout(resolve, 30));
 	let task = await hubStore.getTask(result.taskId);
 	assert.ok(task.nudgedAt, '第一次要记提醒');
 	assert.ok(prompts.some((text) => text.includes('hub_report')), '提醒要明确要求 hub_report');
-	listeners[1]();
+	listeners[2]();
 	await new Promise((resolve) => setTimeout(resolve, 30));
 	task = await hubStore.getTask(result.taskId);
 	assert.equal(task.status, 'blocked');

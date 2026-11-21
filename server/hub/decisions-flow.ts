@@ -5,13 +5,15 @@
  * 所以它依赖 spawn 的 `wakeSession` 与 task-store，而不反过来。
  */
 import type { Task, TaskOutcome } from './task-store.ts';
-import { HUB_LIMITS, getTask, isActive, isTerminal, listTasks, transition } from './task-store.ts';
+import { HUB_LIMITS, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { readMemoryEntries } from './memory.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask, taskView, wakeSession } from './spawn.ts';
+import { BUDGET_EXTEND_MS, budgetChoice } from './budget.ts';
+import { runClosing } from './closing.ts';
 import {
 	DECISIONS_DIR,
 	assertCanAnswer,
@@ -21,6 +23,7 @@ import {
 	forwardRequest,
 	answerRequest,
 	getRequest,
+	markRequestNudged,
 	listRequests,
 	normalizeAnswer,
 	renderDecisionResume,
@@ -94,6 +97,8 @@ export interface DecisionView {
 	path: { sessionId: string; agent?: string | null; at: number; note?: string }[];
 	answer?: { optionIds: string[]; text?: string; textBy?: string };
 	createdAt: number;
+	/** 已经等了多久（pending 才算；给列表排序和卡片文案用，P3-4）。 */
+	waitedMs: number;
 }
 
 export function decisionView(request: DecisionRequest): DecisionView {
@@ -112,11 +117,25 @@ export function decisionView(request: DecisionRequest): DecisionView {
 		path: request.path.map((step) => ({ ...step })),
 		...(request.answer ? { answer: { ...request.answer } } : {}),
 		createdAt: request.createdAt,
+		waitedMs: request.status === 'pending' ? Math.max(0, Date.now() - request.createdAt) : 0,
 	};
 }
 
+/**
+ * 决策列表（P3-4）：**等最久的排最前**。
+ *
+ * 以前按创建时间倒序，等于把卡住的往下压；而卡住的才是需要人处理的。
+ * pending 之间按创建升序，其余按创建降序；`limit` 先放宽到 200 再切，避免老的那些被丢掉。
+ */
 export async function listDecisionViews(options: { status?: DecisionStatus; limit?: number } = {}): Promise<DecisionView[]> {
-	return (await listRequests({ status: options.status, limit: options.limit ?? 50 })).map(decisionView);
+	const requests = await listRequests({ status: options.status, limit: 200 });
+	const ordered = requests.sort((a, b) => {
+		const aPending = a.status === 'pending';
+		const bPending = b.status === 'pending';
+		if (aPending !== bPending) return aPending ? -1 : 1;
+		return aPending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt;
+	});
+	return ordered.slice(0, Math.max(1, options.limit ?? 50)).map(decisionView);
 }
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
@@ -148,6 +167,68 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
  */
 function batchReadyToResume(requests: readonly DecisionRequest[]): boolean {
 	return requests.length > 0 && requests.every((request) => request.status === 'answered' || request.status === 'deferred');
+}
+
+/**
+ * 预算决策回来了（任务在 exhausted）：三条路都能接着走。
+ *
+ * - 加时：把 budget 加上去，回 running，续跑；
+ * - 收尾：回 running，但只让它 hub_report，不再做别的；
+ * - 放弃：直接 cancelled，并给派活者一条系统消息。
+ *
+ * 不写成决策钩子：这里是**显式操作**的提交效果（docs/hub-decisions.md §3.3）。
+ */
+async function resumeExhausted(task: Task, requests: readonly DecisionRequest[]): Promise<void> {
+	const choice = budgetChoice(requests[0].answer?.optionIds);
+	if (choice === 'abandon') {
+		const cancelled = await transition(task.id, 'cancelled', { error: 'budget', waitingOn: null }).catch(() => undefined);
+		if (!cancelled) return;
+		emitTask(cancelled, 'cancelled');
+		const chat = await openTaskChat(task);
+		chat?.setHubLocked?.(false);
+		await chat?.abort?.().catch(() => undefined);
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-budget-abandon-${task.id}`,
+			kind: 'system',
+			seq: 0,
+			at: Date.now(),
+			taskId: task.id,
+			agent: task.agent,
+			text: `任务「${task.title || task.id}」预算用尽，用户选择放弃。`,
+		}).catch(() => undefined);
+		return;
+	}
+	const budget = choice === 'extend' ? { ...task.budget, maxMs: task.budget.maxMs + BUDGET_EXTEND_MS } : task.budget;
+	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null, budget }).catch(() => undefined);
+	if (!resumed) return;
+	emitTask(resumed, 'resumed');
+	const chat = await openTaskChat(task);
+	chat?.setAwaitingDecision?.(false);
+	const text =
+		choice === 'extend'
+			? `预算已加时 ${Math.round(BUDGET_EXTEND_MS / 60_000)} 分钟（只算真正在跑的 active time）。继续这个任务。`
+			: '预算已用尽：立刻调用 hub_report 收尾，写下结论、做法、踩过的坑和用到的工具组合；不要再做别的。';
+	if (!chat) {
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-budget-resume-${task.id}`,
+			kind: 'system',
+			seq: 0,
+			at: Date.now(),
+			taskId: task.id,
+			agent: task.agent,
+			text: `预算决策已回，但班次会话打不开：任务回 running 等续跑。${text}`,
+		}).catch(() => undefined);
+		return;
+	}
+	if (chat.deliver) {
+		await chat.deliver(text).catch((error) => {
+			process.stderr.write(`[hub] 预算决策投递失败：${error instanceof Error ? error.message : String(error)}\n`);
+		});
+	} else {
+		await chat.prompt(text, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
+	}
 }
 
 /** 一批都能交回去了才投递；只 resume 一次（状态守卫在 waiting → running）。 */
@@ -338,7 +419,14 @@ export async function answerDecisions(
 		const requests = await batchRequests(batchId);
 		if (!batchReadyToResume(requests)) continue;
 		if (requests[0].from.taskId) {
-			await deliverBatch(requests);
+			// 预算是「人替任务做的决定」：任务在 exhausted，不是等待交棒，走自己的恢复路径。
+			const task = await getTask(requests[0].from.taskId);
+			if (task?.status === 'exhausted') await resumeExhausted(task, requests);
+			else if (task?.status === 'closing') {
+				// 收尾步骤问的问题：答案落定后清掉等待，重跑同一步（P4-3）。
+				await patchTask(task.id, { waitingOn: null });
+				await runClosing(task.id, { answer: requests[0].answer });
+			} else await deliverBatch(requests);
 		} else {
 			// 没有任务的会话（主脑）问的问题：答案直接开它新一轮。
 			await deliverToSession(requests[0].from.sessionId, requests[0].from.agent, renderDecisionResume(requests));
@@ -384,6 +472,54 @@ export async function forwardDecisions(
 }
 
 /** 过期扫描（ticker）：有默认值自动答，没有标 stale；落定的批次投递回 origin。 */
+/**
+ * 决策 aging（P3-4）：挂满 30 分钟还没答，就在派活者的收件箱里放一条 system 消息。
+ *
+ * 为什么需要：决策没有 `expiresAt` 就永远 pending，而列表又按新到旧排——
+ * 卡住的会悄悄沉底，任务停在 `waiting` 谁也不知道。这条提醒不叫醒、只落收件箱：
+ * 它是一条提醒，不是新指令。
+ *
+ * 一张卡只提醒一次（`nudgedAt` 幂等）；同一批里只要有一条提醒过就整批跳过。
+ */
+export const DECISION_AGING_MS = 30 * 60_000;
+
+export async function ageDecisions(now = Date.now()): Promise<string[]> {
+	const pending = await listRequests({ status: 'pending', limit: 200 });
+	const batches = new Map<string, DecisionRequest[]>();
+	for (const request of pending) {
+		const list = batches.get(request.batchId) ?? [];
+		list.push(request);
+		batches.set(request.batchId, list);
+	}
+	const nudged: string[] = [];
+	for (const [batchId, requests] of batches) {
+		if (requests.every((request) => request.nudgedAt)) continue;
+		const oldest = Math.min(...requests.map((request) => request.createdAt));
+		const waited = now - oldest;
+		if (waited < DECISION_AGING_MS) continue;
+		const taskId = requests[0].from.taskId;
+		const task = taskId ? await getTask(taskId).catch(() => undefined) : undefined;
+		// 派活者优先；没有任务（主脑直接问用户）就退回收件人。
+		const target = task?.parent.sessionId ?? requests[0].toSessionId;
+		const minutes = Math.round(waited / 60_000);
+		if (target) {
+			await appendInbox(target, {
+				v: 2,
+				id: `msg-aging-${batchId}`,
+				kind: 'system',
+				seq: 0,
+				at: now,
+				...(taskId ? { taskId } : {}),
+				...(task ? { agent: task.agent } : {}),
+				text: `${task ? `任务「${task.title || task.id}」` : '一个会话'}的决策已经等了 ${minutes} 分钟还没答：${clip(requests[0].question, 120)}\n自己答、转发给用户，或者取消任务都行；不处理它会一直停在等待。`,
+			}).catch(() => undefined);
+		}
+		for (const request of requests) await markRequestNudged(request.id, now).catch(() => undefined);
+		nudged.push(batchId);
+	}
+	return nudged;
+}
+
 export async function expireDecisions(now = Date.now()): Promise<string[]> {
 	const changed = await expireDue(now);
 	if (!changed.length) return [];

@@ -6,7 +6,9 @@
  */
 import {
 	HUB_LIMITS,
+	activeMsOf,
 	createTask,
+	endTurn,
 	getTask,
 	isActive,
 	isLive,
@@ -16,6 +18,7 @@ import {
 	patchTask,
 	recordUsage,
 	saveTask,
+	startTurn,
 	transition,
 } from './task-store.ts';
 import type {
@@ -29,7 +32,12 @@ import type {
 	TaskUsage,
 	TaskWaitingOn,
 } from './task-store.ts';
+import { getWorktree } from '../worktrees.ts';
 import { deps } from './contracts.ts';
+import { emitTask, taskView } from './task-view.ts';
+import { ensureExhaustedDecision, exhaustTask } from './budget.ts';
+export { emitTask, taskView } from './task-view.ts';
+export type { TaskView } from './task-view.ts';
 import type { HubCard, HubChat } from './contracts.ts';
 import { clip, hubError } from './util.ts';
 import { taskPrompt } from './prompts.ts';
@@ -88,8 +96,8 @@ export function isTaskTimedOut(
 	options: { approvalPending?: boolean } = {},
 ): boolean {
 	if (task.status !== 'running' || options.approvalPending) return false;
-	const startedAt = task.startedAt ?? task.createdAt;
-	return now - startedAt > task.budget.maxMs;
+	// 只算模型真在跑的时间：等答案、等审批、停机都不该烧预算。
+	return activeMsOf(task, now) > task.budget.maxMs;
 }
 
 /** 软预算：轮内停不了 provider 流，只能拦住下一次发话。 */
@@ -113,6 +121,8 @@ export interface SpawnInput {
 	agent?: string;
 	fork?: { from?: string; name: string; domain: string; description: string; prompt: string };
 	worktree?: boolean;
+	/** 复用已有 worktree（收尾冲突处理）：不新建树，在原来的隔离目录里跑。 */
+	intoWorktree?: string;
 	/** 目标工作区；不给 = 跟派活者一样。给了就必须是 git 且非只读。 */
 	workspaceId?: string;
 	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
@@ -132,48 +142,6 @@ export interface SpawnResult {
 }
 
 /** 紧凑视图：SSE / `/api/hub` / `hub_status` 共用，不把 goal 和 result 整段带出去。 */
-export interface TaskView {
-	id: string;
-	title: string;
-	status: TaskStatus;
-	agent: string;
-	sessionId: string | null;
-	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
-	depth: number;
-	workspaceId: string | null;
-	worktreeId: string | null;
-	isolation: TaskIsolation;
-	waitingOn: TaskWaitingOn | null;
-	createdAt: number;
-	startedAt: number | null;
-	endedAt: number | null;
-	usage: TaskUsage;
-	outcome: TaskOutcome | null;
-	error: string | null;
-}
-
-export function taskView(task: Task): TaskView {
-	return {
-		id: task.id,
-		title: task.title,
-		status: task.status,
-		agent: task.agent,
-		sessionId: task.sessionId,
-		parent: { ...task.parent },
-		depth: task.depth,
-		workspaceId: task.workspaceId,
-		worktreeId: task.worktreeId,
-		isolation: { ...task.isolation },
-		waitingOn: task.waitingOn ? { ...task.waitingOn } : null,
-		createdAt: task.createdAt,
-		startedAt: task.startedAt,
-		endedAt: task.endedAt,
-		usage: { ...task.usage },
-		outcome: task.result?.outcome ?? null,
-		error: task.error,
-	};
-}
-
 /** 班次的首条消息：任务本身 + 收尾要求。预览靠它展示"派活时模型到底看到什么"。 */
 function clipError(error: unknown): string {
 	return clip(error instanceof Error ? error.message : String(error), 500);
@@ -295,6 +263,13 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 		if (tokens == null) return;
 		void recordUsage(task.id, tokens, Number(stats.toolCalls));
 	};
+	// active time：turn 开始记起跑，settle 并入 activeMs（跟着用量一起落盘）。
+	chat.on?.('turn', ({ at }) => {
+		void startTurn(task.id, at).catch(() => undefined);
+	});
+	chat.on?.('settled', () => {
+		void endTurn(task.id).catch(() => undefined);
+	});
 	chat.on?.('settled', syncUsage);
 	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
 	let settling = false;
@@ -331,10 +306,6 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	syncUsage();
 }
 
-export function emitTask(task: Task, type: string): void {
-	deps().emit('hub_task', { type, task: taskView(task) });
-}
-
 /** 把任务真正跑起来：建会话（必要时 worktree）、转 running、挂钩子、发首条消息。 */
 async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult> {
 	const { registry, wire, readCard, workspaceInfo, isWriteTool } = deps();
@@ -349,9 +320,20 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	const workspace = task.workspaceId ? workspaceInfo(task.workspaceId) : undefined;
 	const git = await workspaceIsGit(workspace);
 	const wantsWrite = card.tools.some((name) => isWriteTool(name));
+	// 收尾冲突任务：复用派活者那棵树，不新建（否则冲突现场就没了）。
+	const reuseWorktree = task.worktreeId ?? undefined;
 	// 排队期间工作区可能被用户初始化成 git 了：这里实时重算，排队任务也能升级成 worktree。
-	const mode: IsolationMode = git && (wantsWrite || task.isolation.mode === 'worktree') ? 'worktree' : 'shared';
-	const isolation: TaskIsolation = { mode, reason: isolationReason(workspace, git), write: wantsWrite, blockedBy: null };
+	const mode: IsolationMode = reuseWorktree
+		? 'worktree'
+		: git && (wantsWrite || task.isolation.mode === 'worktree')
+			? 'worktree'
+			: 'shared';
+	const isolation: TaskIsolation = {
+		mode,
+		reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git),
+		write: wantsWrite,
+		blockedBy: null,
+	};
 
 	let chat: HubChat;
 	try {
@@ -360,7 +342,8 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 			agentId: card.id,
 			domain: card.domain || 'general',
 			workspaceId: workspace?.id,
-			worktree: mode === 'worktree' ? {} : undefined,
+			worktree: mode === 'worktree' && !reuseWorktree ? {} : undefined,
+			worktreeId: reuseWorktree,
 			card,
 			hub: { taskId: task.id, parentSessionId: task.parent.sessionId, depth: task.depth },
 		});
@@ -466,9 +449,24 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 	if (input.worktree === false && wantsWrite && git) {
 		throw hubError('E_WORKTREE', '有写工具的岗位必须在 worktree 里跑：去掉 worktree:false，或换只读岗位');
 	}
+	if (input.intoWorktree) {
+		const target = getWorktree(input.intoWorktree);
+		if (!target) throw hubError('E_WORKTREE', `未知 worktree：${input.intoWorktree}`);
+		if (target.state === 'removed' || target.state === 'missing') {
+			throw hubError('E_WORKTREE', `worktree 不可用：${target.id}（${target.state}）`);
+		}
+		if (target.workspaceId !== (workspace?.id ?? target.workspaceId)) {
+			throw hubError('E_WORKTREE', `worktree ${target.id} 属于工作区 ${target.workspaceId}，不是 ${workspace?.id}`);
+		}
+	}
 
 	// 有写工具的岗位默认隔离；非 git 工作区开不了 worktree，如实退回成 shared。
-	const mode: IsolationMode = git && (wantsWrite || input.worktree === true) ? 'worktree' : 'shared';
+	// 复用已有 worktree 时一定是隔离模式（那棵树已经存在，不需要再判断 git）。
+	const mode: IsolationMode = input.intoWorktree
+		? 'worktree'
+		: git && (wantsWrite || input.worktree === true)
+			? 'worktree'
+			: 'shared';
 
 	const runSpawn = async (): Promise<SpawnResult> => {
 		// 共享目录的写权是独占的：在跑的写任务、或者还排着队的写任务，都算「有人占着」。
@@ -499,9 +497,10 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 			},
 			depth,
 			workspaceId: workspace?.id ?? null,
+			worktreeId: input.intoWorktree ?? null,
 			isolation: {
 				mode,
-				reason: isolationReason(workspace, git),
+				reason: input.intoWorktree ? `复用 worktree ${input.intoWorktree}` : isolationReason(workspace, git),
 				write: wantsWrite,
 				blockedBy,
 			},
@@ -589,7 +588,8 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 }
 
 /**
- * 超时扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
+ * 预算扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
+ * 超时 → `exhausted`（不是 `failed`），并给用户建「加时 / 收尾 / 放弃」的决策卡。
  * 只 abort 不删会话：人还能打开看它跑到哪了。
  */
 export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
@@ -601,12 +601,16 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 			if (task.sessionId) registry.find(task.sessionId)?.setHubLocked?.(false);
 			continue;
 		}
+		// 已经在等用户决定：只补建卡（建卡那次失败能自愈），不再重复停任务。
+		if (task.status === 'exhausted') {
+			await ensureExhaustedDecision(task).catch(() => undefined);
+			continue;
+		}
 		const approvalPending = task.sessionId ? isApprovalPending(task.sessionId) : false;
 		if (!isTaskTimedOut(task, now, { approvalPending })) continue;
-		const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
-		if (chat?.busy) await chat.abort().catch(() => undefined);
-		await transition(task.id, 'failed', { error: 'timeout' }).catch(() => undefined);
-		chat?.setHubLocked?.(false);
+		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
+		const exhausted = await exhaustTask(task, now).catch(() => null);
+		if (!exhausted) continue;
 		void pumpSerialWorkspace(task.workspaceId ?? null).catch(() => undefined);
 		timedOut.push(task.id);
 	}
@@ -832,14 +836,40 @@ function usageTotal(usage: number | { total?: number } | undefined): number | un
 export async function reportTask(
 	input: ReportInput,
 	caller: { sessionId: string; taskId: string },
-): Promise<{ taskId: string; status: TaskStatus }> {
+): Promise<{ taskId: string; status: TaskStatus; late?: boolean }> {
 	const { registry, emit } = deps();
 	const task = await getTask(caller.taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${caller.taskId}`);
 	if (task.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己的班次收尾');
-	if (isTerminal(task.status)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再 report`);
 	const result = normalizeReport(input);
-	const status: TaskStatus = result.outcome === 'blocked' ? 'blocked' : result.outcome === 'failed' ? 'failed' : 'done';
+
+	// 终态之后的迟到交卷（P4-1）：记下来、通知派活者，但不改状态。
+	// 以前这里抛 E_TERMINAL，结果直接丢掉——人看到的还是取消前的旧结论。
+	if (isTerminal(task.status)) {
+		const late = await patchTask(task.id, {
+			result: { ...(task.result ?? result), late: true },
+		}).catch(() => undefined);
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-late-${task.id}-${Date.now()}`,
+			kind: 'system',
+			seq: 0,
+			at: Date.now(),
+			taskId: task.id,
+			agent: task.agent,
+			text: `迟到的交卷（任务已 ${task.status}）：${clip(result.did, 300)}`,
+		}).catch(() => undefined);
+		if (late) {
+			emit('hub_task', { type: 'late_report', task: taskView(late) });
+			return { taskId: late.id, status: late.status, late: true };
+		}
+		return { taskId: task.id, status: task.status, late: true };
+	}
+
+	// 交卷 ≠ 验收（P4-1）：done/partial 交给 `hub_accept` 决定是否收尾；
+	// blocked/failed 是 worker 自己认输，仍然是终态。
+	const status: TaskStatus =
+		result.outcome === 'blocked' ? 'blocked' : result.outcome === 'failed' ? 'failed' : 'reported';
 	const now = Date.now();
 
 	const chat = registry.find(caller.sessionId);
@@ -855,7 +885,9 @@ export async function reportTask(
 		// 提交前必须成功的写入：失败时任务仍在 running，worker 可以重试。
 		// journal 按 taskId+outcome 去重，inbox 按 message id 去重，重试不会写两遍。
 		beforeCommit: async () => {
-			await appendMemoryEntry({
+			// 记忆只记「真正结束」的失败/阻塞；正常交卷的记忆在验收通过时写（P4-5），
+			// 打回的稿子不该进岗位记忆。
+			if (result.outcome === 'blocked' || result.outcome === 'failed') await appendMemoryEntry({
 				v: 1,
 				ts: now,
 				taskId: task.id,

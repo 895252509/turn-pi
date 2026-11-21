@@ -98,8 +98,8 @@ function lineOf(text, index) {
 // ── R3：chat 与 agents 互不 import（静态或动态） ─────────────────────────────
 {
 	for (const [from, to] of [
-		['chat.ts', /(^|\/)agents\.ts/],
-		['agents.ts', /(^|\/)chat\.ts/],
+		['engine/session.ts', /(^|\/)agents\.ts/],
+		['agents.ts', /(^|\/)engine\/session\.ts/],
 	]) {
 		const text = source.get(join(serverDir, from));
 		if (!text) continue;
@@ -164,6 +164,37 @@ function lineOf(text, index) {
 		}
 	}
 	ok('R6 路径只在 paths.ts 计算');
+}
+
+// ── R7：chat 不得 import hub（会话层不认识任务/收件箱/记忆） ─────────────────
+{
+	// 判定在 hub，接线在 engine/wire.ts；chat 只留注入的动词与数据钩子。
+	const chatFiles = files.filter((file) => rel(file) === 'server/engine/session.ts' || rel(file).startsWith('server/chat/'));
+	let violated = 0;
+	for (const file of chatFiles) {
+		for (const spec of localImports(source.get(file))) {
+			if (/(^|\/)hub(\/|\.ts)/.test(spec)) {
+				bad('R7', rel(file), `import 了 ${spec}（应改为注入，见 server/engine/wire.ts）`);
+				violated += 1;
+			}
+		}
+	}
+	if (!violated) ok('R7 chat 不依赖 hub');
+}
+
+// ── R8：会话只能从 engine 造（Chat.create 已消失） ──────────────────────────
+{
+	const hits = [];
+	for (const file of files) {
+		if (rel(file).startsWith('server/engine/')) continue;
+		const text = code.get(file);
+		for (const re of [/\bSession\.create\s*\(/g, /\bnew Session\s*\(/g, /\bChat\.create\s*\(/g]) {
+			let match;
+			while ((match = re.exec(text))) hits.push(`${rel(file)}:${lineOf(text, match.index)}`);
+		}
+	}
+	for (const hit of hits) bad('R8', hit, '会话只能在 engine/ 里创建（start/open）');
+	if (!hits.length) ok('R8 会话只从 engine 创建');
 }
 
 // ── 结果 ───────────────────────────────────────────────────────────────────

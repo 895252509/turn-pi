@@ -43,7 +43,7 @@ const {
 	specFingerprint,
 	SESSION_FACT_SECTIONS,
 } = await import(join(root, 'server/agent-spec.ts'));
-const { TOOLS } = await import(join(root, 'server/chat.ts'));
+const { TOOLS } = await import(join(root, 'server/agent-defaults.ts'));
 
 const failures = [];
 const checks = [];
@@ -312,7 +312,7 @@ if (offline) {
 		);
 
 		// spec 侧：完全按 specLoaderOptions / specSessionInputs 给的东西建会话。
-		const { getRuntime } = await import(join(root, 'server/chat.ts'));
+		const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
 		const { createCustomTools } = await import(join(root, 'server/custom-tools.ts'));
 		const { staticToolSpecs } = await import(join(root, 'server/tools.ts'));
 		const registryNames = staticToolSpecs().map((tool) => tool.name);
