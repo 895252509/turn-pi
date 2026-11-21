@@ -2196,6 +2196,56 @@ assert($('.cm-lineNumbers') !== null, '代码预览显示行号');
 assert($('.cm-foldGutter') !== null, '代码预览显示折叠栏');
 assert($('.cm-editor')?.getAttribute('contenteditable') === null, 'CodeMirror 代码预览不是编辑器');
 
+// 文件树右侧 @：点击把文件引用插进输入框
+setInputAt('#input', '');
+fileRow('demo.ts')?.parentElement?.querySelector('.file-ref')?.click();
+await waitFor('文件树 @ 引用进入输入框', () => ($('#input')?.value ?? '').startsWith('@[demo.ts](file:workspace/demo.ts)'));
+assert($('#input')?.value === '@[demo.ts](file:workspace/demo.ts)', '文件树引用 token 带 root + 相对路径');
+assert(fileRow('docs')?.parentElement?.querySelector('.file-ref') == null, '目录行没有 @ 按钮');
+
+// 代码行右键：命中变量时精确到变量名和行号
+const demoLines = $$('.panel-page.active .cm-line');
+const valueLine = demoLines.find((line) => line.textContent.includes('const value'));
+const contextMenu = (node) => node?.dispatchEvent(new window.MouseEvent('contextmenu', {
+	bubbles: true,
+	cancelable: true,
+	clientX: 10,
+	clientY: 10,
+}));
+setInputAt('#input', '');
+contextMenu(valueLine);
+await waitFor('右键引用变量', () => ($('#input')?.value ?? '').includes('value · demo.ts:2') && ($('#input')?.value ?? '').includes('#L2'));
+assert($('#input')?.value.includes('(file:workspace/demo.ts#L2)'), '变量引用落到变量所在行');
+
+// 方法行：右键引用整个方法范围
+setInputAt('#input', '');
+contextMenu(demoLines[0]);
+await waitFor('右键引用方法', () => ($('#input')?.value ?? '').includes('demo · demo.ts:1-4') && ($('#input')?.value ?? '').includes('#L1-L4'));
+assert($('#input')?.value.includes('(file:workspace/demo.ts#L1-L4)'), '方法引用落到方法起止行');
+
+// 移动端同款：长按指针也创建引用
+setInputAt('#input', '');
+valueLine?.dispatchEvent(new window.PointerEvent('pointerdown', {
+	bubbles: true,
+	button: 0,
+	pointerId: 1,
+	pointerType: 'touch',
+	clientX: 10,
+	clientY: 10,
+}));
+await new Promise((resolve) => setTimeout(resolve, 560));
+valueLine?.dispatchEvent(new window.PointerEvent('pointerup', {
+	bubbles: true,
+	button: 0,
+	pointerId: 1,
+	pointerType: 'touch',
+	clientX: 10,
+	clientY: 10,
+}));
+await waitFor('长按引用变量', () => ($('#input')?.value ?? '').includes('value · demo.ts:2'));
+assert($('#input')?.value.includes('(file:workspace/demo.ts#L2)'), '长按和右键得到同一种文件+行引用');
+setInputAt('#input', '');
+
 panelTab('文件')?.click();
 fileRow('Dockerfile')?.click();
 await waitFor('Dockerfile 代码预览', () => $('.panel-page.active .cm-content')?.textContent?.includes('FROM node') === true);
@@ -3840,6 +3890,20 @@ await waitFor('发送轮次引用', () => chatCalls.length === beforeTurnReferen
 const turnReferenceBody = chatCalls.at(-1);
 assert(turnReferenceBody?.references?.[0]?.id === 'sess-1', '轮次引用带 session id');
 assert(turnReferenceBody?.references?.[0]?.turn === 2, '轮次引用带 turn');
+
+// 文件引用：手工 token 也要解析并进入发送协议
+$('#rail-new-chat')?.click();
+await waitFor('文件引用测试回到新对话', () => $('#input')?.value === '');
+const beforeFileReferenceSend = chatCalls.length;
+setInputAt('#input', '@[value · demo.ts:2](file:workspace/demo.ts#L2) 继续');
+$('#composer').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+await waitFor('发送文件引用', () => chatCalls.length === beforeFileReferenceSend + 1);
+const fileReferenceBody = chatCalls.at(-1);
+assert(fileReferenceBody?.references?.[0]?.kind === 'file', '发送协议带 file references');
+assert(fileReferenceBody?.references?.[0]?.root === 'workspace', 'file references 带 root');
+assert(fileReferenceBody?.references?.[0]?.path === 'demo.ts', 'file references 带相对路径');
+assert(fileReferenceBody?.references?.[0]?.line === 2, 'file references 带行号');
+assert(fileReferenceBody?.references?.[0]?.symbol === 'value', 'file references 带命中的符号名');
 
 // ---------- 打开归档会话：输入区保持只读 ----------
 if ($('.session-row.archived') === null) $('.archive-toggle')?.click();
