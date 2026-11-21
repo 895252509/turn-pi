@@ -132,7 +132,9 @@ export interface Task {
  * 「能派活」和「能无限派活」是两件事，后者不该是默认。
  */
 export const HUB_LIMITS = {
-	maxDepth: positiveInt(process.env.PI_HUB_MAX_DEPTH, 1),
+	// 2 层：主脑 → 执行者 → 收尾委托（merge 冲突时起一个同 worktree 的解冲突任务）。
+	// 再深就不批了：委托只该为「收尾必须有人动手」存在，不该变成无限套娃。
+	maxDepth: positiveInt(process.env.PI_HUB_MAX_DEPTH, 2),
 	maxLive: positiveInt(process.env.PI_HUB_MAX_LIVE, 2),
 	maxChildren: positiveInt(process.env.PI_HUB_MAX_CHILDREN, 5),
 	maxAgents: positiveInt(process.env.PI_HUB_MAX_AGENTS, 50),

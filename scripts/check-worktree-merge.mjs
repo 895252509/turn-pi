@@ -219,6 +219,91 @@ await ok('清理：合过才删树；合并被放弃就保留现场', async () =
 	assert.equal(existsSync(kept.path), false, '合过才删');
 });
 
+await ok('合入熔断：PI_HUB_CLOSING_MERGE=off 时只冻结记账，不合并不删', async () => {
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	writeFileSync(join(worktree.path, 'frozen.txt'), 'x\n');
+	const task = await hubStore.createTask({
+		goal: '熔断',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: 's-breaker' });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	process.env.PI_HUB_CLOSING_MERGE = 'off';
+	try {
+		const done = await hubClosing.runClosing(task.id);
+		assert.equal(done.status, 'done');
+		assert.match(String(done.closing.data?.merge), /skipped/);
+		assert.match(git(worktree.path, ['log', '--oneline', '-1']), /hub: freeze/, '冻结提交在分支上');
+		assert.equal(git(repo, ['status', '--porcelain']).trim(), '', '主工作区没被合并');
+		assert.ok(existsSync(worktree.path), '熔断时保留现场');
+	} finally {
+		delete process.env.PI_HUB_CLOSING_MERGE;
+	}
+});
+
+await ok('共享 worktree：子任务收尾不删父任务还要用的树', async () => {
+	// 委托解冲突时子任务和父任务共用一棵树；子任务先验收，不能把现场删掉，
+	// 否则父任务重跑 merge 只会拿到「worktree 已删除」。
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'shared.txt', 'x\n', 'shared change');
+	const parent = await hubStore.createTask({
+		goal: '父任务',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+	});
+	await hubStore.transition(parent.id, 'running', { sessionId: 's-shared-parent' });
+	await hubStore.transition(parent.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubStore.transition(parent.id, 'closing', { closing: { step: 'merge', retries: 0 } });
+
+	const child = await hubStore.createTask({
+		goal: '子任务（解冲突）',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: parent.id },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+	});
+	await hubStore.transition(child.id, 'running', { sessionId: 's-shared-child' });
+	await hubStore.transition(child.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+
+	const merged = await worktrees.mergeWorktree(worktree.id);
+	assert.equal(merged.status, 'merged');
+	await hubStore.patchTask(child.id, { closing: { step: 'remove', retries: 0, data: { mergeCommit: merged.commit } } });
+	await hubStore.transition(child.id, 'closing');
+	const afterChild = await hubClosing.runClosing(child.id, { steps: [hubClosing.removeStep] });
+	assert.match(String(afterChild.closing.data?.remove), /共享给/, '父任务还活着，不能删树');
+	assert.ok(existsSync(worktree.path));
+
+	// 父任务收尾完之后，树才该被回收（收尾是对终态任务的最后一步，子任务已经 done，
+	// 所以另起一个还在 closing 的任务来跑同一个 remove 步骤）。
+	await hubStore.transition(parent.id, 'done');
+	const reclaimer = await hubStore.createTask({
+		goal: '回收者',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+	});
+	await hubStore.transition(reclaimer.id, 'running', { sessionId: 's-shared-reclaim' });
+	await hubStore.transition(reclaimer.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubStore.patchTask(reclaimer.id, { closing: { step: 'remove', retries: 0, data: { mergeCommit: merged.commit } } });
+	await hubStore.transition(reclaimer.id, 'closing');
+	await hubClosing.runClosing(reclaimer.id, { steps: [hubClosing.removeStep] });
+	assert.equal(existsSync(worktree.path), false, '没人再用了才删');
+});
+
 await ok('验证：默认跳过；配了命令就真跑，失败挂决策', async () => {
 	const task = await hubStore.createTask({
 		goal: '验证',
@@ -301,6 +386,106 @@ await ok('委派收尾：复用同一个 worktree，不新建树', async () => {
 	assert.equal(started.at(-1)?.worktreeId, worktree.id, '起会话时传的是复用 id 而不是新建');
 	assert.equal(started.at(-1)?.worktree, undefined, '不能同时要求新建 worktree');
 	assert.equal(worktrees.listWorktrees().length, before, '不该多出一棵树');
+});
+
+await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务接着收尾（真 git）', async () => {
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'README.md', '# base\nworktree 版本\n', 'worktree side');
+	commitIn(repo, 'README.md', '# base\n主工作区版本\n', 'main side');
+
+	const archived = [];
+	let sessionSeq = 0;
+	const makeChat = () => {
+		const sessionId = `s-loop-${++sessionSeq}`;
+		return {
+			id: `hub:${sessionId}`,
+			sessionId,
+			worktreeId: worktree.id,
+			busy: false,
+			async prompt() {},
+			async abort() {},
+			setHubLocked() {},
+			stats: () => ({ usage: 0, toolCalls: 0 }),
+		};
+	};
+	hubContracts.initHub({
+		registry: { start: async () => makeChat(), open: async () => makeChat(), find: () => undefined },
+		wire() {},
+		readCard: async () => ({ id: 'agent-wt', kind: 'domain', domain: 'general', maxActive: 2, tools: ['read', 'edit'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: repo }),
+		isGitWorkspace: async () => true,
+		isWriteTool: () => true,
+		isApprovalPending: () => false,
+		archiveSession: async (sessionId) => {
+			archived.push(sessionId);
+		},
+		emit() {},
+	});
+
+	const parent = await hubStore.createTask({
+		goal: '父任务（要合并）',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+	});
+	await hubStore.transition(parent.id, 'running', { sessionId: 's-parent-loop' });
+	await hubStore.transition(parent.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+
+	// 冲突 → 决策卡 → 选 delegate → 真起子任务（同一棵树）。
+	hubClosing.setClosingDelegate(async (input) => {
+		const spawned = await hubSpawn.spawnTask(
+			{ goal: input.goal, agent: input.agent ?? 'agent-wt', intoWorktree: input.task.worktreeId ?? undefined, workspaceId: 'workspace' },
+			{ sessionId: input.task.parent.sessionId, taskId: input.task.id, workspaceId: 'workspace' },
+		);
+		return { taskId: spawned.taskId };
+	});
+	try {
+		const waiting = await hubClosing.runClosing(parent.id);
+		assert.equal(waiting.waitingOn?.kind, 'decision');
+		const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+		const [request] = await hubDecisions.batchRequests(waiting.waitingOn.ref);
+		const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+		await flow.answerDecisions({ ids: [request.id], optionIds: ['delegate'] }, { sessionId: 'web-parent', kind: 'agent' });
+
+		const afterAnswer = await hubStore.getTask(parent.id);
+		assert.equal(afterAnswer.waitingOn?.kind, 'worker');
+		const childId = afterAnswer.waitingOn.ref;
+		assert.ok(childId, '要派出去子任务');
+		const child = await hubStore.getTask(childId);
+		assert.equal(child.worktreeId, worktree.id, '子任务落在同一棵树');
+
+		// 子任务解冲突：真跑时 worker 必须把主分支合进这棵树再解（只在树上改不够），
+		// 这里照样做一遍，冲突解决后由收尾的 freeze 落盘。
+		try {
+			execFileSync('git', ['merge', 'main'], { cwd: worktree.path, stdio: 'ignore' });
+		} catch {
+			// 预期冲突：下面解决它
+		}
+		writeFileSync(join(worktree.path, 'README.md'), '# base\n两边都要\n');
+		await hubStore.transition(child.id, 'reported', {
+			result: { outcome: 'done', did: '解冲突', how: '保留两边', pitfalls: [], tools: [], evidence: [] },
+		});
+
+		const hubAccept = await import(join(serverDir, 'hub/accept.ts'));
+		const childDone = await hubAccept.acceptTask(child.id, { sessionId: 'web-parent' });
+		assert.equal(childDone.status, 'done', '子任务收尾完成');
+
+		const parentAfter = await hubStore.getTask(parent.id);
+		assert.equal(parentAfter.status, 'done', '父任务被放出来并跑完收尾');
+		assert.equal(parentAfter.waitingOn, null);
+		assert.match(readFileSync(join(repo, 'README.md'), 'utf8'), /两边都要/, '冲突解决结果进了主工作区');
+		assert.equal(existsSync(worktree.path), false, '最后一步才回收 worktree');
+		assert.ok(archived.includes(child.sessionId), '子任务会话要归档');
+		assert.ok(archived.includes('s-parent-loop'), '父任务会话也要归档');
+	} finally {
+		hubClosing.setClosingDelegate(undefined);
+	}
 });
 
 await ok('未知 worktree：直接报错', async () => {

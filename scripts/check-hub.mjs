@@ -195,8 +195,10 @@ await ok('派活上限：深度 / 全局并发 / 每会话子数 / 岗位 maxAct
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 2 }).code, 'live');
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 9, maxChildren: 1 }).code, 'children');
 	assert.equal(hubSpawn.checkSpawnLimits({ ...base, agent: 'agent-a' }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'agent-busy');
-	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 2 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'depth');
-	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 1 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).ok, true);
+	// 默认 2 层：主脑 → 执行者 → 收尾委托；第 3 层才拦。
+	assert.equal(hubStore.HUB_LIMITS.maxDepth, 2, '默认深度要够收尾委托用');
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 3 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'depth');
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, depth: 2 }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).ok, true);
 });
 
 await ok('任务 id 是路径的一部分：非法 id 一律读不到', async () => {

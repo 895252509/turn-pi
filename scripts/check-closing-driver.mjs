@@ -296,6 +296,21 @@ await ok('重启续做：从游标跑完并落 done', async () => {
 	}
 });
 
+await ok('步骤抛异常：和 failed 走同一条重试路，不绕过游标', async () => {
+	const task = await reportedTask('抛异常');
+	let calls = 0;
+	const steps = [
+		step('boom', async () => {
+			calls += 1;
+			throw new Error('磁盘没了');
+		}),
+	];
+	const failed = await hubClosing.runClosing(task.id, { steps });
+	assert.equal(failed.status, 'failed');
+	assert.match(failed.error, /磁盘没了/);
+	assert.equal(calls, 3, 'MAX_STEP_RETRIES=2 → 首次 + 2 次重试');
+});
+
 await ok('默认步骤表：冻结在合并前，清理在合并后，归档最后', async () => {
 	const names = hubClosing.DEFAULT_CLOSING_STEPS.map((step) => step.name);
 	assert.deepEqual(names, ['freeze', 'verify', 'merge', 'remove', 'memory', 'archive']);

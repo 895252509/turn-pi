@@ -84,6 +84,13 @@ interrupted|blocked ──hub_send / resume──▶ running
   - 父会话不在内存 → 按 `task.parent.agent` 重开再叫醒；老任务没记 agent 就留在 inbox。
 - 同一个任务有多条（blocked → done）时只保留最后一条；未读计数也按任务算。
 - 叫醒/发话失败会把条目写回 inbox；每会话最多自动叫醒 20 次（`PI_HUB_MAX_WAKES`）。
+
+### 收尾流水线的两个开关
+
+- `PI_HUB_VERIFY_CMD`：验证命令，默认不跑（服务端猜不到你的测试怎么跑）；失败挂决策（重试 / 人工 / 放弃）。
+- `PI_HUB_CLOSING_MERGE=off`：只冻结与记账，不合并不删 worktree——出事时的熔断，现场留着给人看。
+
+`remove` 只在**真的合过**之后才删树；树如果还被别的活任务用着（委托解冲突的子任务与父任务共用一棵），先保留。
 - 人看结果走「中枢」页；父会话要接着干，下一次发话或 `hub_status` 自然会看到。
 
 ## 4.1 收尾兜底
@@ -99,7 +106,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 | 项 | 默认 | 环境变量 |
 |---|---|---|
-| 派活深度 | 1 | `PI_HUB_MAX_DEPTH` |
+| 派活深度 | 2 | `PI_HUB_MAX_DEPTH`（主脑 → 执行者 → 收尾委托） |
 | 全局活班次 | 2 | `PI_HUB_MAX_LIVE` |
 | 每会话子任务 | 5 | `PI_HUB_MAX_CHILDREN` |
 | 岗位总数 | 50 | `PI_HUB_MAX_AGENTS` |

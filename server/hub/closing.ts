@@ -15,18 +15,18 @@
  * 为什么不是通用插件框架：步骤表是固定数组。要的只是「同一流程装不同步骤」，
  * 不是「步骤可以来自任何地方」。
  */
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
 import { appendMemoryEntry } from './memory.ts';
 import { emitTask } from './task-view.ts';
-import { getTask, patchTask, transition } from './task-store.ts';
+import { getTask, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
 import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
+
+const execFileAsync = promisify(execFile);
 
 export type StepOutcome =
 	| { kind: 'done'; data?: Record<string, unknown> }
@@ -152,9 +152,23 @@ export const removeStep: ClosingStep = {
 		if (!task.worktreeId) return { kind: 'done', data: { remove: 'no-worktree' } };
 		const merged = Boolean(data.mergeCommit);
 		if (!merged) return { kind: 'done', data: { remove: 'kept（未合并）' } };
-		await removeWorktree(task.worktreeId).catch((error) => {
-			throw new Error(`清理 worktree 失败：${error instanceof Error ? error.message : String(error)}`);
-		});
+		// 这棵树可能还归别人：委托出去的解冲突任务和父任务共用一个 worktree，
+		// 子任务先收尾时不能把父任务还要用的现场删了。
+		const shared = (await listTasks()).filter(
+			(other) => other.id !== task.id && other.worktreeId === task.worktreeId && !isTerminal(other.status),
+		);
+		if (shared.length) {
+			return { kind: 'done', data: { remove: `kept（共享给 ${shared.map((other) => other.id).join('、')}）` } };
+		}
+		try {
+			await removeWorktree(task.worktreeId);
+		} catch (error) {
+			// 合并已经成功，回收失败不该把「活干完了」打成 failed：leave it to GC，
+			// 但把原因留在交接数据里，别静默。
+			const message = error instanceof Error ? error.message : String(error);
+			process.stderr.write(`[hub] worktree 回收失败 ${task.worktreeId}：${message}（交给 GC）\n`);
+			return { kind: 'done', data: { remove: `kept: ${clip(message, 160)}` } };
+		}
 		return { kind: 'done', data: { remove: 'removed' } };
 	},
 };
@@ -178,13 +192,17 @@ export const mergeStep: ClosingStep = {
 	name: 'merge',
 	async run({ task, data, answer, setData }) {
 		if (!task.worktreeId) return { kind: 'done', data: { merge: 'no-worktree' } };
+		// 熔断：`PI_HUB_CLOSING_MERGE=off` 时只冻结与记账，不合并不删，现场留给人。
+		if (process.env.PI_HUB_CLOSING_MERGE === 'off') {
+			return { kind: 'done', data: { merge: 'skipped（PI_HUB_CLOSING_MERGE=off）' } };
+		}
 		const choice = answer?.optionIds?.[0];
 		if (choice === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
 		if (choice === 'delegate') {
 			const files = Array.isArray(data.conflictFiles) ? (data.conflictFiles as string[]) : [];
 			return {
 				kind: 'needs-worker',
-				goal: `合并 ${task.worktreeId} 有冲突（${files.join('、') || '未知文件'}）：在这个 worktree 里解决冲突，不要 force、不要改主工作区；改完运行测试并调用 hub_report，写清楚保留了哪边的实现和为什么。`,
+				goal: `合并 ${task.worktreeId} 有冲突（${files.join('、') || '未知文件'}）：先把主工作区的当前分支合进这棵 worktree（git merge 主分支）再解冲突——只在树上改文件不够，回到主工作区还会再冲一次。不要 force、不要改主工作区；改完运行测试并调用 hub_report，写清楚保留了哪边的实现和为什么。`,
 				agent: task.agent,
 			};
 		}
@@ -291,7 +309,16 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			},
 		};
 
-		const outcome = await step.run(ctx);
+		let outcome: StepOutcome;
+		try {
+			outcome = await step.run(ctx);
+		} catch (error) {
+			// 抛异常（git 失败、目录没了）和 `failed` 走同一条重试路：绕过游标重试会让
+			// 一次临时故障直接卡死收尾，只能靠人改磁盘。
+			const message = error instanceof Error ? error.message : String(error);
+			process.stderr.write(`[hub] 收尾步骤 ${step.name} 抛错（${task.id}）：${message}\n`);
+			outcome = { kind: 'failed', error: clip(message, 300), retryable: true };
+		}
 		// 答案只对「刚问过的那一步」有效，别带给后面的步骤。
 		pendingAnswer = undefined;
 		if (outcome.kind === 'done') {

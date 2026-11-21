@@ -10,8 +10,8 @@
  * 为什么收尾是显式操作而不是状态钩子：merge / 清理这些步骤有副作用，
  * 必须能重试、能续跑；状态钩子一旦失败就会把任务卡在半个终态（见 hub-decisions.md §3.3）。
  *
- * 现在流水线只有两步（写记忆 → done）：freeze / verify / merge 要等 P4-3/P4-4。
- * 因此**不删 worktree**——没有 merge 就删，等于把活干的活丢了。
+ * 收尾流水线在 closing.ts：freeze → verify → merge → remove → memory → archive。
+ * **只有 merge 成功才删 worktree**——没合过就删等于把活干丢了。
  */
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
@@ -108,10 +108,14 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 		if (done.status === 'done') await resumeParentOf(done);
 		return done;
 	} catch (error) {
-		const failed = await transition(task.id, 'failed', {
-			error: `收尾失败：${clip(error instanceof Error ? error.message : String(error), 300)}`,
-		}).catch(() => undefined);
-		if (failed) emitTask(failed, 'failed');
+		// 意外错误（磁盘、并发 accept）不落 failed：收尾可以重跑，任务还是 closing，
+		// 再点一次验收 / 重启对账都能接着做。落 failed 是不可逆的，代价太大。
+		const message = clip(error instanceof Error ? error.message : String(error), 300);
+		const current = await getTask(task.id);
+		if (current && current.status === 'closing') {
+			const patched = await patchTask(task.id, { error: `收尾失败：${message}` }).catch(() => undefined);
+			if (patched) emitTask(patched, 'closing');
+		}
 		throw error;
 	}
 }

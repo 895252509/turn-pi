@@ -577,6 +577,9 @@ export async function freezeWorktree(
 		const status = withoutLinkNoise(await git(worktree.path, ['status', '--porcelain']), worktree.links);
 		if (!status.trim()) return { commit: null, dirty: false };
 		await git(worktree.path, ['add', '-A']);
+		// 依赖符号链接不是干活内容：万一没被 exclude 盖住，别让它混进冻结提交。
+		const links = (worktree.links ?? []).map((link) => link.path);
+		if (links.length) await git(worktree.path, ['reset', '-q', '--', ...links]).catch(() => undefined);
 		await git(worktree.path, [
 			'-c',
 			'user.name=turn-pi',
