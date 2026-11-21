@@ -296,6 +296,15 @@ await ok('重启续做：从游标跑完并落 done', async () => {
 	}
 });
 
+await ok('默认步骤表：冻结在合并前，清理在合并后，归档最后', async () => {
+	const names = hubClosing.DEFAULT_CLOSING_STEPS.map((step) => step.name);
+	assert.deepEqual(names, ['freeze', 'verify', 'merge', 'remove', 'memory', 'archive']);
+	assert.ok(names.indexOf('freeze') < names.indexOf('merge'), '未提交改动必须先冻结才合');
+	assert.ok(names.indexOf('remove') > names.indexOf('merge'), '没合过不能删树');
+	assert.equal(names[names.length - 1], 'archive', '归档是最后一件事');
+	assert.equal(new Set(names).size, names.length, '步骤名要唯一（游标按名字认）');
+});
+
 await ok('不在收尾状态：拒绝执行', async () => {
 	const task = await reportedTask('状态不对');
 	await hubStore.transition(task.id, 'cancelled');
