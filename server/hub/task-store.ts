@@ -412,6 +412,19 @@ export async function saveTask(task: Task): Promise<Task> {
 
 /* ------------------------------ 读写 API ------------------------------ */
 
+/**
+ * 这棵 worktree 上还有哪些活任务（不含自己）。
+ *
+ * 为什么单独一个函数而不是 `listTasks()` 再过滤：`listTasks` 有 50 条上限，
+ * 老任务会被截掉——而「树还有人用」恰恰可能是更早的父任务，漏判就会把现场删了。
+ */
+export async function activeTasksInWorktree(worktreeId: string, exceptId?: string): Promise<Task[]> {
+	await ensureLoaded();
+	return [...index!.values()].filter(
+		(task) => task.id !== exceptId && task.worktreeId === worktreeId && !isTerminal(task.status) && task.status !== 'interrupted',
+	);
+}
+
 export interface CreateTaskInput {
 	goal: string;
 	title?: string;

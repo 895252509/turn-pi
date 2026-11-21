@@ -21,7 +21,7 @@ import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
 import { appendMemoryEntry } from './memory.ts';
 import { emitTask } from './task-view.ts';
-import { getTask, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
+import { activeTasksInWorktree, getTask, patchTask, transition } from './task-store.ts';
 import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
@@ -154,9 +154,7 @@ export const removeStep: ClosingStep = {
 		if (!merged) return { kind: 'done', data: { remove: 'kept（未合并）' } };
 		// 这棵树可能还归别人：委托出去的解冲突任务和父任务共用一个 worktree，
 		// 子任务先收尾时不能把父任务还要用的现场删了。
-		const shared = (await listTasks()).filter(
-			(other) => other.id !== task.id && other.worktreeId === task.worktreeId && !isTerminal(other.status),
-		);
+		const shared = await activeTasksInWorktree(task.worktreeId, task.id);
 		if (shared.length) {
 			return { kind: 'done', data: { remove: `kept（共享给 ${shared.map((other) => other.id).join('、')}）` } };
 		}
