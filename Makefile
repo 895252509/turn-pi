@@ -87,6 +87,8 @@ docker-cli:
 #   S7 要把 prompt 循环搬进 engine，没有这层快照就是盲搬。
 # check-history：历史渲染是纯函数（entries → 时间线），重构搬家时最容易漏 import，
 # 而它原来一条行为测试都没有。
+# check-reference：@ 文件引用按用户给的路径读磁盘，安全性全在两道路径判定上；
+# 写错了不抛异常，只会安静地把根外文件读进上下文。
 check:
 	@node --experimental-strip-types --no-warnings scripts/check-server.mjs
 	@node --experimental-strip-types --no-warnings scripts/check-search.mjs
@@ -105,6 +107,7 @@ check:
 	@node scripts/check-gate-golden.mjs
 	@node scripts/check-server-undefined.mjs
 	@node scripts/check-history.mjs
+	@node scripts/check-reference.mjs
 
 check-web:
 	@npm run check:web

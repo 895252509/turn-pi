@@ -61,6 +61,7 @@ jobs:
           npm run --silent check:turn-context
           npm run --silent check:gate-golden
           npm run --silent check:history
+          npm run --silent check:reference
           npm run --silent check:credentials
           npm run --silent check:workspace-tools
           npm run --silent check:git-panel
