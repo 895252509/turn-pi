@@ -13,12 +13,13 @@ import {
 import { ImagePreview } from '@/components/previews/ImagePreview';
 import { MarkdownPreview } from '@/components/previews/MarkdownPreview';
 import { PdfPreview } from '@/components/previews/PdfPreview';
-import { TextPreview } from '@/components/previews/TextPreview';
+import { TextPreview, type PreviewReference } from '@/components/previews/TextPreview';
 import { UnsupportedPreview } from '@/components/previews/UnsupportedPreview';
 import { kindFromName, isTextLike } from '@/lib/fileKinds';
 import { FilesError, describeFilesError, rawFileUrl, readFileText, statFile } from '@/lib/files';
 import { basename, type PanelTab } from '@/lib/panel';
 import { useStore } from '@/lib/store';
+import { fileReferenceLabel, formatFileReference } from '@/lib/references/file';
 import type { FileStat, FileText } from '@/lib/types';
 
 type FileTab = Extract<PanelTab, { kind: 'file' }>;
@@ -36,6 +37,8 @@ export function PreviewView({
 	visible: boolean;
 }) {
 	const refreshTick = useStore((s) => s.panelRefreshTick);
+	const insertDraftReference = useStore((s) => s.insertDraftReference);
+	const showToast = useStore((s) => s.showToast);
 	const [stat, setStat] = useState<FileStat | null>(null);
 	const [text, setText] = useState<FileText | null>(null);
 	const [phase, setPhase] = useState<Phase>('loading');
@@ -49,6 +52,31 @@ export function PreviewView({
 	const [fit, setFit] = useState(true);
 	const [wrap, setWrap] = useState(() => /\.(txt|log)$/i.test(tab.path));
 	const [reload, setReload] = useState(0);
+
+	const onReference = useCallback(
+		(reference: PreviewReference) => {
+			const startLine = Math.max(1, Math.floor(reference.startLine));
+			const endLine = Math.max(startLine, Math.floor(reference.endLine));
+			const token = formatFileReference({
+				kind: 'file',
+				root: tab.root,
+				path: tab.path,
+				line: startLine,
+				...(endLine > startLine ? { endLine } : {}),
+				...(reference.symbol ? { symbol: reference.symbol } : {}),
+			});
+			insertDraftReference(token);
+			showToast(
+				`已引用 ${fileReferenceLabel({
+					path: tab.path,
+					line: startLine,
+					endLine,
+					symbol: reference.symbol,
+				})}`,
+			);
+		},
+		[tab.root, tab.path, insertDraftReference, showToast],
+	);
 
 	const seq = useRef(0);
 	const statRef = useRef<FileStat | null>(null);
@@ -205,7 +233,7 @@ export function PreviewView({
 		);
 	} else if (kind === 'svg') {
 		content = source ? (
-			<TextPreview text={text?.text ?? ''} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} />
+			<TextPreview text={text?.text ?? ''} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} onReference={onReference} />
 		) : (
 			<ImagePreview
 				root={tab.root}
@@ -217,13 +245,13 @@ export function PreviewView({
 		);
 	} else if (kind === 'markdown') {
 		content = source ? (
-			<TextPreview text={text?.text ?? ''} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} />
+			<TextPreview text={text?.text ?? ''} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} onReference={onReference} />
 		) : (
 			<MarkdownPreview text={text?.text ?? ''} root={tab.root} path={tab.path} />
 		);
 	} else if (kind === 'text' || kind === 'unknown') {
 		content = text ? (
-			<TextPreview text={text.text} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} />
+			<TextPreview text={text.text} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} onReference={onReference} />
 		) : (
 			<UnsupportedPreview root={tab.root} path={tab.path} size={stat?.size} />
 		);

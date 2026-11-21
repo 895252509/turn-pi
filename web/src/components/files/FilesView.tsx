@@ -3,6 +3,7 @@ import { ChevronsDownUp, Copy, Eye, EyeOff, RefreshCw } from 'lucide-react';
 import { FileTree, type DirState } from '@/components/files/FileTree';
 import { useStore } from '@/lib/store';
 import { describeFilesError, listFiles } from '@/lib/files';
+import { formatFileReference } from '@/lib/references/file';
 
 const POLL_MS = 3000;
 
@@ -16,6 +17,7 @@ export function FilesView({
 	visible: boolean;
 }) {
 	const openFile = useStore((s) => s.openFile);
+	const insertDraftReference = useStore((s) => s.insertDraftReference);
 	const showToast = useStore((s) => s.showToast);
 	const refreshTick = useStore((s) => s.panelRefreshTick);
 	const workspaces = useStore((s) => s.workspaces);
@@ -236,6 +238,10 @@ export function FilesView({
 					showIgnored={showIgnored}
 					onToggle={toggleDir}
 					onOpen={(fileRoot, path) => openFile(path, { root: fileRoot })}
+					onReference={(fileRoot, path) => {
+						insertDraftReference(formatFileReference({ kind: 'file', root: fileRoot, path }));
+						showToast(`已引用 ${path}`);
+					}}
 					onRetry={(path) => loadDir(path, { force: true })}
 				/>
 			</div>

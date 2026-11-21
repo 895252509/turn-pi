@@ -39,8 +39,8 @@ import {
 	type PanelTab,
 } from './panel';
 import { currentHash, parseViewHash, writeViewHash, type AppView } from './view';
-import { parseSessionReferences } from './references/session';
-import type { SessionReference } from './input-trigger/types';
+import { parseReferences } from './references';
+import type { PromptReference } from './input-trigger/types';
 import {
 	clampContextWidth,
 	loadContextCollapsed,
@@ -833,7 +833,7 @@ export interface ChatStore {
 	// actions
 	boot: () => Promise<void>;
 	connect: () => void;
-	send: (text: string, mode?: SendMode, images?: ImageAttachment[], references?: SessionReference[]) => Promise<boolean>;
+	send: (text: string, mode?: SendMode, images?: ImageAttachment[], references?: PromptReference[]) => Promise<boolean>;
 	queueAction: (placement: QueuePlacement, index: number, text: string, kind: 'steer' | 'remove') => Promise<void>;
 	decideCredential: (requestId: string, decision: 'once' | 'session' | 'deny') => Promise<void>;
 	expireCredential: (requestId: string) => void;
@@ -879,6 +879,8 @@ export interface ChatStore {
 	setThinking: (level: string) => Promise<void>;
 	compact: (instructions?: string) => Promise<void>;
 	setDraft: (text: string) => void;
+	/** 从右栏文件树 / 代码长按插入 @ 引用；桌面端顺手把焦点送回输入框。 */
+	insertDraftReference: (token: string) => void;
 	pickSample: (text: string) => void;
 	requestPin: () => void;
 	noteChars: (count: number) => void;
@@ -1623,9 +1625,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 		primeAudio();
 		clearDoneTitle();
 		const mode: SendMode = requestedMode ?? (state.busy ? 'steer' : 'prompt');
-		const parsedReferences = references ?? parseSessionReferences(text);
+		const parsedReferences = references ?? parseReferences(text);
 		if (mode !== 'prompt' && parsedReferences.length) {
-			get().showToast('会话引用只支持普通发送，等本轮结束后再发');
+			get().showToast('引用只支持普通发送，等本轮结束后再发');
 			return false;
 		}
 		const outboundReferences = mode === 'prompt' ? parsedReferences : [];
@@ -2239,6 +2241,21 @@ export const useStore = create<ChatStore>((set, get) => ({
 
 	// ---------- 输入 / UI ----------
 	setDraft: (text) => set({ draft: text }),
+	insertDraftReference: (token) => {
+		const value = String(token ?? '').trim();
+		if (!value) return;
+		const state = get();
+		if (state.draft.includes(value)) {
+			get().showToast('该引用已在输入框');
+			return;
+		}
+		const draft = state.draft.replace(/\s+$/u, '');
+		set({
+			draft: draft ? `${draft} ${value}` : value,
+			// 移动端正在右栏抽屉里挑文件：不要抢焦点弹软键盘，草稿和 toast 足够反馈。
+			...(isMobileViewport() ? {} : { focusSeq: state.focusSeq + 1 }),
+		});
+	},
 	pickSample: (text) => set({ draft: text, focusSeq: get().focusSeq + 1 }),
 	requestPin: () => set({ pinSeq: get().pinSeq + 1 }),
 

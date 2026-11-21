@@ -98,10 +98,24 @@ export interface InputTriggerSource {
 	): PickOutcome | undefined | Promise<PickOutcome | undefined>;
 }
 
-/** 一条引用在发送协议里的稳定形态；turn 是给「引用某一轮」预留的口。 */
+/** 一条会话引用在发送协议里的稳定形态；turn 是给「引用某一轮」预留的口。 */
 export interface SessionReference {
 	kind: 'session';
 	id: string;
 	title?: string;
 	turn?: number;
 }
+
+/** 一条文件引用：root 是文件 API 的 root id，path 是 root 内相对路径。 */
+export interface FileReference {
+	kind: 'file';
+	root: string;
+	path: string;
+	line?: number;
+	endLine?: number;
+	/** 长按命中的方法 / 变量名；只用于展示和帮助模型定位。 */
+	symbol?: string;
+}
+
+/** 浏览器通过 @ 引用提交的稳定结构。 */
+export type PromptReference = SessionReference | FileReference;

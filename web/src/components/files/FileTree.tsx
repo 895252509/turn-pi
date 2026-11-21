@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ChevronRight, Folder, FolderOpen, Link2, Loader2 } from 'lucide-react';
+import { AtSign, ChevronRight, Folder, FolderOpen, Link2, Loader2 } from 'lucide-react';
 import { FileTypeIcon } from '@/components/files/fileIcons';
 import type { FileEntry } from '@/lib/types';
 
@@ -50,6 +50,7 @@ export function FileTree({
 	showIgnored,
 	onToggle,
 	onOpen,
+	onReference,
 	onRetry,
 }: {
 	root: string;
@@ -59,6 +60,8 @@ export function FileTree({
 	showIgnored: boolean;
 	onToggle: (path: string) => void;
 	onOpen: (root: string, path: string) => void;
+	/** 文件行右侧的 @ 按钮：把文件作为引用插进输入框。 */
+	onReference: (root: string, path: string) => void;
 	onRetry: (path: string) => void;
 }) {
 	const dir = dirs[path];
@@ -107,8 +110,9 @@ export function FileTree({
 							? `符号链接 · ${full}`
 							: full;
 
+				const canReference = !disabled && !isDir;
 				return (
-					<div key={full} className="file-node">
+					<div key={full} className={`file-node${canReference ? ' has-ref' : ''}`}>
 						<button
 							type="button"
 							className={`file-row${disabled ? ' disabled' : ''}${isDir ? ' directory' : ' file'}`}
@@ -142,6 +146,17 @@ export function FileTree({
 							<span className={`file-name${entry.name.startsWith('.') ? ' dotfile' : ''}`}>{entry.name}</span>
 							{entry.symlink ? <Link2 className="file-link" aria-hidden="true" /> : null}
 						</button>
+						{canReference ? (
+							<button
+								type="button"
+								className="file-ref"
+								title={`引用 ${full} 到输入框`}
+								aria-label={`引用 ${entry.name} 到输入框`}
+								onClick={() => onReference(root, full)}
+							>
+								<AtSign aria-hidden="true" />
+							</button>
+						) : null}
 						{expanded ? (
 							<FileTree
 								root={root}
@@ -151,6 +166,7 @@ export function FileTree({
 								showIgnored={showIgnored}
 								onToggle={onToggle}
 								onOpen={onOpen}
+								onReference={onReference}
 								onRetry={onRetry}
 							/>
 						) : null}
