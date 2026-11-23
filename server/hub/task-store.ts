@@ -68,6 +68,11 @@ export interface TaskResult {
 
 export type IsolationMode = 'worktree' | 'shared';
 
+/** 交付方式：git = 开发在 worktree、合并走 PR；shared = 直接在共享目录串行写。 */
+export type TaskDelivery = 'git' | 'shared';
+/** 任务在五步流程里的位置；派活/验收是主脑步骤，不建 worker task。 */
+export type TaskStage = 'develop' | 'merge' | 'cleanup';
+
 /** 这个任务到底在哪儿跑、为什么；`hub_spawn` 的返回值、UI 与串行队列都读它。 */
 export interface TaskIsolation {
 	mode: IsolationMode;
@@ -100,6 +105,12 @@ export interface Task {
 	/** 派活者；agent/domain 用于父会话不在内存时重开它（叫醒）。 */
 	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
 	depth: number;
+	/** 交付与流程位置：主脑派活时定，收尾/UI 都读它。 */
+	delivery: TaskDelivery;
+	stage: TaskStage;
+	/** 绑定的计划步骤；只做追溯，计划状态仍由主脑通过 hub_plan 写。 */
+	planId: string | null;
+	stepId: string | null;
 	workspaceId: string | null;
 	worktreeId: string | null;
 	/** 隔离实况：派活当时算出来的，不靠猜。 */
@@ -229,6 +240,8 @@ function taskPath(id: string): string {
 
 let index: Map<string, Task> | null = null;
 let loading: Promise<void> | null = null;
+/** 同一毫秒建多个任务时，createdAt 必须严格递增：串行队列靠它排 FIFO。 */
+let createdAtFloor = 0;
 let writeQueue: Promise<void> = Promise.resolve();
 const warned = new Set<string>();
 
@@ -236,6 +249,19 @@ function warnOnce(key: string, error: unknown): void {
 	if (warned.has(key)) return;
 	warned.add(key);
 	process.stderr.write(`[hub] ${key}：${error instanceof Error ? error.message : String(error)}\n`);
+}
+
+function normalizeDelivery(raw: any): TaskDelivery {
+	if (raw?.delivery === 'git' || raw?.delivery === 'shared') return raw.delivery;
+	// 旧任务没有 delivery：有 worktree 就是 git，否则按共享目录处理。
+	if (raw?.worktreeId || raw?.isolation?.mode === 'worktree') return 'git';
+	return 'shared';
+}
+
+function normalizeStage(raw: any): TaskStage {
+	if (raw?.stage === 'develop' || raw?.stage === 'merge' || raw?.stage === 'cleanup') return raw.stage;
+	// merge / cleanup 是 git 专属；旧任务没有 stage 时按开发任务处理。
+	return 'develop';
 }
 
 function normalizeIsolation(raw: any): TaskIsolation {
@@ -289,6 +315,10 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 			domain: typeof parent.domain === 'string' ? parent.domain : null,
 		},
 		depth: Number.isInteger(raw.depth) ? raw.depth : 1,
+		delivery: normalizeDelivery(raw),
+		stage: normalizeStage(raw),
+		planId: typeof raw.planId === 'string' && /^p-[a-z0-9-]{4,40}$/.test(raw.planId) ? raw.planId : null,
+		stepId: typeof raw.stepId === 'string' ? clip(raw.stepId, 40) : null,
 		workspaceId: typeof raw.workspaceId === 'string' ? raw.workspaceId : null,
 		worktreeId: typeof raw.worktreeId === 'string' ? raw.worktreeId : null,
 		isolation: normalizeIsolation(raw),
@@ -346,6 +376,8 @@ export async function loadTasks(): Promise<void> {
 		}
 	}
 	index = next;
+	createdAtFloor = 0;
+	for (const task of next.values()) createdAtFloor = Math.max(createdAtFloor, task.createdAt);
 	bySession.clear();
 	for (const task of next.values()) indexSession(task);
 }
@@ -431,6 +463,10 @@ export interface CreateTaskInput {
 	agent: string;
 	parent: { sessionId: string; taskId?: string | null; agent?: string | null; domain?: string | null };
 	depth?: number;
+	delivery?: TaskDelivery;
+	stage?: TaskStage;
+	planId?: string | null;
+	stepId?: string | null;
 	workspaceId?: string | null;
 	worktreeId?: string | null;
 	isolation?: TaskIsolation;
@@ -447,7 +483,11 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 	if (!agent) throw hubError('E_AGENT', '任务必须指定执行岗位');
 	const parentSessionId = String(input.parent?.sessionId ?? '').trim();
 	if (!parentSessionId) throw hubError('E_PARENT', '任务必须记录派活会话');
-	const now = input.now ?? Date.now();
+	const requested = input.now ?? Date.now();
+	// 并发 createTask 常落在同一毫秒；只按 createdAt 排序时，后来的任务可能被排到前面。
+	// 这里把落盘时间戳抬成严格递增，FIFO 不依赖随机 id。
+	const now = Math.max(requested, createdAtFloor + 1);
+	createdAtFloor = now;
 	let id = newTaskId(now);
 	for (let attempt = 0; index!.has(id) && attempt < 3; attempt += 1) id = newTaskId(now);
 	if (index!.has(id)) throw hubError('E_DUP', `任务 id 冲突：${id}`);
@@ -466,6 +506,12 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 			domain: input.parent.domain?.trim() || null,
 		},
 		depth: Number.isInteger(input.depth) ? Number(input.depth) : 1,
+		delivery:
+			input.delivery ??
+			(input.worktreeId || input.isolation?.mode === 'worktree' ? 'git' : 'shared'),
+		stage: input.stage ?? 'develop',
+		planId: input.planId ?? null,
+		stepId: input.stepId ?? null,
 		workspaceId: input.workspaceId ?? null,
 		worktreeId: input.worktreeId ?? null,
 		isolation: input.isolation ?? { mode: 'shared', reason: '未指定隔离', write: false, blockedBy: null },

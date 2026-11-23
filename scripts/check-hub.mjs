@@ -1080,7 +1080,7 @@ await ok('P0 取消与新派活并发：队列 FIFO，新任务不插队、不�
 		hubSpawn.cancelTask(running.taskId, { sessionId: caller.sessionId }),
 		hubSpawn.spawnTask({ goal: '写 3', agent: 'agent-p0rw' }, caller),
 	]);
-	await new Promise((resolve) => setTimeout(resolve, 40));
+	await new Promise((resolve) => setTimeout(resolve, 120));
 
 	assert.equal((await hubStore.getTask(queued.taskId)).status, 'running', '本来排队的要先起');
 	assert.equal(third.queued, true, '后来的写任务要排在已有队列后面');

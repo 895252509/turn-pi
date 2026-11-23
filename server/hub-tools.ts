@@ -1,5 +1,5 @@
 /**
- * 主脑侧的中枢工具（S2：派活 / 发话 / 取消）。
+ * 主脑侧的中枢工具（S2：计划 / 派活 / 发话 / 验收 / 取消）。
  *
  * 为什么单独一个文件：`custom-tools.ts` 已经在管凭据、报告、搜索四类工具，
  * 中枢工具的增长速度会比它们快；定义留在同一个注册表里（`CUSTOM_TOOL_META`），
@@ -14,6 +14,9 @@ import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderSt
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
+import { deps } from './hub/contracts.ts';
+import { createPlan, getPlan, listPlans, planView, updatePlan } from './hub/plan-store.ts';
+import type { PlanView } from './hub/plan-store.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
@@ -32,10 +35,14 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 之前先用 hub_roster 确认现有岗位里没有更合适的（看 description / domain），没有再从 base fork；fork 太便宜，会很快长出一堆没人认识的岗位。',
 	'hub_spawn 的 goal 要写清「做什么 + 验收标准」：worker 只看得到这一段，不会自动继承你脑子里的上下文。',
 	'hub_spawn 派代码类任务时让 worker 在 worktree 里跑（默认有写工具就会开）；不要向 worker 转述凭据，它有自己的 cred_list / cred_use。',
+	'hub_spawn 默认继承你自己的工作区；目标在已注册的子工作区时，先查 runtime/workspaces.json 拿到 workspaceId 再显式传入，不要因为目标路径在子目录就默认落到父目录的 shared。',
 	'hub_spawn 一个任务只做一件事：需要并行的拆成多个任务，别把三件事塞进一个 goal。',
 	'hub_spawn 的返回里带 isolation：mode=worktree 才是真隔离；mode=shared 表示这个工作区不是 git，写任务只能一个一个来（后到的会排队，不会报错）。',
 	'hub_spawn 返回 isolation.mode=shared 而你想并行时：先 hub_ask 问用户要不要把这个目录纳入 git，同意了再派一个执行者去建仓库，收到它的 hub_report 之后再派并行任务；不要自己 git init。',
 	'hub_spawn 的 allowShared 不要用来绕过隔离：两个写任务改同一棵树，后收尾的会覆盖前一个，而且两份 report 都会写成功。',
+	'hub_spawn 的 git 交付走五步：派活 → 开发（worktree + 测试 + commit）→ 验收 → 合并（push + PR + 合并执行者 + base 验证）→ 清理。非 git 交付走四步：派活 → 开发 → 验收 → 清理，没有合并/PR。',
+	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
+	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
 ];
 
 const SAY_GUIDELINES = [
@@ -100,8 +107,25 @@ const hubSpawnMeta = {
 			Type.Boolean({ description: 'Run in an isolated git worktree. Default: on when the card has write tools.' }),
 		),
 		workspaceId: Type.Optional(
-			Type.String({ description: 'Target workspace id. Default: same workspace as you. Must be a git workspace (not read-only).' }),
+			Type.String({
+				description:
+					'Target workspace id (e.g. turn-pi). Default: same workspace as you. If the target is a registered git sub-workspace, pass its id explicitly; otherwise a write task may fall back to shared. Must not be read-only.',
+			}),
 		),
+		delivery: Type.Optional(
+			Type.Union([Type.Literal('git'), Type.Literal('shared')], {
+				description:
+					'git = worktree develop + PR/merge; shared = non-git serial directory. Default: inferred from workspace and stage.',
+			}),
+		),
+		stage: Type.Optional(
+			Type.Union([Type.Literal('develop'), Type.Literal('merge'), Type.Literal('cleanup')], {
+				description:
+					'develop = code + tests + commit in worktree; merge = push/PR/merge in base; cleanup = remove worktree/branches.',
+			}),
+		),
+		planId: Type.Optional(Type.String({ description: 'Plan id (p-...). Must be paired with stepId.' })),
+		stepId: Type.Optional(Type.String({ description: 'Plan step id (develop / merge / cleanup). Must be paired with planId.' })),
 		allowShared: Type.Optional(
 			Type.Boolean({
 				description:
@@ -114,6 +138,81 @@ const hubSpawnMeta = {
 				maxTokens: Type.Optional(Type.Number({ description: 'Soft token budget; checked between turns.' })),
 			}),
 		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
+const PLAN_GUIDELINES = [
+	'hub_plan 是计划的唯一写入口，只有主脑能调；hub_spawn / hub_accept / hub_reject / hub_cancel / closing 都不会自动改计划。',
+	'hub_plan 派活后必须自己调用 hub_plan update：把对应 step 置 running 并写 taskId；worker 交卷后置 awaiting_accept；验收后置 done；打回后回 running。',
+	'hub_plan 的 git 计划是五步：dispatch → develop → accept → merge → cleanup；shared 计划是四步：dispatch → develop → accept → cleanup。PR 属于 merge 步骤，不单独拆一步。',
+	'hub_plan 的 planId / stepId 绑定只由 hub_spawn 做校验和任务追溯，不会替你写计划；工具结果里的提醒不是可选项。',
+	'hub_plan 的步骤 done 要带证据（commit、命令、PR、merge commit）；没有证据就别标 done，宁可留 running / blocked。',
+	'hub_plan 的合并冲突回退：merge step 可标 blocked；把 develop 重开 running 后计划会回到 active；冲突任务验收后把 develop 标 done，再把 merge 置 running 重试。',
+];
+
+const hubPlanMeta = {
+	name: 'hub_plan',
+	label: 'Create, read or update the orchestrator plan',
+	description:
+		'Main orchestrator only: create a flat five-step (git) or four-step (shared) plan, or explicitly update one step. No task/accept/closing tool writes the plan automatically.',
+	promptSnippet: 'create or update the orchestrator plan',
+	promptGuidelines: PLAN_GUIDELINES,
+	parameters: Type.Object({
+		op: Type.Union([Type.Literal('create'), Type.Literal('read'), Type.Literal('update')], {
+			description: 'create = new plan; read = current plan(s); update = explicit step/plan write.',
+		}),
+		plan: Type.Optional(Type.String({ description: 'Plan id (p-...). Required for update, optional for read.' })),
+		goal: Type.Optional(Type.String({ description: 'Required for create: one deliverable and how it is judged.' })),
+		delivery: Type.Optional(
+			Type.Union([Type.Literal('git'), Type.Literal('shared')], {
+				description: 'git = five-step workflow with PR/merge; shared = four-step workflow without merge.',
+			}),
+		),
+		steps: Type.Optional(
+			Type.Array(
+				Type.Object({
+					title: Type.String({ description: 'Step title.' }),
+					kind: Type.Union([
+						Type.Literal('dispatch'),
+						Type.Literal('develop'),
+						Type.Literal('accept'),
+						Type.Literal('merge'),
+						Type.Literal('cleanup'),
+					]),
+					owner: Type.Optional(
+						Type.Union([Type.Literal('main'), Type.Literal('worker'), Type.Literal('system')]),
+					),
+					dependsOn: Type.Optional(Type.Array(Type.String())),
+					acceptance: Type.Optional(Type.Array(Type.String())),
+				}),
+				{ description: 'Optional custom steps. Omit to use the fixed workflow template.' },
+			),
+		),
+		step: Type.Optional(Type.String({ description: 'Step id for update, e.g. develop / accept / merge / cleanup.' })),
+		status: Type.Optional(
+			Type.Union([
+				Type.Literal('pending'),
+				Type.Literal('ready'),
+				Type.Literal('running'),
+				Type.Literal('awaiting_accept'),
+				Type.Literal('done'),
+				Type.Literal('blocked'),
+				Type.Literal('skipped'),
+			], { description: 'New step status.' }),
+		),
+		planStatus: Type.Optional(
+			Type.Union([Type.Literal('active'), Type.Literal('done'), Type.Literal('blocked'), Type.Literal('cancelled')], {
+				description: 'Explicit plan status; normally derived from steps.',
+			}),
+		),
+		taskId: Type.Optional(Type.String({ description: 'Bind a task id to this step.' })),
+		clearTask: Type.Optional(Type.Boolean({ description: 'Unbind taskId from the step.' })),
+		evidence: Type.Optional(Type.Array(Type.String(), { description: 'Commit / command / PR / merge evidence.' })),
+		note: Type.Optional(Type.String({ description: 'Why the status changed; blockers or handoff notes.' })),
+		acceptance: Type.Optional(Type.Array(Type.String(), { description: 'Replace the step acceptance list.' })),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -407,6 +506,7 @@ const hubMemoryMeta = {
 /** 目录顺序 = 模型看到的声明顺序；放在自定义工具末尾，默认不开启。 */
 export const HUB_TOOL_META: ToolMeta[] = [
 	hubSpawnMeta,
+	hubPlanMeta,
 	hubSendMeta,
 	hubStatusMeta,
 	hubRosterMeta,
@@ -432,6 +532,32 @@ function text(value: string) {
 	return { content: [{ type: 'text', text: value }], details: undefined };
 }
 
+function emitPlan(type: 'created' | 'updated', plan: PlanView): void {
+	try {
+		deps().emit('hub_plan', { type, plan });
+	} catch {
+		// 工具测试 / 独立调用可能没有 initHub；UI 还有 10s 轮询兜底。
+	}
+}
+
+function renderPlan(plan: PlanView): string {
+	const delivery = plan.delivery === 'git' ? 'git 五步' : 'shared 四步';
+	const lines = [
+		`计划 ${plan.id} · ${delivery} · ${plan.status} · ${plan.progress.done}/${plan.progress.total}`,
+		`目标：${plan.goal}`,
+		`主脑会话：${plan.parentSessionId}`,
+	];
+	for (const step of plan.steps) {
+		const task = step.taskId ? ` · task=${step.taskId}` : '';
+		const deps = step.dependsOn.length ? ` · depends=${step.dependsOn.join(',')}` : '';
+		lines.push(`- [${step.status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
+		if (step.acceptance.length) lines.push(`  验收：${step.acceptance.join('；')}`);
+		if (step.evidence.length) lines.push(`  证据：${step.evidence.join('；')}`);
+		if (step.note) lines.push(`  备注：${step.note}`);
+	}
+	return lines.join('\n');
+}
+
 export function createHubTools(host: HubToolHost) {
 	/**
 	 * 本会话领的任务：按 sessionId 反查，不再让 Session 转交 taskId。
@@ -450,6 +576,14 @@ export function createHubTools(host: HubToolHost) {
 					fork: params?.fork && typeof params.fork === 'object' ? params.fork : undefined,
 					worktree: typeof params?.worktree === 'boolean' ? params.worktree : undefined,
 					workspaceId: typeof params?.workspaceId === 'string' ? params.workspaceId.trim() || undefined : undefined,
+					delivery:
+						params?.delivery === 'git' || params?.delivery === 'shared' ? params.delivery : undefined,
+					stage:
+						params?.stage === 'develop' || params?.stage === 'merge' || params?.stage === 'cleanup'
+							? params.stage
+							: undefined,
+					planId: typeof params?.planId === 'string' ? params.planId.trim() || undefined : undefined,
+					stepId: typeof params?.stepId === 'string' ? params.stepId.trim() || undefined : undefined,
 					allowShared: params?.allowShared === true,
 					budget:
 						params?.budget && typeof params.budget === 'object'
@@ -471,6 +605,9 @@ export function createHubTools(host: HubToolHost) {
 						`岗位：${result.agent}`,
 						`为什么排队：${result.isolation.reason}；前面还有 ${result.isolation.blockedBy} 在跑。`,
 						'前一个写任务收尾后会自动起这个；进度用 hub_status 查。不要重复派同一个任务。',
+						...(result.planId && result.stepId
+							? [`计划：${result.planId}/${result.stepId}；记得调用 hub_plan update 把 step 置 running 并写 taskId。`]
+							: []),
 					].join('\n'),
 				);
 			}
@@ -484,9 +621,71 @@ export function createHubTools(host: HubToolHost) {
 					`岗位：${result.agent}`,
 					`会话：${result.sessionId}`,
 					isolation,
+					...(result.planId && result.stepId
+						? [`计划：${result.planId}/${result.stepId}；记得调用 hub_plan update 把 step 置 running 并写 taskId。`]
+						: []),
 					'worker 在后台跑；进度用 hub_status 查，别在这里等它跑完。',
 				].join('\n'),
 			);
+		},
+	};
+
+	const plan = {
+		...hubPlanMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const op = params?.op;
+			if (op === 'create') {
+				const created = await createPlan({
+					parentSessionId: host.sessionId,
+					goal: String(params?.goal ?? ''),
+					delivery: params?.delivery,
+					steps: Array.isArray(params?.steps)
+						? params.steps.map((step: any) => ({
+							title: String(step?.title ?? ''),
+							kind: step?.kind,
+							owner: step?.owner,
+							dependsOn: step?.dependsOn,
+							acceptance: step?.acceptance,
+							}))
+						: undefined,
+				});
+				emitPlan('created', planView(created));
+				return text(`已建计划。\n${renderPlan(planView(created))}`);
+			}
+			if (op === 'update') {
+				const planId = String(params?.plan ?? '').trim();
+				if (!planId) throw new Error('update 需要 plan id');
+				const existing = await getPlan(planId);
+				if (!existing || existing.parentSessionId !== host.sessionId) {
+					throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
+				}
+				const updated = await updatePlan(planId, {
+					planStatus: params?.planStatus,
+					step: typeof params?.step === 'string' ? params.step.trim() || undefined : undefined,
+					status: params?.status,
+					taskId: params?.clearTask === true ? null : typeof params?.taskId === 'string' ? params.taskId.trim() : undefined,
+					evidence: Array.isArray(params?.evidence) ? params.evidence.map(String) : undefined,
+					note: typeof params?.note === 'string' ? params.note : undefined,
+					acceptance: Array.isArray(params?.acceptance) ? params.acceptance.map(String) : undefined,
+				});
+				emitPlan('updated', planView(updated));
+				return text(`已更新计划。\n${renderPlan(planView(updated))}`);
+			}
+			if (op === 'read') {
+				const planId = typeof params?.plan === 'string' ? params.plan.trim() : '';
+				if (planId) {
+					const found = await getPlan(planId);
+					if (!found || found.parentSessionId !== host.sessionId) {
+						throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
+					}
+					return text(renderPlan(planView(found)));
+				}
+				const plans = await listPlans({ parentSessionId: host.sessionId, limit: 20 });
+				if (!plans.length) return text('当前主脑会话还没有计划。');
+				return text(plans.map((item) => renderPlan(planView(item))).join('\n\n'));
+			}
+			throw new Error(`未知操作：${String(op)}；允许 create / read / update`);
 		},
 	};
 
@@ -671,5 +870,5 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, send, status, listRoster, cancel, report, accept, say, ask, answer, forward, memory];
+	return [spawn, plan, send, status, listRoster, cancel, report, accept, say, ask, answer, forward, memory];
 }

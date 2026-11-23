@@ -48,6 +48,8 @@ const hubContracts = await import(join(serverDir, 'hub/contracts.ts'));
 const hubSpawn = await import(join(serverDir, 'hub/spawn.ts'));
 const hubStore = await import(join(serverDir, 'hub/task-store.ts'));
 const hubClosing = await import(join(serverDir, 'hub/closing.ts'));
+const hubPlans = await import(join(serverDir, 'hub/plan-store.ts'));
+const { renderStatus } = await import(join(serverDir, 'hub/decisions-flow.ts'));
 const workspaces = await import(join(serverDir, 'workspaces.ts'));
 await workspaces.initWorkspaces();
 const worktrees = await import(join(serverDir, 'worktrees.ts'));
@@ -141,7 +143,7 @@ await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲�
 		return { taskId: 't-conflict-child' };
 	});
 	try {
-		const waiting = await hubClosing.runClosing(task.id);
+		const waiting = await hubClosing.runClosing(task.id, { steps: [hubClosing.mergeStep] });
 		assert.equal(waiting.waitingOn?.kind, 'decision');
 		const requests = await (await import(join(serverDir, 'hub/decisions.ts'))).batchRequests(waiting.waitingOn.ref);
 		assert.ok(requests[0].options.some((option) => option.id === 'delegate'), '卡片要给出解冲突任务选项');
@@ -235,7 +237,8 @@ await ok('合入熔断：PI_HUB_CLOSING_MERGE=off 时只冻结记账，不合并
 	});
 	process.env.PI_HUB_CLOSING_MERGE = 'off';
 	try {
-		const done = await hubClosing.runClosing(task.id);
+		// 显式给步骤表：这个用例验证的是 mergeStep 的熔断，不是 develop 的默认收尾过滤。
+		const done = await hubClosing.runClosing(task.id, { steps: hubClosing.DEFAULT_CLOSING_STEPS });
 		assert.equal(done.status, 'done');
 		assert.match(String(done.closing.data?.merge), /skipped/);
 		assert.match(git(worktree.path, ['log', '--oneline', '-1']), /hub: freeze/, '冻结提交在分支上');
@@ -244,6 +247,30 @@ await ok('合入熔断：PI_HUB_CLOSING_MERGE=off 时只冻结记账，不合并
 	} finally {
 		delete process.env.PI_HUB_CLOSING_MERGE;
 	}
+});
+
+await ok('develop 的默认收尾不自动 merge：worktree 保留，主工作区不变', async () => {
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'develop-only.txt', 'x\n', 'develop change');
+	const task = await hubStore.createTask({
+		goal: '只开发，不合并',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+	});
+	assert.equal(task.delivery, 'git');
+	assert.equal(task.stage, 'develop');
+	await hubStore.transition(task.id, 'running', { sessionId: 's-develop-only' });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	const done = await hubClosing.runClosing(task.id);
+	assert.equal(done.status, 'done');
+	assert.equal(existsSync(join(repo, 'develop-only.txt')), false, 'develop 收尾不能合进 base');
+	assert.ok(existsSync(worktree.path), '未合并的 worktree 必须保留');
+	assert.match(String(done.closing.data?.remove), /kept/);
+	assert.equal(done.closing.data?.merge, undefined, '默认步骤里不该跑 merge');
 });
 
 await ok('共享 worktree：子任务收尾不删父任务还要用的树', async () => {
@@ -446,7 +473,7 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 		return { taskId: spawned.taskId };
 	});
 	try {
-		const waiting = await hubClosing.runClosing(parent.id);
+		const waiting = await hubClosing.runClosing(parent.id, { steps: [hubClosing.mergeStep] });
 		assert.equal(waiting.waitingOn?.kind, 'decision');
 		const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
 		const [request] = await hubDecisions.batchRequests(waiting.waitingOn.ref);
@@ -486,6 +513,74 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 	} finally {
 		hubClosing.setClosingDelegate(undefined);
 	}
+});
+
+await ok('合并冲突回退：计划重开 develop，并在原 worktree 派冲突任务', async () => {
+	const plan = await hubPlans.createPlan({ parentSessionId: 'web-parent', goal: '冲突回退', delivery: 'git' });
+	await hubPlans.updatePlan(plan.id, { step: 'dispatch', status: 'done' });
+	await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'done' });
+	await hubPlans.updatePlan(plan.id, { step: 'accept', status: 'done' });
+	await hubPlans.updatePlan(plan.id, { step: 'cleanup', status: 'done' });
+	const blocked = await hubPlans.updatePlan(plan.id, { step: 'merge', status: 'blocked', note: 'PR 冲突' });
+	assert.equal(blocked.status, 'blocked');
+	const reopened = await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'running', note: '回退解冲突' });
+	assert.equal(reopened.status, 'active', 'develop 重开 running 后计划要回到 active');
+
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	// 这个用例需要 registry 把 intoWorktree 原样回显；上面的闭环用例为了模拟
+	// 「解冲突子任务和父任务共用一棵树」把 worktreeId 写死了。
+	hubContracts.initHub({
+		registry: {
+			start: async (options) => ({
+				id: 'hub:conflict',
+				sessionId: 's-conflict-reopen',
+				worktreeId: options.worktreeId ?? null,
+				busy: false,
+				async prompt() {},
+				async abort() {},
+				setHubLocked() {},
+				on() {
+					return () => {};
+				},
+			}),
+			open: async () => {
+				throw new Error('不应重开');
+			},
+			find: () => undefined,
+		},
+		wire() {},
+		readCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: repo }),
+		isGitWorkspace: async () => true,
+		isWriteTool: () => true,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const result = await hubSpawn.spawnTask(
+		{
+			goal: '把 base 合进当前分支，解冲突，跑测试并 commit',
+			agent: 'agent-wt',
+			delivery: 'git',
+			stage: 'develop',
+			intoWorktree: worktree.id,
+			planId: plan.id,
+			stepId: 'develop',
+		},
+		{ sessionId: 'web-parent', taskId: null, workspaceId: 'workspace' },
+	);
+	assert.equal(result.isolation.mode, 'worktree');
+	assert.equal(result.worktreeId, worktree.id);
+	const task = await hubStore.getTask(result.taskId);
+	assert.equal(task.worktreeId, worktree.id, '冲突任务要落在原开发树');
+	assert.equal(task.stage, 'develop');
+	assert.match(renderStatus([task]), new RegExp(`worktree=${worktree.id}`));
+	const step = (await hubPlans.getPlan(plan.id)).steps.find((item) => item.id === 'develop');
+	assert.equal(step.status, 'running', 'spawn 不改计划');
+	assert.equal(step.taskId, null, 'spawn 不替主脑绑定 taskId');
+	await hubSpawn.cancelTask(result.taskId, { sessionId: 'web-parent' });
 });
 
 await ok('未知 worktree：直接报错', async () => {

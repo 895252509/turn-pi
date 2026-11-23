@@ -2,6 +2,7 @@
  * 收尾流水线（P4-3）。
  *
  * 一个任务验收通过后要走若干步：freeze → verify → merge → remove → memory → archive。
+ * 例外：stage=develop 的 git 任务跳过 merge（merge 是独立步骤），只冻结/验证/保留 worktree。
  * 关键设计：**步骤只回答「做完了 / 失败 / 需要谁」，不认识状态机**。
  *
  *   done            → 记下交接数据，继续下一步
@@ -268,11 +269,20 @@ function nextStepName(steps: readonly ClosingStep[], current: string): string {
  * `steps` 由调用方给——生产用 `DEFAULT_CLOSING_STEPS`，检查用假步骤证明机制不是 merge 形状。
  */
 export async function runClosing(taskId: string, options: Partial<ClosingOptions> = {}): Promise<Task> {
-	const steps = options.steps ?? stepsProvider();
+	let steps = options.steps ?? stepsProvider();
 	if (!steps.length) throw hubError('E_ARGS', '收尾步骤不能为空');
 	let task = await getTask(taskId);
 	let pendingAnswer = options.answer;
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
+	// git 开发任务的 merge 是单独的合并步骤，不在 accept 时自动合。
+	// 只在生产默认步骤表上生效；检查/测试显式注入的步骤表就是它自己的流程，
+	// 不能因为任务字段被悄悄裁掉。
+	const usingDefaultSteps = !options.steps && steps === DEFAULT_CLOSING_STEPS;
+	// 如果游标已经停在 merge（显式问过 merge 的恢复路径），不能把这一步裁掉再从头跑；
+	// 正常 develop 任务的游标不会是 merge。
+	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && task.closing?.step !== 'merge') {
+		steps = steps.filter((step) => step.name !== 'merge');
+	}
 	if (task.status === 'done') return task;
 	if (task.status === 'reported') {
 		task = await transition(task.id, 'closing', {

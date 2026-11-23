@@ -31,9 +31,38 @@ interface HubTask {
 	rejects?: number;
 	/** 收尾进度（P4-3）：停在哪一步、重试几次。 */
 	closing?: { step: string; retries: number } | null;
+	delivery?: 'git' | 'shared';
+	stage?: 'develop' | 'merge' | 'cleanup';
+	planId?: string | null;
+	stepId?: string | null;
 	workspaceId?: string | null;
 	worktreeId?: string | null;
 	isolation?: { mode: 'worktree' | 'shared'; reason: string; write: boolean; blockedBy?: string | null };
+}
+
+interface HubPlanStep {
+	id: string;
+	title: string;
+	kind: 'dispatch' | 'develop' | 'accept' | 'merge' | 'cleanup';
+	owner: 'main' | 'worker' | 'system';
+	status: 'pending' | 'ready' | 'running' | 'awaiting_accept' | 'done' | 'blocked' | 'skipped';
+	taskId: string | null;
+	dependsOn: string[];
+	acceptance: string[];
+	evidence: string[];
+	note: string;
+}
+
+interface HubPlan {
+	id: string;
+	parentSessionId: string;
+	goal: string;
+	delivery: 'git' | 'shared';
+	status: 'active' | 'done' | 'blocked' | 'cancelled';
+	steps: HubPlanStep[];
+	createdAt: number;
+	updatedAt: number;
+	progress: { done: number; total: number };
 }
 
 interface HubAgent {
@@ -80,6 +109,7 @@ interface HubDecision {
 interface HubSnapshot {
 	tasks: HubTask[];
 	decisions?: HubDecision[];
+	plans?: HubPlan[];
 	agents: HubAgent[];
 	unread: number;
 	unreadBySession?: Record<string, number>;
@@ -100,6 +130,31 @@ const STATUS_LABELS: Record<string, string> = {
 	failed: '失败',
 	cancelled: '已取消',
 	interrupted: '已中断',
+};
+
+const PLAN_STATUS_LABELS: Record<string, string> = {
+	active: '进行中',
+	done: '完成',
+	blocked: '阻塞',
+	cancelled: '已取消',
+};
+
+const PLAN_STEP_STATUS_LABELS: Record<string, string> = {
+	pending: '待开始',
+	ready: '就绪',
+	running: '进行中',
+	awaiting_accept: '待验收',
+	done: '完成',
+	blocked: '阻塞',
+	skipped: '跳过',
+};
+
+const PLAN_STEP_KIND_LABELS: Record<string, string> = {
+	dispatch: '派活',
+	develop: '开发',
+	accept: '验收',
+	merge: '合并',
+	cleanup: '清理',
 };
 
 const OUTCOME_LABELS: Record<string, string> = {
@@ -139,8 +194,8 @@ export function HubView() {
 	const [busyId, setBusyId] = useState<string | null>(null);
 	/** 决策卡上每题当前的选择与补充输入：reqId -> { optionIds, text }。 */
 	const [draft, setDraft] = useState<Record<string, { optionIds: string[]; text: string }>>({});
-	/** P5-1：任务 / 团队 / 决策 / 收件箱分 tab，别把四块内容堆成一列。 */
-	const [tab, setTab] = useState<'tasks' | 'team' | 'decisions' | 'inbox'>('tasks');
+	/** 任务 / 计划 / 团队 / 决策 / 收件箱分 tab，别把五块内容堆成一列。 */
+	const [tab, setTab] = useState<'tasks' | 'plans' | 'team' | 'decisions' | 'inbox'>('tasks');
 	const mounted = useRef(true);
 	const showToast = useStore((s) => s.showToast);
 	const openSession = useStore((s) => s.openSession);
@@ -168,6 +223,7 @@ export function HubView() {
 			stream.addEventListener('hub_task', onEvent);
 			stream.addEventListener('hub_message', onEvent);
 			stream.addEventListener('hub_decision', onEvent);
+			stream.addEventListener('hub_plan', onEvent);
 			stream.addEventListener('credential_request', onEvent);
 		} catch {
 			/* 没有 EventSource 时靠轮询 */
@@ -199,6 +255,12 @@ export function HubView() {
 	const reported = tasks.filter((task) => task.outcome);
 	const unread = snapshot?.unread ?? 0;
 	const decisions = snapshot?.decisions ?? [];
+	const plans = snapshot?.plans ?? [];
+	const planGroups = plans.reduce<Record<string, HubPlan[]>>((groups, plan) => {
+		(groups[plan.parentSessionId] ??= []).push(plan);
+		return groups;
+	}, {});
+	const taskById = new Map(tasks.map((task) => [task.id, task]));
 	const decisionBatches = decisions.reduce<Record<string, HubDecision[]>>((groups, decision) => {
 		(groups[decision.batchId] ??= []).push(decision);
 		return groups;
@@ -225,6 +287,7 @@ export function HubView() {
 					{(
 						[
 							['tasks', '任务', tasks.length],
+							['plans', '计划', plans.length],
 							['team', '团队', agents.length],
 							['decisions', '决策', decisions.filter((item) => item.status === 'pending').length],
 							['inbox', '收件箱', unread],
@@ -464,6 +527,92 @@ export function HubView() {
 					})}
 				</section>
 
+				<section
+					className="hub-section"
+					aria-labelledby="hub-plans-title"
+					style={{ display: tab === 'plans' ? undefined : 'none' }}
+				>
+					<div className="hub-section-head">
+						<h2 id="hub-plans-title">计划</h2>
+						<span className="hub-muted">{plans.length ? `${plans.length} 个计划` : '主脑还没建计划'}</span>
+					</div>
+					{plans.length ? (
+						Object.entries(planGroups).map(([sessionId, sessionPlans]) => (
+							<div className="hub-plan-group" key={sessionId}>
+								<div className="hub-plan-group-head">
+									<strong>主脑会话 {sessionId}</strong>
+									<span className="hub-muted">{sessionPlans.length} 个计划</span>
+								</div>
+								{sessionPlans.map((plan) => (
+									<article className={`hub-plan status-${plan.status}`} key={plan.id}>
+										<header className="hub-plan-head">
+											<div className="hub-plan-title">
+												<strong>{plan.goal}</strong>
+												<span className="hub-muted">
+													{plan.id} · {plan.delivery === 'git' ? 'git 五步' : 'shared 四步'} · 更新{' '}
+													{when(plan.updatedAt)}
+												</span>
+											</div>
+											<span className="hub-plan-progress">
+												<span className={`hub-status status-${plan.status}`}>
+													{PLAN_STATUS_LABELS[plan.status] ?? plan.status}
+												</span>
+												<span className="hub-muted">
+													{plan.progress.done}/{plan.progress.total}
+												</span>
+											</span>
+										</header>
+										<ol className="hub-plan-steps">
+											{plan.steps.map((step) => {
+												const linked = step.taskId ? taskById.get(step.taskId) : undefined;
+												return (
+													<li className={`hub-plan-step status-${step.status}`} key={step.id}>
+														<span className="hub-plan-dot" aria-hidden="true" />
+														<div className="hub-plan-step-main">
+															<div className="hub-plan-step-title">
+																<strong>{step.title}</strong>
+																<span className="hub-muted">
+																	{PLAN_STEP_KIND_LABELS[step.kind] ?? step.kind} · {step.owner} ·{' '}
+																	{PLAN_STEP_STATUS_LABELS[step.status] ?? step.status}
+																</span>
+															</div>
+															{step.acceptance.length ? (
+																<span className="hub-plan-step-meta">验收：{step.acceptance.join('；')}</span>
+															) : null}
+															{step.evidence.length ? (
+																<span className="hub-plan-step-meta">证据：{step.evidence.join('；')}</span>
+															) : null}
+															{step.note ? (
+																<span className="hub-plan-step-meta">备注：{step.note}</span>
+															) : null}
+															{step.taskId ? (
+																<span className="hub-plan-step-meta">
+																	任务：{step.taskId}
+																	{linked?.sessionId ? (
+																		<Button
+																			variant="unstyled"
+																			className="ghost"
+																			onClick={() => void openSession(linked.sessionId!)}
+																		>
+																			打开会话
+																		</Button>
+																	) : null}
+																</span>
+															) : null}
+														</div>
+													</li>
+												);
+											})}
+										</ol>
+									</article>
+								))}
+							</div>
+						))
+					) : (
+						<div className="hub-empty">还没有计划。主脑派活前会建一张，之后每个步骤的进展都回写到这里。</div>
+					)}
+				</section>
+
 				<section className="hub-section" aria-labelledby="hub-tasks-title" style={{ display: tab === 'tasks' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-tasks-title">任务</h2>
@@ -488,6 +637,7 @@ export function HubView() {
 										{task.busy ? ' · 生成中' : ''}
 										{task.approvalPending ? ' · 等审批' : ''}
 										{task.isolation?.mode === 'shared' ? ' · 共享目录' : ''}
+										{task.delivery ? ` · ${task.delivery === 'git' ? 'git' : 'shared'}/${PLAN_STEP_KIND_LABELS[task.stage ?? ''] ?? task.stage}` : ''}
 										{task.activeMs ? ` · 已跑 ${Math.max(1, Math.round(task.activeMs / 60_000))} 分钟` : ''}
 										{task.rejects ? ` · 打回 ${task.rejects} 次` : ''}
 									</span>

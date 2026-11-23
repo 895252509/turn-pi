@@ -6,7 +6,7 @@
  * 视图是纯派生，放这里两边都能用。
  */
 import { deps } from './contracts.ts';
-import type { Task, TaskIsolation, TaskOutcome, TaskStatus, TaskUsage, TaskWaitingOn } from './task-store.ts';
+import type { Task, TaskDelivery, TaskIsolation, TaskOutcome, TaskStage, TaskStatus, TaskUsage, TaskWaitingOn } from './task-store.ts';
 
 export interface TaskView {
 	id: string;
@@ -16,6 +16,10 @@ export interface TaskView {
 	sessionId: string | null;
 	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
 	depth: number;
+	delivery: TaskDelivery;
+	stage: TaskStage;
+	planId: string | null;
+	stepId: string | null;
 	workspaceId: string | null;
 	worktreeId: string | null;
 	isolation: TaskIsolation;
@@ -44,6 +48,10 @@ export function taskView(task: Task): TaskView {
 		sessionId: task.sessionId,
 		parent: { ...task.parent },
 		depth: task.depth,
+		delivery: task.delivery,
+		stage: task.stage,
+		planId: task.planId,
+		stepId: task.stepId,
 		workspaceId: task.workspaceId,
 		worktreeId: task.worktreeId,
 		isolation: { ...task.isolation },

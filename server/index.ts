@@ -71,6 +71,7 @@ import {
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import { initHub } from './hub/contracts.ts';
+import { listPlanViews } from './hub/plan-store.ts';
 import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
@@ -1301,6 +1302,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				// 任务行上的小角标：消息是按父会话排空的，所以按会话给。
 				unreadBySession: await inboxCounts(),
 				decisions: await listDecisionViews({ status: 'pending', limit: 50 }),
+				plans: await listPlanViews({ limit: 20 }),
 				approvals,
 				limits: HUB_LIMITS,
 			});

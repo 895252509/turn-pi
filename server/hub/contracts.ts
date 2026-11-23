@@ -63,7 +63,7 @@ export interface HubDeps {
 	isApprovalPending(sessionId: string): boolean;
 	/** 收尾归档：写会话侧的 UI 元数据（hub 不认识 catalog）。 */
 	archiveSession?(sessionId: string): Promise<unknown>;
-	emit(event: 'hub_task' | 'hub_message' | 'hub_decision', payload: unknown): void;
+	emit(event: 'hub_task' | 'hub_message' | 'hub_decision' | 'hub_plan', payload: unknown): void;
 }
 
 /**

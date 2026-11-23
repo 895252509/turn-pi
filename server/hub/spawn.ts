@@ -25,7 +25,9 @@ import type {
 	IsolationMode,
 	Task,
 	TaskBudget,
+	TaskDelivery,
 	TaskIsolation,
+	TaskStage,
 	TaskOutcome,
 	TaskResult,
 	TaskStatus,
@@ -33,6 +35,7 @@ import type {
 	TaskWaitingOn,
 } from './task-store.ts';
 import { getWorktree } from '../worktrees.ts';
+import { getPlan } from './plan-store.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
 import { ensureExhaustedDecision, exhaustTask } from './budget.ts';
@@ -127,6 +130,12 @@ export interface SpawnInput {
 	workspaceId?: string;
 	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
 	allowShared?: boolean;
+	/** 交付方式与流程位置；不传时按工作区/岗位自动判断，保持旧调用兼容。 */
+	delivery?: TaskDelivery;
+	stage?: TaskStage;
+	/** 绑定计划步骤；只写进 task 做追溯，不改计划状态。 */
+	planId?: string;
+	stepId?: string;
 	budget?: Partial<TaskBudget>;
 }
 
@@ -136,6 +145,10 @@ export interface SpawnResult {
 	sessionId: string;
 	agent: string;
 	status: TaskStatus;
+	delivery: TaskDelivery;
+	stage: TaskStage;
+	planId: string | null;
+	stepId: string | null;
 	worktreeId: string | null;
 	isolation: TaskIsolation;
 	queued: boolean;
@@ -161,9 +174,14 @@ async function workspaceIsGit(workspace: { id: string; kind: string } | undefine
 	return probe(workspace.id).catch(() => workspace.kind === 'git');
 }
 
-function isolationReason(workspace: { id: string; kind: string } | undefined, git: boolean): string {
+function isolationReason(
+	workspace: { id: string; kind: string } | undefined,
+	git: boolean,
+	stage: TaskStage = 'develop',
+): string {
 	if (!workspace) return '没有工作区：会话 cwd 不属于任何已登记工作区';
-	if (git) return `git 工作区 ${workspace.id}：每个班次一个 worktree`;
+	if (git && stage === 'develop') return `git 工作区 ${workspace.id}：每个班次一个 worktree`;
+	if (git) return `git 工作区 ${workspace.id}：${stage} 在 base 共享目录执行`;
 	return `工作区 ${workspace.id} 不是 git 仓库（kind=${workspace.kind}），只能共享目录`;
 }
 
@@ -322,15 +340,16 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	const wantsWrite = card.tools.some((name) => isWriteTool(name));
 	// 收尾冲突任务：复用派活者那棵树，不新建（否则冲突现场就没了）。
 	const reuseWorktree = task.worktreeId ?? undefined;
-	// 排队期间工作区可能被用户初始化成 git 了：这里实时重算，排队任务也能升级成 worktree。
+	// 交付方式在派活时已经定死：开发任务在 worktree，合并/清理在 base。
+	// 旧任务没有 delivery 字段，normalizeTask 会按 worktreeId 反推。
 	const mode: IsolationMode = reuseWorktree
 		? 'worktree'
-		: git && (wantsWrite || task.isolation.mode === 'worktree')
+		: task.delivery === 'git' && task.stage === 'develop'
 			? 'worktree'
 			: 'shared';
 	const isolation: TaskIsolation = {
 		mode,
-		reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git),
+		reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git, task.stage),
 		write: wantsWrite,
 		blockedBy: null,
 	};
@@ -371,6 +390,10 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 		sessionId: chat.sessionId,
 		agent: card.id,
 		status: 'running',
+		delivery: running.delivery,
+		stage: running.stage,
+		planId: running.planId,
+		stepId: running.stepId,
 		worktreeId: chat.worktreeId ?? null,
 		isolation,
 		queued: false,
@@ -419,7 +442,7 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 	const callerTask = caller.taskId ? await getTask(caller.taskId) : undefined;
 	const depth = callerTask ? callerTask.depth + 1 : 1;
 
-	// 目标工作区：显式指定的必须存在、可写、是 git（不是就给 E_NO_WORKTREE，别静默退化）。
+	// 目标工作区：显式指定的必须存在、可写；是否 git 由 delivery 决定，别静默退化。
 	const workspace = input.workspaceId
 		? workspaceInfo(input.workspaceId)
 		: workspaceInfo(caller.workspaceId ?? undefined);
@@ -427,6 +450,23 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 
 	const wantsWrite = card.tools.some((name) => isWriteTool(name));
 	const git = await workspaceIsGit(workspace);
+	const stage: TaskStage = input.stage ?? 'develop';
+	if (stage !== 'develop' && stage !== 'merge' && stage !== 'cleanup') {
+		throw hubError('E_STAGE', `未知任务阶段：${stage}；允许 develop / merge / cleanup`);
+	}
+	if (input.delivery !== undefined && input.delivery !== 'git' && input.delivery !== 'shared') {
+		throw hubError('E_DELIVERY', `未知交付方式：${input.delivery}；允许 git / shared`);
+	}
+	// 不传 delivery 时保持旧行为：git + 写工具（或显式 worktree）才是 git 交付。
+	const delivery: TaskDelivery =
+		input.delivery ??
+		(stage === 'merge' || stage === 'cleanup'
+			? git
+				? 'git'
+				: 'shared'
+			: git && (wantsWrite || input.worktree === true)
+				? 'git'
+				: 'shared');
 
 	if (workspace?.readonly && wantsWrite) {
 		throw hubError('E_READONLY', `只读工作区不能派写任务：${workspace.id} 里的写工具会被摘掉，worker 做不完`);
@@ -434,10 +474,17 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 	if (input.workspaceId && workspace?.readonly) {
 		throw hubError('E_READONLY', `只读工作区不能作为派活目标：${workspace.id}`);
 	}
-	if (input.workspaceId && !git) {
+	// 显式指定非 git 子工作区：只有明确说 shared 才允许；旧调用仍按 E_NO_WORKTREE 提醒。
+	if (input.workspaceId && !git && input.delivery !== 'shared') {
 		throw hubError(
 			'E_NO_WORKTREE',
-			`工作区 ${workspace?.id} 不是 git 仓库，派不进去：先跟用户确认要不要把它纳入 git，再派任务`,
+			`工作区 ${workspace?.id} 不是 git 仓库，派不进去：先跟用户确认要不要把它纳入 git，或显式 delivery:'shared' 走共享串行`,
+		);
+	}
+	if (delivery === 'git' && !git) {
+		throw hubError(
+			'E_NO_WORKTREE',
+			`${workspace ? `工作区 ${workspace.id}` : '当前目录'}不是 git 仓库，开不了 git 工作流：改用 delivery:'shared'，或先跟用户确认要不要建仓库`,
 		);
 	}
 	if (input.worktree === true && !git) {
@@ -446,8 +493,29 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 			`${workspace ? `工作区 ${workspace.id}` : '当前目录'}不是 git 仓库，开不了 worktree：去掉 worktree，或先跟用户确认要不要建仓库`,
 		);
 	}
-	if (input.worktree === false && wantsWrite && git) {
+	if (delivery === 'shared' && stage === 'merge') {
+		throw hubError('E_WORKFLOW', '非 git / shared 工作流没有合并步骤：PR 与 merge 只属于 git 交付');
+	}
+	if ((stage === 'merge' || stage === 'cleanup') && !wantsWrite) {
+		throw hubError('E_WORKFLOW', `${stage} 需要能执行 git 的岗位（bash），只读岗位做不了`);
+	}
+	if (delivery === 'shared' && git && stage === 'develop' && wantsWrite) {
+		throw hubError('E_WORKFLOW', 'git 工作区里的开发写任务必须走 delivery:git + worktree；shared 只用于只读或收尾操作');
+	}
+	if (input.worktree === true && delivery === 'shared') {
+		throw hubError('E_WORKFLOW', 'delivery:shared 不能再开 worktree');
+	}
+	if (input.worktree === false && wantsWrite && git && stage === 'develop' && delivery === 'git') {
 		throw hubError('E_WORKTREE', '有写工具的岗位必须在 worktree 里跑：去掉 worktree:false，或换只读岗位');
+	}
+	if (delivery === 'git' && stage === 'develop' && input.worktree === false) {
+		throw hubError('E_WORKTREE', 'git 开发任务必须在 worktree 里跑：去掉 worktree:false');
+	}
+	if (input.intoWorktree && stage !== 'develop') {
+		throw hubError('E_WORKFLOW', `${stage} 任务不能复用一个开发 worktree：合并/清理在 base 共享目录执行`);
+	}
+	if (delivery === 'git' && stage !== 'develop' && input.worktree === true) {
+		throw hubError('E_WORKFLOW', `${stage} 任务在 base 共享目录执行，不要再开 worktree`);
 	}
 	if (input.intoWorktree) {
 		const target = getWorktree(input.intoWorktree);
@@ -460,11 +528,32 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		}
 	}
 
-	// 有写工具的岗位默认隔离；非 git 工作区开不了 worktree，如实退回成 shared。
-	// 复用已有 worktree 时一定是隔离模式（那棵树已经存在，不需要再判断 git）。
+	// 计划绑定只做校验；不写 plan。主脑随后必须自己调用 hub_plan update。
+	if (input.planId || input.stepId) {
+		if (!input.planId || !input.stepId) throw hubError('E_PLAN_STEP', 'planId 和 stepId 必须一起给');
+		const plan = await getPlan(input.planId);
+		if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${input.planId}`);
+		if (plan.parentSessionId !== caller.sessionId) {
+			throw hubError('E_FORBIDDEN', '只能绑定自己主脑会话的计划');
+		}
+		if (plan.status !== 'active') throw hubError('E_PLAN_STATE', `计划 ${plan.id} 当前是 ${plan.status}，不能派新任务`);
+		if (plan.delivery !== delivery) {
+			throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${delivery}`);
+		}
+		const step = plan.steps.find((item) => item.id === input.stepId);
+		if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${input.stepId}`);
+		if (step.kind !== stage) {
+			throw hubError('E_PLAN_STAGE', `步骤 ${step.id} 是 ${step.kind}，不能跑 ${stage} 任务`);
+		}
+		if (step.status === 'done' || step.status === 'skipped') {
+			throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已经是 ${step.status}，不能再派任务`);
+		}
+	}
+
+	// 开发任务在 worktree；合并/清理在 base 共享目录；shared 交付永远不开树。
 	const mode: IsolationMode = input.intoWorktree
 		? 'worktree'
-		: git && (wantsWrite || input.worktree === true)
+		: delivery === 'git' && stage === 'develop'
 			? 'worktree'
 			: 'shared';
 
@@ -496,11 +585,15 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 				domain: caller.domain?.trim() || null,
 			},
 			depth,
+			delivery,
+			stage,
+			planId: input.planId ?? null,
+			stepId: input.stepId ?? null,
 			workspaceId: workspace?.id ?? null,
 			worktreeId: input.intoWorktree ?? null,
 			isolation: {
 				mode,
-				reason: input.intoWorktree ? `复用 worktree ${input.intoWorktree}` : isolationReason(workspace, git),
+				reason: input.intoWorktree ? `复用 worktree ${input.intoWorktree}` : isolationReason(workspace, git, stage),
 				write: wantsWrite,
 				blockedBy,
 			},
@@ -517,6 +610,10 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 				sessionId: '',
 				agent: card.id,
 				status: 'queued',
+				delivery: task.delivery,
+				stage: task.stage,
+				planId: task.planId,
+				stepId: task.stepId,
 				worktreeId: null,
 				isolation: task.isolation,
 				queued: true,

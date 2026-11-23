@@ -544,6 +544,9 @@ export function renderStatus(tasks: readonly Task[]): string {
 			const parts = [`${task.id} · ${task.status} · ${task.agent}`];
 			// 隔离实况 + 在等谁：状态是「等的」却看不出在等什么，就是零号原则要防的那种静默。
 			parts.push(task.isolation.mode === 'worktree' ? 'worktree' : 'shared');
+			parts.push(`${task.delivery}/${task.stage}`);
+			if (task.worktreeId) parts.push(`worktree=${task.worktreeId}`);
+			if (task.planId && task.stepId) parts.push(`计划 ${task.planId}/${task.stepId}`);
 			if (task.status === 'queued' && task.isolation.blockedBy) parts.push(`等 ${task.isolation.blockedBy} 收尾`);
 			if (task.status === 'waiting' && task.waitingOn) {
 				parts.push(`等${task.waitingOn.owner === 'user' ? '用户' : task.waitingOn.owner === 'main' ? '派活者' : task.waitingOn.kind === 'decision' ? '决策' : task.waitingOn.kind}`);

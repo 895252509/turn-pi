@@ -28,6 +28,7 @@ export const MAIN_AGENT_DIR = resolve(process.env.PI_MAIN_AGENT_DIR ?? join(RUNT
 
 export const HUB_DIR = resolve(process.env.PI_HUB_DIR ?? join(RUNTIME_DIR, 'hub'));
 export const TASKS_DIR = join(HUB_DIR, 'tasks');
+export const PLANS_DIR = join(HUB_DIR, 'plans');
 export const INBOX_DIR = join(HUB_DIR, 'inbox');
 export const DECISIONS_DIR = resolve(process.env.PI_HUB_DECISIONS_DIR ?? join(HUB_DIR, 'decisions'));
 

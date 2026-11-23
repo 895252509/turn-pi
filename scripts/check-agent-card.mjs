@@ -87,7 +87,7 @@ for (const file of await cardFiles()) {
 		problems.push({ file, message: `kind 不合法：${kind || '(空)'}` });
 	}
 	// 中枢工具只给主脑；worker 的 hub_report 由 resolver 按 taskId 注入，不该写进卡。
-	const orchestratorOnly = new Set(['hub_spawn', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel']);
+	const orchestratorOnly = new Set(['hub_spawn', 'hub_plan', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel']);
 	if (kind !== 'orchestrator' && tools.some((name) => orchestratorOnly.has(name))) {
 		problems.push({ file, message: `中枢工具只给 orchestrator，${kind} 卡里出现了：${tools.filter((name) => orchestratorOnly.has(name)).join(',')}` });
 	}

@@ -9,6 +9,7 @@
 - **主脑是 `main`**（`runtime/mainAgent/CARD.md`，`kind: orchestrator`）。它不接任务，只判断、派活、看进度。
 - **岗位是 `runtime/agents/<id>/CARD.md`**。冷启动只有 `base`；没有合适岗位时从 base fork 一个 `domain`，**永不并回 base**。
 - **任务是 `runtime/hub/tasks/<id>.json`**。磁盘是真相，内存 Map 只是索引；重启扫目录重建。
+- **计划是 `runtime/hub/plans/<id>.json`**。扁平检查清单，只有主脑通过 `hub_plan` 写；任务工具不自动回写。
 - **记忆分两层**：`runtime/agents/<id>/memory/journal.jsonl` 是原始流水（一行一个任务，只追加）；`MEMORY.md` 是 agent 自己整理的方法论（覆盖写，`hub_memory` 读写）。
 - **结果不主动起轮**：先落父会话的 `runtime/hub/inbox/<sessionId>.jsonl`，父会话**下一次发话**时注入 `<hub-result>`。
 - **班次会话对人只读**：任务未终结时 `POST /api/chat` 返回 409；`hub_send` 是唯一写入口。
@@ -35,7 +36,8 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 | 工具 | 谁有 | 说明 |
 |---|---|---|
-| `hub_spawn` | 主脑 | 建任务 + 起班次；可 `fork:{from:'base',...}` 造新岗位 |
+| `hub_spawn` | 主脑 | 建任务 + 起班次；可 `fork:{from:'base',...}` 造新岗位；可绑定 `planId/stepId` |
+| `hub_plan` | 主脑 | 建 / 读 / 显式更新计划；计划状态的唯一写入口 |
 | `hub_send` | 主脑 | 给自己派出的班次发话；忙时默认排队 |
 | `hub_status` | 主脑 | 最近 20 个任务，或单个任务 |
 | `hub_roster` | 主脑 | 岗位目录：描述、工具数、在岗数、最近一条记忆 |
@@ -46,7 +48,36 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 - 中枢工具**默认全关**，不随环境卡下发；主脑卡显式列出来。
 - `hub_report` **不进 CARD**：resolver 在 `facts.taskId` 存在时注入，没有任务时记 `no-task`。Agent 页预览里切「派活班次」就能看到它出现，以及随之而来的首条消息（`taskPrompt()`）。
-- 服务端也校验：非 orchestrator 调 `hub_spawn/send/cancel` 直接报错；只能动自己派出的班次。
+- 服务端也校验：非 orchestrator 调 `hub_spawn/plan/send/cancel` 直接报错；只能动自己派出的班次和自己的计划。
+
+### 2.1 计划与固定工作流
+
+计划是一张**扁平检查清单**，不做树、不做多计划调度。一个计划属于一个主脑会话（`parentSessionId`），steps 顺序执行。
+
+```json
+{"v":1,"id":"p-…","parentSessionId":"web-…","goal":"…",
+ "delivery":"git","status":"active",
+ "steps":[{"id":"develop","title":"开发","kind":"develop","owner":"worker","status":"running",
+           "taskId":"t-…","dependsOn":["dispatch"],"acceptance":["…"],"evidence":["commit abc123"],"note":""}]}
+```
+
+| 交付 | 步骤 |
+|---|---|
+| `git` | 派活 → 开发（worktree）→ 验收 → 合并（push + PR + 合并执行者 + base 验证）→ 清理 |
+| `shared` | 派活 → 开发（共享目录串行）→ 验收 → 清理 |
+
+- **PR 是合并步骤里的事**，不是单独一步。
+- `hub_plan` 是计划唯一写入口。`hub_spawn` / `hub_report` / `hub_accept` / `hub_reject` / `hub_cancel` / closing **都不会自动改 step**；主脑必须在每个节点亲自 `hub_plan update`。
+- `stage=develop` 的 git 任务，`hub_accept` 只做冻结 / 验证 / 写记忆，**不自动合 worktree**；合并由 `stage=merge` 的独立任务执行。不保留旧任务「accept 即自动合并」的兼容分支。
+- **合并冲突回退**：合并任务发现 PR / base 同步冲突时立即 `hub_report(blocked)`，不动 base；主脑把 `develop` 重开为 `running`，用 `intoWorktree=<原开发树>` 派一个 `stage=develop` 的冲突任务，操作员在原 worktree 里合 base、解冲突、测试、commit；验收后把 `develop` 标 `done`，再把 `merge` 置 `running` 重试。
+- `hub_spawn` 绑 `planId + stepId` 只做校验和 task 追溯：step kind 必须等于 task stage，计划 delivery 必须一致；spawn 不写 `step.taskId`、不改 `step.status`。
+- 全部 step 为 `done/skipped` 时，`hub_plan update` 会把 plan 推导为 `done`；有步骤在 `running/ready/awaiting_accept` 时保持 `active`；没有进行中的步骤且有 `blocked` 才推导为 `blocked`。取消/明确 `planStatus` 以显式值为准。
+- 任务字段：`delivery`（git/shared）、`stage`（develop/merge/cleanup）、`planId`、`stepId`。旧任务没有这些字段时，有 `worktreeId` 按 git，否则 shared；stage 默认 develop。
+- 工作流门禁：
+  - git 开发任务必须 `delivery:git` + worktree；`worktree:false` 直接拒绝。
+  - git 合并/清理任务在 base 共享目录跑，不允许再开 worktree / 复用开发树。
+  - shared 计划不能有 merge 步骤；shared 开发写任务不能出现在 git 工作区（避免绕过隔离）。
+  - 显式指定非 git 子工作区时必须 `delivery:shared`；旧调用仍按 `E_NO_WORKTREE` 提醒。
 
 ## 3. 记忆
 
@@ -114,7 +145,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 | 单任务 token | 200k（软） | `PI_HUB_TASK_MAX_TOKENS` |
 
 - `maxActive` 在 `hub_spawn` 里真正执行；人工开的主脑标签页不受它限制。
-- 子任务强制继承父会话 workspace；卡里有写工具且是 git 工作区时**强制 worktree**（传 `worktree:false` 直接报错）。
+- 子任务默认继承父会话 workspace；目标在已注册的 git 子工作区时，用 `workspaceId` 显式指定。git 交付的开发任务**强制 worktree**（传 `worktree:false` 直接报错）；merge/cleanup 在 base 共享目录；非 git 工作区用 `delivery:'shared'` 走串行。
 - 只读工作区不接写任务：写工具会被摘掉，派了也做不完。
 - 超预算只能拦下一次 `hub_send`：轮内停不了 provider 流。
 
@@ -122,10 +153,10 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/hub` | `{ tasks, agents, unread, approvals, limits }` |
+| `GET /api/hub` | `{ tasks, plans, agents, unread, approvals, limits }` |
 | `POST /api/hub/cancel` | `{ id }` |
 | `POST /api/hub/resume` | `{ id }`；对 interrupted/blocked 发一条「继续」 |
-| `GET /api/events?sessionId=hub` | `hub_task`、镜像的 `credential_request` |
+| `GET /api/events?sessionId=hub` | `hub_task`、`hub_plan`、镜像的 `credential_request` |
 | `GET /api/sessions` | 新增 `taskId / taskStatus / taskLocked` |
 
 ## 7. 重启
@@ -142,3 +173,4 @@ interrupted|blocked ──hub_send / resume──▶ running
 - 并行 fan-out、重试、后台触发。
 - 主脑自己的「组织索引」记忆。
 - 记忆保留周期与轮转。
+- 合并步骤不内置 forge 客户端：push / PR / merge 由 `stage=merge` 的执行者用 bash + `cred_use` 完成；服务端记录 PR URL、merge commit 和验证证据。固定 `agent-integrator` 岗位尚未内置，需要时由主脑 fork。
