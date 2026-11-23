@@ -47,6 +47,7 @@
 		"check:hub-inbox": "node scripts/check-hub-inbox.mjs",
 		"check:hub-decisions": "node scripts/check-hub-decisions.mjs",
 		"check:hub-ticker": "node scripts/check-hub-ticker.mjs",
+		"check:wakeme": "node scripts/check-wakeme.mjs",
 		"check:hub-budget": "node scripts/check-hub-budget.mjs",
 		"check:hub-exhausted": "node scripts/check-hub-exhausted.mjs",
 		"check:hub-aging": "node scripts/check-hub-aging.mjs",
