@@ -14,6 +14,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { SECRET_RE } from '../secrets.ts';
 
 export { DECISIONS_DIR } from '../paths.ts';
 import { DECISIONS_DIR } from '../paths.ts';
@@ -86,8 +87,6 @@ export const DECISION_LIMITS = {
 } as const;
 
 const ID_RE = /^req-[a-z0-9-]{4,40}$/;
-const SECRET_RE =
-	/(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|xoxb-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._-]{20,})/;
 
 function fail(code: string, message: string): Error {
 	return Object.assign(new Error(message), { code });

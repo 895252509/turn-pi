@@ -7,6 +7,7 @@
 import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AGENTS_DIR } from '../paths.ts';
+import { SECRET_RE } from '../secrets.ts';
 import { clip, hubError, isTaskId } from './util.ts';
 import type { TaskEvidence, TaskOutcome } from './task-store.ts';
 
@@ -14,9 +15,9 @@ import type { TaskEvidence, TaskOutcome } from './task-store.ts';
 
 /** 岗位 id 会拼进路径；CARD id 的字符集比这宽，但记忆只认安全子集。 */
 const SAFE_AGENT_ID = /^[A-Za-z0-9._-]{1,64}$/;
-/** 记忆是模型写的：像密钥的东西不落盘，别让记忆变成第二份泄漏面。 */
-export const SECRET_RE =
-	/(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|xoxb-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._-]{20,})/;
+// 记忆是模型写的：像密钥的东西不落盘。正则的唯一副本在 `server/secrets.ts`——
+// 决策、唤醒记录要挡的是同一批东西，各自抄一份就会有一份先过期。
+export { SECRET_RE };
 
 export interface MemoryEntry {
 	v: 1;

@@ -56,7 +56,7 @@ const set = new Set(names);
 ok('工具名唯一', set.size === names.length, names.join(','));
 ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify(names) === JSON.stringify([
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
-	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
+	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched', 'wake_me',
 	'hub_spawn', 'hub_plan', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel', 'hub_report', 'hub_accept', 'hub_say',
 	'hub_ask', 'hub_answer', 'hub_forward', 'hub_memory',
 ]), names.join(','));
@@ -95,6 +95,11 @@ ok('hub_memory 标记 requiresMemory（按事实注入，不写 CARD）', HUB_TO
 ok('hub_say 标记 requiresTask（班次事实，同样不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_say')?.requiresTask === true);
 ok('其余中枢工具不带 requiresTask', HUB_TOOL_META.filter((tool) => !['hub_report', 'hub_say'].includes(tool.name)).every((tool) => !tool.requiresTask));
 ok('中枢工具都在注册表且带 meta 标签', HUB_TOOL_META.every((tool) => names.includes(tool.name) && tool.kind === 'sdk' && tool.tags.includes('meta')));
+ok(
+	'wake_me 标记 notForTask 且默认关（班次会话不装，CARD 里显式开）',
+	STATIC_TOOL_META.find((tool) => tool.name === 'wake_me')?.notForTask === true &&
+		STATIC_TOOL_META.find((tool) => tool.name === 'wake_me')?.defaultOn === false,
+);
 
 const envBase = [...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_TOOL_NAMES];
 ok('默认环境工具集覆盖 PI_TOOLS + 默认自定义 + 固定出口', envBase.every((name) => DEFAULT_ENV_TOOL_NAMES.includes(name)), envBase.filter((name) => !DEFAULT_ENV_TOOL_NAMES.includes(name)).join(','));

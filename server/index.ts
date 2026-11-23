@@ -141,6 +141,7 @@ const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 
 // 前端是 Vite 构建产物：npm run build:web → web/dist
 import { createEngine } from './engine/index.ts';
 import { wireSessionContext } from './engine/wire.ts';
+import { initWakeme, stopWakeme } from './engine/wakeme.ts';
 import { PACKAGE_JSON, WEB_DIR } from './paths.ts';
 /** Turn Pi 自己的版本：读仓库根的 package.json，改版本号重启即生效；读不到就当未知。 */
 const APP_VERSION = readAppVersion();
@@ -1675,6 +1676,13 @@ for (const taskId of reconciled.closing) {
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
 }
+// 预约唤醒（wake_me）：重启后把磁盘上的记录读回来，到点在原会话里起一轮。
+// 它只用到会话层（registry / wire / prompt），所以接在 engine 侧，不进中枢。
+await initWakeme({
+	registry: chats,
+	// Session 结构上满足 WakeChat；wire 的入参更宽（事件监听 + 标签页映射），这里只借它的 id / sessionId。
+	wire: (chat) => wire(chat as unknown as Parameters<typeof wire>[0]),
+});
 // 技能生效的唯一来源是 CARD.skills；旧版的全局 selection.refs 已在 v1 迁移里搬空，
 // 迁移函数随清理删除，这里不再有启动动作。
 // 决策过期扫描不在 hub/spawn.ts 里（那会与 decisions-flow 成环），从这里注入。
@@ -1728,6 +1736,7 @@ server.listen(PORT, HOST, () => {
 function shutdown() {
 	stopScheduler();
 	stopHubTicker();
+	stopWakeme();
 	for (const set of clients.values()) {
 		for (const res of set) {
 			try {

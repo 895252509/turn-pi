@@ -83,6 +83,8 @@ docker-cli:
 # check-server-undefined：语法没问题但用了没导入的标识符（重构搬函数时的经典漏项），
 # 只有 tsc 的 TS2304 能提前抓到。
 # check-hub-budget：预算以前按墙钟算，等答案/等审批/停机都在烧钱。
+# check-wakeme：预约唤醒的记录在重启后才被读回，认领/退避/上限全靠约定；
+#   写错一处就是便条静默消失，或者把已经结束的会话叫起来。用假 registry 跑真 sweep。
 # check-chat-golden：一轮对话里「模型看到了什么 + 事件什么顺序」，用 faux provider 跑真会话。
 #   S7 要把 prompt 循环搬进 engine，没有这层快照就是盲搬。
 # check-history：历史渲染是纯函数（entries → 时间线），重构搬家时最容易漏 import，
@@ -95,6 +97,7 @@ check:
 	@node scripts/check-shared-sections.mjs
 	@node scripts/check-routes.mjs
 	@node scripts/check-hub-ticker.mjs
+	@node scripts/check-wakeme.mjs
 	@node scripts/check-hub-budget.mjs
 	@node scripts/check-hub-exhausted.mjs
 	@node scripts/check-hub-aging.mjs

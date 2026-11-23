@@ -193,6 +193,7 @@ npm run check:server-undefined # server 里用了但没导入的标识符（tsc 
 | [`docs/diff-view.md`](docs/diff-view.md) | diff 视图：提交 / 工作区 / edit 汇总 |
 | [`docs/input-triggers.md`](docs/input-triggers.md) | 输入框 `/` 命令与 `@` 会话引用 |
 | [`docs/turn-file-cards.md`](docs/turn-file-cards.md) | 轮末文件汇报卡片与 `pi-resource://` |
+| [`docs/wakeme.md`](docs/wakeme.md) | `wake_me`：改 `server/` 前预约一次重启后的唤醒 |
 | [`docs/app-shell.md`](docs/app-shell.md) | 应用外壳：三栏、上下文列、断点 |
 | [`docs/brand/`](docs/brand/) | 图标与品牌资源 |
 
