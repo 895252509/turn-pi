@@ -131,6 +131,7 @@ export type OmitReason =
 	| 'codemode-off'
 	| 'mcp-off'
 	| 'no-task'
+	| 'task-session'
 	| 'no-agent-memory'
 	| 'discovery-unavailable';
 
@@ -294,6 +295,16 @@ export function applyToolFacts(
 		else if (!allow && tools.includes(name)) {
 			tools = tools.filter((tool) => tool !== name);
 			omitted.push({ name, reason: 'no-task' });
+		}
+	}
+
+	// 反向事实：`notForTask` 的工具不给班次会话（例如 wake_me：重启中断的班次由主脑
+	// `hub_send` 续跑，自己预约唤醒会绕过中枢的任务状态机）。
+	if (facts.taskId) {
+		for (const name of [...tools]) {
+			if (!byName.get(name)?.notForTask) continue;
+			tools = tools.filter((tool) => tool !== name);
+			omitted.push({ name, reason: 'task-session' });
 		}
 	}
 

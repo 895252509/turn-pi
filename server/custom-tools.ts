@@ -24,6 +24,7 @@ import {
 	storeFetchedContent,
 } from './content-store.ts';
 import { HUB_TOOL_META, createHubTools } from './hub-tools.ts';
+import { WAKE_LIMITS, scheduleWake } from './wake-store.ts';
 import { withToolName, type ToolMeta } from './tool-types.ts';
 
 /** 自定义工具拿到的会话事实。注册表用 stub，真会话由 Session 注入。 */
@@ -218,6 +219,38 @@ const readFetchedMeta = {
 	defaultOn: true,
 } satisfies ToolMeta;
 
+const WAKE_ME_GUIDELINES = [
+	'wake_me 只用于这一轮会改 `server/**`、并且改动会让 `node --watch` 重启进程（当前这一轮会被一起杀掉）的情况；改文档、前端、聊天不需要它。',
+	'wake_me 的 prompt 写给重启后的自己：接着做什么、按什么判据验收、怎么确认服务真的起来了。',
+	'wake_me 的延迟按重启耗时估：容器里 `node --watch` 通常几秒就起来，给 60–120 秒；不要给 5 秒，也不要拿它当定时器。超出 10–3600 的会被夹到边界。',
+	'wake_me 同一会话只有一条，再调会覆盖上一条；它不排队，别用它实现「过一会儿提醒我」这种轮询。',
+	'wake_me 不保证送达：语法 / 编译错误让服务起不来时，这条永远等不到重启，也就永远不来。改完先跑一次 `scripts/check-server.mjs`。',
+];
+
+const wakeMeMeta = {
+	name: 'wake_me',
+	label: 'Wake this session after a restart',
+	description:
+		'Schedule one note to yourself for after the next server restart (editing server/** restarts the process and kills this turn). '
+		+ 'The note is written to disk, so the restarted process delivers it back into this session and starts a new turn. '
+		+ 'One pending note per session: calling again replaces it.',
+	promptSnippet: 'schedule a note to be delivered after the next server restart',
+	promptGuidelines: WAKE_ME_GUIDELINES,
+	parameters: Type.Object({
+		delaySeconds: Type.Number({
+			description: 'Seconds from now until the note is delivered. Clamped to 10–3600.',
+		}),
+		prompt: Type.String({
+			description: 'What to do after the restart (≤2000 chars). No secrets: the record is a file on disk.',
+		}),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+	/** 班次会话的重启续跑归中枢（hub_send），不给自己预约唤醒。 */
+	notForTask: true,
+} satisfies ToolMeta;
+
 /** 归一化前的元数据：只给 `check-tools` 断言"每条规则都点了自己的名字"。 */
 const RAW_TOOL_META: ToolMeta[] = [
 	credListMeta,
@@ -226,6 +259,7 @@ const RAW_TOOL_META: ToolMeta[] = [
 	webSearchMeta,
 	webFetchMeta,
 	readFetchedMeta,
+	wakeMeMeta,
 	...HUB_TOOL_META,
 	// 注册表与执行器共用同一份元数据：guideline 的"点名"归一化在这里做一次，
 	// 两边就不会出现"页面看到的规则"和"模型看到的规则"不一样。
@@ -391,6 +425,42 @@ export function createCustomTools(host: CustomToolHost) {
 		},
 	};
 
+	const wakeMe = {
+		...wakeMeMeta,
+		async execute(_toolCallId: string, params: any) {
+			// 班次会话不该有它（装配时已按 notForTask 摘掉）；直调也拒：重启续跑归主脑。
+			if (host.taskId) throw new Error('班次会话没有 wake_me：重启中断的任务由主脑用 hub_send 续跑');
+			const scheduled = await scheduleWake({
+				sessionId: host.sessionId,
+				agent: host.agentId,
+				domain: host.domain,
+				delaySeconds: Number(params?.delaySeconds),
+				prompt: String(params?.prompt ?? ''),
+			});
+			const { record, replaced } = scheduled;
+			const seconds = Math.round((record.dueAt - record.createdAt) / 1000);
+			const clamped = seconds !== Math.round(Number(params?.delaySeconds) || 0);
+			return {
+				content: [
+					{
+						type: 'text',
+						text: [
+							`已预约：${new Date(record.dueAt).toISOString()}（约 ${seconds} 秒后）唤醒本会话${replaced ? '，覆盖了上一条' : ''}。`,
+							clamped ? `延迟夹到了 ${seconds} 秒（允许 ${WAKE_LIMITS.minDelayMs / 1000}–${WAKE_LIMITS.maxDelayMs / 1000} 秒）。` : '',
+							'记录在 `runtime/wakes/` 里：进程重启后会由新进程到点投递，不依赖这一轮活着。',
+							'改完 `server/` 先做一次语法自检：起不来的服务不会来叫醒你。',
+						]
+							.filter(Boolean)
+							.join('\n'),
+					},
+				],
+				details: undefined,
+			};
+		},
+	};
+
 	// 真注册给 SDK 的工具也过一遍归一化：写 guideline 时忘了点名，这里兜住。
-	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, ...createHubTools(host)].map(withToolName);
+	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, wakeMe, ...createHubTools(host)].map(
+		withToolName,
+	);
 }

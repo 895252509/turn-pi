@@ -32,6 +32,14 @@ export const PLANS_DIR = join(HUB_DIR, 'plans');
 export const INBOX_DIR = join(HUB_DIR, 'inbox');
 export const DECISIONS_DIR = resolve(process.env.PI_HUB_DECISIONS_DIR ?? join(HUB_DIR, 'decisions'));
 
+/**
+ * 预约唤醒记录（`wake_me`）：`<runtime>/wakes/<sessionId>.json`。
+ *
+ * 不在 `hub/` 下：唤醒是会话层的事（重启后把便条送回会话），与任务 / 收件箱无关，
+ * 班次会话也拿不到这个工具。
+ */
+export const WAKES_DIR = resolve(process.env.PI_WAKES_DIR ?? join(RUNTIME_DIR, 'wakes'));
+
 /** 工具发现段的持久缓存。 */
 export const TOOLS_CACHE_FILE = resolve(process.env.PI_TOOLS_CACHE_FILE ?? join(RUNTIME_DIR, 'tools-cache.json'));
 export const TOOL_AUDIT_FILE = resolve(process.env.PI_TOOL_AUDIT_FILE ?? join(RUNTIME_DIR, 'tool-audit.jsonl'));
