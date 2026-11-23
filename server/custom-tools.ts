@@ -220,28 +220,29 @@ const readFetchedMeta = {
 } satisfies ToolMeta;
 
 const WAKE_ME_GUIDELINES = [
-	'wake_me 只用于这一轮会改 `server/**`、并且改动会让 `node --watch` 重启进程（当前这一轮会被一起杀掉）的情况；改文档、前端、聊天不需要它。',
-	'wake_me 的 prompt 写给重启后的自己：接着做什么、按什么判据验收、怎么确认服务真的起来了。',
-	'wake_me 的延迟按重启耗时估：容器里 `node --watch` 通常几秒就起来，给 60–120 秒；不要给 5 秒，也不要拿它当定时器。超出 10–3600 的会被夹到边界。',
-	'wake_me 同一会话只有一条，再调会覆盖上一条；它不排队，别用它实现「过一会儿提醒我」这种轮询。',
-	'wake_me 不保证送达：语法 / 编译错误让服务起不来时，这条永远等不到重启，也就永远不来。改完先跑一次 `scripts/check-server.mjs`。',
+	'wake_me 是「到点把一条便条送回本会话」的通用通道：到点起一轮，prompt 就是那一轮的输入。两个典型用法：改 `server/**` 前预约重启后的续跑；模型自己续约的定时任务（每轮末尾再约下一次）。',
+	'wake_me 是最后一个动作，不是第一个：延迟要盖住「从现在到这一轮结束」，不是「重启要多久」（重启本身 1–3 秒）。活没干完就醒等于白醒一次——同会话再调会覆盖，补不回来。',
+	'wake_me 的定时用法：真实间隔 = delaySeconds + 本轮耗时（再加 0–1 秒扫描误差）。要每 10 分钟一次就写 600 减去本轮平均用时；prompt 里必须写明「这一轮做完后自己再调一次 wake_me」，服务端不会替你重复——不续约，链就断在第一轮。',
+	'wake_me 改 `server/**` 的用法：`node --watch` 一存盘就重启、这一轮当场结束，所以把改动攒到一次落盘，落盘前再预约；落盘前能跑就先跑 `scripts/check-server.mjs`，起不来的服务不会来叫醒你。',
+	'wake_me 的 prompt 写给「到点后的自己」：做什么、按什么判据验收，别写「等一会儿再说」这种没有落点的话。',
+	'wake_me 同一会话只有一条记录（再调覆盖，不是队列），延迟 10–3600 秒；at-most-once：认领后进程退出这条就丢，定时链断了不会补跑；班次会话没有这个工具。',
 ];
 
 const wakeMeMeta = {
 	name: 'wake_me',
-	label: 'Wake this session after a restart',
+	label: 'Wake this session at a set time',
 	description:
-		'Schedule one note to yourself for after the next server restart (editing server/** restarts the process and kills this turn). '
-		+ 'The note is written to disk, so the restarted process delivers it back into this session and starts a new turn. '
-		+ 'One pending note per session: calling again replaces it.',
-	promptSnippet: 'schedule a note to be delivered after the next server restart',
+		'Schedule one note to yourself and have it delivered into this session when the delay is up: it starts a new turn with your note as its prompt. '
+		+ 'Use it to resume after a restart, or as the building block of a self-scheduled repeating task (arm the next one at the end of each turn). '
+		+ 'The note is a file on disk, so it survives a process restart. One pending note per session: calling again replaces it.',
+	promptSnippet: 'schedule a note to be delivered into this session in N seconds',
 	promptGuidelines: WAKE_ME_GUIDELINES,
 	parameters: Type.Object({
 		delaySeconds: Type.Number({
 			description: 'Seconds from now until the note is delivered. Clamped to 10–3600.',
 		}),
 		prompt: Type.String({
-			description: 'What to do after the restart (≤2000 chars). No secrets: the record is a file on disk.',
+			description: 'What to do when it fires (≤2000 chars). No secrets: the record is a file on disk.',
 		}),
 	}),
 	kind: 'sdk',

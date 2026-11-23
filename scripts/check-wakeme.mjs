@@ -94,8 +94,12 @@ const wire = (chat) => fake.upgrades.push(chat.sessionId);
 
 const deps = { registry, wire };
 const base = Date.now();
-// 开机：从空目录开始，起 5 秒一轮的 sweep（测试里直接调 sweepWakes，不等定时器）。
+// 开机：从空目录开始，起 1 秒一轮的 sweep（测试里直接调 sweepWakes，不等定时器）。
 await wakeme.initWakeme(deps, base);
+
+await ok('sweep 间隔 ≤1s：定时用法要秒级精度', async () => {
+	assert.ok(wakeme.WAKE_SWEEP_MS <= 1_000, `WAKE_SWEEP_MS=${wakeme.WAKE_SWEEP_MS}`);
+});
 
 await ok('预约落盘：文件名是 sessionId，延迟按秒算', async () => {
 	const now = base;
@@ -240,7 +244,8 @@ await ok('没重启也投递，但文案要说清楚（不静默丢）', async (
 	const chat = makeChat('s-same-boot');
 	fake.chats.set('s-same-boot', chat);
 	assert.deepEqual(await wakeme.sweepWakes(now + 10_000), ['s-same-boot']);
-	assert.ok(chat.prompts[0].text.includes('没有检测到进程重启'), chat.prompts[0].text);
+	assert.ok(chat.prompts[0].text.includes('没有观察到进程重启'), chat.prompts[0].text);
+	assert.ok(!chat.prompts[0].text.includes('改动可能没触发'), '定时唤醒不能被说成「改动没生效」');
 });
 
 await ok('活着的会话直接用 find，不去重开会话', async () => {

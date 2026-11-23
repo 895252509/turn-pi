@@ -1,5 +1,5 @@
 /**
- * 预约唤醒的投递端（工具 `wake_me`）：开机补臂 + 每 5 秒扫一次 + 到点把便条送回会话。
+ * 预约唤醒的投递端（工具 `wake_me`）：开机补臂 + 每 1 秒扫一次 + 到点把便条送回会话。
  *
  * 为什么在 engine 而不是 hub：到点要做两件只有会话层能做的事——
  * 「按 sessionId 从磁盘把会话捞回来」（`registry.open`）和「prompt 它」（`Session.prompt`）。
@@ -51,8 +51,14 @@ export interface WakemeDeps {
 	wire(chat: WakeChat): void;
 }
 
-/** 扫描间隔：到点误差最多 5 秒，对「重启后继续」这种粒度足够，也不值得更密。 */
-export const WAKE_SWEEP_MS = 5_000;
+/**
+ * 扫描间隔：到点误差 0–1 秒。
+ *
+ * 定时用法（模型每轮末尾自己续约）要的是秒级精度：5 秒一轮的误差会一点点吃掉间隔，
+ * 而且「600 秒减掉本轮耗时」这种估算也会被这 5 秒带偏。1 秒一轮并不贵——`dueWakes`
+ * 只过滤内存索引，只有真到点才碰磁盘认领，单飞保证上一轮没跑完时不会叠第二轮。
+ */
+export const WAKE_SWEEP_MS = 1_000;
 
 let deps: WakemeDeps | undefined;
 let timer: ReturnType<typeof setInterval> | undefined;
@@ -167,7 +173,9 @@ export function renderWakePrompt(record: WakeRecord, info: WakePromptInfo): stri
 			`服务在约 ${seconds} 秒前重启过（预约时 boot=${record.bootId}，现在 ${info.bootId}）。`,
 		);
 	} else {
-		lines.push('本次没有检测到进程重启（boot 未变）：改动可能没触发 `node --watch`。');
+		// 定时唤醒是正当用法，别写成「没重启 = 改动没生效」：这行只报事实，
+		// 要不要先确认服务在跑，由模型按自己留的 prompt 判断。
+		lines.push('本次没有观察到进程重启（boot 未变：定时唤醒，或改动没触发 `node --watch`）。');
 	}
 	lines.push('你当时留的提示词：', record.prompt, '', '（这条是定时器送达的提醒，不是用户新发的消息。）');
 	return lines.join('\n');
