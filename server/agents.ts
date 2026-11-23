@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { AGENT_DIR } from './paths.ts';
-import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
+import { MODEL_ID, PINNED_TOOLS, PROVIDER } from './agent-defaults.ts';
 import type { AgentCard, AgentCardSpec, AgentToolInfo, AgentPreview, PreviewFacts } from './agent-types.ts';
 import { ENV_AGENT_ID } from './agent-types.ts';
 import {
@@ -20,7 +20,6 @@ import {
 } from './agent-spec.ts';
 import { availableSkills } from './skill-blocks.ts';
 import { loadSkillComposition } from './skills.ts';
-import { MCP_ENABLED } from './mcp.ts';
 import { getRuntime } from './model-runtime.ts';
 import { cachedToolSpecs } from './tool-discovery.ts';
 import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
@@ -54,6 +53,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	const codemode = asString((input as any).codemode) === 'on' ? 'on' : 'auto';
 	const asTask = facts.task === true;
 	const modelKey = asString(input.model) || `${PROVIDER}/${MODEL_ID}`;
+	// 模型解析失败是 400，不是 degraded：预览不调模型，凭据问题通常不会在这里暴露。
 	const runtime = await getRuntime();
 	const [provider, ...rest] = modelKey.split('/');
 	const model = runtime.getModel(provider, rest.join('/'));
@@ -125,6 +125,7 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	// 与真会话同一条装配路径：facts 未知（还没选工作区）用 null，不用 false。
 	const registry = cachedToolSpecs();
 	const kind = asString((input as any).kind) || undefined;
+	// 预览没有工作区上下文：cwd 固定用服务端默认值，不按真实工作区伪造。
 	const resolved = resolveAssembly({
 		card: { ...(input as any), id },
 		agentId: id,

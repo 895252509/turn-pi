@@ -1350,7 +1350,7 @@ export function AgentsView() {
 						</details>
 
 						<details className="agents-preview-block">
-							<summary>工具 schema（发给模型的 JSON）</summary>
+							<summary>工具 schema（发给模型的 JSON，不含固定工具）</summary>
 							<pre className="agents-pre">{preview.toolsText}</pre>
 						</details>
 

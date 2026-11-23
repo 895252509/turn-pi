@@ -3,7 +3,7 @@
 > 状态：**已实现**（服务端 + Agent 页；worktree 段已从强制替换迁到段）。
 > 范围：CARD → spec 的字段契约；提示词段的注册/覆盖/缓存语义；`docs` / `agent` 段进 spec；worktree 段迁移。
 > 前置：`docs/superpowers/specs/2026-11-10-agent-unification-design.md`（工具入口唯一、环境卡、装配审计，已落地）、`docs/agent-templates.md`（CARD 序列化格式）。
-> 本文替换 `server/agent-spec.ts:11` 里那条指向不存在的 `docs/agent-spec.md` 的引用 —— 那份文件从来没写过，代码注释里的 §3 / §4 / §6 就是这个文档。
+> 实现入口见 §2 与 §5.3；行号会漂移，优先认符号名。
 
 ---
 
@@ -17,19 +17,22 @@
 
 ## 2. 现状
 
-已接线：
+已接线（live 与 dry-run 共用 `server/agent-assembly.ts`）：
 
 | 入口 | 用到的部分 |
 |---|---|
-| `server/chat.ts:1994` | `resolveAgentSpec` → `specLoaderOptions` → `createSessionLoader` |
-| `server/agents.ts:843` (`previewAgent`) | 同上 + `createAgentSession`（dry-run，`SessionManager.inMemory()`） |
-| `server/chat.ts:2049` | `specFingerprint` → `assemblyHash`，只比对、不恢复 |
+| `server/engine/session.ts`（`Session.init`） | `resolveAssembly` → `createAssemblySession`；`specLoaderOptions` → `createSessionLoader` |
+| `server/agents.ts`（`previewAgent`） | 同一条路径；`SessionManager.inMemory()` + stub host，读 `session.systemPrompt` |
+| `server/engine/session.ts`（装配审计） | `specFingerprint` → `assemblyHash`，只比对、不恢复 |
 
-未接线（本文要做的）：
+已接线细节：
 
-- `SECTIONS` 注册表是**空的**（`server/agent-spec.ts:53`），`specSections()` / `createSpecSectionsApplier()` 只有 `scripts/check-agent-spec.mjs` 在调。
-- `resolveAgentSpec` 把 `sections` 写死成 `[]`（`server/agent-spec.ts:165`），CARD 没有对应字段，`parseCard` / `serializeCard` 也不认它。
-- `specLoaderOptions` 不传 `extraFactories`，`previewAgent` 那边同样没有——段只在真会话里能挂上，而真会话目前也没挂。
+- `SECTIONS` 由 `server/prompt-sections.ts` 的 `SECTION_TEXT` 注册（当前 `docs` / `agent`）；共享段由 `server/shared-sections.ts` 启动时注册进同一张表。
+- `resolveAgentSpec` 已映射 `sections` / `sectionTexts`，`parseCard` / `serializeCard` 也认这两个字段。
+- `createAssemblySession` 在 live / dry-run 都挂 `createSpecSectionsApplier(sectionTable)`；live 额外挂注入器。
+- `specLoaderOptions` 已透传 `extraFactories`，段表能进 loader。
+
+仍未从 CARD frontmatter 解析的只有 `systemPrompt` / `excludeTools` / `customTools` / `extensions`（见 §4）。
 
 ## 3. 提示词段机制
 
@@ -72,13 +75,13 @@
 | CARD 字段 | spec 字段 | 落到哪 | 状态 |
 |---|---|---|---|
 | `tools` | `tools` | `createAgentSession({ tools })` allowlist | 已接线 |
-| — | `excludeTools` | allowlist 减法（环境限制，非岗位选择） | 未实现 |
-| — | `customTools` | `createAgentSession({ customTools })`；`null` = 现状全开 | 未实现 |
+| — | `excludeTools` | allowlist 减法（环境限制，非岗位选择） | 装配已支持；CARD 不是字段 |
+| — | `customTools` | `createAgentSession({ customTools })`；`null` = 现状全开 | CARD 不是字段；4 个可选工具当前恒开 |
 | `skills` | `skills` | `additionalSkillPaths`（按 `id@sha256` 钉版本） | 已接线 |
 | 正文 | `prompt` | `appendSystemPrompt[0]` → `<addendum>` | 已接线 |
-| — | `systemPrompt` | 整份替换（`systemPromptOverride`） | 未实现 |
-| **`sections`** | **`sections`** | **`systemPromptOptions.sections`（同名覆盖）** | **本文** |
-| — | `extensions` | `extensionFactories` | 未实现 |
+| — | `systemPrompt` | 整份替换（`systemPromptOverride`） | 未实现；CARD 不是字段 |
+| **`sections`** | **`sections`** | **`systemPromptOptions.sections`（同名覆盖）** | **已接线** |
+| — | `extensions` | `extensionFactories` | 未实现；CARD 不是字段（codemode 由会话 mode 控制） |
 | `model` | `model` | `createAgentSession({ model })` | 已接线 |
 | `thinking` | `thinking` | `createAgentSession({ thinkingLevel })` | 已接线 |
 
@@ -116,10 +119,10 @@ CARD.sections → resolveAgentSpec → spec.sections
              → specSections(spec, facts)          // 建会话时渲染一次（静态段，facts 不用）
              + worktreeSections(cwd)              // 会话事实段（不在 CARD 里）
              → createSpecSectionsApplier(table)   // 冻结表，每轮原样写回 systemPromptOptions.sections
-             → extraFactories                     // chat.ts 与 previewAgent 各接一次
+             → extraFactories                     // createAssemblySession 统一挂 applier
 ```
 
-`chat.ts` 的 `extraFactories` 现在是 `[injector, createSpecSectionsApplier(sectionTable)]`；`previewAgent` 也挂同一个 applier（dry-run 里不触发 `before_agent_start`），并在 `setActiveToolsByName` 之后把同一份冻结表写进 dry-run 的 base options、用 `session.systemPrompt` 重算一次全文（见 §5.4）。挂同一个 applier 是为了"装配路径只有一条"。
+`createAssemblySession` 统一把 `createSpecSectionsApplier(sectionTable)` 追加进 `extraFactories`；live 的 `Session.init` 再额外传注入器，`previewAgent` 不挂监听器。`previewAgent` 在 `setActiveToolsByName` 之后把同一份冻结表写进 dry-run 的 base options、用 `session.systemPrompt` 重算一次全文（见 §5.4）。挂同一个 applier 是为了"装配路径只有一条"。
 
 ### 5.4 预览能看到什么
 
@@ -152,7 +155,7 @@ CARD.sections → resolveAgentSpec → spec.sections
 
 - **段文本是全局的**。CARD 只带段名不带正文（§5.2 的反漂移约束），所以所有勾了 `docs` 的卡拿到的是同一份文本。想「A 卡用完整文档地图、B 卡只留一句话」需要另加一个 spec 字段来选渲染器（例如 `docs: full|brief`），当前不做。
 - **删不掉内置 `<docs>`**。`buildSystemPromptSections` 在非 `customPrompt` 分支里无条件写 `promptSections.docs`；自定义段只是「同名赋值」，`''` 和纯空白都会被 `if (content)` 跳过，等于没写（实测 `sections: { docs: '' }` 仍然是 pi 原文）。要彻底没有 `<docs>`，只有 `customPrompt` / `forceSystemPrompt` 整份替换——代价是 `<tools>` / `<rules>` 一起丢——或者等 pi 上游提供「删除内置段」的语义。
-- **首句 `preamble` 不可覆盖**。`preamble` 是 SDK 保留段名，写进 `sections` 直接抛 `Invalid system prompt section name: preamble`；`You are a coding assistant running inside pi…` 这句只能随整份替换一起换。`AgentSpec.systemPrompt` 字段是为整份替换预留的，但 `specLoaderOptions` 还没接线（见 §2 未接线表）。
+- **首句 `preamble` 不可覆盖**。`preamble` 是 SDK 保留段名，写进 `sections` 直接抛 `Invalid system prompt section name: preamble`；`You are a coding assistant running inside pi…` 这句只能随整份替换一起换。`AgentSpec.systemPrompt` 字段是为整份替换预留的，但 CARD 还没有对应字段，`specLoaderOptions` 也没透传 `systemPromptOverride`；目前恒为 `null`。
 
 ## 5.6 卡自定义段：`sectionTexts`
 
@@ -199,7 +202,7 @@ sectionTexts:
 
 段文本进指纹这条也已经在断言里：改 `prompt-sections.ts` 里的一句话 → 指纹变，所有会话报「装配变了」（这是想要的：换的是 agent 本身）。
 
-`scripts/check-assembly.mjs`（真会话，关 MCP）：把 CARD 声明段后的真会话 `systemPrompt` 与段表对比——**注意它比的是基线**，段在 run 时才进请求，所以这条断言只钉「段没被塞进 `appendSystemPrompt`」，不能钉合并结果。真实合并由 `createSpecSectionsApplier` 的单元断言 + 一次手工会话验证覆盖（在段里写一句带版本号的标记，跑一轮后从 payload 里 grep）。
+`scripts/check-assembly.mjs`（真会话，关 MCP）：用 `Session.create` 建真会话，和 `specLoaderOptions` 直接建的 dry-run 会话比较 `systemPrompt` 逐字节。当前 fixture 不声明段，所以这条钉的是 **prompt + 技能 + codemode 的基线**；段的合并由 `check:agent-spec` 的预览侧断言覆盖。
 
 预览侧的合并也在 `check:agent-spec` 里钉住（5 项）：`docs` 原位覆盖、全文不再出现 pi 文档指针、`agent` 追加、顺序（`docs` 在 `<cwd>` 前、`agent` 在 `<cwd>` 后）、冻结段表仍然单独返回。
 
@@ -207,17 +210,17 @@ sectionTexts:
 
 迁移前：`createWorktreeGuidanceExtension` 在 `before_agent_start` 里返回 `{ systemPrompt }`，SDK 直接写 `currentOptions.forceSystemPrompt`（`runner.js:1147`）→ **整份强制替换**，靠 `WORKTREE_PROMPT_MARKER` 去重。结构上退化了：没有独立段、不享受 diff、每轮读 `event.systemPrompt`（**会触发整份 prompt 渲染**）再拼字符串，也看不见 spec 的世界（预览/指纹/fork 都不认它）。
 
-迁移后：`server/worktree-guidance.ts` 导出 `worktreeSections(cwd, mode)`，返回 `{}` 或 `{ worktree: buildWorktreePrompt(...) }`；`chat.ts` 把它并进段表交给同一个 applier。`forceSystemPrompt` 返回值和 marker 去重都删了（marker 保留为段首句，检查脚本还用它断言）。
+迁移后：`server/worktree-guidance.ts` 导出 `worktreeSections(cwd, mode)`，返回 `{}` 或 `{ worktree: buildWorktreePrompt(...) }`；`engine/session.ts` 把它并进段表交给同一个 applier。`forceSystemPrompt` 返回值和 marker 去重都删了（marker 保留为段首句，检查脚本还用它断言）。
 
 段名 `worktree`，渲染函数就是 `buildWorktreePrompt`。
 
-**为什么当初没进段（留档）**：`agent-spec.ts:53` 那句注释是唯一留下的理由——「空表 + 未知名字直接报错，好过留一段谁都说不清是否生效的文本」。当时 sections 链没接线，注册进去文本也送不达 prompt；加上注入条件是逐 run 的会话事实（cwd 可能在 `init` 后被改写）、还需要幂等去重，扩展改 `systemPrompt` 是当时唯一能真送达的路。`SpecFacts` 里预留的 `worktreePath / branch / baseRef` 说明后来已经打算搬（那是推断，不是记录：git 只有一个 squash commit，没有逐文件历史）。现在可以搬的依据是 §3.2：cwd 在 `chat.ts:1865` 就定稿了，不需要逐 run 重算。
+**为什么当初没进段（留档）**：`agent-spec.ts:53` 那句注释是唯一留下的理由——「空表 + 未知名字直接报错，好过留一段谁都说不清是否生效的文本」。当时 sections 链没接线，注册进去文本也送不达 prompt；加上注入条件是逐 run 的会话事实（cwd 可能在 `init` 后被改写）、还需要幂等去重，扩展改 `systemPrompt` 是当时唯一能真送达的路。`SpecFacts` 里预留的 `worktreePath / branch / baseRef` 说明后来已经打算搬（那是推断，不是记录：git 只有一个 squash commit，没有逐文件历史）。现在可以搬的依据是 §3.2：cwd 在 `Session.init` 里就定稿了，不需要逐 run 重算。
 
 归类（§3.1 的表）：**「条件出现」+ 「身份/环境」**——普通会话没有这个段；worktree 会话内它是冻结的。
 
 四件事：
 
-1. **判定与渲染都在建会话时**，不是首个 run。`Chat.init` 在 `server/chat.ts:1865` 已经把 cwd 定稿（`sessionManager.getCwd()`），之后才建 loader（`:1994`），所以 `worktreeForCwd(this.cwd)` 在那一刻就是最终值。把 `cwd: () => this.cwd` 的函数式写法收掉，直接用值。
+1. **判定与渲染都在建会话时**，不是首个 run。`Session.init` 在 `server/engine/session.ts` 已经把 cwd 定稿（`sessionManager.getCwd()`），之后才建 loader，所以 `worktreeForCwd(this.cwd)` 在那一刻就是最终值。把 `cwd: () => this.cwd` 的函数式写法收掉，直接用值。
 2. **worktree 状态变化不反映进段**。worktree 被删、状态从 `ready` 变成 `missing`，段文本不变（它描述的是「你将在这个检出里工作」，中途改会让模型前后矛盾）。需要提醒时发尾部 custom message，不改段——一次 miss 换不来这点信息。
 3. **指纹不吃会话事实**。`specFingerprint` 只看 CARD 声明的段**名**和它们的文本；worktree 段不在 `spec.sections` 里，既不参与指纹也不参与段文本 hash。
 4. **策略仍是会话事实**。`worktreeNotes` 的 `auto|off` 不进 spec；`worktreeSections` 接 mode 参数，`off` 时返回 `{}` → 段不存在 → 零成本。
@@ -231,9 +234,12 @@ sectionTexts:
 | `server/prompt-sections.ts` | 新建：`docs` / `agent` 段文本（纯常量）；头部说明卡自定义段 / 共享段的边界 |
 | `server/shared-sections.ts` | 共享段读写（`prompt-sections.json`）、启动注册、名字 / 正文校验 |
 | `server/agent-spec.ts` | 注册 `SECTIONS`；`SESSION_FACT_SECTIONS`；`resolveAgentSpec` 映射 `sections` / `sectionTexts`；指纹并入段文本 hash |
-| `server/agents.ts` | `AgentCard.sections?` / `sectionTexts?`、`parseCard` / `serializeCard` / `normalizeForWrite`、`mergeDiff` / `mergeApply` 加 `sections` / `sectionTexts`、`previewAgent` 挂 applier + 返回 `sections` |
+| `server/agent-types.ts` | `AgentCard.sections?` / `sectionTexts?` |
+| `server/agent-cards.ts` | `parseCard` / `serializeCard` / `normalizeForWrite`、`mergeDiff` / `mergeApply` 加 `sections` / `sectionTexts` |
+| `server/agent-assembly.ts` | live / dry-run 共用装配；统一挂 `createSpecSectionsApplier` |
+| `server/agents.ts` | `previewAgent` 走 `agent-assembly`，返回合并后的 `system` 与冻结段表 |
 | `server/index.ts` | `GET /api/agents` 返回 `promptSections`（内置名单）+ `sharedSections`；共享段增删改 / 升级路由 |
-| `server/chat.ts` | `extraFactories` 换成 `createSpecSectionsApplier(specSections + worktreeSections)` |
+| `server/engine/session.ts` | `Session.init` 走 `resolveAssembly` / `createAssemblySession`；段表并入 worktree 段 |
 | `web/src/lib/types.ts` | `AgentSummary.sections?`、`AgentPreview.sections` |
 | `web/src/components/AgentsView.tsx` | 段多选 + 预览里的段文本面板 |
 | `server/worktree-guidance.ts` | `worktreeSections()` 取代扩展；删 `forceSystemPrompt` 路径 |

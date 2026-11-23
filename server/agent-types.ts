@@ -67,6 +67,7 @@ export interface AgentToolInfo {
  *
  * 目前只暴露一个开关：是不是主脑派出去的班次。其余事实（只读工作区 / MCP 开关）
  * 在 Agent 页还没选工作区，做成勾选就是假精确，所以只在页面上提示。
+ * `cwd` 也不做开关：预览没有工作区上下文，固定用服务端默认值（`process.cwd()`）。
  */
 export interface PreviewFacts {
 	/** true = 班次会话（多一个 `hub_report`，首条消息是任务）。默认 = 人开的会话。 */
@@ -78,17 +79,18 @@ export interface AgentPreview {
 	model: string;
 	thinking: string;
 	contextWindow: number;
-	/** 真实生效的系统提示词（SDK 基线 + CARD 正文 + codemode 强制段） */
+	/** 真实生效的系统提示词（SDK 基线 + CARD 正文 + CARD 段 + codemode 强制段） */
 	system: string;
+	/** 发给模型的非固定工具 schema JSON；固定出口单独列在 `pinnedTools` */
 	toolsText: string;
-	/** 实际生效的工具（含固定出口），与 `activeTools` 同源 */
+	/** 实际生效的非固定工具及 schema token；固定出口单独列在 `pinnedTools` */
 	tools: { name: string; tokens: number }[];
 	/**
 	 * 会被写进 `systemPromptOptions.sections` 的段（CARD 声明的）。
 	 *
-	 * 为什么不拼进 `system`：pi 没有公开的 renderer，dry-run 会话也拿不到 `BuildSystemPromptOptions`，
-	 * 段只能在 `before_agent_start` 时写回（见 docs/agent-spec.md §5.4）。页面单独展示它们，
-	 * 而不是在 `system` 里重建一份合并结果（拼两遍必然分叉）。
+	 * dry-run 不跑 run，`before_agent_start` 不会触发；`previewAgent` 把同一份段表写进
+	 * `_baseSystemPromptOptions` 后用 `session.systemPrompt` 重算，所以这些段已经合并进
+	 * `system`。这里保留结构化副本，页面用来单独展示段名/正文，不必再从全文反解析。
 	 */
 	sections: { name: string; text: string }[];
 	activeTools: string[];

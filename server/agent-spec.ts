@@ -8,8 +8,9 @@
  *   - 这里只做**翻译**：不读盘、不建会话、不碰模型。盘上的东西（技能路径、worktree 事实）
  *     由调用方通过 `SpecContext` 传进来，所以它能在 CI 里跑，也能被逐字节对比。
  *
- * 设计基线见 docs/agent-spec.md。**本文件尚未接进运行时**：`Session.init` / `previewAgent`
- * 仍走原路径，等 `npm run check:agent-spec` 的逐字节对比全绿后才换入口（回滚 = 改回一行）。
+ * 设计基线见 docs/agent-spec.md。**已接进装配路径**：`Session.init` / `previewAgent`
+ * 都经 `agent-assembly.ts` 调 `resolveAgentSpec` / `specLoaderOptions` / `specSections`；
+ * `npm run check:agent-spec` 的逐字节对比钉住等价。
  */
 
 import { createHash } from 'node:crypto';
@@ -163,8 +164,8 @@ function normalizeSectionTexts(value: unknown): Record<string, string> {
 /**
  * CARD → spec。纯函数：同样的 CARD 永远得到同样的 spec。
  *
- * 现在只映射已经存在的字段；`systemPrompt / sections / excludeTools / customTools / extensions`
- * 在 CARD 里还没有对应 key（见 docs/agent-spec.md §4 的"未实现"列），所以给默认值，
+ * `sections` / `sectionTexts` 已映射；`systemPrompt / excludeTools / customTools / extensions`
+ * 在 CARD 里还没有对应 key（见 docs/agent-spec.md §4），所以给默认值。
  * 默认值必须与旧路径等价 —— 逐字节对比（check:agent-spec）就是用来钉死这句话的。
  */
 export type AgentCardLike = Partial<AgentCard> & { id: string };
@@ -319,7 +320,7 @@ export function createSpecSectionsApplier(sections: Record<string, string>): (pi
 }
 
 /**
- * spec → `createSessionLoader` 入参。与 `Session.init` / `previewAgent` 里的拼装逐字节对齐：
+ * spec → `createSessionLoader` 入参。live / dry-run 都走这里（`createAssemblySession`）：
  * 同样的 spec + 同样的会话事实，必须得到同样的 systemPrompt。
  */
 export function specLoaderOptions(
@@ -330,7 +331,8 @@ export function specLoaderOptions(
 	// codemode 的强制段由 createSessionLoader 统一追加，这里不重复拼：
 	// 两处各拼一次就多一段，而提示词重复是那种"看起来也能跑"的 bug。
 	// 注意：`systemPrompt`（整份替换）要落到 loader 的 `systemPromptOverride`，
-	// 而 `SessionLoaderOptions` 目前没透传它 —— 接运行时的时候补一行，别在这里假装支持。
+	// 而 `SessionLoaderOptions` 目前没透传它；CARD 也还没有整份替换字段。
+	// 将来接的时候补一行，别在这里假装支持。
 	return {
 		cwd: ctx.cwd,
 		agentDir: ctx.agentDir,

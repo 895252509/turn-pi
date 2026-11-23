@@ -2,6 +2,7 @@
 
 > 状态：**S0–S6 全部完成**（2026-11-20）。barrel 已删除，见 §11。
 > 基线提交：`cf4cbd9`（文中行号会随代码漂移，符号名稳定）
+> 读法：§2 是**重构前**现状快照；§3.2 已按当前 `AssemblyInput` 校正；当前代码入口见 §11。
 > 关系：本文不动 `docs/hub-decisions.md` 的语义，只重新划它的**代码边界**；P0/P1/P2 已落地，本文的窗口是 **P3 之前**。
 
 ---
@@ -12,7 +13,7 @@
 
 重构是否成立，用三条标准验收（比“只剩一个调用点”更能证明行为没走样）：
 
-> 1. 加一个只用到**现有事实**的工具（如 `hub_accept`），只改 `capabilities.ts` 一条规则 + 工具定义，不改 `chat.ts` / `agents.ts`；
+> 1. 加一个只用到**现有事实**的工具（如 `hub_accept`），只改 `capabilities.ts` 一条规则 + 工具定义，不改 `engine/session.ts` / `agents.ts`；
 > 2. 加一个生命周期状态（如 `exhausted`），只改迁移表 + 该操作的提交效果，不改 `reportTask` 的提交点语义；
 > 3. 加一条非模型决策通道，复用 `deliverDecision()`，不重写答案流程。
 
@@ -22,7 +23,7 @@
 
 ## 1. 判据：未来哪些东西会各自独立变化
 
-| 变化轴 | 未来条目 | 今天的实现位置 | 目标唯一入口 |
+| 变化轴 | 未来条目 | 重构前实现位置 | 目标唯一入口 |
 |---|---|---|---|
 | 工具面增长 | P4 `hub_accept`；后续验证/转发类工具 | `hub-tools.ts` 定义 + `tools.ts` facts + `chat.ts` facts×2 + `agents.ts` preview | `capabilities.ts` 规则表 |
 | 任务生命周期 | P3 `exhausted`；P4 `reported`/`closing`/late report/reject | `hub.ts` 状态 union、`assertTransition`、`reportTask`、sweep、reconcile | `hub/task-store.ts` 迁移表 + 显式操作的提交效果（**不是状态钩子**，见 §3.3） |
@@ -37,6 +38,8 @@
 ---
 
 ## 2. 现状证据（只列会影响边界判断的）
+
+> **这一节是重构前快照**：行号与“现状”描述对应基线 `cf4cbd9`，保留作设计依据，不代表当前代码；当前实现见 §11 与 `server/agent-assembly.ts`。
 
 ### 2.1 有效工具集算了三遍，facts 手写三份
 
@@ -69,7 +72,7 @@
 | 位置 | 性质 | 是否属于「装配」 | 目标做法 |
 |---|---|---|---|
 | `chat.ts:2143` | 真会话（live） | 是 | 迁入 `agent-assembly.ts` |
-| `agents.ts:986` | 预览（dry-run） | 是 | 同上，`mode:'dry-run'` |
+| `previewAgent`（`server/agents.ts`） | 预览（dry-run） | 是 | 同上；dry-run 用 `SessionManager.inMemory()` |
 | `agents.ts:489` | 工具发现（故意不带 allowlist，枚举全部注册工具） | **不是**，是注册表枚举 | **不再建会话**：`loader.getExtensions()` + `createCustomTools()` + 静态段 + MCP 段 |
 
 结论：`createAgentSession` 只留一个调用点（`agent-assembly.ts`）。发现段不需要会话——`createSessionLoader(...).reload()` 之后 `loader.getExtensions()` 直接返回 `LoadExtensionsResult`（`extensions[].tools` 是 `Map<string, RegisteredTool>`，`definition` 含 name/label/description/parameters/exposure/namespace），`createCustomTools()` 本身返回的就是工具定义数组。两者拼上 `staticToolSpecs()` 与 `mcpServerSpecs()` 就是注册表，而且**不需要模型、不需要凭据、可以离线跑**。
@@ -201,31 +204,36 @@ interface CapabilityResult {
 ```
 
 ```ts
-// agent-assembly.ts
-interface FactsSource {
-  /** Chat 实时求值（工作区可能刚变只读）；preview 在未选工作区时返回 null。 */
-  facts(): Promise<CapabilityFacts> | CapabilityFacts;
-}
+// agent-assembly.ts（实际接口，以代码为准；没有 mode 字段）
 interface AssemblyInput {
   card?: AgentCardSpec;
-  identity: { agentId: string; domain?: string; principal: Principal };
-  env: { cwd: string; workspaceId?: string; sessionManager; customToolsHost?: CustomToolHost };
-  deps: { runtime; model; registry: ToolSpec[] };
-  facts: FactsSource;
-  mode: 'live' | 'dry-run';
+  agentId: string;
+  domain?: string;
+  cwd: string;
+  agentDir: string;
+  modelRuntime; model;
+  registry: ToolSpec[];
+  desiredTools: string[];
+  excludeTools?: string[];
+  sectionTable?: Record<string, string>;
+  skillEntries: { name: string; trust?: string; treeHash?: string; inPrompt?: boolean }[];
+  skillPaths: string[];
+  extraFactories?: any[];
+  codemode: 'auto' | 'on' | 'off';
+  facts: CapabilityFacts;
+  mcpEnabled: boolean;
+  customToolsHost: CustomToolHost;
+  sessionManager;
 }
 interface AssemblyResult {
+  input; spec; sectionTable; capability; specHash;
   session;
-  capability: CapabilityResult;   // tools / omitted / assumed / requiresCodemode
-  spec; specHash; sectionTable;
-  skillEntries; skillPaths;
-  warnings: string[];
 }
 ```
 
-`dry-run` 与 `live` 的差异只有三处：`sessionManager`、`customToolsHost`、是否挂监听器。
+`dry-run` 与 `live` 共用 `resolveAssembly` / `createAssemblySession`；调用方差异是 `sessionManager`、`customToolsHost`、`extraFactories`（是否挂监听器）。预览没有工作区上下文，`cwd` 固定用服务端默认值（`process.cwd()`，有意为之），并显式 `mcpEnabled: false`、未知 facts（`readonly: null` / `mcpEnabled: null`）。
 
-**facts 归属（评审补充）**：facts 不在 `chat.ts` 里构造，而是 `FactsSource` 接口——Chat 拥有工作区查询（热刷新要实时求值），preview 拥有自己的“未知”上下文。共享模块只负责**派生**，不负责**求值**。这样：新增事实改两个 provider，不改 Chat 之外的任何调用点；热刷新不会读到 init 时的旧值。
+**facts 归属**：实际接口里 `facts` 由调用方直接求值后传入；`Session.init` 在热刷新时重算，`previewAgent` 在未选工作区时用 `null`。共享模块只负责**派生**，不负责**求值**。新增事实改两个 provider，不改装配层。
 
 ### 3.3 提交点：`onEnter` 不能承接 `reportTask` 的副作用
 
@@ -335,7 +343,7 @@ live 侧在 S2 **不应有**任何变化；`mcpEnabled` 合一与 `excludeTools`
 | 加 `project` 维度 | 每个工具 host / ACL / 路由 | `Scope` 加字段 + `principal.ts` 一处 | 未来 |
 | 多用户 | 身份散在 host 字段 | `Principal` 已是参数，只加认证适配 | 未来 |
 
-反向验收：**若重构后上述任一条仍要改 `chat.ts` 或 `agents.ts`，说明边界划错了。**
+反向验收：**若重构后上述任一条仍要改 `engine/session.ts` 或 `agents.ts`，说明边界划错了。**
 
 ---
 
@@ -404,7 +412,7 @@ P3/P4/P5 是**产品变化**，不是重构漂移。golden 从 live 侧报了三
 | 搬家后**内部函数未导出**，被 `.catch(() => undefined)` 吞掉 | 实例：`refreshQueueHeads` 用 `saveTask`，搬家后 `saveTask` 未导出 → 错误被吞，队列 blockedBy 不刷新。对策：搬完先 `grep` 出所有被调用但未导入的符号，再靠行为测试兜底 |
 | 源扫描型检查假绿/假红 | S2/S5 同步把 `check-skills.mjs` 的源码字符串断言改为符号级断言；review 时单独看 |
 | 把 `onEnter` 当通用钩子用 | §3.3 的两阶段效果写进代码注释；S4 验收必含“inbox 写失败可重试”，不接受只测正常路径 |
-| facts 读旧值（热刷新） | facts 由 `FactsSource` 实时求值，不得缓存到 init；`check:workspace-tools` 覆盖“切成只读不重建会话” |
+| facts 读旧值（热刷新） | facts 由调用方实时求值后传入，不得缓存到 init；`check:workspace-tools` 覆盖“切成只读不重建会话” |
 | P3 被拖住 | S1–S2 不碰状态机；P3 可在 S2 后与 S3 并行 |
 | 预览 parity 断言本身不可靠 | 断言比较 `effectiveTools` + `specHash` + `sectionNames` 三项，且用同一 facts 输入；不比较自由文本 |
 | 删掉会话发现后 SDK base tool 漂移 | 保留 `scripts/` 里的对比探针；`check-tool-registry` 失败即报错，不体现为静默缺工具 |
@@ -421,7 +429,9 @@ P3/P4/P5 是**产品变化**，不是重构漂移。golden 从 live 侧报了三
 
 ---
 
-## 11. 目录树（实际，2026-11-20）
+## 11. 目录树（重构当时，2026-11-20）
+
+> 现行 live 会话入口是 `server/engine/session.ts`；`server/chat/` 是它使用的渲染 / 注入 / 桥接模块，`server/chat.ts` 已不存在。以下树保留重构当时的形状。
 
 没有 barrel：`server/hub.ts` 与 `server/hub-decisions.ts` 都已删除，
 调用方按需 import 窄模块（`check-architecture` 的 R2 仍然约束 hub/* 的依赖方向）。
