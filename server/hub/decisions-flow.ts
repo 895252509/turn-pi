@@ -12,7 +12,7 @@ import type { HubChat } from './contracts.ts';
 import { readMemoryEntries } from './memory.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask, taskView, wakeSession } from './spawn.ts';
-import { BUDGET_EXTEND_MS, budgetChoice } from './budget.ts';
+import { budgetChoice, grantedBudget } from './budget.ts';
 import { runClosing } from './closing.ts';
 import {
 	DECISIONS_DIR,
@@ -199,16 +199,22 @@ async function resumeExhausted(task: Task, requests: readonly DecisionRequest[])
 		}).catch(() => undefined);
 		return;
 	}
-	const budget = choice === 'extend' ? { ...task.budget, maxMs: task.budget.maxMs + BUDGET_EXTEND_MS } : task.budget;
-	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null, budget }).catch(() => undefined);
+	// 加什么由 budget.ts 按「这次超的是哪个维度」决定，这里不再自己算 maxMs（token 超支加分钟是空操作）。
+	// wrap 也加一点余量：不加的话 worker 还没跑完 hub_report，下一跳 sweep 又把它停回 exhausted。
+	const grant = grantedBudget(task, choice === 'extend' ? 'extend' : 'wrap');
+	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null, budget: grant.budget }).catch(() => undefined);
 	if (!resumed) return;
 	emitTask(resumed, 'resumed');
 	const chat = await openTaskChat(task);
 	chat?.setAwaitingDecision?.(false);
+	// 话术说清实际加了什么：不能无条件再说「加时 30 分钟」。
 	const text =
 		choice === 'extend'
-			? `预算已加时 ${Math.round(BUDGET_EXTEND_MS / 60_000)} 分钟（只算真正在跑的 active time）。继续这个任务。`
-			: '预算已用尽：立刻调用 hub_report 收尾，写下结论、做法、踩过的坑和用到的工具组合；不要再做别的。';
+			? `预算已${grant.summary}（token 上限 ${grant.budget.maxTokens}，时间上限 ${Math.round(grant.budget.maxMs / 60_000)} 分钟；只算真正在跑的 active time）。继续这个任务。`
+			: `预算已用尽：立刻调用 hub_report 收尾，写下结论、做法、踩过的坑和用到的工具组合；不要再做别的。` +
+				(grant.summary
+					? `（只${grant.summary}的收尾余量：token 上限 ${grant.budget.maxTokens}，时间上限 ${Math.round(grant.budget.maxMs / 60_000)} 分钟，刚好够跑完这一轮）`
+					: '');
 	if (!chat) {
 		await appendInbox(task.parent.sessionId, {
 			v: 2,
