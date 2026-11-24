@@ -73,6 +73,100 @@ const EMPTY_FORM = (): FormState => ({
 	secret: '',
 });
 
+/** 卡片上的三档快捷开关：左 = 每次问，中 = 只读免审批，右 = 读写全放开。 */
+const POLICY_MODES: Array<{ value: CredentialPolicy; label: string; hint: string }> = [
+	{ value: 'ask', label: '每次问', hint: '每次 cred_use 都要人点；没有前端在线直接 403' },
+	{ value: 'auto-read', label: '只读', hint: '只读 scope 免审批（租约只放 GET/HEAD），写 scope 仍要审批' },
+	{ value: 'auto', label: '全放开', hint: '读写都免审批：租约 10 分钟、仍受 host/方法/scope 限制，审计记 decision:auto' },
+];
+
+const POLICY_INDEX: Record<CredentialPolicy, number> = { ask: 0, 'auto-read': 1, auto: 2 };
+const POLICY_KNOB = ['off', 'auto', 'on'] as const;
+
+const POLICY_HINT: Record<CredentialPolicy, string> = {
+	ask: '每次要人点（默认）',
+	'auto-read': '只读免审批，写仍要人点',
+	auto: '读写都免审批——只给不敏感的凭据开',
+};
+
+/** 三态滑块：和会话里的 codemode 滑块同一套样式（.mode-slider）。 */
+function PolicySlider({
+	policy,
+	disabled,
+	onChange,
+}: {
+	policy: CredentialPolicy;
+	disabled?: boolean;
+	onChange: (policy: CredentialPolicy) => void;
+}) {
+	const step = (delta: number) => {
+		const index = Math.min(POLICY_MODES.length - 1, Math.max(0, POLICY_INDEX[policy] + delta));
+		const next = POLICY_MODES[index];
+		if (next && next.value !== policy) onChange(next.value);
+	};
+	return (
+		<div
+			className={`mode-slider mode-${POLICY_KNOB[POLICY_INDEX[policy]]}`}
+			role="radiogroup"
+			aria-label="审批策略"
+			aria-disabled={disabled || undefined}
+			onKeyDown={(event) => {
+				if (disabled) return;
+				if (event.key === 'ArrowLeft') {
+					event.preventDefault();
+					step(-1);
+				} else if (event.key === 'ArrowRight') {
+					event.preventDefault();
+					step(1);
+				}
+			}}
+		>
+			<span className="mode-slider-knob" aria-hidden="true" />
+			{POLICY_MODES.map((item) => (
+				<button
+					key={item.value}
+					type="button"
+					role="radio"
+					aria-checked={policy === item.value}
+					title={item.hint}
+					className={`mode-slider-option${policy === item.value ? ' active' : ''}`}
+					disabled={disabled}
+					onClick={() => onChange(item.value)}
+				>
+					{item.label}
+				</button>
+			))}
+		</div>
+	);
+}
+
+/** 只改一个字段也要提交完整记录：服务端的 normalizeRecord 会按整条记录重新校验。 */
+function policyBody(card: CredentialCard, policy: CredentialPolicy): Record<string, unknown> {
+	const body: Record<string, unknown> = {
+		id: card.id,
+		name: card.name,
+		label: card.label,
+		tier: card.tier,
+		kind: card.kind,
+		policy,
+	};
+	if (card.tier === 'env') {
+		body.envName = card.envName;
+		return body;
+	}
+	body.baseUrl = card.baseUrl;
+	body.allowedHosts = card.allowedHosts.join(', ');
+	body.allowedPathPrefix = card.allowedPathPrefix;
+	body.allowedMethods = card.allowedMethods.join(', ');
+	body.scopes = card.scopes.join(', ');
+	body.headerName = card.headerName;
+	body.headerPrefix = card.headerPrefix;
+	body.username = card.username;
+	body.queryParam = card.queryParam;
+	// secret / secretEnv 不重发：existing 会保留原值（表单编辑也是这么做的）。
+	return body;
+}
+
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -214,6 +308,21 @@ export function CredentialSettings() {
 			showToast(`已轮换：${card.name}`);
 		} catch (error) {
 			showToast(`轮换失败：${errorText(error)}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const setPolicy = async (card: CredentialCard, policy: CredentialPolicy) => {
+		if (card.policy === policy) return;
+		setBusy(`policy:${card.id}`);
+		setNotice(null);
+		try {
+			const result = await api<CredentialList & { ok: true }>('/api/credentials', policyBody(card, policy));
+			setState(result);
+			showToast(`${card.name}：审批策略 → ${POLICY_MODES[POLICY_INDEX[policy]].label}`);
+		} catch (error) {
+			setNotice({ tone: 'error', text: errorText(error) });
 		} finally {
 			setBusy(null);
 		}
@@ -453,7 +562,15 @@ export function CredentialSettings() {
 									>
 										<option value="ask">ask（每次审批）</option>
 										<option value="auto-read">auto-read（只读 scope 免审批，仅 GET/HEAD）</option>
+										<option value="auto">auto（完全免审批，读写都放行）</option>
 									</select>
+									{form.policy === 'auto' ? (
+										<p className="settings-note">
+											这一项等于关掉审批闸门：任何能调 <code>cred_use</code> 的 agent 都能拿到这个凭据的租约（仍受
+											hosts / 方法 / scope 限制，租约 10 分钟过期，审计记 <code>decision:auto</code>）。
+											只给「本来就不敏感或流程必须有」的凭据开。
+										</p>
+									) : null}
 								</div>
 							</div>
 
@@ -600,7 +717,6 @@ export function CredentialSettings() {
 											<code>{card.name}</code>
 											<span className={`credential-badge ${card.tier}`}>{card.tier}</span>
 											<span className="credential-badge">{card.kind}</span>
-											{card.policy === 'auto-read' ? <span className="credential-badge">auto-read</span> : null}
 										</div>
 										<div className="credential-card-meta">
 											{card.tier === 'env' ? (
@@ -667,6 +783,18 @@ export function CredentialSettings() {
 										</button>
 									</div>
 								</div>
+								{card.tier === 'scoped' ? (
+									<div className="credential-policy-row">
+										<span className="credential-policy-label">审批</span>
+										<PolicySlider
+											policy={card.policy}
+											disabled={busy === `policy:${card.id}`}
+											onChange={(policy) => void setPolicy(card, policy)}
+										/>
+										<span className="credential-policy-hint">{POLICY_HINT[card.policy]}</span>
+										{busy === `policy:${card.id}` ? <Loader2 className="spin" aria-hidden="true" /> : null}
+									</div>
+								) : null}
 							</article>
 						))}
 					</div>
