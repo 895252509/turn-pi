@@ -14,6 +14,7 @@ import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderSt
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
+import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
 import { createPlan, getPlan, listPlans, planView, updatePlan } from './hub/plan-store.ts';
 import type { HubPlan, PlanView } from './hub/plan-store.ts';
@@ -500,6 +501,48 @@ const hubAcceptMeta = {
 	defaultOn: false,
 } satisfies ToolMeta;
 
+const BUDGET_GUIDELINES = [
+	'hub_budget 是主脑自己给额度，不用等人点决策卡：只对自己派出的任务生效，状态只能 running / exhausted。',
+	'hub_budget 的 addTokens / addMs 从 max(当前上限, 已用) 起算：worker 已经超支时，只给常量等于空操作。',
+	'hub_budget 的 wrap:true 只给「够跑完 hub_report」的余量；想让它接着干就用 addTokens / addMs。',
+	'hub_budget 的 message 会直接投给 worker（带上下文说「接着干什么」）；这条路径不受 token 预算拦截。',
+	'hub_budget 把 exhausted 拉回 running 时，会关掉那张 pending 的预算卡（标 deferred），不会两笔额度一起加。',
+];
+
+const hubBudgetMeta = {
+	name: 'hub_budget',
+	label: 'Raise or set the budget of a task you spawned',
+	description:
+		'Main orchestrator only: add or set tokens / minutes on a task you spawned, optionally wrap up (grace only) and deliver a message. Pulls an exhausted task back to running and closes its pending budget card.',
+	promptSnippet: 'raise the budget of a task I spawned',
+	promptGuidelines: BUDGET_GUIDELINES,
+	parameters: Type.Object({
+		task: Type.String({ description: 'Task id (must be one you spawned).' }),
+		addTokens: Type.Optional(
+			Type.Number({ description: 'Tokens to add on top of max(current maxTokens, tokens used).' }),
+		),
+		addMs: Type.Optional(
+			Type.Number({ description: 'Milliseconds of active time to add on top of max(current maxMs, activeMs).' }),
+		),
+		setTokens: Type.Optional(
+			Type.Number({ description: 'Set the token cap outright (raised to tokens used if lower).' }),
+		),
+		setMs: Type.Optional(
+			Type.Number({ description: 'Set the active-time cap outright (raised to activeMs if lower).' }),
+		),
+		wrap: Type.Optional(
+			Type.Boolean({ description: 'Only grant the closing grace (enough to run hub_report), not more work.' }),
+		),
+		message: Type.Optional(
+			Type.String({ description: 'Thrown to the worker verbatim: what to do next. Bypasses the token gate.' }),
+		),
+		reason: Type.Optional(Type.String({ description: 'Why the budget changed; recorded in the inbox note.' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
 const MEMORY_GUIDELINES = [
 	'hub_memory 写的 MEMORY.md 是给下一个班次看的：写可复用的做法、坑、工具组合和偏好，不写这次任务的流水账。',
 	'hub_memory 的 write 是覆盖写：先 read，再把旧内容里有用的合并进来；上限 4096 字符，超了先删过时的。',
@@ -534,6 +577,7 @@ export const HUB_TOOL_META: ToolMeta[] = [
 	hubCancelMeta,
 	hubReportMeta,
 	hubAcceptMeta,
+	hubBudgetMeta,
 	hubSayMeta,
 	hubAskMeta,
 	hubAnswerMeta,
@@ -817,6 +861,33 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
+	const budget = {
+		...hubBudgetMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const result = await budgetTask(
+				{
+					task: String(params?.task ?? '').trim(),
+					addTokens: params?.addTokens,
+					addMs: params?.addMs,
+					setTokens: params?.setTokens,
+					setMs: params?.setMs,
+					wrap: params?.wrap === true,
+					message: typeof params?.message === 'string' ? params.message : undefined,
+					reason: typeof params?.reason === 'string' ? params.reason : undefined,
+				},
+				{ sessionId: host.sessionId },
+			);
+			return text(
+				[
+					`${result.taskId}：${result.status}；额度 ${result.note}`,
+					`token 上限 ${result.budget.maxTokens || '不限'}（已用 ${result.usage.tokens ?? '未知'}），时间上限 ${Math.round(result.budget.maxMs / 60_000)} 分钟（已跑 ${Math.round(result.usage.activeMs / 60_000)} 分钟）`,
+					...(result.status === 'running' ? ['worker 已解锁，接着干；进度用 hub_status 查。'] : []),
+				].join('\n'),
+			);
+		},
+	};
+
 	const cancel = {
 		...hubCancelMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -903,5 +974,5 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, plan, send, status, listRoster, cancel, report, accept, say, ask, answer, forward, memory];
+	return [spawn, plan, send, budget, status, listRoster, cancel, report, accept, say, ask, answer, forward, memory];
 }

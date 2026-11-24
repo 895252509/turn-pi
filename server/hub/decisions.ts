@@ -503,6 +503,36 @@ export async function forwardRequest(
 	});
 }
 
+/**
+ * 关掉一批还没人答的卡：主脑用 `hub_budget` 自己把额度加了，这张卡就不再需要答案。
+ *
+ * 标 `deferred` 而不是 `stale`：`stale` 的语义是「过期了但没人答，沉默不等于同意」，
+ * 会继续挂在页面上等人处理；`deferred` 才是「这条不用答了」。两种状态都不会再触发恢复——
+ * 决策流程只在任务仍是 `exhausted` 时才走 `resumeExhausted`（decisions-flow），
+ * 所以调用方必须先 transition 成 `running` 再关卡，顺序反了就会二次加预算。
+ */
+export async function closeBatch(
+	batchId: string,
+	by: { sessionId: string; note?: string },
+): Promise<DecisionRequest[]> {
+	const requests = await batchRequests(batchId);
+	const closed: DecisionRequest[] = [];
+	for (const request of requests) {
+		if (request.status !== 'pending') continue;
+		closed.push(
+			await save({
+				...request,
+				status: 'deferred',
+				path: [
+					...request.path,
+					{ sessionId: by.sessionId, at: Date.now(), note: by.note ?? '已由主脑直接处理，不再需要答案' },
+				],
+			}),
+		);
+	}
+	return closed;
+}
+
 /** 到点的请求：有默认值按默认答（textBy=auto），没有就标 stale —— 沉默不等于同意。 */
 export async function expireDue(now = Date.now()): Promise<DecisionRequest[]> {
 	const pending = await listRequests({ status: 'pending', limit: 200 });
