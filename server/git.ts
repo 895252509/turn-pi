@@ -15,6 +15,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { getWorkspace } from './workspaces.ts';
 import { getWorktree, listWorktrees } from './worktrees.ts';
+import { formatGitError } from './git-preflight.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -177,13 +178,20 @@ function notFound(message: string) {
 }
 
 async function git(cwd: string, args: string[]): Promise<string> {
-	const { stdout } = await execFileAsync('git', args, {
-		cwd,
-		timeout: 30_000,
-		maxBuffer: 8 * 1024 * 1024,
-		env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-	});
-	return String(stdout).trim();
+	try {
+		const { stdout } = await execFileAsync('git', args, {
+			cwd,
+			timeout: 30_000,
+			maxBuffer: 8 * 1024 * 1024,
+			env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+		});
+		return String(stdout).trim();
+	} catch (error: any) {
+		// 原始 stderr 保留，另外补一行「下一步做什么」：dubious ownership / 认证失败 / 非快进
+		// 这些都有标准解法，不该让每个模型自己去考古。
+		const detail = String(error?.stderr ?? '').trim() || String(error?.message ?? error);
+		throw new GitError(500, 'git/command', formatGitError(args, detail));
+	}
 }
 
 function within(path: string, root: string): boolean {

@@ -16,6 +16,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, lstat, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { getWorkspace, type Workspace } from './workspaces.ts';
+import { formatGitError } from './git-preflight.ts';
 
 export type WorktreeState = 'creating' | 'ready' | 'missing' | 'removing' | 'removed';
 
@@ -102,7 +103,7 @@ async function git(cwd: string, args: string[]): Promise<string> {
 		const stderr = String(error?.stderr ?? '').trim();
 		const stdout = String(error?.stdout ?? '').trim();
 		const detail = stderr || stdout || error?.message || String(error);
-		throw new Error(`git ${args.join(' ')} 失败：${detail}`);
+		throw new Error(formatGitError(args, detail));
 	}
 }
 

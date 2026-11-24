@@ -18,8 +18,9 @@ import type { HubChat } from './contracts.ts';
 import { appendInbox } from './inbox.ts';
 import { runClosing, setClosingDelegate } from './closing.ts';
 import { emitTask } from './task-view.ts';
-import { getTask, patchTask, transition } from './task-store.ts';
+import { HUB_LIMITS, getTask, patchTask, transition } from './task-store.ts';
 import { spawnTask } from './spawn.ts';
+import { isTaskOverBudget } from './spawn.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -129,6 +130,19 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能打回`);
 	}
 	const reason = clip(String(note ?? '').trim() || '验收未通过，按原目标重做', 1_000);
+	if ((task.rejects ?? 0) >= HUB_LIMITS.maxRejects) {
+		// 打回是有成本的：每一轮都重新烧一次模型的上下文。到上限还不说「怎么办」，只会无限返修。
+		throw hubError(
+			'E_REJECT_LIMIT',
+			`任务 ${task.id} 已经被打回 ${task.rejects} 次（上限 ${HUB_LIMITS.maxRejects}）：再打回只会再烧一轮。现在选一个：accept 收下当前版本 / hub_cancel 后把目标写清重派 / 用 hub_ask 让用户决定「按哪条判据继续」。`,
+		);
+	}
+	if (isTaskOverBudget(task)) {
+		throw hubError(
+			'E_BUDGET',
+			`任务 ${task.id} 已超出 token 预算（${task.usage.tokens ?? '?'}/${task.budget.maxTokens}）：打回会再烧一轮。先加预算或 hub_cancel 后把目标写清重派。`,
+		);
+	}
 	const rejects = (task.rejects ?? 0) + 1;
 	const running = await transition(task.id, 'running', { error: null, waitingOn: null, rejects });
 	emitTask(running, 'resumed');

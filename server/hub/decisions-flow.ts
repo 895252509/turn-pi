@@ -535,6 +535,18 @@ export async function expireDecisions(now = Date.now()): Promise<string[]> {
 	return changed.map((request) => request.id);
 }
 
+/** waitingOn 的一句人话：谁在挡着、挡在什么上。 */
+function waitingWho(waiting: Task['waitingOn']): string {
+	if (!waiting) return '?';
+	const { kind, owner, ref } = waiting;
+	if (kind === 'approval') return '审批（要在前台点）';
+	if (kind === 'queue') return ref ? `${ref} 收尾` : '前一个写任务';
+	if (kind === 'decision') return owner === 'user' ? '用户决策' : '派活者决策';
+	if (kind === 'budget') return '用户定预算';
+	if (kind === 'worker') return ref ? `执行者 ${ref}` : '执行者';
+	return owner === 'user' ? '用户' : owner === 'main' ? '派活者' : 'hub';
+}
+
 /** `hub_status` 的文字视图：任务多的时候只回最近 20 条。 */
 export function renderStatus(tasks: readonly Task[]): string {
 	if (!tasks.length) return '还没有任务。';
@@ -547,12 +559,14 @@ export function renderStatus(tasks: readonly Task[]): string {
 			parts.push(`${task.delivery}/${task.stage}`);
 			if (task.worktreeId) parts.push(`worktree=${task.worktreeId}`);
 			if (task.planId && task.stepId) parts.push(`计划 ${task.planId}/${task.stepId}`);
-			if (task.status === 'queued' && task.isolation.blockedBy) parts.push(`等 ${task.isolation.blockedBy} 收尾`);
-			if (task.status === 'waiting' && task.waitingOn) {
-				parts.push(`等${task.waitingOn.owner === 'user' ? '用户' : task.waitingOn.owner === 'main' ? '派活者' : task.waitingOn.kind === 'decision' ? '决策' : task.waitingOn.kind}`);
-			}
-			if (task.startedAt) parts.push(`${Math.round((Date.now() - task.startedAt) / 60000)}m`);
+			// waitingOn 对**所有非终态**都要说：blocked（等人决定）、exhausted（等预算）、
+			// closing（等子任务/决策）、running+approval（等人点审批）都是「停着但没人知道在等谁」。
+			if (task.waitingOn) parts.push(`等${waitingWho(task.waitingOn)}`);
+			// activeMs 才是「真在跑」的时长；墙钟会把等人、等审批一起算进去（上次那个 108 分钟就是墙钟）。
+			if (task.activeMs) parts.push(`活动 ${Math.round(task.activeMs / 60000)}m`);
 			if (task.usage.tokens != null) parts.push(`${task.usage.tokens} tokens`);
+			if (task.rejects) parts.push(`打回 ${task.rejects} 次`);
+			if (task.closing) parts.push(`收尾在 ${task.closing.step}`);
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
 			const line = `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;
 			return task.result ? `${line}\n  结论：${clip(task.result.did, 120)}` : line;

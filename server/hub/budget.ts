@@ -58,16 +58,18 @@ export async function ensureExhaustedDecision(task: Task): Promise<{ batchId: st
 		if (existing.length) return null;
 	}
 	const minutes = Math.max(0, Math.round((task.activeMs ?? 0) / 60_000));
+	const tokens = task.usage.tokens;
+	// 两种超支要分清楚：时间到了和 token 到了，用户的下一步不一样。
+	const over = tokens != null && tokens > task.budget.maxTokens
+		? `已用 ${tokens} tokens（上限 ${task.budget.maxTokens}）`
+		: `已跑 ${minutes} 分钟（上限 ${Math.round(task.budget.maxMs / 60_000)} 分钟）`;
 	const asked = await askBatch(
 		{
 			to: 'user',
 			questions: [
 				{
-					question: clip(
-						`任务「${task.title || task.goal || task.id}」预算用尽（已跑 ${minutes} 分钟）。怎么处理？`,
-						300,
-					),
-					details: 'active time 只算模型真正在跑的时长；等答案、等审批、停机都不计。',
+					question: clip(`任务「${task.title || task.goal || task.id}」预算用尽（${over}）。怎么处理？`, 300),
+					details: 'active time 只算模型真正在跑的时长；等答案、等审批、停机都不计。token 是会话累计值，由 60 秒心跳对账。',
 					options: BUDGET_OPTIONS.map((option) => ({ ...option })),
 				},
 			],

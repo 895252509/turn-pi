@@ -17,10 +17,13 @@
  * 不是「步骤可以来自任何地方」。
  */
 import { execFile } from 'node:child_process';
+import { readFile, stat } from 'node:fs/promises';
+import { resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
 import { appendMemoryEntry } from './memory.ts';
+import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, getTask, patchTask, transition } from './task-store.ts';
 import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
@@ -106,15 +109,95 @@ export const freezeStep: ClosingStep = {
 };
 
 /**
+ * 一步的验证命令：计划里写的优先，其次是环境变量。
+ * 以前只有全局 `PI_HUB_VERIFY_CMD`，文档任务和要跑测试的仓库只能用同一条（于是只能是空）。
+ */
+async function stepVerifyCommand(task: Task): Promise<string | undefined> {
+	if (!task.planId || !task.stepId) return undefined;
+	const plan = await getPlan(task.planId).catch(() => undefined);
+	return plan?.steps.find((step) => step.id === task.stepId)?.verify?.trim() || undefined;
+}
+
+/** 把 `path:12` 拆成「路径 + 行号」；没有行号就只验存在性。 */
+function parseRef(ref: string): { path: string; line?: number } {
+	const match = /^(.*\S):(\d{1,7})$/.exec(ref.trim());
+	if (!match) return { path: ref.trim() };
+	return { path: match[1], line: Number(match[2]) };
+}
+
+/**
+ * 证据机检：只验「便宜且确定」的那一半。
+ *
+ * 文档类任务的自述里全是 `文件:行号`，以前只能主脑逐条 read 去核（实跑里 131 条）。
+ * 真发生过「行号在范围内但指向另一行」（worker 写 493、主脑记成 495）。这里做三件事：
+ * 文件在不在、行号在不在范围内、声明的 `contains` 在不在那一行里。更贵的语义判断仍归主脑。
+ *
+ * 失败落 `blocked`（不落 failed）：worktree 还在，主脑 hub_send 让 worker 修正证据再交卷即可。
+ */
+export const evidenceStep: ClosingStep = {
+	name: 'evidence',
+	async run({ task }) {
+		const items = (task.result?.evidence ?? []).filter((item) => item.kind === 'file');
+		if (!items.length) return { kind: 'done', data: { evidence: 'none' } };
+		const { workspaceInfo } = deps();
+		const worktree = task.worktreeId ? getWorktree(task.worktreeId) : undefined;
+		const cwd = worktree?.path ?? workspaceInfo(task.workspaceId ?? undefined)?.root;
+		if (!cwd) return { kind: 'done', data: { evidence: 'skipped（找不到目录）' } };
+		const root = resolve(cwd);
+		const problems: string[] = [];
+		let checked = 0;
+		for (const item of items.slice(0, 20)) {
+			const parsed = parseRef(item.ref);
+			const line = item.line ?? parsed.line;
+			const abs = resolve(root, parsed.path);
+			if (abs !== root && !abs.startsWith(root + sep)) {
+				problems.push(`${item.ref}：路径跑出了工作区`);
+				continue;
+			}
+			let body: string;
+			try {
+				// 证据只该指向代码/文档：几十 MB 的产物不该在这个步骤里整份读进内存。
+				const info = await stat(abs);
+				if (!info.isFile() || info.size > 2 * 1024 * 1024) {
+					problems.push(`${item.ref}：不是普通文件或超过 2MB，不适合作为行级证据`);
+					continue;
+				}
+				body = await readFile(abs, 'utf8');
+			} catch {
+				problems.push(`${item.ref}：文件不存在`);
+				continue;
+			}
+			const lines = body.split('\n');
+			if (line !== undefined) {
+				if (!Number.isFinite(line) || line < 1 || line > lines.length) {
+					problems.push(`${item.ref}：行号超出范围（文件 ${lines.length} 行）`);
+					continue;
+				}
+				if (item.contains && !lines[line - 1].includes(item.contains)) {
+					problems.push(`${item.ref}：那一行没有「${clip(item.contains, 60)}」`);
+					continue;
+				}
+			}
+			checked += 1;
+		}
+		if (!problems.length) return { kind: 'done', data: { evidence: `${checked} 条通过` } };
+		return {
+			kind: 'blocked',
+			reason: `证据核对失败（${problems.length}/${items.length}）：${clip(problems.slice(0, 3).join('；'), 280)}`,
+		};
+	},
+};
+
+/**
  * 验证（P4-3）：跑一条命令，默认不跑。
  *
  * 为什么默认关：验证命令是项目自己的事，服务端猜不到；猜错会给出假的安全感。
- * 设 `PI_HUB_VERIFY_CMD` 才启用，在 worktree（没有就主工作区）里跑。
+ * 计划步骤写了 `verify` 就优先用它，否则看 `PI_HUB_VERIFY_CMD`；两者都没有就跳过。
  */
 export const verifyStep: ClosingStep = {
 	name: 'verify',
 	async run({ task, answer }) {
-		const command = process.env.PI_HUB_VERIFY_CMD?.trim();
+		const command = (await stepVerifyCommand(task)) ?? process.env.PI_HUB_VERIFY_CMD?.trim();
 		if (!command) return { kind: 'done', data: { verify: 'skipped' } };
 		const choice = answer?.optionIds?.[0];
 		if (choice === 'manual') return { kind: 'blocked', reason: '验证未通过，等人工处理' };
@@ -125,7 +208,7 @@ export const verifyStep: ClosingStep = {
 		if (!cwd) return { kind: 'failed', error: '找不到验证目录（工作区/ worktree 都没了）', retryable: false };
 		try {
 			await execFileAsync('bash', ['-lc', command], { cwd, timeout: 10 * 60_000, maxBuffer: 10 * 1024 * 1024 });
-			return { kind: 'done', data: { verify: 'passed' } };
+			return { kind: 'done', data: { verify: 'passed', verifyCmd: command } };
 		} catch (error: any) {
 			const detail = String(error?.stderr || error?.stdout || error?.message || error).trim();
 			return {
@@ -231,7 +314,16 @@ export const mergeStep: ClosingStep = {
 	},
 };
 
-export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [freezeStep, verifyStep, mergeStep, removeStep, memoryStep, archiveStep];
+export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [
+	freezeStep,
+	verifyStep,
+	// 证据在合并之前核：worktree 还在，发现错行只要改文档，不用重走合并。
+	evidenceStep,
+	mergeStep,
+	removeStep,
+	memoryStep,
+	archiveStep,
+];
 
 /**
  * 步骤表是**应用配置**，不是每次调用传进来的参数：决策答完、子任务交卷后要「重跑同一步」，

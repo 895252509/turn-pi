@@ -15,6 +15,7 @@ import {
 	isTerminal,
 	listTasks,
 	markReportNudged,
+	occupiesSlot,
 	patchTask,
 	recordUsage,
 	saveTask,
@@ -44,6 +45,8 @@ export type { TaskView } from './task-view.ts';
 import type { HubCard, HubChat } from './contracts.ts';
 import { clip, hubError } from './util.ts';
 import { taskPrompt } from './prompts.ts';
+import type { PromptContext } from './prompts.ts';
+import { handoffLines } from './handoff.ts';
 import { randomBytes } from 'node:crypto';
 import { SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
 import { commitTask } from './lifecycle.ts';
@@ -70,7 +73,7 @@ export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: 
 	if (facts.depth > limits.maxDepth) {
 		return { ok: false, code: 'depth', message: `派活深度超过上限（${limits.maxDepth} 层）` };
 	}
-	const live = facts.tasks.filter((task) => isLive(task.status));
+	const live = facts.tasks.filter((task) => occupiesSlot(task.status));
 	if (!facts.queueing && live.length >= limits.maxLive) {
 		return { ok: false, code: 'live', message: `同时在跑的班次已达上限（${limits.maxLive}）` };
 	}
@@ -324,6 +327,27 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	syncUsage();
 }
 
+/**
+ * 派活提示词的补充内容。两样东西主脑以前只能手抄进 goal：
+ *  - 计划里这一步骤的验收判据（`step.acceptance`，worker 看不到计划）；
+ *  - 现场快照（`handoff.ts`，base / worktree / 上游的真实状态）。
+ * 全部 best-effort：读不到就不注入，不能因为快照读不出来就派不出活。
+ */
+async function promptContext(task: Task): Promise<PromptContext> {
+	const acceptance = await acceptanceOf(task).catch(() => undefined);
+	const handoff = await handoffLines(task).catch(() => []);
+	return {
+		...(acceptance?.length ? { acceptance } : {}),
+		...(handoff.length ? { handoff } : {}),
+	};
+}
+
+async function acceptanceOf(task: Task): Promise<string[] | undefined> {
+	if (!task.planId || !task.stepId) return undefined;
+	const plan = await getPlan(task.planId).catch(() => undefined);
+	return plan?.steps.find((step) => step.id === task.stepId)?.acceptance;
+}
+
 /** 把任务真正跑起来：建会话（必要时 worktree）、转 running、挂钩子、发首条消息。 */
 async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult> {
 	const { registry, wire, readCard, workspaceInfo, isWriteTool } = deps();
@@ -380,7 +404,11 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	emitTask(running, 'spawned');
 	attachTaskLifecycle(running, chat);
 
-	chat.prompt(taskPrompt(running), 'prompt').catch(async (error) => {
+	// 首条消息不 await（一轮可能跑几分钟）；但提示词要先补上验收判据和现场快照。
+	// 上下文在返回前取：快照是几条 git 查询（几十毫秒），派活结果里看到的提示词
+	// 必须就是 worker 真收到的那一版。
+	const context = await promptContext(running).catch((): PromptContext => ({}));
+	chat.prompt(taskPrompt(running, context), 'prompt').catch(async (error) => {
 		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
 		emitTask((await getTask(task.id)) ?? running, 'failed');
 	});
@@ -688,6 +716,11 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
  * 预算扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
  * 超时 → `exhausted`（不是 `failed`），并给用户建「加时 / 收尾 / 放弃」的决策卡。
  * 只 abort 不删会话：人还能打开看它跑到哪了。
+ *
+ * 顺带做两件「盘上有、状态里没有」的对账（每轮 60 秒）：
+ *   1. 用量：模型只在一轮结束时才写 usage，跑的时候主脑在 `hub_status` 里看不到在烧多少；
+ *      这里直接问 `chat.stats()`，让 token 预算变成真能生效的东西（而不是只拦下一次 hub_send）。
+ *   2. 等审批：`cred_use` 挂着时任务仍是 `running`，主脑说不出「在等谁」——补 `waitingOn`。
  */
 export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 	const { registry, isApprovalPending } = deps();
@@ -704,14 +737,101 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 			continue;
 		}
 		const approvalPending = task.sessionId ? isApprovalPending(task.sessionId) : false;
-		if (!isTaskTimedOut(task, now, { approvalPending })) continue;
+		let current = await syncApprovalWait(task, approvalPending);
+		current = await syncUsage(current, current.sessionId ? registry.find(current.sessionId) : undefined);
+		if (!isTaskTimedOut(current, now, { approvalPending })) {
+			// token 预算：软预算以前只能拦住「下一次 hub_send」，单轮长任务永远碰不到它。
+			if (isTaskOverBudget(current)) {
+				process.stderr.write(`[hub] 任务 ${current.id} 超出 token 预算（${current.usage.tokens}/${current.budget.maxTokens}），停成 exhausted\n`);
+				const over = await exhaustTask(current, now).catch(() => null);
+				if (over) {
+					void pumpSerialWorkspace(current.workspaceId ?? null).catch(() => undefined);
+					timedOut.push(current.id);
+				}
+			}
+			continue;
+		}
 		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
-		const exhausted = await exhaustTask(task, now).catch(() => null);
+		const exhausted = await exhaustTask(current, now).catch(() => null);
 		if (!exhausted) continue;
-		void pumpSerialWorkspace(task.workspaceId ?? null).catch(() => undefined);
-		timedOut.push(task.id);
+		void pumpSerialWorkspace(current.workspaceId ?? null).catch(() => undefined);
+		timedOut.push(current.id);
 	}
 	return timedOut;
+}
+
+/**
+ * 等审批要能写进状态：`running` 但 `waitingOn=approval`，主脑的 hub_status / Hub 页
+ * 才答得出「停在哪、为什么停、该谁动」。审批结束（点了 / 超时）把 waitingOn 清掉。
+ * 只管 `running`：别把收尾等决策、等子任务的 waitingOn 误清。
+ */
+async function syncApprovalWait(task: Task, pending: boolean): Promise<Task> {
+	if (task.status !== 'running') return task;
+	const waiting = task.waitingOn?.kind === 'approval';
+	if (pending === waiting) return task;
+	const patched = await patchTask(task.id, {
+		waitingOn: pending ? { kind: 'approval', owner: 'user', since: task.waitingOn?.since ?? Date.now() } : null,
+	}).catch(() => undefined);
+	return patched ?? task;
+}
+
+/**
+ * 用量对账：`chat.stats()` 随时可调（不用等 settled），所以跑的过程中也能记账。
+ * 写盘由 `recordUsage` 去重：数字没变就不落盘。
+ */
+async function syncUsage(task: Task, chat?: HubChat): Promise<Task> {
+	if (task.status !== 'running' || !chat) return task;
+	const stats = chat.stats?.();
+	const tokens = usageTotal(stats?.usage);
+	if (tokens == null) return task;
+	await recordUsage(task.id, tokens, Number(stats?.toolCalls)).catch(() => undefined);
+	return (await getTask(task.id)) ?? task;
+}
+
+/** 等人推进的非终态状态：卡在这里久了就是「沉默」，要提醒。 */
+const AGING_STATUSES: readonly TaskStatus[] = ['reported', 'blocked', 'interrupted'];
+/** 满多久提醒。决策 aging 也是 30 分钟（`decisions-flow.ts`），两边保持一致。 */
+export const TASK_AGING_MS = 30 * 60_000;
+const agedTasks = new Set<string>();
+
+/**
+ * 任务 aging：决策有 aging，任务以前没有。
+ *
+ * `reported`（等验收）、`blocked` / `interrupted`（等续跑）都是「停着但没人在看」的状态：
+ * 主脑可能已经关了页面、也可能忘了这一单。这里在派活者收件箱里留一条 system 消息
+ * （不叫醒），让它下一次发话时能看见。只提醒一次（内存去重；重启后再提醒一次可接受）。
+ */
+export async function ageTasks(now = Date.now()): Promise<string[]> {
+	const nudged: string[] = [];
+	for (const task of await listTasks({ limit: 1000 })) {
+		if (!AGING_STATUSES.includes(task.status)) continue;
+		if (agedTasks.has(task.id)) continue;
+		const since = task.endedAt ?? task.startedAt ?? task.createdAt;
+		const waited = now - since;
+		if (waited < TASK_AGING_MS) continue;
+		// 长期进程里这个集合只增不减：任务多了就清一次（最多重复提醒一轮，无害）。
+		if (agedTasks.size > 500) agedTasks.clear();
+		agedTasks.add(task.id);
+		const minutes = Math.round(waited / 60_000);
+		const waiting =
+			task.status === 'reported'
+				? '已经交卷，等你验收'
+				: task.status === 'blocked'
+					? `停在 blocked（${task.error ?? '没写原因'}）`
+					: '被重启打断，等续跑';
+		await appendInbox(task.parent.sessionId, {
+			v: 2,
+			id: `msg-task-aging-${task.id}`,
+			kind: 'system',
+			seq: 0,
+			at: now,
+			taskId: task.id,
+			agent: task.agent,
+			text: `任务 ${task.id}（${task.agent}）${waiting}，已经 ${minutes} 分钟：hub_status 看现场，然后 accept / reject / hub_send 续跑 / hub_cancel。`,
+		}).catch(() => undefined);
+		nudged.push(task.id);
+	}
+	return nudged;
 }
 
 /** 队首换人后，把后面排队任务指向的「在等谁」更新掉。 */
@@ -970,13 +1090,24 @@ export async function reportTask(
 	const now = Date.now();
 
 	const chat = registry.find(caller.sessionId);
+	// 交卷时把这一轮也结算掉：以前 turnStartedAt 一直挂着，activeMs 少算最后一轮，
+	// 而且 reported / blocked 之后还在继续涨（activeMsOf 不看状态）。
+	await endTurn(task.id, now).catch(() => undefined);
+	const settled = (await getTask(task.id)) ?? task;
 	const stats = chat?.stats?.();
 	const tokens = usageTotal(stats?.usage);
 	const usage =
 		tokens != null
-			? { tokens: Math.round(tokens), calls: Number(stats?.toolCalls) || task.usage.calls }
-			: task.usage;
-	const preview: Task = { ...task, status, result, endedAt: now, usage };
+			? { tokens: Math.round(tokens), calls: Number(stats?.toolCalls) || settled.usage.calls }
+			: settled.usage;
+	// 成本由平台自己填：worker 不传也有数，岗位记忆的 cost 字段才不会永远是空的。
+	if (!result.cost && (usage.tokens != null || settled.activeMs > 0)) {
+		result.cost = {
+			...(usage.tokens != null ? { tokens: usage.tokens } : {}),
+			...(settled.activeMs > 0 ? { ms: settled.activeMs } : {}),
+		};
+	}
+	const preview: Task = { ...settled, status, result, endedAt: now, usage };
 
 	const next = await commitTask({
 		// 提交前必须成功的写入：失败时任务仍在 running，worker 可以重试。

@@ -34,6 +34,7 @@ const hubDecisions = await import(join(root, 'server/hub/decisions.ts'));
 const hubFlow = await import(join(root, 'server/hub/decisions-flow.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
+const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 
 const failures = [];
 let passed = 0;
@@ -109,6 +110,23 @@ await ok('列表：pending 按等最久排前，并带 waitedMs', async () => {
 	assert.ok(indexOfOlder < indexOfNewer, '等得久的排在前面');
 	assert.ok(views[0].waitedMs > 0, 'pending 要带已等时长');
 	assert.equal(views[0].status, 'pending');
+});
+await ok('任务 aging：reported / blocked 卡久了在派活者收件箱留一条，只留一次', async () => {
+	const t0 = Date.now();
+	const reported = await hubStore.createTask({ goal: '等验收', agent: 'agent-aging', parent: { sessionId: 'web-task-aging' } });
+	await hubStore.transition(reported.id, 'running', { sessionId: 's-aging-1' }, t0);
+	await hubStore.transition(reported.id, 'reported', { endedAt: t0 }, t0);
+	const blocked = await hubStore.createTask({ goal: '等续跑', agent: 'agent-aging', parent: { sessionId: 'web-task-aging' } });
+	await hubStore.transition(blocked.id, 'running', { sessionId: 's-aging-2' }, t0);
+	await hubStore.transition(blocked.id, 'blocked', { error: 'worker 未调用 hub_report', endedAt: t0 }, t0);
+
+	assert.deepEqual(await hubSpawn.ageTasks(t0 + 1000), [], '没到时间不提醒');
+	const nudged = await hubSpawn.ageTasks(t0 + hubSpawn.TASK_AGING_MS + 1000);
+	assert.deepEqual(nudged.sort(), [reported.id, blocked.id].sort());
+	const inbox = await hubInbox.peekInbox('web-task-aging', 50);
+	assert.equal(inbox.filter((entry) => entry.kind === 'system').length, 2, '每个任务一条');
+	assert.ok(inbox.some((entry) => /等你验收/.test(entry.text)));
+	assert.deepEqual(await hubSpawn.ageTasks(t0 + hubSpawn.TASK_AGING_MS + 2000), [], '只提醒一次');
 });
 
 rmSync(dir, { recursive: true, force: true });

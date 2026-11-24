@@ -313,7 +313,8 @@ await ok('步骤抛异常：和 failed 走同一条重试路，不绕过游标',
 
 await ok('默认步骤表：冻结在合并前，清理在合并后，归档最后', async () => {
 	const names = hubClosing.DEFAULT_CLOSING_STEPS.map((step) => step.name);
-	assert.deepEqual(names, ['freeze', 'verify', 'merge', 'remove', 'memory', 'archive']);
+	assert.deepEqual(names, ['freeze', 'verify', 'evidence', 'merge', 'remove', 'memory', 'archive']);
+	assert.ok(names.indexOf('evidence') < names.indexOf('merge'), '证据要赶在合并前核：worktree 还在，改错行不用重走合并');
 	assert.ok(names.indexOf('freeze') < names.indexOf('merge'), '未提交改动必须先冻结才合');
 	assert.ok(names.indexOf('remove') > names.indexOf('merge'), '没合过不能删树');
 	assert.equal(names[names.length - 1], 'archive', '归档是最后一件事');

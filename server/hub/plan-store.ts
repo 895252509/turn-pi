@@ -30,6 +30,11 @@ export interface HubPlanStep {
 	dependsOn: string[];
 	acceptance: string[];
 	evidence: string[];
+	/**
+	 * 这一步的验证命令（跑在 worktree / base 里）；空 = 不验证。
+	 * 比全局 `PI_HUB_VERIFY_CMD` 细一层：文档任务和要跑测试的仓库不该共用一条命令。
+	 */
+	verify: string;
 	note: string;
 }
 
@@ -80,7 +85,7 @@ export function isPlanStepOwner(value: unknown): value is PlanStepOwner {
 }
 
 /** 固定工作流模板。PR、测试都在对应步骤里，不是单独一步。 */
-export const PLAN_TEMPLATES: Record<PlanDelivery, readonly Omit<HubPlanStep, 'id' | 'status' | 'taskId' | 'evidence' | 'note'>[]> = {
+export const PLAN_TEMPLATES: Record<PlanDelivery, readonly Omit<HubPlanStep, 'id' | 'status' | 'taskId' | 'evidence' | 'note' | 'verify'>[]> = {
 	git: [
 		{
 			title: '派活',
@@ -156,6 +161,7 @@ export interface PlanStepInput {
 	owner?: PlanStepOwner;
 	dependsOn?: string[];
 	acceptance?: string[];
+	verify?: string;
 }
 
 export interface CreatePlanInput {
@@ -176,6 +182,7 @@ export interface UpdatePlanInput {
 	evidence?: string[];
 	note?: string;
 	acceptance?: string[];
+	verify?: string;
 }
 
 export interface PlanView extends Omit<HubPlan, 'steps'> {
@@ -222,6 +229,7 @@ function normalizeStep(raw: any, fallbackId: string): HubPlanStep | undefined {
 		dependsOn: stringList(raw.dependsOn, 10, 30),
 		acceptance: stringList(raw.acceptance, 10, 200),
 		evidence: stringList(raw.evidence, 20, 300),
+		verify: clip(String(raw.verify ?? ''), 500),
 		note: clip(String(raw.note ?? ''), 1000),
 	};
 }
@@ -326,6 +334,7 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[]): HubPlan
 				owner: step.owner,
 				dependsOn: step.dependsOn,
 				acceptance: step.acceptance,
+				verify: step.verify,
 			}));
 	const allowed = allowedKinds(delivery);
 	const used = new Set<string>();
@@ -350,6 +359,7 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[]): HubPlan
 			dependsOn: stringList(raw.dependsOn, 10, 30),
 			acceptance: stringList(raw.acceptance, 10, 200),
 			evidence: [],
+			verify: clip(String(raw.verify ?? ''), 500),
 			note: '',
 		};
 	});
@@ -453,12 +463,27 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 		if (input.evidence !== undefined) step.evidence = stringList(input.evidence, 20, 300);
 		if (input.note !== undefined) step.note = clip(String(input.note), 1000);
 		if (input.acceptance !== undefined) step.acceptance = stringList(input.acceptance, 10, 200);
+		if (input.verify !== undefined) step.verify = clip(String(input.verify), 500);
+		// 「done 要带证据」以前只是 guideline 里的一句话。真产出物（develop / merge）标 done
+		// 却不留任何可核对的痕迹，等于把验收责任丢给下一个人。派活 / 验收这类主脑步骤不强制。
+		if (
+			step.status === 'done' &&
+			(step.kind === 'develop' || step.kind === 'merge') &&
+			!step.evidence.length &&
+			!step.note.trim()
+		) {
+			throw hubError(
+				'E_PLAN_EVIDENCE',
+				`步骤 ${step.id}（${step.kind}）标 done 要给证据（commit / 命令 / PR / merge commit）；至少写一条 note，没有可核对的东西就不要算完成`,
+			);
+		}
 	} else if (
 		input.status !== undefined ||
 		input.taskId !== undefined ||
 		input.evidence !== undefined ||
 		input.note !== undefined ||
-		input.acceptance !== undefined
+		input.acceptance !== undefined ||
+		input.verify !== undefined
 	) {
 		throw hubError('E_PLAN_STEP', '更新步骤字段时必须给 step');
 	}

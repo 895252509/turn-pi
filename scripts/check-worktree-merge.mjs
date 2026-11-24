@@ -518,7 +518,8 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 await ok('合并冲突回退：计划重开 develop，并在原 worktree 派冲突任务', async () => {
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-parent', goal: '冲突回退', delivery: 'git' });
 	await hubPlans.updatePlan(plan.id, { step: 'dispatch', status: 'done' });
-	await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'done' });
+	// develop 标 done 要带证据（E_PLAN_EVIDENCE）：这条用例验的是回退，不是证据。
+	await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'done', evidence: ['commit abc1234'] });
 	await hubPlans.updatePlan(plan.id, { step: 'accept', status: 'done' });
 	await hubPlans.updatePlan(plan.id, { step: 'cleanup', status: 'done' });
 	const blocked = await hubPlans.updatePlan(plan.id, { step: 'merge', status: 'blocked', note: 'PR 冲突' });

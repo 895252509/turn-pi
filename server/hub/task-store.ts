@@ -41,6 +41,10 @@ export interface TaskUsage {
 export interface TaskEvidence {
 	kind: 'file' | 'cmd' | 'url' | 'session';
 	ref: string;
+	/** 文件类证据的行号（`ref` 里也可以直接写 `path:12`）。 */
+	line?: number;
+	/** 那一行应该包含的内容：收尾的 `evidence` 步骤据此机检（`closing.ts`）。 */
+	contains?: string;
 }
 
 /** 收尾自述；S3 由 `hub_report` 写入，S1 只保留结构。 */
@@ -149,6 +153,8 @@ export const HUB_LIMITS = {
 	maxLive: positiveInt(process.env.PI_HUB_MAX_LIVE, 2),
 	maxChildren: positiveInt(process.env.PI_HUB_MAX_CHILDREN, 5),
 	maxAgents: positiveInt(process.env.PI_HUB_MAX_AGENTS, 50),
+	/** 同一个任务最多被打回几次：超过还是不过，说明目标写错了，该换做法而不是再返修一轮。 */
+	maxRejects: positiveInt(process.env.PI_HUB_MAX_REJECTS, 3),
 	taskMaxMs: positiveInt(process.env.PI_HUB_TASK_MAX_MS, 30 * 60_000),
 	taskMaxTokens: positiveInt(process.env.PI_HUB_TASK_MAX_TOKENS, 200_000),
 	/** 自动叫醒：首条立即醒，之后 minWakeInterval 内合并；窗口内最多 maxWakesPerHour 次。 */
@@ -181,7 +187,10 @@ const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked'
 
 /** 只允许这些边；其余一律 E_TRANSITION（状态机写死，避免「顺手」跳状态）。 */
 const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
-	queued: ['running', 'cancelled', 'interrupted'],
+	// queued → failed 必须留着：建任务之后、起会话之前失败（worktree 建不出来、岗位卡读不到、
+	// prompt 发不出去）是真实存在的路径。缺这条边时，那些 `.catch(() => undefined)` 会把
+	// E_TRANSITION 吞掉，任务永久停在 queued —— 磁盘上留下一个「有人派了活但没人跑」的僵尸。
+	queued: ['running', 'failed', 'cancelled', 'interrupted'],
 	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted', 'reported'],
 	// exhausted = 等用户决定：加时回 running，放弃走 cancelled；也能被进程重启打断。
 	exhausted: ['running', 'cancelled', 'interrupted'],
@@ -213,6 +222,17 @@ export function isActive(status: TaskStatus): boolean {
 /** 真在跑的（有会话、占并发额度）；`queued` 只是排队，不该挤掉别人。 */
 export function isLive(status: TaskStatus): boolean {
 	return status === 'running' || status === 'blocked';
+}
+
+/**
+ * 占并发额度（`PI_HUB_MAX_LIVE`）的状态。
+ *
+ * 只有「模型正在跑」和「随时会被叫起来跑」（waiting 等决策）算。
+ * `blocked` / `exhausted` 不算：它们已经停了、等的是人，把额度记在它们头上会变成死锁——
+ * 两个 blocked 就能吃光 maxLive=2，之后任何派活都是 E_LIMIT_LIVE，而人还不知道该点哪里。
+ */
+export function occupiesSlot(status: TaskStatus): boolean {
+	return status === 'running' || status === 'waiting';
 }
 
 
