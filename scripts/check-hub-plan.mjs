@@ -27,6 +27,7 @@ process.env.PI_HUB_MAX_CHILDREN = '9';
 
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
+const hubReconcile = await import(join(root, 'server/hub/reconcile.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubAccept = await import(join(root, 'server/hub/accept.ts'));
 const hubClosing = await import(join(root, 'server/hub/closing.ts'));
@@ -127,7 +128,8 @@ await ok('合并冲突回退：merge prompt 要求 blocked，develop 重开保�
 
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '冲突回退', delivery: 'git' });
 	await hubPlans.updatePlan(plan.id, { step: 'dispatch', status: 'done' });
-	await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'done' });
+	// develop 标 done 必须带证据：这是新增的硬规则（E_PLAN_EVIDENCE）。
+	await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'done', evidence: ['commit abc1234'] });
 	await hubPlans.updatePlan(plan.id, { step: 'accept', status: 'done' });
 	await hubPlans.updatePlan(plan.id, { step: 'cleanup', status: 'done' });
 	const blocked = await hubPlans.updatePlan(plan.id, { step: 'merge', status: 'blocked', note: 'PR 冲突' });
@@ -193,7 +195,8 @@ await ok('计划更新：主脑显式写 step / taskId / evidence，状态按步
 	assert.equal(running.steps.find((step) => step.kind === 'develop').taskId, 't-abc-1234');
 	assert.equal(running.status, 'active');
 	for (const step of running.steps) {
-		await hubPlans.updatePlan(plan.id, { step: step.id, status: 'done' });
+		// 真产出物（develop / merge）标 done 要带证据，其余步骤不强制。
+		await hubPlans.updatePlan(plan.id, { step: step.id, status: 'done', evidence: ['commit abc1234'] });
 	}
 	const done = await hubPlans.getPlan(plan.id);
 	assert.equal(done.status, 'done', '所有步骤完成 → 计划完成');
@@ -438,6 +441,18 @@ await ok('旧任务：没有 delivery/stage 时按 worktreeId 反推', async () 
 	assert.equal(withTree.delivery, 'git', '有 worktreeId 的旧任务按 git 处理');
 	await cleanup(legacy.id);
 	await cleanup(withTree.id);
+});
+
+await ok('计划与任务对账：step 说 awaiting_accept、任务还在 running → 摆出来', async () => {
+	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '对账', delivery: 'git' });
+	const task = await hubStore.createTask({ goal: '还在干', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
+	await hubStore.transition(task.id, 'running');
+	await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'awaiting_accept', taskId: task.id });
+	const diff = await hubReconcile.planDivergence(await hubPlans.getPlan(plan.id));
+	assert.ok(diff.some((line) => /awaiting_accept/.test(line) && /running/.test(line)), diff.join('|'));
+	await hubStore.transition(task.id, 'reported');
+	const after = await hubReconcile.planDivergence(await hubPlans.getPlan(plan.id));
+	assert.equal(after.length, 0, after.join('|'));
 });
 
 rmSync(sandbox, { recursive: true, force: true });

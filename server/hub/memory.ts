@@ -64,7 +64,13 @@ export function memoryEvidence(value: unknown): TaskEvidence[] {
 		if (!item || typeof item !== 'object') continue;
 		const kind = kinds.has(String((item as any).kind)) ? (String((item as any).kind) as TaskEvidence['kind']) : 'file';
 		const ref = memoryText((item as any).ref, 300, '证据');
-		if (ref) out.push({ kind, ref });
+		if (ref) {
+			// 行号 / 要包含的内容：证据机的输入。不传就没这两项，旧自述照常能读。
+			const lineRaw = Number((item as any).line);
+			const line = Number.isFinite(lineRaw) && lineRaw > 0 ? Math.floor(lineRaw) : undefined;
+			const contains = (item as any).contains ? memoryText((item as any).contains, 120, '证据') : undefined;
+			out.push({ kind, ref, ...(line ? { line } : {}), ...(contains ? { contains } : {}) });
+		}
 		if (out.length >= 8) break;
 	}
 	return out;

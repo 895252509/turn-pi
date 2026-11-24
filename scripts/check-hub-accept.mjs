@@ -20,7 +20,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,7 @@ const hubAccept = await import(join(root, 'server/hub/accept.ts'));
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
+const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 
@@ -86,7 +87,8 @@ hubContracts.initHub({
 	listCards: async () => [],
 	forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
 	countAgents: async () => 1,
-	workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+	// verify / evidence 步骤要在目录里跑：给一个能解析相关路径的 root（顺便锁住「找不到目录」的兜底）。
+	workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false, root: dir }),
 	isWriteTool: () => false,
 	isApprovalPending: () => false,
 	emit() {},
@@ -204,6 +206,61 @@ await ok('终态后迟到交卷：标 late、不改状态、通知派活者', as
 	assert.equal(after.result.late, true);
 	const inbox = await hubInbox.peekInbox('web-accept-parent', 20);
 	assert.ok(inbox.some((entry) => /迟到/.test(entry.text)), '迟到交卷要通知派活者');
+});
+
+await ok('打回有上限：到 PI_HUB_MAX_REJECTS 就拒绝，逼主脑换做法', async () => {
+	const task = await runningTask('反复不过', 's-accept-8');
+	await hubSpawn.reportTask({ outcome: 'done', did: '第 n 版' }, { sessionId: 's-accept-8', taskId: task.id });
+	await hubStore.patchTask(task.id, { rejects: hubStore.HUB_LIMITS.maxRejects });
+	await assert.rejects(
+		() => hubAccept.rejectTask(task.id, { sessionId: 'web-accept-parent' }, '还是不行'),
+		/已经被打回/,
+	);
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'reported', '拒绝打回时状态不动，主脑得自己选 accept / cancel / 问用户');
+});
+
+await ok('证据机检：行号在但内容不对 → blocked；对得上 → done', async () => {
+	writeFileSync(join(dir, 'doc.md'), ['# 标题', '', 'server.py:493 是端口常量', ''].join('\n'), 'utf8');
+	const good = await runningTask('证据对得上', 's-accept-9');
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '写完了', evidence: [{ kind: 'file', ref: 'doc.md:3', line: 3, contains: '端口常量' }] },
+		{ sessionId: 's-accept-9', taskId: good.id },
+	);
+	assert.equal((await hubAccept.acceptTask(good.id, { sessionId: 'web-accept-parent' })).status, 'done');
+
+	const bad = await runningTask('证据对不上', 's-accept-10');
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '写完了', evidence: [{ kind: 'file', ref: 'doc.md:3', line: 3, contains: 'server.py:495' }] },
+		{ sessionId: 's-accept-10', taskId: bad.id },
+	);
+	const blocked = await hubAccept.acceptTask(bad.id, { sessionId: 'web-accept-parent' });
+	assert.equal(blocked.status, 'blocked', '错的证据必须拦下来，不能静默合并');
+	assert.match(blocked.error ?? '', /证据核对失败/);
+});
+
+await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async () => {
+	const plan = await hubPlans.createPlan({
+		parentSessionId: 'web-accept-parent',
+		goal: '带验证的交付',
+		delivery: 'shared',
+		steps: [
+			{ title: '开发', kind: 'develop', verify: 'exit 0' },
+			{ title: '验收', kind: 'accept' },
+		],
+	});
+	const task = await runningTask('跑验证', 's-accept-11');
+	await hubStore.patchTask(task.id, { planId: plan.id, stepId: 'develop', delivery: 'shared' });
+	await hubSpawn.reportTask({ outcome: 'done', did: '完成' }, { sessionId: 's-accept-11', taskId: task.id });
+	assert.equal((await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' })).status, 'done');
+
+	const failing = await hubPlans.updatePlan(plan.id, { step: 'develop', verify: 'exit 1' });
+	const second = await runningTask('验证失败', 's-accept-12');
+	await hubStore.patchTask(second.id, { planId: failing.id, stepId: 'develop', delivery: 'shared' });
+	await hubSpawn.reportTask({ outcome: 'done', did: '完成' }, { sessionId: 's-accept-12', taskId: second.id });
+	const waiting = await hubAccept.acceptTask(second.id, { sessionId: 'web-accept-parent' });
+	assert.equal(waiting.status, 'closing');
+	assert.equal(waiting.waitingOn?.kind, 'decision', '验证失败要挂决策卡，不是静默通过');
 });
 
 rmSync(dir, { recursive: true, force: true });

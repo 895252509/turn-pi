@@ -9,7 +9,18 @@ import type { Task } from './task-store.ts';
 type PromptTask = Pick<Task, 'id' | 'title' | 'goal'> &
 	Partial<Pick<Task, 'delivery' | 'stage' | 'planId' | 'stepId'>>;
 
-export function taskPrompt(task: PromptTask): string {
+export interface PromptContext {
+	/** 计划里这一步骤的验收判据（主脑写的）：worker 看不到计划，必须拼进来。 */
+	acceptance?: readonly string[];
+	/** 派活当时读到的现场（base / worktree / 上游）；见 handoff.ts。 */
+	handoff?: readonly string[];
+}
+
+/** base / worktree 的未提交改动不属于执行者：这条写死在每个 git 步骤里。 */
+const LEAVE_WORKING_TREE_ALONE =
+	'工作区里已有的未提交改动不是你的：不要 stash / checkout -- / reset --hard / clean，也不要为了「干净」把它们删掉或提交。要动先问主脑。';
+
+export function taskPrompt(task: PromptTask, context: PromptContext = {}): string {
 	const lines = [
 		`任务 ${task.id}：${task.title}`,
 		'',
@@ -24,23 +35,43 @@ export function taskPrompt(task: PromptTask): string {
 		);
 	}
 
+	if (context.acceptance?.length) {
+		lines.push('', '验收判据（主脑定的，交卷前按这几条自查）：');
+		for (const item of context.acceptance.slice(0, 10)) lines.push(`- ${item}`);
+	}
+
+	if (context.handoff?.length) {
+		lines.push('', '现场快照（平台在派活时读出来的事实，不是结论；按它判断，不要凭想象写前提）：');
+		for (const item of context.handoff.slice(0, 12)) lines.push(`- ${item}`);
+	}
+
 	if (task.delivery === 'git' && task.stage === 'develop') {
 		lines.push(
 			'这是 git 开发步骤：在独立 worktree 里改代码、跑测试、commit；不要改 base，不要自己提 PR / 合并，PR 由合并步骤的执行者做。hub_report 写清 commit hash 和测试命令。',
+			LEAVE_WORKING_TREE_ALONE,
+			'引用 `文件:行号` 时用 `sed -n \'<行>p\'` 复核那一行是不是你要说的内容；行数用 `wc -l` / `awk`，不要用 read 工具回报的「还有 N 行」（它会多算一行）。',
 		);
 	} else if (task.delivery === 'git' && task.stage === 'merge') {
 		lines.push(
 			'这是合并步骤：在 base 共享目录操作。不要 checkout / 切换 base 当前分支；用 git push origin <开发分支> 推送已有分支。',
-			'无冲突时：提 PR、合并 PR、用 git pull --ff-only 更新当前 base、跑合并后验证；不要改业务代码，不要新开 worktree。hub_report 写 PR URL、merge commit 和验证结果。',
+			'顺序反过来会很贵：先确认 PR 的 merge_base 就是最新的 base main，再合并；否则 PR 建在旧 main 上，base 就只能 3-way merge 或 rebase。',
+			'同步 base 的方式按现场快照决定：base 落后 origin 就先取；base 有自己的未提交改动就别用会覆盖它们的命令；能不能 `--ff-only` 由实际状态说了算，不是默认就能。拿不准就 hub_report(blocked)。',
+			LEAVE_WORKING_TREE_ALONE,
+			'不要改业务代码，不要新开 worktree。hub_report 写 PR URL、merge commit 和验证结果。',
 			'遇到 PR 冲突 / push 被拒 / base 同步冲突：不要自己解业务冲突，不要动 base 工作区；立即 hub_report(outcome:\'blocked\', did:\'合并冲突：…\', evidence:[PR URL、冲突文件、开发分支])，让主脑回到开发步骤。',
 		);
 	} else if (task.delivery === 'git' && task.stage === 'cleanup') {
 		lines.push(
-			'这是清理步骤：只在合并成功后删除开发 worktree、清理本地/远端分支，并确认 base 干净；不要删未合并的现场。',
+			'这是清理步骤：只在合并成功后删除开发 worktree、清理本地/远端分支，并确认 base 干净。',
+			'先做不要凭据的本地段（删 worktree、删本地分支、前后快照对比），再处理远端分支：卡在审批上时，本地那半已经交付了。',
+			LEAVE_WORKING_TREE_ALONE,
+			'base 的 HEAD 和文件内容在清理前后必须一致：删完自己再核对一遍，别只写「已清理」。',
 		);
 	} else if (task.delivery === 'shared' && task.stage === 'develop') {
 		lines.push(
 			'这是 shared 开发步骤：直接改共享目录，写任务一次只有一个；没有 PR / 合并。hub_report 写清改了哪些文件、怎么验证。',
+			'共享目录里可能有别人的改动：不要 stash / checkout -- / reset --hard 掉它们。',
+			'引用 `文件:行号` 时用 `sed -n \'<行>p\'` 复核内容；行数用 `wc -l` / `awk`。',
 		);
 	} else if (task.delivery === 'shared' && task.stage === 'cleanup') {
 		lines.push('这是 shared 清理步骤：确认没有残留的排队写任务和临时文件，再把现场交回。');
@@ -48,6 +79,7 @@ export function taskPrompt(task: PromptTask): string {
 
 	lines.push(
 		'收尾必须调用 hub_report：写下结论、做法、踩过的坑和用到的工具组合；不调用任务会一直停在 running。',
+		'证据给能核对的东西（`文件:行号`、命令、PR 链接）；写了 `文件:行号` 就要保证那一行真是你说的内容——主脑会按内容核对，不只是看行号在不在范围里。',
 		'如果这次学到可复用的做法/坑，收尾前用 hub_memory 更新 MEMORY.md；它只对下一个班次生效。',
 	);
 	return lines.join('\n');

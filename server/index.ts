@@ -69,13 +69,14 @@ import {
 	workspaceIsGit,
 } from './workspaces.ts';
 import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStatus } from './worktrees.ts';
+import { ensureGitSafeDirectories } from './git-preflight.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import { initHub } from './hub/contracts.ts';
 import { listPlanViews } from './hub/plan-store.ts';
 import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
-import { cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
+import { ageTasks, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import { runClosing } from './hub/closing.ts';
 import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, taskClaim } from './hub/task-store.ts';
 import { toolNamesWithTag } from './tools.ts';
@@ -1640,6 +1641,15 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 await initWorkspaces();
 await initWorktrees();
 await initSharedSections();
+// git 环境自检：服务端以 root 跑、仓库常属于别的 uid，`dubious ownership` 会让每个主脑
+// 自己撞一遍。启动时统一探测并写 safe.directory（幂等、失败不影响启动）。
+void ensureGitSafeDirectories(listWorkspaces().map((workspace) => workspace.root))
+	.then((fixed) => {
+		if (fixed.length) process.stdout.write(`[git] 已自动加入 safe.directory：${fixed.join('、')}\n`);
+	})
+	.catch((error) => {
+		process.stderr.write(`[git] safe.directory 探测失败：${error instanceof Error ? error.message : String(error)}\n`);
+	});
 
 // 中枢只拿到形状，不 import chat/agents：避免 hub ⇄ chat ⇄ agents 的环。
 const writeTools = new Set(toolNamesWithTag('write'));
@@ -1690,6 +1700,8 @@ startHubTicker(60_000, [
 	{ label: '决策过期扫描', run: () => expireDecisions() },
 	// 挂满 30 分钟没答的决策：在派活者收件箱里留一条提醒（不叫醒）。
 	{ label: '决策 aging 提醒', run: () => ageDecisions() },
+	// 任务 aging：reported 等验收 / blocked 等续跑，卡久了在派活者收件箱留一条。
+	{ label: '任务 aging 提醒', run: () => ageTasks() },
 ]);
 registerJob(
 	createWorktreeGcJob({
@@ -1705,7 +1717,10 @@ await initCredentials();
 setApprovalOnlineProbe(
 	(chatId, sessionId) =>
 		(clients.get(chatId)?.size ?? 0) > 0 ||
-		(Boolean(sessionId) && (clients.get(sessionId)?.size ?? 0) > 0),
+		(Boolean(sessionId) && (clients.get(sessionId)?.size ?? 0) > 0) ||
+		// Hub 页订的是 `?sessionId=hub`：人可能在 Hub 页看着整张任务表，却没打开那个班次。
+		// 只认 worker 会话的话，Hub 页上明明是「有人」的状态，凭据请求却直接 403（实跑撞过）。
+		(clients.get('hub')?.size ?? 0) > 0,
 );
 try {
 	await initCustomProviders();

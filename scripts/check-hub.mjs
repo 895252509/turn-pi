@@ -189,10 +189,16 @@ await ok('预算：按累计 token 判定，未知用量不误判', async () => 
 await ok('派活上限：深度 / 全局并发 / 每会话子数 / 岗位 maxActive', async () => {
 	const tasks = [
 		{ status: 'running', parent: { sessionId: 'web-aaaa1111', taskId: null }, agent: 'agent-a' },
-		{ status: 'blocked', parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' },
+		// waiting 也占额度：决策答完就接着跑，不能在这个窗口里把额度让出去。
+		{ status: 'waiting', parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' },
 	];
 	const base = { tasks, parentSessionId: 'web-aaaa1111', agent: 'agent-c', agentMaxActive: 1, depth: 1 };
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 2 }).code, 'live');
+	// blocked / exhausted 不占并发额度：它们已经停了、等的是人。
+	// 把 blocked 算进 live，两个卡住的任务就能吃光 maxLive=2，之后所有派活都是 E_LIMIT_LIVE。
+	const withBlocked = [tasks[0], { status: 'blocked', parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' }];
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, tasks: withBlocked }, { ...hubStore.HUB_LIMITS, maxLive: 2 }).ok, true);
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, tasks: [{ ...tasks[0], status: 'exhausted' }] }, { ...hubStore.HUB_LIMITS, maxLive: 1 }).ok, true);
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 9, maxChildren: 1 }).code, 'children');
 	assert.equal(hubSpawn.checkSpawnLimits({ ...base, agent: 'agent-a' }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'agent-busy');
 	// 默认 2 层：主脑 → 执行者 → 收尾委托；第 3 层才拦。
@@ -348,6 +354,108 @@ await ok('超时扫除：只挑超时的 running，审批中的放过', async ()
 	const after = await hubStore.getTask(task.id);
 	assert.equal(after.status, 'exhausted');
 	assert.equal(after.waitingOn?.kind, 'budget');
+});
+
+await ok('token 预算：跑的过程中记账，超了停成 exhausted（不是只在 hub_send 拦）', async () => {
+	const task = await hubStore.createTask({
+		goal: '会烧超',
+		agent: 'agent-ro',
+		parent: { sessionId: 'web-main' },
+		budget: { maxMs: 60 * 60_000, maxTokens: 100 },
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: 's-3' }, 1000);
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: 's-3',
+		busy: true,
+		async prompt() {},
+		async abort() {},
+		setHubLocked() {},
+		// 会话累计用量：以前只有 settled 才落盘，跑到一半主脑看不到在烧多少。
+		stats: () => ({ usage: 500, toolCalls: 7 }),
+	};
+	hubContracts.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-ro', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const swept = await hubSpawn.sweepHubTimeouts(2000);
+	assert.ok(swept.includes(task.id), '超预算的任务要在这跳里被停下来');
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'exhausted');
+	assert.equal(after.usage.tokens, 500, '跑的过程中也要记账');
+	assert.equal(after.usage.calls, 7);
+});
+
+await ok('等审批写进状态：running + waitingOn=approval，审批结束清掉', async () => {
+	const task = await hubStore.createTask({ goal: '要凭据', agent: 'agent-ro', parent: { sessionId: 'web-main' } });
+	await hubStore.transition(task.id, 'running', { sessionId: 's-4' }, 1000);
+	const fakeChat = { id: 'hub:x', sessionId: 's-4', busy: true, async prompt() {}, async abort() {}, setHubLocked() {} };
+	const pending = new Set(['s-4']);
+	hubContracts.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-ro', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: (sessionId) => pending.has(sessionId),
+		emit() {},
+	});
+	await hubSpawn.sweepHubTimeouts(2000);
+	assert.equal((await hubStore.getTask(task.id)).waitingOn?.kind, 'approval', '等审批要能说出来在等谁');
+	pending.clear();
+	await hubSpawn.sweepHubTimeouts(3000);
+	assert.equal((await hubStore.getTask(task.id)).waitingOn, null, '审批结束要把 waitingOn 清掉');
+});
+
+await ok('建任务后起班失败：任务落 failed，不留 queued 僵尸', async () => {
+	// 状态机必须有 queued → failed 这条边：建任务和起会话是两步，中间失败是真实路径
+	// （worktree 建不出来、岗位卡读不到、prompt 发不出去）。缺这条边时，那些
+	// `.catch(() => undefined)` 会把 E_TRANSITION 吞掉，磁盘上留一个没人跑的 queued。
+	const direct = await hubStore.createTask({ goal: '边', agent: 'agent-ro', parent: { sessionId: 'web-main' } });
+	assert.equal((await hubStore.transition(direct.id, 'failed', { error: '起班失败' })).status, 'failed');
+
+	hubContracts.initHub({
+		registry: {
+			start: async () => {
+				throw new Error('worktree 创建失败');
+			},
+			open: async () => {
+				throw new Error('nope');
+			},
+			find: () => undefined,
+		},
+		wire() {},
+		readCard: async () => ({ id: 'agent-rw', kind: 'domain', maxActive: 1, tools: ['bash', 'edit'] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: ['bash'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false, root: process.cwd() }),
+		isWriteTool: (name) => ['bash', 'edit', 'write'].includes(name),
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	// 前面的用例留了一些在跑的任务：先清场，否则这次派活会先撞 maxLive，走不到起班失败那一行。
+	for (const item of await hubStore.listTasks({ limit: 200 })) {
+		if (!hubStore.isTerminal(item.status)) await hubStore.transition(item.id, 'cancelled').catch(() => undefined);
+	}
+	const before = new Set((await hubStore.listTasks({ limit: 200 })).map((item) => item.id));
+	await assert.rejects(() =>
+		hubSpawn.spawnTask(
+			{ goal: '会失败', agent: 'agent-rw', delivery: 'git', stage: 'develop' },
+			{ sessionId: 'web-main', taskId: null, workspaceId: 'ws' },
+		),
+	);
+	const created = (await hubStore.listTasks({ limit: 200 })).filter((item) => !before.has(item.id));
+	assert.equal(created.length, 1, '派活只该建一个任务');
+	assert.equal(created[0].status, 'failed', '起班失败要落 failed，留在 queued 就是僵尸');
 });
 
 await ok('叫醒节流默认值：chat 的兜底与 HUB_LIMITS 同源（防漂移）', async () => {

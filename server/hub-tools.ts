@@ -16,7 +16,8 @@ import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { deps } from './hub/contracts.ts';
 import { createPlan, getPlan, listPlans, planView, updatePlan } from './hub/plan-store.ts';
-import type { PlanView } from './hub/plan-store.ts';
+import type { HubPlan, PlanView } from './hub/plan-store.ts';
+import { planDivergence } from './hub/reconcile.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
@@ -149,7 +150,9 @@ const PLAN_GUIDELINES = [
 	'hub_plan 派活后必须自己调用 hub_plan update：把对应 step 置 running 并写 taskId；worker 交卷后置 awaiting_accept；验收后置 done；打回后回 running。',
 	'hub_plan 的 git 计划是五步：dispatch → develop → accept → merge → cleanup；shared 计划是四步：dispatch → develop → accept → cleanup。PR 属于 merge 步骤，不单独拆一步。',
 	'hub_plan 的 planId / stepId 绑定只由 hub_spawn 做校验和任务追溯，不会替你写计划；工具结果里的提醒不是可选项。',
-	'hub_plan 的步骤 done 要带证据（commit、命令、PR、merge commit）；没有证据就别标 done，宁可留 running / blocked。',
+	'hub_plan 的步骤 done 要带证据（commit、命令、PR、merge commit）；没有证据就别标 done——标 done 却不给 evidence / note 会被直接拒绝（E_PLAN_EVIDENCE）。',
+	'hub_plan 的 read / update 会附带「计划与任务对不上」清单（step 写着 awaiting_accept 但任务其实 running 等）；以任务状态为准，用 update 改计划。',
+	'hub_plan 的步骤可以写 verify（一条命令）：验收时在 worktree / base 里跑，退出码非 0 就挂决策卡。文档类任务可以不写，要跑测试的仓库应该写。',
 	'hub_plan 的合并冲突回退：merge step 可标 blocked；把 develop 重开 running 后计划会回到 active；冲突任务验收后把 develop 标 done，再把 merge 置 running 重试。',
 ];
 
@@ -187,6 +190,9 @@ const hubPlanMeta = {
 					),
 					dependsOn: Type.Optional(Type.Array(Type.String())),
 					acceptance: Type.Optional(Type.Array(Type.String())),
+					verify: Type.Optional(
+						Type.String({ description: 'Command that must exit 0 for this step (runs in the worktree/base). Empty = no verification.' }),
+					),
 				}),
 				{ description: 'Optional custom steps. Omit to use the fixed workflow template.' },
 			),
@@ -213,6 +219,12 @@ const hubPlanMeta = {
 		evidence: Type.Optional(Type.Array(Type.String(), { description: 'Commit / command / PR / merge evidence.' })),
 		note: Type.Optional(Type.String({ description: 'Why the status changed; blockers or handoff notes.' })),
 		acceptance: Type.Optional(Type.Array(Type.String(), { description: 'Replace the step acceptance list.' })),
+		verify: Type.Optional(
+			Type.String({
+				description:
+					'Step verification command, run at accept time in the worktree/base. Takes precedence over PI_HUB_VERIFY_CMD. Empty string = no verification.',
+			}),
+		),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -419,6 +431,7 @@ const REPORT_GUIDELINES = [
 	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
 	'hub_report 是交卷，不是完成：状态落在 reported 等主脑验收；被 reject 会带着反馈回到 running。',
 	'hub_report 里不确定的事实不要写成结论；证据给文件路径、命令或链接，验收的人会核对。',
+	'hub_report 的证据支持 kind=file + line + contains：声明「第 12 行应该有 X」后，收尾时会真的打开文件核；行号错了/条款变了会被拦下来，比事后人工逐条读便宜。',
 ];
 
 const hubReportMeta = {
@@ -441,7 +454,13 @@ const hubReportMeta = {
 			Type.Array(
 				Type.Object({
 					kind: Type.Optional(Type.Union([Type.Literal('file'), Type.Literal('cmd'), Type.Literal('url'), Type.Literal('session')])),
-					ref: Type.String({ description: 'Path, command, URL or session id.' }),
+					ref: Type.String({ description: 'Path, command, URL or session id. Indexed `path:12` is fine too.' }),
+					line: Type.Optional(
+						Type.Number({ description: 'For kind=file: the line you are citing. Checked against the real file at accept time.' }),
+					),
+					contains: Type.Optional(
+						Type.String({ description: 'For kind=file + line: a token that line must contain (so a wrong line is caught, not just an out-of-range one).' }),
+					),
 				}),
 			),
 		),
@@ -455,6 +474,8 @@ const hubReportMeta = {
 const ACCEPT_GUIDELINES = [
 	'hub_accept：worker 交卷后是 reported，不是完成；accept 才收尾，reject 要写清楚改什么。',
 	'hub_accept 要看证据：报告里的文件、命令、链接要能对上目标；对不上就 reject，不要替它补结论。',
+	'hub_accept 收尾会自动跑 verify（步骤里写了 verify 才有）和 evidence 机检；两道题不过会落到 blocked 并给出原因，用 hub_send 让 worker 改完再交卷。',
+	'hub_accept 打回有上限（默认 3 次，PI_HUB_MAX_REJECTS）：到上限还不过说明目标写错了，改目标重派比再返修一轮便宜。',
 	'hub_accept 的 note 是 worker 唯一能看到的反馈：写要求、写判据，不写情绪。',
 ];
 
@@ -552,10 +573,18 @@ function renderPlan(plan: PlanView): string {
 		const deps = step.dependsOn.length ? ` · depends=${step.dependsOn.join(',')}` : '';
 		lines.push(`- [${step.status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
 		if (step.acceptance.length) lines.push(`  验收：${step.acceptance.join('；')}`);
+		if (step.verify) lines.push(`  验证命令：${step.verify}`);
 		if (step.evidence.length) lines.push(`  证据：${step.evidence.join('；')}`);
 		if (step.note) lines.push(`  备注：${step.note}`);
 	}
 	return lines.join('\n');
+}
+
+/** 计划 + 任务对账：进入工具结果的文本里，主脑不用手算两张表。 */
+async function renderPlanWithReality(plan: HubPlan): Promise<string> {
+	const text = renderPlan(planView(plan));
+	const diff = await planDivergence(plan).catch(() => []);
+	return diff.length ? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}` : text;
 }
 
 export function createHubTools(host: HubToolHost) {
@@ -647,6 +676,7 @@ export function createHubTools(host: HubToolHost) {
 							owner: step?.owner,
 							dependsOn: step?.dependsOn,
 							acceptance: step?.acceptance,
+							verify: step?.verify,
 							}))
 						: undefined,
 				});
@@ -668,9 +698,10 @@ export function createHubTools(host: HubToolHost) {
 					evidence: Array.isArray(params?.evidence) ? params.evidence.map(String) : undefined,
 					note: typeof params?.note === 'string' ? params.note : undefined,
 					acceptance: Array.isArray(params?.acceptance) ? params.acceptance.map(String) : undefined,
+					verify: typeof params?.verify === 'string' ? params.verify : undefined,
 				});
 				emitPlan('updated', planView(updated));
-				return text(`已更新计划。\n${renderPlan(planView(updated))}`);
+				return text(`已更新计划。\n${await renderPlanWithReality(updated)}`);
 			}
 			if (op === 'read') {
 				const planId = typeof params?.plan === 'string' ? params.plan.trim() : '';
@@ -679,11 +710,13 @@ export function createHubTools(host: HubToolHost) {
 					if (!found || found.parentSessionId !== host.sessionId) {
 						throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
 					}
-					return text(renderPlan(planView(found)));
+					return text(await renderPlanWithReality(found));
 				}
 				const plans = await listPlans({ parentSessionId: host.sessionId, limit: 20 });
 				if (!plans.length) return text('当前主脑会话还没有计划。');
-				return text(plans.map((item) => renderPlan(planView(item))).join('\n\n'));
+				const rendered: string[] = [];
+				for (const item of plans) rendered.push(await renderPlanWithReality(item));
+				return text(rendered.join('\n\n'));
 			}
 			throw new Error(`未知操作：${String(op)}；允许 create / read / update`);
 		},

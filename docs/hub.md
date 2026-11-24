@@ -18,19 +18,21 @@
 
 ```
 queued ──start──▶ running
+queued ──起班失败──▶ failed（worktree / 岗位卡 / 首条消息失败）
 running ──hub_report(done|partial)──▶ reported ──hub_accept(accept)──▶ closing ──▶ done
-                                              └──hub_accept(reject)──▶ running（rejects++）
+                                              └──hub_accept(reject)──▶ running（rejects++，上限 maxRejects）
 running ──hub_report(blocked)──▶ blocked
 running ──hub_report(failed)──▶ failed
 queued|running|blocked ──cancel──▶ cancelled
-running ──超时 / abort──▶ failed(error=timeout)
+running ──超时 / abort / 超 token ──▶ exhausted（不是 failed：等用户决定）
 queued|running ──进程退出 / 重启──▶ interrupted
 interrupted|blocked ──hub_send / resume──▶ running
 ```
 
 - 终态：`done / failed / cancelled`，不可再变。
-- 活班次：`queued / running / blocked`，占并发额度。
-- 等审批（`pendingApprovalSessionIds` 非空）时**不算超时**。
+- 占并发额度（`maxLive`）的只有 `running / waiting`。`blocked / exhausted` **不算**：它们已经停了、等的是人；算进去等于让两个卡住的任务吃光额度，之后任何派活都是 `E_LIMIT_LIVE`（死锁）。
+- `queued → failed` 这条边必须有：建任务和起会话是两步，中间失败是真实路径；缺了它，失败处理里的 `.catch(() => undefined)` 会把 `E_TRANSITION` 吞掉，磁盘上留一个没人跑的 `queued` 僵尸。
+- 等审批（`pendingApprovalSessionIds` 非空）时**不算超时**，并且任务会带上 `waitingOn.kind='approval'`（由 60 秒的心跳补上）：否则它就是一个「停着但说不出在等谁」的 `running`。
 
 ## 2. 工具
 
@@ -58,7 +60,8 @@ interrupted|blocked ──hub_send / resume──▶ running
 {"v":1,"id":"p-…","parentSessionId":"web-…","goal":"…",
  "delivery":"git","status":"active",
  "steps":[{"id":"develop","title":"开发","kind":"develop","owner":"worker","status":"running",
-           "taskId":"t-…","dependsOn":["dispatch"],"acceptance":["…"],"evidence":["commit abc123"],"note":""}]}
+           "taskId":"t-…","dependsOn":["dispatch"],"acceptance":["…"],"verify":"npm run check:hub",
+           "evidence":["commit abc123"],"note":""}]}
 ```
 
 | 交付 | 步骤 |
@@ -71,6 +74,9 @@ interrupted|blocked ──hub_send / resume──▶ running
 - `stage=develop` 的 git 任务，`hub_accept` 只做冻结 / 验证 / 写记忆，**不自动合 worktree**；合并由 `stage=merge` 的独立任务执行。不保留旧任务「accept 即自动合并」的兼容分支。
 - **合并冲突回退**：合并任务发现 PR / base 同步冲突时立即 `hub_report(blocked)`，不动 base；主脑把 `develop` 重开为 `running`，用 `intoWorktree=<原开发树>` 派一个 `stage=develop` 的冲突任务，操作员在原 worktree 里合 base、解冲突、测试、commit；验收后把 `develop` 标 `done`，再把 `merge` 置 `running` 重试。
 - `hub_spawn` 绑 `planId + stepId` 只做校验和 task 追溯：step kind 必须等于 task stage，计划 delivery 必须一致；spawn 不写 `step.taskId`、不改 `step.status`。
+- **派活时会注入两样主脑以前只能手抄的东西**：`step.acceptance`（验收判据，worker 看不到计划）和**现场快照**（base 的 HEAD / 脏文件 / 与 upstream 的左右计数 / 开发树与分支，读不到就省掉那一行）。快照只陈述事实，不替执行者下结论——「能不能 ff」由执行者按实际状态判断。
+- `evidence` 是主脑手写的证据清单；`step.verify` 是可执行的验收判据（`closing.verifyStep` 优先用它）。`develop` / `merge` 步骤标 `done` 必须带 `evidence` 或 `note`，否则 `E_PLAN_EVIDENCE`。
+- `hub_plan read` / `update` 的结果会附一段「计划与任务对不上」（`server/hub/reconcile.ts`）：step 说 `awaiting_accept` 但任务还在 `running` 这类偏差会被摆出来，以任务状态为准。工具仍然**不替你改计划**。
 - 全部 step 为 `done/skipped` 时，`hub_plan update` 会把 plan 推导为 `done`；有步骤在 `running/ready/awaiting_accept` 时保持 `active`；没有进行中的步骤且有 `blocked` 才推导为 `blocked`。取消/明确 `planStatus` 以显式值为准。
 - 任务字段：`delivery`（git/shared）、`stage`（develop/merge/cleanup）、`planId`、`stepId`。旧任务没有这些字段时，有 `worktreeId` 按 git，否则 shared；stage 默认 develop。
 - 工作流门禁：
@@ -85,13 +91,14 @@ interrupted|blocked ──hub_send / resume──▶ running
 {"v":1,"ts":0,"taskId":"t-…","agent":"agent-ci","workspaceId":"ws-main",
  "outcome":"done","did":"交付了什么","how":"可复用的做法",
  "pitfalls":["坑"],"tools":["bash","edit"],
- "evidence":[{"kind":"file","ref":"server/x.ts:12"}],
+ "evidence":[{"kind":"file","ref":"server/x.ts:12","line":12,"contains":"port"}],
  "cost":{"tokens":12345,"ms":800000}}
 ```
 
 - 只追加；同一个 `taskId + outcome` 去重（重试不写两遍），不同结论（blocked → done）会追加。本步不压缩、不做采纳状态。
 - 落盘前校验：长度、任务 id、疑似密钥（`sk-…` / `ghp_…` / `xoxb-…` / `Bearer …`）直接拒绝。
 - 失败 / 超时 / 取消**不写记忆**：记忆只来自自述。
+- `cost` 由平台在交卷时自动填（会话累计 token + activeMs）：worker 不用传，也不会漏。
 
 ### 3.1 MEMORY.md（方法论）
 
@@ -114,11 +121,14 @@ interrupted|blocked ──hub_send / resume──▶ running
   - 正忙 → 只置 `wakePending`，这一轮 `settled` 后合并成一次；
   - 父会话不在内存 → 按 `task.parent.agent` 重开再叫醒；老任务没记 agent 就留在 inbox。
 - 同一个任务有多条（blocked → done）时只保留最后一条；未读计数也按任务算。
-- 叫醒/发话失败会把条目写回 inbox；每会话最多自动叫醒 20 次（`PI_HUB_MAX_WAKES`）。
+- 叫醒/发话失败会把条目写回 inbox；默认每会话 minWakeInterval 内合并、1 小时窗口最多自动叫醒 30 次（`PI_HUB_MIN_WAKE_MS` / `PI_HUB_MAX_WAKES_PER_HOUR`）。
 
-### 收尾流水线的两个开关
+### 收尾流水线
 
-- `PI_HUB_VERIFY_CMD`：验证命令，默认不跑（服务端猜不到你的测试怎么跑）；失败挂决策（重试 / 人工 / 放弃）。
+步骤：`freeze → verify → evidence → merge → remove → memory → archive`（git 开发任务跳过 `merge`）。
+
+- **验证命令**：计划步骤的 `verify` 优先，其次是全局 `PI_HUB_VERIFY_CMD`；两者都没有就跳过（服务端猜不到你的测试怎么跑）。失败挂决策（重试 / 人工 / 放弃）。
+- **证据机检**（`evidence`）：`kind=file` 的证据会真的打开文件核——文件在不在、`line` 在不在范围内、`contains` 在不在那一行。任何一条不过就落 `blocked` 并列出前三条原因（worktree 留着，主脑 `hub_send` 让 worker 改完再交卷）。它只做「便宜且确定」的那半，语义判断仍归主脑。
 - `PI_HUB_CLOSING_MERGE=off`：只冻结与记账，不合并不删 worktree——出事时的熔断，现场留着给人看。
 
 `remove` 只在**真的合过**之后才删树；树如果还被别的活任务用着（委托解冲突的子任务与父任务共用一棵），先保留。
@@ -133,6 +143,10 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 续跑会重置 `nudgedAt`，给一次重新收尾的机会。
 
+## 4.2 任务 aging
+
+`reported`（等验收）/ `blocked` / `interrupted`（等续跑）都是「停着但没人在看」的状态。满 30 分钟在**派活者**收件箱留一条 system 消息（只提醒一次、不叫醒）：决策有 aging，任务以前没有，主脑关掉页面就再没人管这一单。
+
 ## 5. 上限（默认值，`PI_HUB_*` 可调）
 
 | 项 | 默认 | 环境变量 |
@@ -142,12 +156,15 @@ interrupted|blocked ──hub_send / resume──▶ running
 | 每会话子任务 | 5 | `PI_HUB_MAX_CHILDREN` |
 | 岗位总数 | 50 | `PI_HUB_MAX_AGENTS` |
 | 单任务时长 | 30 分钟 | `PI_HUB_TASK_MAX_MS` |
-| 单任务 token | 200k（软） | `PI_HUB_TASK_MAX_TOKENS` |
+| 单任务 token | 200k | `PI_HUB_TASK_MAX_TOKENS` |
+| 单任务打回次数 | 3 | `PI_HUB_MAX_REJECTS` |
+| 凭据审批等待 | 5 分钟 | `PI_CRED_APPROVAL_TIMEOUT_MS` |
 
 - `maxActive` 在 `hub_spawn` 里真正执行；人工开的主脑标签页不受它限制。
 - 子任务默认继承父会话 workspace；目标在已注册的 git 子工作区时，用 `workspaceId` 显式指定。git 交付的开发任务**强制 worktree**（传 `worktree:false` 直接报错）；merge/cleanup 在 base 共享目录；非 git 工作区用 `delivery:'shared'` 走串行。
 - 只读工作区不接写任务：写工具会被摘掉，派了也做不完。
-- 超预算只能拦下一次 `hub_send`：轮内停不了 provider 流。
+- 预算由 60 秒心跳对账：它直接读 `chat.stats()` 记 `usage`（所以跑的过程中 `hub_status` 也能看到在烧多少），超过 token 预算就 `abort` 并停成 `exhausted`。仍然是「下一个检查点」语义：轮内停不了 provider 流的最坏误差是 60 秒。
+- 打回有上限（`PI_HUB_MAX_REJECTS`）：到上限后 `hub_accept(reject)` 直接报错，逼主脑选一个（收下 / 取消重派 / 问用户），而不是无限返修。
 
 ## 6. 接口
 
@@ -158,6 +175,11 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `POST /api/hub/resume` | `{ id }`；对 interrupted/blocked 发一条「继续」 |
 | `GET /api/events?sessionId=hub` | `hub_task`、`hub_plan`、镜像的 `credential_request` |
 | `GET /api/sessions` | 新增 `taskId / taskStatus / taskLocked` |
+
+## 6.1 环境自检
+
+- 启动时对每个注册工作区跑一次 `git rev-parse --git-dir`；撞上 `dubious ownership`（服务端以 root 跑、仓库属于别的 uid）就自动 `git config --global --add safe.directory <仓库>`，并在日志里说明修了哪些。
+- `server/git.ts` / `server/worktrees.ts` 的 git 错误统一补一行「下一步」：认证失败 → 用 `cred_list` / `cred_use`；非快进 → 先 fetch、别 force；工作区有未提交改动 → 别 stash / checkout --；`index.lock` → 等它结束。原始 stderr 一字不丢，翻译只是附加。
 
 ## 7. 重启
 
@@ -173,4 +195,6 @@ interrupted|blocked ──hub_send / resume──▶ running
 - 并行 fan-out、重试、后台触发。
 - 主脑自己的「组织索引」记忆。
 - 记忆保留周期与轮转。
+- 纯文档 / 单文件小改还没有轻量通道：git 交付仍要走「开发 → 验收 → 合并 → 清理」，而主脑卡没有 bash，做不到「自己在 base 里 ff」。要么给主脑一个窄的 git 工具，要么加第三档模式（git + 本地合并、不开 PR）。
+- 凭据审批仍是 SSE 临时对象（内存、5 分钟 TTL），没有做成决策批：派活时也还不能预取租约（要等 `hub_spawn.credentials` 这类设计）。审批只在前端（Hub 页 / 班次会话页）能点，CLI 里没有入口——**绕法是凭据自己的审批策略开关**：`auto-read`（只读 scope 免审批）或 `auto`（读写都免审批、留审计），见 `docs/credential-manager.md §9.1`。
 - 合并步骤不内置 forge 客户端：push / PR / merge 由 `stage=merge` 的执行者用 bash + `cred_use` 完成；服务端记录 PR URL、merge commit 和验证证据。固定 `agent-integrator` 岗位尚未内置，需要时由主脑 fork。
