@@ -8,6 +8,7 @@
  * 现在停成 `exhausted` 并给用户一张「加时 / 收尾 / 放弃」的卡。这里锁五件事：
  *
  *   1. 状态机：running → exhausted 合法；exhausted → done 不合法；exhausted → running 合法；
+ *      exhausted → reported / closing 也要合法（预算烧完不等于活没干完，交卷 / 验收都能走）；
  *   2. sweep 只停一次，并建一张 3 选项的卡；
  *   3. 再扫一跳不会重复建卡（否则用户会看到一堆一样的卡）；
  *   4. 三个答案各自的后果：加时回 running 并加预算、收尾只要求 report、放弃直接取消；
@@ -124,6 +125,32 @@ await ok('状态机：exhausted 的边', async () => {
 	await assert.rejects(() => hubStore.transition(task.id, 'done'), /不能从 exhausted 变成 done/);
 	const resumed = await hubStore.transition(task.id, 'running');
 	assert.equal(resumed.status, 'running');
+});
+
+await ok('exhausted → closing 合法（直接验收），exhausted → done 仍非法', async () => {
+	const task = await running('直接验收', 's-state-closing');
+	await hubStore.transition(task.id, 'exhausted', { error: 'budget' });
+	const closing = await hubStore.transition(task.id, 'closing', { closing: { step: 'memory', retries: 0 } });
+	assert.equal(closing.status, 'closing');
+	// 验收是流水线跑的，人不能一步跳进终态：done 只能由收尾写。
+	const second = await running('跳终态', 's-state-done');
+	await hubStore.transition(second.id, 'exhausted', { error: 'budget' });
+	await assert.rejects(() => hubStore.transition(second.id, 'done'), /不能从 exhausted 变成 done/);
+});
+
+await ok('exhausted 时 hub_report 能交卷：reported（预算烧完不等于活没干完）', async () => {
+	const task = await running('烧完才交卷', 's-exhausted-report');
+	await hubStore.transition(task.id, 'exhausted', { error: 'budget' });
+	// 以前这里撞 E_TRANSITION：exhausted 只允许 running / cancelled / interrupted。
+	const result = await hubSpawn.reportTask(
+		{ outcome: 'done', did: '跑完了', how: '先读再写', tools: ['read'] },
+		{ sessionId: 's-exhausted-report', taskId: task.id },
+	);
+	assert.equal(result.status, 'reported');
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'reported', 'exhausted 交卷要落 reported，不是迟到报告');
+	assert.equal(after.result.did, '跑完了');
+	assert.notEqual(after.result.late, true);
 });
 
 await ok('sweep：超时 → exhausted，并建一张 3 选项的卡', async () => {

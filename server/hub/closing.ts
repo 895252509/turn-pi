@@ -376,7 +376,9 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		steps = steps.filter((step) => step.name !== 'merge');
 	}
 	if (task.status === 'done') return task;
-	if (task.status === 'reported') {
+	// reported 是正常入口；exhausted 也能直接验收：预算烧完但稿子已经在手上的任务，
+	// 不该逼人先去点一张预算卡（那张卡此时已经没人会去答了，见 hub_budget）。
+	if (task.status === 'reported' || task.status === 'exhausted') {
 		task = await transition(task.id, 'closing', {
 			waitingOn: null,
 			closing: { step: steps[0].name, retries: 0 },
