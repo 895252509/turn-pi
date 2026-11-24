@@ -11,7 +11,9 @@
  *   2. sweep 只停一次，并建一张 3 选项的卡；
  *   3. 再扫一跳不会重复建卡（否则用户会看到一堆一样的卡）；
  *   4. 三个答案各自的后果：加时回 running 并加预算、收尾只要求 report、放弃直接取消；
- *   5. 重启对账不把 exhausted 当「中断」，activeMs 保留。
+ *   5. 重启对账不把 exhausted 当「中断」，activeMs 保留；
+ *   6. 超的是 token 时卡正文与选项说 tokens（不是「加时 30 分钟」），extend 加 tokens，
+ *      wrap 只留收尾余量，wrap / extend 之后下一跳 sweep 不许再把它停回 exhausted。
  *
  * 退出码：断言失败 → 1。
  */
@@ -100,10 +102,10 @@ hubContracts.initHub({
 
 const parent = { sessionId: 'web-parent', taskId: null };
 
-async function running(goal, sessionId, budget = { maxMs: 1_000 }) {
+async function running(goal, sessionId, budget = { maxMs: 1_000 }, usage = null) {
 	const task = await hubStore.createTask({ goal, agent: 'agent-budget', parent, budget });
 	await hubStore.transition(task.id, 'running', { sessionId });
-	await hubStore.patchTask(task.id, { activeMs: 5_000 });
+	await hubStore.patchTask(task.id, usage ? { activeMs: 5_000, usage } : { activeMs: 5_000 });
 	fakeChat(sessionId);
 	return hubStore.getTask(task.id);
 }
@@ -162,15 +164,66 @@ await ok('加时：budget 增加、回 running、投递「继续」', async () =
 	assert.match(prompts.at(-1).text, /加时/);
 });
 
-await ok('收尾：回 running，但只让它 hub_report', async () => {
+await ok('收尾：回 running，只让它 hub_report（留够跑完的余量，sweep 不再停）', async () => {
 	const task = await running('收尾', 's-wrap');
 	await hubSpawn.sweepHubTimeouts(Date.now());
 	const { requests } = await batchOf(task.id);
 	await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['wrap'] }, { sessionId: 'web-user', kind: 'user' });
 	const after = await hubStore.getTask(task.id);
 	assert.equal(after.status, 'running');
-	assert.equal(after.budget.maxMs, 1_000, '收尾不加预算');
+	// 不收尾余量的话，worker 还没跑完 hub_report，下一跳 sweep 又把它停回 exhausted。
+	assert.equal(after.budget.maxMs, 1_000 + hubBudget.WRAP_GRACE_MS, '只给够跑完 hub_report 的余量');
+	assert.ok(after.budget.maxMs > after.activeMs, '余量要盖住已跑的 active time');
 	assert.match(chats.get('s-wrap').prompts.at(-1).text, /hub_report/);
+	const again = await hubSpawn.sweepHubTimeouts(Date.now());
+	assert.ok(!again.includes(task.id), 'wrap 之后下一跳 sweep 不该再停它');
+	assert.equal((await hubStore.getTask(task.id)).status, 'running');
+});
+
+await ok('token 超支：卡正文/选项说 tokens，extend 加 tokens 不加分钟', async () => {
+	// 现场：365041 tokens / 上限 200000。这时候给「加时 30 分钟」是空操作。
+	const task = await running('token 超支', 's-token', { maxMs: 30 * 60_000, maxTokens: 200_000 }, { tokens: 365_041, calls: 12 });
+	const swept = await hubSpawn.sweepHubTimeouts(Date.now());
+	assert.ok(swept.includes(task.id), 'token 超预算也要被扫停');
+	const { task: exhausted, requests } = await batchOf(task.id);
+	assert.equal(exhausted.status, 'exhausted');
+	assert.match(requests[0].question, /365041 tokens/, '正文要说是 tokens 超了');
+	assert.match(requests[0].question, /上限 200000/);
+	assert.equal(requests[0].options.length, 3);
+	assert.deepEqual(requests[0].options.map((option) => option.id), ['extend', 'wrap', 'abandon'], 'id 不变');
+	const [extend, wrap] = requests[0].options;
+	assert.doesNotMatch(extend.label, /30 分钟/, 'token 超支不该给「加时 30 分钟」');
+	assert.match(extend.label, /200k tokens/);
+	assert.match(extend.hint, /200k tokens/, 'hint 要说上限从哪提到哪');
+	assert.match(extend.hint, /565k tokens/);
+	assert.match(wrap.hint, /20k tokens/);
+	await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['extend'] }, { sessionId: 'web-user', kind: 'user' });
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'running');
+	assert.equal(after.budget.maxTokens, 365_041 + hubBudget.BUDGET_EXTEND_TOKENS, 'token 超支要加 tokens');
+	assert.equal(after.budget.maxMs, 30 * 60_000, 'token 超支不该动分钟');
+	const text = chats.get('s-token').prompts.at(-1).text;
+	assert.match(text, /200k tokens/, '话术要说清楚加了 tokens');
+	assert.doesNotMatch(text, /加时/, '加了 tokens 就不能再说加时');
+	const again = await hubSpawn.sweepHubTimeouts(Date.now());
+	assert.ok(!again.includes(task.id), 'token 超支加预算后下一跳 sweep 不该再停它');
+	assert.equal((await hubStore.getTask(task.id)).status, 'running');
+});
+
+await ok('token 超支 + wrap：只留收尾余量，下一跳 sweep 不再停它', async () => {
+	const task = await running('token 超支收尾', 's-token-wrap', { maxMs: 30 * 60_000, maxTokens: 200_000 }, { tokens: 365_041, calls: 12 });
+	await hubSpawn.sweepHubTimeouts(Date.now());
+	const { requests } = await batchOf(task.id);
+	await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['wrap'] }, { sessionId: 'web-user', kind: 'user' });
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'running');
+	assert.equal(after.budget.maxTokens, 365_041 + hubBudget.WRAP_GRACE_TOKENS, '余量要盖住已用量');
+	assert.ok(after.budget.maxTokens > (after.usage.tokens ?? 0), 'wrap 之后不能再算超支');
+	assert.equal(after.budget.maxMs, 30 * 60_000, 'token 超支不靠加分钟');
+	assert.match(chats.get('s-token-wrap').prompts.at(-1).text, /hub_report/);
+	const again = await hubSpawn.sweepHubTimeouts(Date.now());
+	assert.ok(!again.includes(task.id), 'wrap 之后下一跳 sweep 不该再停它');
+	assert.equal((await hubStore.getTask(task.id)).status, 'running');
 });
 
 await ok('放弃：任务取消，派活者收到系统消息', async () => {
