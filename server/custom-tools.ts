@@ -70,11 +70,11 @@ const credUseMeta = {
 		'Request a short-lived lease for a scoped credential. The returned proxy URL injects the real secret server-side; never write the token in a command.',
 	promptSnippet: 'request a short-lived credential lease and call the returned proxy URL',
 	promptGuidelines: [
-		'cred_use requires human approval unless the credential policy is auto-read and the scope is read-only.',
+		'cred_use requires human approval unless the credential policy lets it through: auto-read exempts read-only scopes, auto exempts everything (both are set per credential in Settings → credentials).',
 		'cred_use returns a proxy URL: send requests to it with x-pi-target: <full upstream URL>; call cred_list first to learn allowed hosts, methods and scopes.',
 		'When cred_use returns git credentials, use its git.env + git.helper with a normal git push; never print or echo the token.',
 		'Never ask the user to paste a token when cred_list shows a match: cred_use is the path to it.',
-		'If cred_use is denied or times out, stop and tell the user; do not retry repeatedly.',
+		'If cred_use is denied or times out, check which it was: a timeout is not a refusal — a human can click it in the Hub page and you may retry once; a refusal means change approach.',
 	],
 	parameters: Type.Object({
 		name: Type.String({ description: 'credential name from cred_list' }),

@@ -29,7 +29,14 @@ const AUDIT_FILE =
 const AUDIT_MAX_BYTES = Number(process.env.PI_CREDENTIAL_AUDIT_MAX ?? 5 * 1024 * 1024);
 const PORT = Number(process.env.PORT ?? 44100);
 const LEASE_TTL_SECONDS = 600;
-const APPROVAL_TIMEOUT_MS = 120_000;
+/**
+ * 审批等多久。默认 5 分钟：等审批的时候模型不烧 token（它卡在工具调用上），
+ * 所以给得比 120 秒大方一点，人离开一会儿回来还能点。`PI_CRED_APPROVAL_TIMEOUT_MS` 可调。
+ */
+const APPROVAL_TIMEOUT_MS = Math.max(
+	5_000,
+	Number(process.env.PI_CRED_APPROVAL_TIMEOUT_MS ?? 300_000) || 300_000,
+);
 const PROXY_TIMEOUT_MS = 30_000;
 const PROXY_BODY_LIMIT = 2 * 1024 * 1024;
 const ALLOW_INSECURE_HTTP = process.env.PI_CREDENTIAL_ALLOW_HTTP === '1';
@@ -37,7 +44,31 @@ const ALLOW_INSECURE_HTTP = process.env.PI_CREDENTIAL_ALLOW_HTTP === '1';
 export const CREDENTIAL_KINDS = ['bearer', 'api-key', 'basic', 'query', 'env'] as const;
 export type CredentialKind = (typeof CREDENTIAL_KINDS)[number];
 export type CredentialTier = 'env' | 'scoped';
-export type CredentialPolicy = 'ask' | 'auto-read';
+export type CredentialPolicy = 'ask' | 'auto-read' | 'auto';
+
+/**
+ * 审批策略：
+ *   - `ask`：每次要人点（默认）；
+ *   - `auto-read`：只读 scope（GET/HEAD）免审批；
+ *   - `auto`：免审批，读写都放行。等于把这道防线整个关掉——只给「本来就不敏感 + 流程里必须有它」
+ *     的凭据（比如只能 push 一个仓库的 gitea token）。开了就在审计里记 `decision:'auto'`。
+ */
+export function parsePolicy(value: unknown): CredentialPolicy {
+	return value === 'auto' ? 'auto' : value === 'auto-read' ? 'auto-read' : 'ask';
+}
+
+/**
+ * 策略能不能直接放行（不需要弹审批）。返回 null 表示还得问人。
+ * 抽成纯函数是为了能单独回归：审批放开/收紧是安全边界，不能只靠跑一遍服务器确认。
+ */
+export function policyBypass(
+	policy: CredentialPolicy,
+	scopes: readonly string[],
+): 'auto' | 'auto-read' | null {
+	if (policy === 'auto') return 'auto';
+	if (policy === 'auto-read' && readScope([...scopes])) return 'auto-read';
+	return null;
+}
 
 export interface SecretBox {
 	v: 1;
@@ -468,7 +499,7 @@ function normalizeRecord(input: any, existing?: CredentialRecord): CredentialRec
 		allowedPathPrefix: sanitizePathPrefix(input.allowedPathPrefix),
 		allowedMethods,
 		scopes,
-		policy: input.policy === 'auto-read' ? 'auto-read' : 'ask',
+		policy: parsePolicy(input.policy),
 		createdAt: existing?.createdAt ?? Date.now(),
 		updatedAt: Date.now(),
 		lastUsedAt: existing?.lastUsedAt,
@@ -1316,7 +1347,19 @@ async function decideUse(
 	input: AuthorizeInput,
 ): Promise<string> {
 	if (hasGrant(input.sessionId, record.id, scopes)) return 'session';
-	if (record.policy === 'auto-read' && readScope(scopes)) return 'auto-read';
+	// 凭据上的开关：auto 完全放开、auto-read 只放开只读 scope。走到这里就不需要前端在线。
+	const bypass = policyBypass(record.policy, scopes);
+	if (bypass) {
+		appendAudit({
+			actor: 'agent',
+			sessionId: input.sessionId,
+			credential: record.name,
+			action: 'request',
+			decision: bypass,
+			scopes: scopes.join(','),
+		});
+		return bypass;
+	}
 	if (!onlineProbe(input.chatId, input.sessionId)) {
 		appendAudit({
 			actor: 'agent',
@@ -1326,15 +1369,22 @@ async function decideUse(
 			decision: 'deny',
 			error: 'no-ui-online',
 		});
-		fail('当前没有前端在线，无法审批凭据使用；请让用户在设置里打开会话后重试', 403);
+		fail(
+			'当前没有前端在线，无法审批凭据使用：打开 Hub 页（或该班次会话页）后重试；CLI 里没有审批入口。',
+			403,
+		);
 	}
 
 	const requestId = randomUUID();
 	const expiresAt = Date.now() + APPROVAL_TIMEOUT_MS;
+	// 「没人点」和「人拒了」是两件事：前者可以重试，后者不能催。以前两者混成一句 deny，
+	// worker 只能报 blocked，主脑也就分不清该怪自己还是该叫用户。
+	let timedOut = false;
 	const decision = await new Promise<ApprovalDecision>((resolve) => {
 		const timer = setTimeout(() => {
 			if (!approvals.has(requestId)) return;
 			approvals.delete(requestId);
+			timedOut = true;
 			appendAudit({
 				actor: 'agent',
 				sessionId: input.sessionId,
@@ -1373,7 +1423,14 @@ async function decideUse(
 			expiresAt,
 		});
 	});
-	if (decision === 'deny') fail('用户拒绝了凭据使用请求（或审批超时）', 403);
+	if (decision === 'deny') {
+		fail(
+			timedOut
+				? `审批超时（${Math.round(APPROVAL_TIMEOUT_MS / 1000)} 秒内没人处理）：这不是用户拒绝。要么让人在 Hub 页 / 该会话页点一下再重试，要么 hub_report(blocked) 说清卡在哪一步要什么凭据。`
+				: '用户拒绝了凭据使用请求：不要重试同一个请求，改用不需要凭据的做法或上报主脑',
+			403,
+		);
+	}
 	if (decision === 'session') addGrant(input.sessionId, record.id, scopes);
 	return decision;
 }

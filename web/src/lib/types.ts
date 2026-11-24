@@ -738,7 +738,7 @@ export interface ProviderModelsResult {
 
 export type CredentialKind = 'bearer' | 'api-key' | 'basic' | 'query' | 'env';
 export type CredentialTier = 'env' | 'scoped';
-export type CredentialPolicy = 'ask' | 'auto-read';
+export type CredentialPolicy = 'ask' | 'auto-read' | 'auto';
 
 export interface CredentialCard {
 	id: string;

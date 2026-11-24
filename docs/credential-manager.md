@@ -228,7 +228,7 @@ interface CredentialRecord {
   allowedMethods: string[];   // 默认 ['GET']
   scopes: string[];           // 语义标签，审批时展示，如 ['gitea:issue:write']；不参与 HTTP 代理校验
 
-  policy: 'ask' | 'auto-read';// auto-read 仅允许 GET 且 host/path 命中
+  policy: 'ask' | 'auto-read' | 'auto';// 见 §9.1：ask 每次问；auto-read 只免审批只读 scope；auto 读写都免审批
   createdAt: number;
   updatedAt: number;
   lastUsedAt?: number;
@@ -243,7 +243,7 @@ interface CredentialRecord {
 - `allowedHosts` 用精确 host（可含 `*.` 前缀通配），不接受空值或 `*`。
 - 保存时校验 `baseUrl` 的 host 必须在 `allowedHosts` 内。
 
-> `scopes` 只用于审批展示、租约记录和 `auto-read`/git 判断；HTTP 代理**不会**按 scope 限制路径。真正的边界是 `allowedHosts` + `allowedPathPrefix` + `allowedMethods`。
+> `scopes` 只用于审批展示、租约记录和 `auto-read` / `auto` / git 判断；HTTP 代理**不会**按 scope 限制路径。真正的边界是 `allowedHosts` + `allowedPathPrefix` + `allowedMethods`。
 
 ---
 
@@ -425,7 +425,29 @@ git -c credential.helper='!node scripts/git-credential-pi.mjs' \
 - 决策走 `POST /api/credentials/decision`。
 - 超时 120s 自动拒绝。
 - `session` 决策只对该会话 + 该 scope 生效，会话结束清除。
-- 没有前端在线时一律拒绝（不给「静默批准」留后门）。
+- 没有前端在线时一律拒绝（不给「静默批准」留后门）——除非这个凭据自己开了 §9.1 的 `auto` / `auto-read` 开关。
+
+### 9.1 审批策略开关（per-credential）
+
+两处入口（同一个字段，走同一个 `POST /api/credentials`）：
+
+- **卡片上的三档滑块**（最快）：`每次问 / 只读 / 全放开`，点一下即时保存，和会话里的 codemode 滑块是同一套 `.mode-slider` 样式；
+- **编辑表单里的「审批策略」下拉**：新建时选，附带风险说明。
+
+| policy | 行为 | 适用 |
+|---|---|---|
+| `ask`（默认） | 每次 `cred_use` 都要人点；没有前端在线直接 403 | 一切没想清楚的场景 |
+| `auto-read` | 只读 scope（`*:read/list/get/view/search`）免审批，租约 `readOnly=true`（只放 GET/HEAD）；写 scope 仍走审批 | 查状态、读 issue 这类只读用途 |
+| `auto` | **完全免审批**：任意 scope 都直接发租约（`readOnly=false`，TTL 10 分钟），审计记 `decision:'auto'` | 只能 push 一个仓库的 git token；流程里必须有、又没什么可泄漏的 |
+
+`auto` 的边界在哪（重要）：
+
+- **仍然受** `allowedHosts` / `allowedPathPrefix` / `allowedMethods` / `scopes` 限制——代理才是真正的闸门，审批只是「这一次要不要问你」。
+- **仍然有 TTL**：`auto` 不是会话级永久授权，租约 10 分钟过期，过期就再申请（再申请也不会弹窗）。
+- **仍然要审计**：每次免审批放行都会写一条 `action:'request', decision:'auto'`，翻审计就能知道谁在什么会话里用了它。
+- **仍然能回退**：改成 `ask` 立即生效，下一次调用就要人点；已发出的租约要等 `revoke` 或自然过期。
+
+> 换句话说：`auto` 关掉的是「人点一下」这道闸，不是 host/method/scope 的边界。给 git push 的凭据开它是合理的（不弹窗 ≠ 能推任意仓库）；给「能改线上数据」的凭据开它，等于把 `revoke` 当唯一保险。
 
 审批卡和待发送队列共用 `web/src/components/ComposerCard.tsx` 外壳：所有卡片右上角都有同一个展开箭头，按 `peek（只露 2px 上边框）/ default（标题 + 摘要 + 功能按钮）/ expanded（完整详情）` 三态循环；审批按钮、队列计数、全部收回等由各功能自己在卡片体内渲染，外壳不管理。颜色主题走 `data-tone` → CSS `--card-tone`，新增主题只需加一个 tone 和一条 `--card-tone` 覆盖。
 
@@ -463,7 +485,7 @@ UI 保存
 ```
 
 - 不记录请求/响应体，不记录 secret。
-- 记录 `decision`（`auto-read` / `once` / `session` / `deny`）便于回看。
+- 记录 `decision`（`auto` / `auto-read` / `once` / `session` / `deny`）便于回看：`auto` 是没有弹窗的那条路径，尤其要能回查。
 
 脱敏：
 
@@ -524,7 +546,7 @@ P0 可以独立上线，且立刻解决「改 key 要重启」这个最痛的点
 2. **删除即失效**：删除该 env 条目，下一次请求返回未配置；`.env` 里的同名值按优先级说明生效。
 3. **不泄露**：完整跑一遍 Gitea 流程后，`grep <token>` 会话 JSONL / server 日志 / SSE 抓包 / `GET /api/credentials` 均为 0 命中；`bash -lc 'env'` 里没有 scoped token。
 4. **作用域**：把 `x-pi-target` 改成非白名单 host / 非白名单 path / 未授权 method，均返回 403 且写审计。
-5. **审批**：拒绝后工具返回结构化失败；无前端在线时 120s 超时拒绝；`session` 授权只在该会话有效。
+5. **审批**：拒绝后工具返回结构化失败；无前端在线且策略是 `ask` 时直接 403；审批 5 分钟无人处理按超时拒绝（文案区分「拒绝」和「超时」）；`session` 授权只在该会话有效；`auto` 策略免审批但留审计。
 6. **重启**：容器重启后 env 层自动恢复、scoped 凭据仍在、所有旧租约 401。
 7. **访问控制**：无 Cookie 访问 `/api/credentials` 返回 401；`/?token=xxx` 后 302 到 `/` 且浏览器有 `pi_access` Cookie；刷新、SSE、多标签均正常；`/api/health` 仍可无认证访问。
 8. **方法转发**：`GET` 与 `POST` 都能通过代理到达上游；只允许 `GET` 的凭据可用；未在 `allowedMethods` 中的方法返回 403；代理层不支持的方法返回 405。
