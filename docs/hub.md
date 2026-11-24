@@ -25,6 +25,9 @@ running ──hub_report(blocked)──▶ blocked
 running ──hub_report(failed)──▶ failed
 queued|running|blocked ──cancel──▶ cancelled
 running ──超时 / abort / 超 token ──▶ exhausted（不是 failed：等用户决定）
+exhausted ──加时 / hub_budget──▶ running
+reported|exhausted ──hub_report(done|partial)──▶ reported（预算烧完也能交卷）
+exhausted ──hub_accept(accept)──▶ closing ──▶ done（稿子在手上就不用先去点预算卡）
 queued|running ──进程退出 / 重启──▶ interrupted
 interrupted|blocked ──hub_send / resume──▶ running
 ```
@@ -45,7 +48,8 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `hub_roster` | 主脑 | 岗位目录：描述、工具数、在岗数、最近一条记忆 |
 | `hub_cancel` | 主脑 | 取消；在跑先 `abort()` |
 | `hub_report` | 班次 | 交卷自述：投递结果 + 状态 → reported（记忆留到验收通过才写） |
-| `hub_accept` | 主脑 | 验收：accept 走收尾流水线，reject 带回反馈退回 running |
+| `hub_accept` | 主脑 | 验收：accept 走收尾流水线，reject 带回反馈退回 running（`reported` 和 `exhausted` 都能验收） |
+| `hub_budget` | 主脑 | 给自己派出的任务加 / 设额度（`addTokens` / `addMs` / `setTokens` / `setMs` / `wrap`），可顺手带一句话给 worker；`exhausted` 会被拉回 `running` 并关掉那张 pending 的预算卡 |
 | `hub_memory` | 岗位 | 读写自己的 `MEMORY.md`（方法论）；按 `facts.memoryAgentId` 注入 |
 
 - 中枢工具**默认全关**，不随环境卡下发；主脑卡显式列出来。
@@ -165,6 +169,8 @@ interrupted|blocked ──hub_send / resume──▶ running
 - 只读工作区不接写任务：写工具会被摘掉，派了也做不完。
 - 预算由 60 秒心跳对账：它直接读 `chat.stats()` 记 `usage`（所以跑的过程中 `hub_status` 也能看到在烧多少），超过 token 预算就 `abort` 并停成 `exhausted`。仍然是「下一个检查点」语义：轮内停不了 provider 流的最坏误差是 60 秒。
 - 打回有上限（`PI_HUB_MAX_REJECTS`）：到上限后 `hub_accept(reject)` 直接报错，逼主脑选一个（收下 / 取消重派 / 问用户），而不是无限返修。
+- `exhausted` 不是死路：两条出口都有。worker 在烧完的那一轮里如果已经能交卷，`hub_report` 直接落 `reported`（交卷不需要额度）；主脑也可以 `hub_accept` 直接验收一个 `exhausted` 任务。
+- 主脑能协商额度：预算卡是问**用户**的，一张卡要等一个人点；`hub_budget` 让主脑自己给额度（`addTokens` / `addMs` / `setTokens` / `setMs`）。额度统一按 `max(当前上限, 已用) + 加量` 算（用量已超上限时只加常量等于空操作），`wrap:true` 复用收尾余量（够跑完 `hub_report`）。把 `exhausted` 拉回 `running` 时先 `transition` 再关卡（标 `deferred`），顺序反了会二次加额度。
 
 ## 6. 接口
 

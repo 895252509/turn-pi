@@ -193,7 +193,9 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	queued: ['running', 'failed', 'cancelled', 'interrupted'],
 	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted', 'reported'],
 	// exhausted = 等用户决定：加时回 running，放弃走 cancelled；也能被进程重启打断。
-	exhausted: ['running', 'cancelled', 'interrupted'],
+	// reported 必须留着：预算用尽不等于活没干完 —— worker 在烧完的那一轮里可能已经能交卷，
+	// 缺这条边时 `hub_report` 直接撞 E_TRANSITION，只能靠人手动改盘。closing 同理（直接验收）。
+	exhausted: ['running', 'reported', 'closing', 'cancelled', 'interrupted'],
 	// reported = 交卷待验收：可重复交卷（最后一次为准），也可被打回重做。
 	reported: ['reported', 'closing', 'running', 'cancelled', 'interrupted', 'failed'],
 	// closing = 收尾流水线：每步幂等，重启后能接着做；失败就落到 failed。

@@ -52,6 +52,7 @@
 		"check:hub-exhausted": "node scripts/check-hub-exhausted.mjs",
 		"check:hub-aging": "node scripts/check-hub-aging.mjs",
 		"check:hub-accept": "node scripts/check-hub-accept.mjs",
+		"check:hub-budget-negotiate": "node scripts/check-hub-budget-negotiate.mjs",
 		"check:closing-driver": "node scripts/check-closing-driver.mjs",
 		"check:worktree-merge": "node scripts/check-worktree-merge.mjs",
 		"check:e2e": "node scripts/check-e2e.mjs",

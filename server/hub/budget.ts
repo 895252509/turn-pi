@@ -10,11 +10,13 @@
  *   - 建卡失败不吞任务：状态已经是 exhausted，下一跳 sweep 会补建（`ensureExhaustedDecision`）。
  */
 import { deps } from './contracts.ts';
-import { askBatch, batchRequests } from './decisions.ts';
+import type { HubChat } from './contracts.ts';
+import { askBatch, batchRequests, closeBatch } from './decisions.ts';
+import { appendInbox } from './inbox.ts';
 import { emitTask } from './task-view.ts';
-import { activeMsOf, patchTask, transition } from './task-store.ts';
-import type { Task, TaskBudget } from './task-store.ts';
-import { clip } from './util.ts';
+import { activeMsOf, getTask, patchTask, transition } from './task-store.ts';
+import type { Task, TaskBudget, TaskStatus } from './task-store.ts';
+import { clip, hubError } from './util.ts';
 
 /** 加时一次给多少：沿用任务默认预算（默认 30 分钟）。 */
 export const BUDGET_EXTEND_MS = 30 * 60_000;
@@ -202,4 +204,203 @@ export async function ensureExhaustedDecision(task: Task): Promise<{ batchId: st
 export function budgetChoice(optionIds: readonly string[] | undefined): BudgetChoice {
 	const first = optionIds?.[0];
 	return first === 'extend' || first === 'abandon' ? first : 'wrap';
+}
+
+/* --------------------- 主脑协商额度（hub_budget，P3-6） --------------------- */
+
+/**
+ * 为什么要这个工具：决策卡是问**用户**的，一张卡要等一个人点；主脑明明知道「这单还要跑
+ * 20 分钟把测试跑完」，却只能停下来等人。`hub_budget` 让主脑自己给额度，同时负责三件
+ * 收尾的事：把任务从 `exhausted` 拉回 `running`、关掉那张已经没人会答的卡、
+ * 把「加了多少 / 原上限 / 已用 / 原因」写进自己的收件箱。
+ *
+ * 额度公式统一走 `max(当前上限, 已用) + 加量`：用量已经超上限时只 += 常量等于空操作，
+ * 下一跳 sweep 立刻又把它停回 exhausted。纯算法复用 `grantedBudget`（wrap 收尾余量）。
+ */
+export interface BudgetInput {
+	task: string;
+	addTokens?: number;
+	addMs?: number;
+	setTokens?: number;
+	setMs?: number;
+	wrap?: boolean;
+	message?: string;
+	reason?: string;
+}
+
+export interface BudgetOutcome {
+	taskId: string;
+	status: TaskStatus;
+	budget: { maxTokens: number; maxMs: number };
+	usage: { tokens: number | null; activeMs: number };
+	note: string;
+}
+
+/** 班次会话：不在内存就打开（照 accept.ts / decisions-flow 的写法，投递失败不吞额度）。 */
+async function openTaskChat(task: Task): Promise<HubChat | undefined> {
+	const { registry, wire } = deps();
+	if (!task.sessionId) return undefined;
+	let chat = registry.find(task.sessionId);
+	if (!chat) {
+		try {
+			chat = await registry.open({
+				clientId: `hub:budget:${task.id}`,
+				agentId: task.agent,
+				domain: 'general',
+				sessionId: task.sessionId,
+			});
+			wire(chat);
+		} catch (error) {
+			process.stderr.write(
+				`[hub] 加额度时打不开班次会话 ${task.sessionId}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+			return undefined;
+		}
+	}
+	return chat;
+}
+
+function minutes(ms: number): number {
+	return Math.round(ms / 60_000);
+}
+
+/**
+ * 主脑直接调额度。只有派活者能调，只对 `running` / `exhausted` 生效。
+ *
+ * 顺序是有意义的：**先** `transition` 回 running，**再**关决策卡。反过来的话，
+ * 恰好答在「关卡」和「transition」之间的那一次仍会走 `resumeExhausted`，等于加两笔。
+ */
+export async function budgetTask(
+	input: BudgetInput,
+	caller: { sessionId: string },
+	now = Date.now(),
+): Promise<BudgetOutcome> {
+	const taskId = String(input.task ?? '').trim();
+	const task = await getTask(taskId);
+	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
+	// 预算是主脑的钱：别人的任务、执行岗位自己，都不能动。
+	if (task.parent.sessionId !== caller.sessionId) {
+		throw hubError('E_FORBIDDEN', '只有派活者能给这个任务加额度');
+	}
+	if (task.status !== 'running' && task.status !== 'exhausted') {
+		throw hubError('E_STATE', `任务在 ${task.status}，只有 running / exhausted 能调预算`);
+	}
+
+	const tokens = task.usage.tokens ?? null;
+	const activeMs = activeMsOf(task, now);
+	const before: TaskBudget = { ...task.budget };
+	const notes: string[] = [];
+	let budget: TaskBudget = { ...task.budget };
+
+	// wrap：只给「够跑完 hub_report」的余量，语义仍是「只准收尾、不许再做别的」。
+	if (input.wrap) {
+		const grant = grantedBudget(task, 'wrap');
+		budget = grant.budget;
+		notes.push(grant.summary ? `只留收尾余量（${grant.summary}）` : '只留收尾余量');
+	}
+	const addTokens = Math.max(0, Math.floor(Number(input.addTokens) || 0));
+	const addMs = Math.max(0, Math.floor(Number(input.addMs) || 0));
+	if (addTokens) {
+		budget.maxTokens = Math.max(budget.maxTokens, tokens ?? 0) + addTokens;
+		notes.push(`+${addTokens} tokens`);
+	}
+	if (addMs) {
+		budget.maxMs = Math.max(budget.maxMs, activeMs) + addMs;
+		notes.push(`+${minutes(addMs)} 分钟`);
+	}
+	const setTokens = Math.floor(Number(input.setTokens));
+	if (Number.isFinite(setTokens) && setTokens > 0) {
+		budget.maxTokens = Math.max(setTokens, tokens ?? 0);
+		notes.push(
+			tokens != null && setTokens < tokens
+				? `token 上限设为 ${budget.maxTokens}（${setTokens} 低于已用 ${tokens}，自动抬到已用量）`
+				: `token 上限设为 ${budget.maxTokens}`,
+		);
+	}
+	const setMs = Math.floor(Number(input.setMs));
+	if (Number.isFinite(setMs) && setMs > 0) {
+		budget.maxMs = Math.max(setMs, activeMs);
+		notes.push(
+			setMs < activeMs
+				? `时间上限设为 ${minutes(budget.maxMs)} 分钟（${minutes(setMs)} 低于已跑，自动抬到已跑量）`
+				: `时间上限设为 ${minutes(budget.maxMs)} 分钟`,
+		);
+	}
+
+	const changed = budget.maxTokens !== before.maxTokens || budget.maxMs !== before.maxMs;
+	let current = task;
+	if (task.status === 'exhausted') {
+		// 这一手就是并发闸门：running 没有自环边，别人（决策流程 / 另一个 hub_budget）抢先了
+		// 就在这里抛 E_TRANSITION，绝不会第二次加额度。
+		current = await transition(task.id, 'running', {
+			error: null,
+			waitingOn: null,
+			...(changed ? { budget } : {}),
+		});
+		// 卡在 transition 之后关（见函数注释），标 deferred：它不需要答案了，也不 resume。
+		if (task.waitingOn?.kind === 'budget' && task.waitingOn.ref) {
+			await closeBatch(task.waitingOn.ref, {
+				sessionId: caller.sessionId,
+				note: '主脑已用 hub_budget 直接加额度，这张卡不再需要答案',
+			}).catch(() => []);
+		}
+	} else if (changed) {
+		current = await patchTask(task.id, { budget });
+	}
+
+	const summary = notes.join('、') || '未改额度';
+	const reason = clip(String(input.reason ?? '').trim(), 200);
+	if (changed || task.status === 'exhausted') {
+		emitTask(current, 'budget');
+	}
+	// 自己的账自己记：主脑不该靠 hub_status 反推「我加了多少、原来是多少」。
+	await appendInbox(task.parent.sessionId, {
+		v: 2,
+		id: `msg-budget-${task.id}-${now}`,
+		kind: 'system',
+		seq: 0,
+		at: now,
+		taskId: task.id,
+		agent: task.agent,
+		text: clip(
+			`任务 ${task.id} 预算已调：${summary}。` +
+				`token 上限 ${before.maxTokens || '不限'} → ${current.budget.maxTokens || '不限'}（已用 ${tokens ?? '未知'}），` +
+				`时间上限 ${minutes(before.maxMs)} → ${minutes(current.budget.maxMs)} 分钟（已跑 ${minutes(activeMs)}）。` +
+				`状态：${task.status} → ${current.status}。${reason ? `原因：${reason}` : ''}`,
+			800,
+		),
+	}).catch(() => undefined);
+
+	// 顺带把话带给 worker：加额度通常都配一句「接着干什么」。
+	// 这条路径不走 sendToTask，所以不会被 isTaskOverBudget 拦住（刚加完额度就该能发）。
+	const message = String(input.message ?? '').trim();
+	if (message) {
+		const chat = await openTaskChat(current);
+		if (!chat) {
+			await appendInbox(task.parent.sessionId, {
+				v: 2,
+				id: `msg-budget-undelivered-${task.id}-${now}`,
+				kind: 'system',
+				seq: 0,
+				at: now,
+				taskId: task.id,
+				agent: task.agent,
+				text: clip(`额度已加，但班次会话打不开，话没带到：${message}`, 800),
+			}).catch(() => undefined);
+		} else if (chat.deliver) {
+			await chat.deliver(message).catch((error) => {
+				process.stderr.write(`[hub] 加额度附言投递失败：${error instanceof Error ? error.message : String(error)}\n`);
+			});
+		} else {
+			await chat.prompt(message, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
+		}
+	}
+
+	return {
+		taskId: task.id,
+		status: current.status,
+		budget: { maxTokens: current.budget.maxTokens, maxMs: current.budget.maxMs },
+		usage: { tokens, activeMs },
+		note: summary,
+	};
 }

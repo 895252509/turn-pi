@@ -100,8 +100,8 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 	assertParent(task, caller);
 	if (task.status === 'done') return task;
 	if (task.status === 'closing') return runClosing(task.id);
-	if (task.status !== 'reported') {
-		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能验收`);
+	if (task.status !== 'reported' && task.status !== 'exhausted') {
+		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported / exhausted 能验收`);
 	}
 	try {
 		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。

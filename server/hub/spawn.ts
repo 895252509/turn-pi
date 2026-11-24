@@ -671,7 +671,12 @@ export async function sendToTask(
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
 	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己派出的班次发话');
 	if (isTerminal(task.status)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再发话`);
-	if (isTaskOverBudget(task)) throw hubError('E_BUDGET', '任务已超出 token 预算，不能再发话');
+	if (isTaskOverBudget(task)) {
+		throw hubError(
+			'E_BUDGET',
+			`任务 ${task.id} 已超出 token 预算（${task.usage.tokens ?? '?'}/${task.budget.maxTokens}），不能再发话：先用 hub_budget 加额度（或 wrap:true 只给收尾余量），然后再发话。`,
+		);
+	}
 	const text = String(input.text ?? '').trim();
 	if (!text) throw hubError('E_TEXT', '要发的内容不能为空');
 

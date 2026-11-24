@@ -10,7 +10,7 @@
  * 锁七件事：
  *   1. 交卷落在 reported，不写记忆、结果仍进派活者收件箱；
  *   2. 重复交卷最后一次为准（result 被替换）；
- *   3. accept → done 并写一份记忆；重复 accept 幂等；
+ *   3. accept → done 并写一份记忆；重复 accept 幂等；exhausted 也能直接 accept；
  *   4. reject → running、rejects++、反馈真的投递给 worker；
  *   5. 非派活者不能验收（E_FORBIDDEN）；
  *   6. 不在 reported 的任务不能验收/打回（E_STATE）；
@@ -140,6 +140,22 @@ await ok('accept：closing → done，写一份记忆，重复验收幂等', asy
 	const again = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' });
 	assert.equal(again.status, 'done');
 	assert.equal(await memoryCount(task.id), 1, '重复验收不写第二份');
+});
+
+await ok('accept：exhausted 也能直接验收并跑完收尾', async () => {
+	// 预算烧完但稿子已经在手上：不该逼人先去点一张预算卡。
+	const task = await runningTask('烧完后验收', 's-accept-exhausted');
+	await hubStore.patchTask(task.id, {
+		result: { outcome: 'done', did: '稿子已经在这', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubStore.transition(task.id, 'exhausted', { error: 'budget' });
+	const accepted = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' });
+	assert.equal(accepted.status, 'done');
+	assert.equal(await memoryCount(task.id), 1, '验收照样写记忆');
+	// 还是不让别的人验收。
+	const other = await runningTask('别人的任务', 's-accept-exhausted-2');
+	await hubStore.transition(other.id, 'exhausted', { error: 'budget' });
+	await assert.rejects(() => hubAccept.acceptTask(other.id, { sessionId: 'web-someone-else' }), /只有派活者/);
 });
 
 await ok('reject：回 running、rejects++、反馈投递给 worker', async () => {
