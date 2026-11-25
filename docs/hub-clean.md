@@ -8,7 +8,7 @@ cleanup 班次合计烧掉约 760k token。现在这些动作由两条脚本承�
 
 ```
 node scripts/hub-clean.mjs       --workspace turn-pi --plan p-xxxx [--dry-run] [--yes]
-node scripts/check-hub-clean.mjs --workspace turn-pi --plan p-xxxx
+node scripts/check-hub-clean.mjs --workspace turn-pi --plan p-xxxx [--no-network]
 node scripts/check-hub-clean.mjs --selftest
 ```
 
@@ -38,10 +38,27 @@ node scripts/check-hub-clean.mjs --selftest
 
 | 步骤 | 自证 | 动作 |
 | --- | --- | --- |
-| 1. worktree | `state !== 'removed'`、树里没有未提交改动、`git merge-base --is-ancestor <branch> <base HEAD>` 为真 | `POST /api/worktrees/remove`，body `{"id":"wt_x","force":true}` |
+| 1. worktree | `state !== 'removed'`、树里没有未提交改动、`git merge-base --is-ancestor refs/heads/<branch> <base HEAD>` 为真 | `POST /api/worktrees/remove`，body `{"id":"wt_x","force":true}` |
 | 2. 本地分支 | `refs/heads/<branch>` 还在，且动手前再复核一次已并入 base | `git branch -D` |
-| 3. 远端分支 | `git ls-remote --heads origin <branch>` 说存在且已并入 base | `git push origin --delete <branch>` |
+| 3. 远端分支 | `git ls-remote --heads origin refs/heads/<branch>` 给出真实 tip，且该 tip 已并入 base | `git push origin --delete <branch>`，随后 `git update-ref -d refs/remotes/origin/<branch>` |
 | 4. 会话 | — | 本阶段不做（见下） |
+
+**远端事实只认 `ls-remote`。** 本地 `refs/remotes/origin/<branch>` 是缓存：远端分支删掉后它
+还在，也可能停在旧 commit。拿它判断「远端已合并」会误判 `unmerged`、也不会发现
+「远端已删但本地引用残留」——P2c 的实战 bug 就是这两条。顺序固定为：
+
+1. `ls-remote` 拿 tip；
+2. 该 commit 本地没有（`merge-base` 报错）→ `git fetch <remote> <branch>` 再判，
+   fetch 失败按凭据 / unknown 记，**绝不猜成已合并**；
+3. 对该 tip 做 `merge-base --is-ancestor <tip> <base HEAD>`。
+
+远端删成功后顺手 `git update-ref -d refs/remotes/origin/<branch>`（失败只记 warning，不影响
+退出码）—— 不清理的话 `check-hub-clean` 会永远报「tracking ref 残留」。
+
+**没凭据不裸 push**：`ls-remote` / `push` 被拒时记 `skipped-needs-credentials`（既不是
+success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
+`PI_CRED_LEASE=... PI_BASE_URL=...` 配
+`credential.helper='!node scripts/git-credential-pi.mjs'` 重跑。
 
 **worktree 必须走 API。** `POST /api/worktrees/remove` 会在当次更新注册表
 （`state: "removed"` + `removedAt`）；裸 `git worktree remove` 只动磁盘，注册表会留下
@@ -60,7 +77,8 @@ node scripts/check-hub-clean.mjs --selftest
 
 - 树已是 `removed` → 不碰；
 - 本地分支已不存在（`rev-parse` exit 1）→ 不碰；
-- 远端分支 `ls-remote` 为空 / 没配远端 → 不碰。
+- 远端分支 `ls-remote` 为空 / 没配远端 → 不碰；
+- 本地 tracking ref 已在上一遍删掉 → 不碰。
 
 远端查不出结论（无凭据、无网络）时记 `skipped-needs-credentials` 或 `remote-unknown`，
 **不算失败**，`exit 0`。要离线跑干净可用 `--no-remote`。
@@ -96,16 +114,20 @@ node scripts/check-hub-clean.mjs --selftest
 
 ## check-hub-clean（不变量）
 
-只读：不联网、不写盘、不改注册表。逐条检查，非 0 时列出违反项。
+只读：不写盘、不改注册表；远端用 `git ls-remote`（`--no-network` 时改用本地 ref，并一律标
+`unknown`，不算失败），且不会 push。逐条检查，非 0 时列出违反项。
 
 1. 该计划名下没有 `state !== 'removed'` 的 worktree；
-2. 对应本地 / 远端分支不存在——远端只能看本地 `refs/remotes/origin/<branch>`，
-   引用还在算违反，查不到报 `unknown`（点名但不算失败）；
-3. 注册表与磁盘一致：非 removed 条目目录必须存在（无幽灵条目），
+2. 对应本地分支不存在（`refs/heads/<branch>`）；
+3. 远端分支不存在——以 `ls-remote` 为准；查不到 / `--no-network` 报 `unknown`（点名但不算失败）；
+4. 本地 tracking ref `refs/remotes/origin/<branch>` 不残留（**独立违反项**）：远端已无此分支
+   （`ls-remote` 返回空）却还有本地引用 → 违反，并给出修复命令
+   `git -C <工作区根> update-ref -d refs/remotes/origin/<branch>`；远端未判定时只警告；
+5. 注册表与磁盘一致：非 removed 条目目录必须存在（无幽灵条目），
    `runtime/worktrees/<ws>/<id>` 下的目录必须已登记（无未登记目录），
    removed 条目目录不该还在；
-4. 归属漂移：非 removed 却既没有 `planId` 也没有 `taskId` 的树 → 警告；
-5. 该计划下没有活任务（`queued/running/waiting/blocked/exhausted/closing`，以及
+6. 归属漂移：非 removed 却既没有 `planId` 也没有 `taskId` 的树 → 警告；
+7. 该计划下没有活任务（`queued/running/waiting/blocked/exhausted/closing`，以及
    等待验收的 `reported`）；`interrupted` 只警告。
 
 | 码 | 含义 |
@@ -115,9 +137,16 @@ node scripts/check-hub-clean.mjs --selftest
 | 3 | 只有警告（归属漂移 / 远端 unknown / interrupted 任务） |
 
 `--selftest` 用 `mkdtemp` 造假 `runtime/`（tasks / worktrees.json / workspaces.json），
-覆盖「干净 / 有活树 / 注册表不一致 / 归属漂移」四种判定，并用桩断言 `hub-clean` 的
-决策部分（该不该删、删什么、API 失败、树脏、无凭据远端、二次幂等）。
-全程不碰真仓库、不真调 API、不真删树。
+覆盖「干净 / 有活树 / tracking ref 残留 / 注册表不一致 / 归属漂移」等判定，并用桩 +
+注入依赖（`lsRemote` / `mergeBaseIsAncestor` / `fetchBranch` / `deleteRemoteBranch` /
+`pruneTrackingRef`）断言 `hub-clean` 的远端决策：
+
+- 远端 tip 已合并 → `remove`（删远端 + 清 tracking ref）；
+- 远端 tip 真领先 base → `skip(unmerged)`；
+- **本地 tracking ref 陈旧、远端 tip 已合并 → 仍然删**（P2c 回归用例）；
+- 没凭据（决策时 / push 时）→ `skipped-needs-credentials`，不算 failed。
+
+全程不碰真仓库、不联网、不真调 API、不真删树、不真 push。
 
 ## 真机跑之前注意
 

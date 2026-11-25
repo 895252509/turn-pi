@@ -5,18 +5,23 @@
  *   node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi]
  *   node scripts/check-hub-clean.mjs --selftest
  *
- * 只读：不联网、不写盘、不改注册表。判据（详见 docs/hub-clean.md）：
+ * 只读：不写盘、不改注册表；远端用 `git ls-remote`（`--no-network` 时改看本地 ref 并标 `unknown`）。
+ * 判据（详见 docs/hub-clean.md）：
  *   1. 该计划名下没有 `state !== 'removed'` 的 worktree；
- *   2. 对应本地 / 远端分支不存在（远端不能联网查 → `unknown`，点名但不算失败）；
+ *   2. 对应本地 / 远端分支不存在（远端以 ls-remote 为准；查不到 → `unknown`，点名但不算失败）；
  *   3. 注册表与磁盘一致：没有幽灵条目，也没有未登记的目录；
  *   4. 归属漂移：非 removed 却既没有 planId 也没有 taskId → 警告（exit 3）；
- *   5. 该计划下没有 running / awaiting_accept（reported）任务。
+ *   5. 该计划下没有 running / awaiting_accept（reported）任务；
+ *   6. 本地 tracking ref（refs/remotes/origin/<branch>）不残留 —— 独立一条：
+ *      远端删了本地引用还在，就算分支真删干净了也会永远报违反（P2c 的误报根因）。
  *
  * 退出码：0 = 干净；1 = 有违反项；3 = 只有警告（如归属漂移 / 远端 unknown）。
  *
  * `--selftest` 用 mkdtemp 造假 `runtime/`（tasks / worktrees.json），覆盖
- * 「干净 / 有活树 / 注册表不一致 / 归属漂移」四种判定，并用桩断言 hub-clean 的决策部分；
- * 全程不碰真仓库、不调 API、不删树。
+ * 「干净 / 有活树 / 注册表不一致 / 归属漂移 / tracking ref 残留」五种判定，
+ * 并用桩 + 注入依赖断言 hub-clean 的远端决策：tip 已合并 → delete、tip 未合并 → skip、
+ * 本地 tracking ref 陈旧但远端已合并 → 仍 delete、无凭据 → skipped-needs-credentials。
+ * 全程不碰真仓库、不联网、不调 API、不删树、不 push。
  */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -29,7 +34,9 @@ import {
 	applyCleanup,
 	cleanupExitCode,
 	collectPlanResources,
+	lsRemote,
 	planCleanup,
+	probeRemoteBranch,
 	summarize,
 } from './hub-clean-core.mjs';
 
@@ -68,8 +75,8 @@ function readTasks(hubDir) {
 	return out;
 }
 
-/** 本地 git 视角的分支状态；不联网。 */
-async function localProbe(root, branch) {
+/** 本地 git 视角的分支 / tracking ref；不联网。 */
+async function localProbe(root, branch, remote = 'origin') {
 	const probe = async (ref) => {
 		if (!root) return null;
 		try {
@@ -83,13 +90,25 @@ async function localProbe(root, branch) {
 			return null;
 		}
 	};
-	const local = await probe(`refs/heads/${branch}`);
-	const remoteRef = await probe(`refs/remotes/origin/${branch}`);
-	return { local, remote: remoteRef === true ? 'present' : remoteRef === false ? 'unknown' : 'unknown' };
+	return { local: await probe(`refs/heads/${branch}`), tracking: await probe(`refs/remotes/${remote}/${branch}`) };
 }
 
 /**
- * 跑一次检查（不写盘）。`probe(branch) -> { local: bool|null, remote: 'present'|'absent'|'unknown' }`。
+ * 默认探针：本地 ref + `ls-remote`（远端权威）。`--no-network` 时不查远端，标 `unknown`。
+ * `probe(branch) -> { local, tracking, remote, tip }`，三处都可以是 true/false/null。
+ */
+function defaultProbe(root, { remote = 'origin', network = true } = {}) {
+	return async (branch) => {
+		const state = await localProbe(root, branch, remote);
+		if (!network) return { ...state, remote: 'unknown', tip: null, detail: null };
+		const probed = await lsRemote(root, remote, branch);
+		return { ...state, remote: probed.status, tip: probed.tip ?? null, detail: probed.detail ?? null };
+	};
+}
+
+/**
+ * 跑一次检查（不写盘）。
+ * `probe(branch) -> { local: bool|null, tracking: bool|null, remote: 'present'|'absent'|'needs-credentials'|'unknown', tip?: string|null }`。
  */
 export async function runCheck(options = {}) {
 	const planId = options.planId;
@@ -107,7 +126,9 @@ export async function runCheck(options = {}) {
 	const tasks = readTasks(hubDir);
 	const workspace = (readJson(workspacesFile, { workspaces: [] }).workspaces ?? []).find((item) => item.id === workspaceId);
 	const root = workspace?.root ?? null;
-	const probe = options.probe ?? ((branch) => localProbe(root, branch));
+	const remote = options.remote ?? 'origin';
+	const network = options.network !== false;
+	const probe = options.probe ?? defaultProbe(root, { remote, network });
 
 	const violations = [];
 	const warnings = [];
@@ -123,15 +144,33 @@ export async function runCheck(options = {}) {
 		}
 	}
 
-	// 2. 分支不该还在（远端只能看本地 refs/remotes，查不到就是 unknown）。
+	// 2. 分支不该还在：本地 refs/heads + 远端 ls-remote（`--no-network` 就标 unknown）。
+	//    「远端删了但本地 tracking ref 还在」单列一条：它跟「远端分支还在」是两件事，
+	//    混在一起就会把已删干净的远端误报成违反。
 	const branches = [...new Set(resources.worktrees.map((worktree) => worktree.branch).filter(Boolean))];
 	for (const branch of branches) {
 		const state = (await probe(branch)) ?? {};
+		const trackingRef = `refs/remotes/${remote}/${branch}`;
 		if (state.local === true) violations.push(`本地分支 ${branch} 还在`);
 		else if (state.local == null) warnings.push(`本地分支 ${branch} 判定不了（git 不可用）`);
-		if (state.remote === 'present') violations.push(`远端分支 ${branch} 的本地引用 refs/remotes/origin/${branch} 还在`);
-		else if (state.remote !== 'absent') {
-			notes.push(`远端分支 ${branch}：unknown（不联网查不到，ls-remote 才权威）`);
+		const tip = typeof state.tip === 'string' && state.tip ? `（tip ${state.tip.slice(0, 8)}）` : '';
+		if (state.remote === 'present') violations.push(`远端分支 ${branch} 还在${tip}`);
+		else if (state.remote === 'needs-credentials') {
+			warnings.push(`远端分支 ${branch}：ls-remote 需要凭据，未判定（cred_use 后重跑）`);
+		} else if (state.remote !== 'absent') {
+			notes.push(`远端分支 ${branch}：unknown（--no-network 或 ls-remote 没结论，不算失败）`);
+		}
+		const fix = `git -C <工作区根> update-ref -d ${trackingRef}`;
+		if (state.tracking === true) {
+			if (state.remote === 'present') {
+				notes.push(`本地 tracking ref ${trackingRef} 与远端一致，正常`);
+			} else if (state.remote === 'absent') {
+				violations.push(`本地 tracking ref ${trackingRef} 残留（远端已无此分支）—— 修复：${fix}`);
+			} else {
+				warnings.push(`本地 tracking ref ${trackingRef} 残留（远端未判定）—— 确认远端已删后：${fix}`);
+			}
+		} else if (state.tracking == null) {
+			warnings.push(`本地 tracking ref ${trackingRef} 判定不了（git 不可用）`);
 		}
 	}
 
@@ -256,7 +295,7 @@ const task = (extra = {}) => ({
 });
 
 async function selftest() {
-	const probeNone = async () => ({ local: false, remote: 'absent' });
+	const probeNone = async () => ({ local: false, tracking: false, remote: 'absent', tip: null });
 
 	await ok('检查器：干净（树 removed、分支都没了）→ exit 0', async () => {
 		const fx = makeFixture({
@@ -281,14 +320,53 @@ async function selftest() {
 			planId: 'p-aaaa0000-0001',
 			workspaceId: 'turn-pi',
 			...fx,
-			probe: async () => ({ local: true, remote: 'present' }),
+			probe: async () => ({ local: true, tracking: true, remote: 'present', tip: '71b1220aaaaaaaa' }),
 		});
 		assert.equal(result.exitCode, 1);
 		const text = result.lines.join('\n');
 		assert.match(text, /worktree wt_aaaaaaaa（pi\/turn-pi\/aaaaaaaa）state=ready 仍未删除/);
 		assert.match(text, /本地分支 pi\/turn-pi\/aaaaaaaa 还在/);
-		assert.match(text, /远端分支 pi\/turn-pi\/aaaaaaaa 的本地引用/);
+		assert.match(text, /远端分支 pi\/turn-pi\/aaaaaaaa 还在（tip 71b1220a）/);
 		assert.match(text, /任务 t-aaaaaaaa-0001 还在 reported（等验收）/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：远端已删但本地 tracking ref 残留 → 独立违反项 + 修复命令', async () => {
+		// 这就是 P2c 实战的误报现场：远端分支删掉了，refs/remotes/origin/<branch> 还在。
+		const fx = makeFixture({
+			tasks: [task()],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+		});
+		const result = await runCheck({
+			planId: 'p-aaaa0000-0001',
+			workspaceId: 'turn-pi',
+			...fx,
+			probe: async () => ({ local: false, tracking: true, remote: 'absent', tip: null }),
+		});
+		assert.equal(result.exitCode, 1, result.lines.join('\n'));
+		const text = result.lines.join('\n');
+		assert.match(text, /违反：本地 tracking ref refs\/remotes\/origin\/pi\/turn-pi\/aaaaaaaa 残留（远端已无此分支）/);
+		assert.match(text, /修复：git -C <工作区根> update-ref -d refs\/remotes\/origin\/pi\/turn-pi\/aaaaaaaa/);
+		assert.ok(!/远端分支 pi\/turn-pi\/aaaaaaaa 还在/.test(text), '远端已删就不该报「远端分支还在」');
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：--no-network 时远端记 unknown、tracking ref 残留只警告（exit 3）', async () => {
+		const fx = makeFixture({
+			tasks: [task()],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+		});
+		const result = await runCheck({
+			planId: 'p-aaaa0000-0001',
+			workspaceId: 'turn-pi',
+			...fx,
+			network: false,
+			probe: async () => ({ local: false, tracking: true, remote: 'unknown', tip: null }),
+		});
+		assert.equal(result.exitCode, 3, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.match(result.lines.join('\n'), /远端分支 pi\/turn-pi\/aaaaaaaa：unknown/);
+		assert.match(result.lines.join('\n'), /本地 tracking ref refs\/remotes\/origin\/pi\/turn-pi\/aaaaaaaa 残留（远端未判定）/);
 		rmSync(fx.sandbox, { recursive: true, force: true });
 	});
 
@@ -341,11 +419,21 @@ async function selftest() {
 	const resourcesOf = (worktrees, tasks = [task()]) =>
 		collectPlanResources({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', tasks, worktrees });
 
-	const factsOf = ({ merged = true, local = true, remote = 'present', baseHead = 'a7072d1aaaaaaa' } = {}) => ({
-		baseHead: baseHead,
-		branchMerged: { 'pi/turn-pi/aaaaaaaa': merged },
-		localBranch: { 'pi/turn-pi/aaaaaaaa': local },
-		remoteBranch: { 'pi/turn-pi/aaaaaaaa': remote },
+	const BRANCH = 'pi/turn-pi/aaaaaaaa';
+	const factsOf = ({
+		merged = true,
+		local = true,
+		remote = 'present',
+		remoteMerged = merged,
+		tip = '71b1220aaaaaaaa',
+		baseHead = 'a7072d1aaaaaaa',
+	} = {}) => ({
+		baseHead,
+		branchMerged: { [BRANCH]: merged },
+		localBranch: { [BRANCH]: local },
+		remoteBranch: { [BRANCH]: remote },
+		remoteMerged: { [BRANCH]: remoteMerged },
+		remoteTip: { [BRANCH]: tip },
 	});
 
 	await ok('决策：已合并 → 删树 + 删本地分支 + 删远端分支', async () => {
@@ -458,16 +546,136 @@ async function selftest() {
 		assert.equal(cleanupExitCode(summary), 2);
 	});
 
-	await ok('决策：远端没凭据 → skipped-needs-credentials，不算失败', async () => {
+	await ok('决策：远端没凭据 → skipped-needs-credentials（既非 success 也非 error）', async () => {
+		// 入口 A：ls-remote 就报凭据 → 决策层直接 skip，并指路 cred_use / PI_CRED_LEASE。
 		const plan = planCleanup({
 			resources: resourcesOf([tree({ state: 'removed' })]),
 			facts: factsOf({ local: false, remote: 'needs-credentials' }),
 		});
 		const remote = plan.items.find((item) => item.kind === 'remote-branch');
 		assert.equal(remote.code, 'skipped-needs-credentials');
-		const report = await applyCleanup(plan, { removeViaApi: async () => ({ state: 'removed' }) });
+		assert.match(remote.reason, /PI_CRED_LEASE/);
+		assert.match(remote.reason, /git-credential-pi\.mjs/);
+		// 入口 B：决策时还判得了，push 时才被拒 → 仍是 skipped-needs-credentials，不记 failed。
+		const plan2 = planCleanup({ resources: resourcesOf([tree({ state: 'removed' })]), facts: factsOf({ local: false }) });
+		let pruned = 0;
+		const report = await applyCleanup(plan2, {
+			deleteRemoteBranch: async () => {
+				throw new Error('fatal: could not read Username for https://git.example: terminal prompts disabled');
+			},
+			pruneTrackingRef: async () => {
+				pruned += 1;
+			},
+		});
 		const summary = summarize(report);
 		assert.deepEqual(summary.failed, []);
+		assert.equal(summary.skipped.find((item) => item.kind === 'remote-branch').code, 'skipped-needs-credentials');
+		assert.equal(pruned, 0, '没删成远端就不该去清 tracking ref');
+		assert.equal(cleanupExitCode(summary), 0);
+	});
+
+	/* ---- 远端判定：依赖全部注入（lsRemote / mergeBaseIsAncestor / fetchBranch），不联网 ---- */
+
+	await ok('远端：ls-remote tip 已合并 → 删远端分支并清本地 tracking ref', async () => {
+		const tip = '71b1220bcccc';
+		const plan = planCleanup({
+			resources: resourcesOf([tree({ state: 'removed' })]),
+			facts: factsOf({ local: false, tip }),
+		});
+		const item = plan.items.find((one) => one.kind === 'remote-branch');
+		assert.equal(item.plan, 'remove');
+		assert.match(item.reason, /远端 tip 71b1220b 已并入 base/);
+		const calls = [];
+		const report = await applyCleanup(plan, {
+			deleteRemoteBranch: async (branch) => calls.push(`delete:${branch}`),
+			pruneTrackingRef: async (branch) => calls.push(`prune:${branch}`),
+			confirmMerged: async () => true,
+		});
+		assert.deepEqual(calls, [`delete:${BRANCH}`, `prune:${BRANCH}`]);
+		assert.deepEqual(
+			summarize(report).changed.map((entry) => entry.kind),
+			['remote-branch'],
+		);
+	});
+
+	await ok('远端：tip 真领先 base → skip(unmerged)，不删也不清 ref', async () => {
+		const tip = 'deadbeef1234';
+		const plan = planCleanup({
+			resources: resourcesOf([tree({ state: 'removed' })]),
+			facts: factsOf({ local: false, remoteMerged: false, tip }),
+		});
+		const item = plan.items.find((one) => one.kind === 'remote-branch');
+		assert.equal(item.plan, 'skip');
+		assert.equal(item.code, 'unmerged');
+		assert.match(item.reason, /远端 tip deadbeef 未并入 base/);
+		let called = 0;
+		const report = await applyCleanup(plan, {
+			deleteRemoteBranch: async () => {
+				called += 1;
+			},
+			pruneTrackingRef: async () => {
+				called += 1;
+			},
+		});
+		assert.equal(called, 0);
+		assert.deepEqual(summarize(report).changed, []);
+	});
+
+	await ok('远端（回归）：本地 tracking ref 陈旧、commit 本地没有，但远端 tip 已合并 → 仍然删', async () => {
+		// P2c 实战现场：refs/remotes/origin/<branch> 停在旧 commit（未并入 base），
+		// 远端真实 tip 已并入。旧实现拿本地 ref 判定 → 误判 unmerged。
+		const tip = '71b1220bdddd';
+		let fetched = false;
+		const deps = {
+			// ls-remote 给出远端真实 tip。
+			lsRemote: async () => ({ status: 'present', tip, detail: null }),
+			// 那个 commit 本地一开始没有（null）→ fetch 之后才判得了。
+			mergeBaseIsAncestor: async (_root, commit) => (commit === tip && fetched ? true : null),
+			fetchBranch: async () => {
+				fetched = true;
+				return { ok: true, detail: null };
+			},
+		};
+		const probed = await probeRemoteBranch({ root: '/tmp/fake-root', remote: 'origin', branch: BRANCH, baseHead: 'a4770838', deps });
+		assert.equal(probed.status, 'present');
+		assert.equal(probed.tip, tip);
+		assert.equal(probed.merged, true);
+		assert.equal(fetched, true, 'commit 本地没有时应先 fetch');
+		// 再把这份事实交给决策层：远端条目必须是 remove。
+		const plan = planCleanup({
+			resources: resourcesOf([tree({ state: 'removed' })]),
+			facts: {
+				baseHead: 'a4770838',
+				branchMerged: { [BRANCH]: false },
+				localBranch: { [BRANCH]: false },
+				remoteBranch: { [BRANCH]: probed.status },
+				remoteMerged: { [BRANCH]: probed.merged },
+				remoteTip: { [BRANCH]: probed.tip },
+			},
+		});
+		const item = plan.items.find((one) => one.kind === 'remote-branch');
+		assert.equal(item.plan, 'remove', '本地 tracking ref 陈旧不该影响远端判定');
+		assert.match(item.reason, /远端 tip 71b1220b 已并入 base/);
+		const calls = [];
+		await applyCleanup(plan, {
+			deleteRemoteBranch: async (branch) => calls.push(`delete:${branch}`),
+			pruneTrackingRef: async (branch) => calls.push(`prune:${branch}`),
+			confirmMerged: async () => true,
+		});
+		assert.deepEqual(calls, [`delete:${BRANCH}`, `prune:${BRANCH}`]);
+	});
+
+	await ok('远端：tracking ref 清理失败只告警，不算失败', async () => {
+		const plan = planCleanup({ resources: resourcesOf([tree({ state: 'removed' })]), facts: factsOf({ local: false }) });
+		const report = await applyCleanup(plan, {
+			deleteRemoteBranch: async () => {},
+			pruneTrackingRef: async () => ({ ok: false, detail: 'fatal: update_ref failed' }),
+			confirmMerged: async () => true,
+		});
+		const summary = summarize(report);
+		assert.deepEqual(summary.failed, []);
+		assert.equal(summary.changed.length, 1);
+		assert.match(summary.changed[0].warning, /本地 tracking ref 未清理：fatal: update_ref failed/);
 		assert.equal(cleanupExitCode(summary), 0);
 	});
 
@@ -499,7 +707,7 @@ async function selftest() {
 
 async function main(argv) {
 	if (argv.includes('--selftest')) return selftest();
-	const options = { planId: null, workspaceId: null, runtimeDir: null };
+	const options = { planId: null, workspaceId: null, runtimeDir: null, network: true };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		const value = () => {
@@ -511,8 +719,12 @@ async function main(argv) {
 		if (arg === '--plan') options.planId = value();
 		else if (arg === '--workspace') options.workspaceId = value();
 		else if (arg === '--runtime') options.runtimeDir = resolve(value());
+		else if (arg === '--no-network') options.network = false;
 		else if (arg === '-h' || arg === '--help') {
-			process.stdout.write('用法：node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--runtime dir] [--selftest]\n');
+			process.stdout.write(
+				'用法：node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--runtime dir] [--no-network] [--selftest]\n' +
+					'  --no-network  不动网络：远端只标 unknown（不再看本地 refs/remotes 当结论）\n',
+			);
 			return 0;
 		} else throw new Error(`未知参数：${arg}`);
 	}
