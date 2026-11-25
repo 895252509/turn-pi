@@ -8,7 +8,8 @@ cleanup 班次合计烧掉约 760k token。现在这些动作由两条脚本承�
 
 ```
 node scripts/hub-clean.mjs       --workspace turn-pi --plan p-xxxx [--dry-run] [--yes]
-node scripts/check-hub-clean.mjs --workspace turn-pi --plan p-xxxx [--no-network]
+node scripts/check-hub-clean.mjs --workspace turn-pi --plan p-xxxx [--no-network] [--ignore-task t-xxx]
+node scripts/check-hub-clean.mjs --workspace turn-pi           # 工作区体检（不带 --plan）
 node scripts/check-hub-clean.mjs --selftest
 ```
 
@@ -126,18 +127,23 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 5. 注册表与磁盘一致：非 removed 条目目录必须存在（无幽灵条目），
    `runtime/worktrees/<ws>/<id>` 下的目录必须已登记（无未登记目录），
    removed 条目目录不该还在；
-6. 归属漂移：非 removed 却既没有 `planId` 也没有 `taskId` 的树 → 警告；
+6. 归属漂移：非 removed 却既没有 `planId` 也没有 `taskId` 的树。只看 `--workspace`
+   （默认 `turn-pi`）自己的树，别的 workspace 不参与；指定了 `--plan` 时它只是工作区级问题
+   （不是本计划的账）→ 只进「说明」，不影响退出码；不带 `--plan`（工作区体检）才警告 / exit 3；
 7. 该计划下没有活任务（`queued/running/waiting/blocked/exhausted/closing`，以及
-   等待验收的 `reported`）；`interrupted` 只警告。
+   等待验收的 `reported`）；`interrupted` 只警告。**cleanup 步骤自身的任务**（正在跑这次
+   收尾的那个）与 `--ignore-task` 点名的一律只进「说明」：否则 cleanup 的 verify 永远绿不了。
 
 | 码 | 含义 |
 | --- | --- |
 | 0 | 干净 |
 | 1 | 有违反项 |
-| 3 | 只有警告（归属漂移 / 远端 unknown / interrupted 任务） |
+| 3 | 只有警告（工作区体检的归属漂移 / 远端 unknown / interrupted 任务） |
 
 `--selftest` 用 `mkdtemp` 造假 `runtime/`（tasks / worktrees.json / workspaces.json），
-覆盖「干净 / 有活树 / tracking ref 残留 / 注册表不一致 / 归属漂移」等判定，并用桩 +
+覆盖「干净 / 有活树 / tracking ref 残留 / 注册表不一致 / 归属漂移」等判定（含
+「cleanup 任务自身 running 不算违反」「同 workspace 别人的漂移树 + `--plan` 只进说明」
+「不同 `workspaceId` 的漂移树完全不出现」三条回归），并用桩 + 
 注入依赖（`lsRemote` / `mergeBaseIsAncestor` / `fetchBranch` / `deleteRemoteBranch` /
 `pruneTrackingRef`）断言 `hub-clean` 的远端决策：
 

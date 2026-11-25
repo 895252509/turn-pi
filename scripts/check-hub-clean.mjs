@@ -2,7 +2,8 @@
 /**
  * 不变量检查：一个计划名下的清理真的干净了吗（P2b）。
  *
- *   node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi]
+ *   node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--ignore-task t-xxx]
+ *   node scripts/check-hub-clean.mjs [--workspace turn-pi]     # 工作区体检（不带 --plan）
  *   node scripts/check-hub-clean.mjs --selftest
  *
  * 只读：不写盘、不改注册表；远端用 `git ls-remote`（`--no-network` 时改看本地 ref 并标 `unknown`）。
@@ -10,8 +11,10 @@
  *   1. 该计划名下没有 `state !== 'removed'` 的 worktree；
  *   2. 对应本地 / 远端分支不存在（远端以 ls-remote 为准；查不到 → `unknown`，点名但不算失败）；
  *   3. 注册表与磁盘一致：没有幽灵条目，也没有未登记的目录；
- *   4. 归属漂移：非 removed 却既没有 planId 也没有 taskId → 警告（exit 3）；
- *   5. 该计划下没有 running / awaiting_accept（reported）任务；
+ *   4. 归属漂移：非 removed 却既没有 planId 也没有 taskId。只看 `--workspace`（默认 turn-pi）
+ *      自己的树；带 --plan 时降为说明（工作区级问题，不是本计划的账），不带 --plan 才警告（exit 3）；
+ *   5. 该计划下没有 running / awaiting_accept（reported）任务 —— 但 cleanup 步骤自己的任务
+ *      （正在跑这次收尾的那个）与 `--ignore-task` 点名的不算：否则 verify 永远不可能绿；
  *   6. 本地 tracking ref（refs/remotes/origin/<branch>）不残留 —— 独立一条：
  *      远端删了本地引用还在，就算分支真删干净了也会永远报违反（P2c 的误报根因）。
  *
@@ -19,6 +22,9 @@
  *
  * `--selftest` 用 mkdtemp 造假 `runtime/`（tasks / worktrees.json），覆盖
  * 「干净 / 有活树 / 注册表不一致 / 归属漂移 / tracking ref 残留」五种判定，
+ * 外加「cleanup 任务自身 running 不算违反」的自引用回归、
+ * 「同 workspace 其他计划的漂移树 + --plan → 只进说明（exit 0）」与
+ * 「不同 workspaceId 的漂移树 → 完全不出现」，
  * 并用桩 + 注入依赖断言 hub-clean 的远端决策：tip 已合并 → delete、tip 未合并 → skip、
  * 本地 tracking ref 陈旧但远端已合并 → 仍 delete、无凭据 → skipped-needs-credentials。
  * 全程不碰真仓库、不联网、不调 API、不删树、不 push。
@@ -75,6 +81,13 @@ function readTasks(hubDir) {
 	return out;
 }
 
+/** 计划里的步骤：只为认 cleanup 步骤（它名下的任务就是正在跑这次收尾的任务）。 */
+function readPlanSteps(hubDir, planId) {
+	if (!planId) return [];
+	const plan = readJson(join(hubDir, 'plans', `${planId}.json`), null);
+	return Array.isArray(plan?.steps) ? plan.steps : [];
+}
+
 /** 本地 git 视角的分支 / tracking ref；不联网。 */
 async function localProbe(root, branch, remote = 'origin') {
 	const probe = async (ref) => {
@@ -107,19 +120,19 @@ function defaultProbe(root, { remote = 'origin', network = true } = {}) {
 }
 
 /**
- * 跑一次检查（不写盘）。
+ * 跑一次检查（不写盘）。`planId` 可以不给：那就是工作区体检（不查计划资源）。
  * `probe(branch) -> { local: bool|null, tracking: bool|null, remote: 'present'|'absent'|'needs-credentials'|'unknown', tip?: string|null }`。
  */
 export async function runCheck(options = {}) {
-	const planId = options.planId;
-	const workspaceId = options.workspaceId ?? null;
+	const planId = options.planId ?? null;
+	// 默认只对自己工作区负责：别的 workspace 的树不参与任何判定（尤其归属漂移）。
+	const workspaceId = options.workspaceId ?? 'turn-pi';
+	const ignoreTaskIds = new Set(options.ignoreTasks ?? []);
 	const runtimeDir = resolve(options.runtimeDir ?? defaultRuntimeDir());
 	const hubDir = options.hubDir ?? (process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(runtimeDir, 'hub'));
 	const worktreesFile = options.worktreesFile ?? (process.env.PI_WORKTREES_FILE ? resolve(process.env.PI_WORKTREES_FILE) : join(runtimeDir, 'worktrees.json'));
 	const workspacesFile = options.workspacesFile ?? (process.env.PI_WORKSPACES_FILE ? resolve(process.env.PI_WORKSPACES_FILE) : join(runtimeDir, 'workspaces.json'));
 	const worktreeRoot = options.worktreeRoot ?? join(runtimeDir, 'worktrees');
-
-	if (!planId) throw new Error('缺少 --plan');
 
 	const registry = readJson(worktreesFile, { version: 1, worktrees: [] });
 	const worktrees = Array.isArray(registry.worktrees) ? registry.worktrees : [];
@@ -134,7 +147,10 @@ export async function runCheck(options = {}) {
 	const warnings = [];
 	const notes = [];
 
-	const resources = collectPlanResources({ planId, workspaceId, tasks, worktrees });
+	// 不带 --plan 就是工作区体检：没有「本计划资源」这回事，1 / 2 / 5 都无从谈起。
+	const resources = planId
+		? collectPlanResources({ planId, workspaceId, tasks, worktrees })
+		: { planId: null, workspaceId, worktrees: [], tasks: [], notes: [] };
 	for (const note of resources.notes) notes.push(note);
 
 	// 1. 该计划名下不能还有活树。
@@ -191,15 +207,37 @@ export async function runCheck(options = {}) {
 	}
 
 	// 4. 归属漂移：活着却既没有 planId 也没有 taskId。
+	//    作用域只到自己工作区：检查 A 计划 / A 工作区时不为别的 workspace 的树负责。
+	//    带 --plan 时它只是工作区级噪音（不是本计划的账）→ notes，不影响退出码；
+	//    不带 --plan（工作区体检）才值得警告 / exit 3。
 	for (const worktree of worktrees) {
 		if (worktree.state === 'removed') continue;
-		if (!worktree.planId && !worktree.taskId) {
-			warnings.push(`归属漂移：${worktree.id}（${worktree.branch || '无分支'}）既无 planId 也无 taskId`);
-		}
+		if ((worktree.workspaceId ?? null) !== workspaceId) continue;
+		if (worktree.planId || worktree.taskId) continue;
+		const text = `归属漂移（工作区 ${workspaceId}${planId ? '，非本计划' : ''}）：${worktree.id}（${worktree.branch || '无分支'}）既无 planId 也无 taskId`;
+		if (planId) notes.push(text);
+		else warnings.push(text);
 	}
 
-	// 5. 该计划下不该有活任务。
+	// 5. 该计划下不该有活任务；cleanup 步骤自己的任务与 `--ignore-task` 点名的除外。
+	//    自引用：cleanup 步骤的 verify 就是那个任务在跑，它此刻必然 running/reported，
+	//    把它算进来就等于让收尾永远绿不了（死锁）。排除只进 notes，不算警告。
+	const cleanupSteps = readPlanSteps(hubDir, planId).filter((step) => step?.kind === 'cleanup');
+	const cleanupStepIds = new Set(cleanupSteps.map((step) => step.id).filter(Boolean));
+	const cleanupTaskIds = new Set(cleanupSteps.flatMap((step) => (Array.isArray(step.taskIds) ? step.taskIds : [])));
+	const rawTaskById = new Map(tasks.filter((one) => one?.id).map((one) => [one.id, one]));
+	const isCleanupStepTask = (raw) =>
+		cleanupTaskIds.has(raw.id) || (typeof raw.stepId === 'string' && cleanupStepIds.has(raw.stepId));
 	for (const task of resources.tasks) {
+		const raw = rawTaskById.get(task.id) ?? task;
+		if (ignoreTaskIds.has(task.id)) {
+			notes.push(`已按 --ignore-task 排除任务 ${task.id}`);
+			continue;
+		}
+		if (isCleanupStepTask(raw)) {
+			notes.push(`已排除 cleanup 步骤自身的任务 ${task.id}`);
+			continue;
+		}
 		if (OPEN_TASK_STATUSES.includes(task.status)) {
 			const label = task.status === 'reported' ? 'reported（等验收）' : task.status;
 			violations.push(`任务 ${task.id} 还在 ${label}`);
@@ -259,14 +297,17 @@ function ok(name, fn) {
 		});
 }
 
-function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [] }) {
+function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [], plans = [] }) {
 	const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-clean-'));
 	const hubDir = join(sandbox, 'hub');
 	const tasksDir = join(hubDir, 'tasks');
+	const plansDir = join(hubDir, 'plans');
 	const root = join(sandbox, 'worktrees');
 	mkdirSync(tasksDir, { recursive: true });
+	mkdirSync(plansDir, { recursive: true });
 	mkdirSync(root, { recursive: true });
 	for (const task of tasks) writeFileSync(join(tasksDir, `${task.id}.json`), JSON.stringify(task), 'utf8');
+	for (const plan of plans) writeFileSync(join(plansDir, `${plan.id}.json`), JSON.stringify(plan), 'utf8');
 	writeFileSync(join(sandbox, 'worktrees.json'), JSON.stringify({ version: 1, worktrees }), 'utf8');
 	writeFileSync(join(sandbox, 'workspaces.json'), JSON.stringify({ version: 1, workspaces }), 'utf8');
 	for (const dir of dirs) mkdirSync(join(root, dir), { recursive: true });
@@ -398,19 +439,119 @@ async function selftest() {
 		rmSync(fx.sandbox, { recursive: true, force: true });
 	});
 
-	await ok('检查器：归属漂移（无 planId/taskId）→ 只报警告 exit 3', async () => {
-		const fx = makeFixture({
-			worktrees: [tree({ id: 'wt_eeeeeeee', branch: 'pi/turn-pi/eeeeeeee', path: join(tmpdir(), 'x') })],
-			dirs: ['turn-pi/wt_eeeeeeee'],
-		});
+	/** 把注册表里的 path 指向真实存在的目录，免得住得先报「幽灵条目」掩盖要断言的项。 */
+	const placeTree = (fx, id) => {
 		const registryFile = join(fx.sandbox, 'worktrees.json');
 		const registry = JSON.parse(readFileSync(registryFile, 'utf8'));
-		registry.worktrees[0].path = join(fx.worktreeRoot, 'turn-pi', 'wt_eeeeeeee');
+		const item = registry.worktrees.find((one) => one.id === id);
+		const dir = join(fx.worktreeRoot, item.workspaceId, id);
+		mkdirSync(dir, { recursive: true });
+		item.path = dir;
 		writeFileSync(registryFile, JSON.stringify(registry), 'utf8');
-		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		return dir;
+	};
+
+	await ok('检查器：工作区体检（不带 --plan）的归属漂移 → 警告 exit 3', async () => {
+		const fx = makeFixture({
+			worktrees: [tree({ id: 'wt_eeeeeeee', branch: 'pi/turn-pi/eeeeeeee', path: join(tmpdir(), 'x') })],
+		});
+		placeTree(fx, 'wt_eeeeeeee');
+		const result = await runCheck({ workspaceId: 'turn-pi', ...fx, probe: probeNone });
 		assert.equal(result.exitCode, 3, result.lines.join('\n'));
 		assert.deepEqual(result.violations, []);
-		assert.match(result.lines.join('\n'), /归属漂移：wt_eeeeeeee/);
+		assert.match(result.lines.join('\n'), /警告：归属漂移（工作区 turn-pi）：wt_eeeeeeee/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：同 workspace 别人的漂移树 + 指定 --plan → 只进说明，exit 0', async () => {
+		// 检查 A 计划不该为 B 的漂移树负责；它只是工作区级噪音，不是本计划的账。
+		const fx = makeFixture({
+			tasks: [task()],
+			worktrees: [
+				tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' }),
+				tree({ id: 'wt_bbbbbbbb', branch: 'pi/turn-pi/bbbbbbbb', path: join(tmpdir(), 'x') }),
+			],
+		});
+		placeTree(fx, 'wt_bbbbbbbb');
+		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 0, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.deepEqual(result.warnings, []);
+		assert.match(result.lines.join('\n'), /说明：归属漂移（工作区 turn-pi，非本计划）：wt_bbbbbbbb/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：不同 workspaceId 的漂移树 → 完全不出现', async () => {
+		const fx = makeFixture({
+			tasks: [task()],
+			worktrees: [
+				tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' }),
+				tree({
+					id: 'wt_ffffffff',
+					workspaceId: 'llamacpp-monitor',
+					branch: 'pi/llamacpp-monitor/ffffffff',
+					path: join(tmpdir(), 'x'),
+				}),
+			],
+		});
+		placeTree(fx, 'wt_ffffffff');
+		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 0, result.lines.join('\n'));
+		assert.ok(!result.lines.join('\n').includes('wt_ffffffff'), '不同 workspace 的树不该出现在报文里');
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	/* ---- 任务自引用：cleanup 步骤自己的任务不能算违反（否则 verify 死锁） ---- */
+
+	const planWithCleanup = (cleanupTaskId) => ({
+		id: 'p-aaaa0000-0001',
+		steps: [
+			{ id: 'develop', kind: 'develop', owner: 'worker', status: 'done', taskIds: ['t-aaaaaaaa-0001'] },
+			{ id: 'cleanup', kind: 'cleanup', owner: 'main', status: 'running', taskIds: [cleanupTaskId] },
+		],
+	});
+
+	await ok('检查器：cleanup 步骤的任务自身 running → 仍 exit 0，只在说明里排除', async () => {
+		const fx = makeFixture({
+			tasks: [task(), task({ id: 't-aaaaaaaa-9999', status: 'running', stepId: 'cleanup', worktreeId: null })],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+			plans: [planWithCleanup('t-aaaaaaaa-9999')],
+		});
+		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 0, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.deepEqual(result.warnings, []);
+		assert.match(result.lines.join('\n'), /说明：已排除 cleanup 步骤自身的任务 t-aaaaaaaa-9999/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：--ignore-task 点名的任务 running → 只进说明，不算违反', async () => {
+		const fx = makeFixture({
+			tasks: [task({ id: 't-aaaaaaaa-0002', status: 'reported' })],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+		});
+		const result = await runCheck({
+			planId: 'p-aaaa0000-0001',
+			workspaceId: 'turn-pi',
+			...fx,
+			probe: probeNone,
+			ignoreTasks: ['t-aaaaaaaa-0002'],
+		});
+		assert.equal(result.exitCode, 0, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.match(result.lines.join('\n'), /说明：已按 --ignore-task 排除任务 t-aaaaaaaa-0002/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：非 cleanup 步骤的 running 任务仍算违反（规则不放松）', async () => {
+		const fx = makeFixture({
+			tasks: [task(), task({ id: 't-aaaaaaaa-0003', status: 'running', stepId: 'develop' })],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+			plans: [planWithCleanup('t-aaaaaaaa-9999')],
+		});
+		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 1, result.lines.join('\n'));
+		assert.match(result.lines.join('\n'), /任务 t-aaaaaaaa-0003 还在 running/);
 		rmSync(fx.sandbox, { recursive: true, force: true });
 	});
 
@@ -707,7 +848,7 @@ async function selftest() {
 
 async function main(argv) {
 	if (argv.includes('--selftest')) return selftest();
-	const options = { planId: null, workspaceId: null, runtimeDir: null, network: true };
+	const options = { planId: null, workspaceId: null, runtimeDir: null, network: true, ignoreTasks: [] };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		const value = () => {
@@ -719,22 +860,26 @@ async function main(argv) {
 		if (arg === '--plan') options.planId = value();
 		else if (arg === '--workspace') options.workspaceId = value();
 		else if (arg === '--runtime') options.runtimeDir = resolve(value());
+		else if (arg === '--ignore-task') options.ignoreTasks.push(value());
 		else if (arg === '--no-network') options.network = false;
 		else if (arg === '-h' || arg === '--help') {
 			process.stdout.write(
-				'用法：node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--runtime dir] [--no-network] [--selftest]\n' +
+				'用法：node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--runtime dir] [--no-network] [--ignore-task t-xxx] [--selftest]\n' +
+					'      node scripts/check-hub-clean.mjs [--workspace turn-pi] [--runtime dir]   # 工作区体检（不带 --plan）\n' +
+					'  --workspace   默认 turn-pi；别的 workspace 的树不参与判定\n' +
+					'  --ignore-task  不算违反的任务 id（可重复；cleanup 步骤自身的任务已默认排除）\n' +
 					'  --no-network  不动网络：远端只标 unknown（不再看本地 refs/remotes 当结论）\n',
 			);
 			return 0;
 		} else throw new Error(`未知参数：${arg}`);
 	}
-	if (!options.planId) throw new Error('缺少 --plan');
 
 	const result = await runCheck(options);
 	for (const line of result.lines) process.stdout.write(`${line}\n`);
 	const summary = result.exitCode === 0 ? 'ok' : result.exitCode === 1 ? 'FAIL' : 'WARN';
+	const subject = result.planId ? `计划 ${result.planId}` : `工作区 ${result.workspaceId}（体检）`;
 	process.stdout.write(
-		`[check-hub-clean] ${summary} 计划 ${result.planId}：${result.violations.length} 条违反、${result.warnings.length} 条警告、${result.notes.length} 条说明\n`,
+		`[check-hub-clean] ${summary} ${subject}：${result.violations.length} 条违反、${result.warnings.length} 条警告、${result.notes.length} 条说明\n`,
 	);
 	return result.exitCode;
 }
