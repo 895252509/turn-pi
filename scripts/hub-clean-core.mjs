@@ -7,6 +7,9 @@
  *   - 副作用：`gatherFacts`（git 查分支存在与是否已并入 base）、`applyCleanup`（按清单动手，
  *     删除函数由调用方注入 —— 测试里塞桩，绝不真删树、绝不真调 API）。
  *
+ * 远端事实一律以 `git ls-remote` 为准（P2c）：本地 `refs/remotes/<remote>/<branch>` 只是缓存，
+ * 远端分支删掉后它还在、也可能停在旧 commit，用它判断「远端已合并」会误判 unmerged。
+ *
  * 约定（见 docs/hub-clean.md）：
  *   - worktree 只能走 `POST /api/worktrees/remove`，因为注册表要在当次更新；
  *     裸 `git worktree remove` 会留下幽灵条目；
@@ -34,6 +37,11 @@ export const SKIP = {
 	deferredPhase: 'deferred-phase',
 	blockedByWorktree: 'blocked-by-worktree',
 };
+
+/** 无凭据时的统一提示：不裸 push、不静默跳过、也不算 success。 */
+export const CREDENTIAL_REASON =
+	'需要 git 凭据（ls-remote / push 都被拒）：先 cred_use 拿租约，再以 PI_CRED_LEASE + PI_BASE_URL 配 ' +
+	"credential.helper='!node scripts/git-credential-pi.mjs' 重跑；本脚本不会裸 push";
 
 /**
  * 收集一个计划名下的资源。
@@ -90,9 +98,14 @@ export function collectPlanResources({ planId, workspaceId = null, tasks = [], w
  *
  * `facts` 全部由 `gatherFacts` 查好：
  *   - `baseHead`: 工作区 HEAD（判定的 base 当前 tip），查不到就是 null；
- *   - `branchMerged[branch]`: true / false / null（查不出来）；
+ *   - `branchMerged[branch]`: true / false / null —— 本地 `refs/heads/<branch>` 是否已并入 base；
  *   - `localBranch[branch]`: true / false / null；
- *   - `remoteBranch[branch]`: 'present' | 'absent' | 'unknown' | 'needs-credentials'。
+ *   - `remoteBranch[branch]`: 'present' | 'absent' | 'unknown' | 'needs-credentials'；
+ *   - `remoteMerged[branch]`: true / false / null —— **ls-remote 的真实 tip** 是否已并入 base；
+ *   - `remoteTip[branch]`: ls-remote 拿到的 tip（判不出来的就是 null）。
+ *
+ * 远端分支的「已合并」只认 `remoteMerged`：`branchMerged` 是本地分支的事，
+ * 两者混用正是 P2c 修掉的那个 bug。
  *
  * 每项：`{ kind, target, branch, plan: 'remove'|'skip', code, reason }`。
  * `plan: 'skip'` 的项也要出现在结果里 —— 报告要能回答「为什么没删」。
@@ -145,23 +158,32 @@ export function planCleanup({ resources, facts = {}, includeRemote = true } = {}
 
 		const remoteBase = { kind: 'remote-branch', target: `origin/${branch}`, branch };
 		const remote = facts.remoteBranch?.[branch];
+		// 远端用 ls-remote 的真实 tip 判合并，不看本地 refs/remotes（那是缓存，会陈旧）。
+		const remoteMerged = facts.remoteMerged?.[branch] ?? null;
+		const tip = typeof facts.remoteTip?.[branch] === 'string' ? facts.remoteTip[branch] : null;
+		const tipLabel = tip ? tip.slice(0, 8) : 'tip 未知';
 		if (!includeRemote) {
 			items.push({ ...remoteBase, plan: 'skip', code: SKIP.deferredPhase, reason: '--no-remote' });
 		} else if (remote === 'absent') {
 			items.push({ ...remoteBase, plan: 'skip', code: SKIP.alreadyClean, reason: '远端已无此分支' });
 		} else if (remote === 'needs-credentials') {
-			items.push({ ...remoteBase, plan: 'skip', code: SKIP.needsCredentials, reason: 'ls-remote 需要凭据/网络，未判定' });
-		} else if (remote === 'present' && merged === true) {
-			items.push({ ...remoteBase, plan: 'remove', code: 'remove', reason: '远端分支已在 base 里' });
+			items.push({ ...remoteBase, plan: 'skip', code: SKIP.needsCredentials, reason: CREDENTIAL_REASON });
+		} else if (remote === 'present' && remoteMerged === true) {
+			items.push({ ...remoteBase, plan: 'remove', code: 'remove', reason: `远端 tip ${tipLabel} 已并入 base` });
 		} else if (remote === 'present') {
 			items.push({
 				...remoteBase,
 				plan: 'skip',
-				code: merged === false ? SKIP.unmerged : SKIP.unknownBranch,
-				reason: '远端分支未并入 base，留着',
+				code: remoteMerged === false ? SKIP.unmerged : SKIP.unknownBranch,
+				reason: remoteMerged === false ? `远端 tip ${tipLabel} 未并入 base，留着` : `远端 tip ${tipLabel} 判定不了是否已并入，留着`,
 			});
 		} else {
-			items.push({ ...remoteBase, plan: 'skip', code: SKIP.remoteUnknown, reason: '远端状态未知（ls-remote 没结论）' });
+			items.push({
+				...remoteBase,
+				plan: 'skip',
+				code: SKIP.remoteUnknown,
+				reason: '远端状态未知（ls-remote 没结论）',
+			});
 		}
 	}
 
@@ -212,10 +234,11 @@ export async function applyCleanup(plan, deps = {}) {
 		}
 		if (item.kind === 'local-branch' || item.kind === 'remote-branch') {
 			// 动手前再自证一次：判定与动手之间 git 状态可能变了。
+			// `confirmMerged` 收到整条 item：远端要现查 ls-remote，本地看 refs/heads。
 			if (deps.confirmMerged) {
 				let stillMerged = false;
 				try {
-					stillMerged = (await deps.confirmMerged(item.branch)) === true;
+					stillMerged = (await deps.confirmMerged(item)) === true;
 				} catch (error) {
 					results.push({ ...item, status: 'failed', detail: `复核失败：${messageOf(error)}` });
 					continue;
@@ -231,11 +254,24 @@ export async function applyCleanup(plan, deps = {}) {
 				continue;
 			}
 			try {
-				if (item.kind === 'local-branch') await deps.deleteLocalBranch(item.branch);
-				else await deps.deleteRemoteBranch(item.branch);
-				results.push({ ...item, status: 'deleted' });
+				if (item.kind === 'local-branch') {
+					await deps.deleteLocalBranch(item.branch);
+					results.push({ ...item, status: 'deleted' });
+				} else {
+					await deps.deleteRemoteBranch(item.branch);
+					// 远端删成功后本地 tracking ref（refs/remotes/<remote>/<branch>）不会自己消失：
+					// 不清掉它，check-hub-clean 的不变量永远报残留。失败只告警，不影响这次的结论。
+					const warning = await pruneRemoteTracking(deps, item.branch);
+					results.push({ ...item, status: 'deleted', ...(warning ? { warning } : {}) });
+				}
 			} catch (error) {
-				results.push({ ...item, status: 'failed', detail: messageOf(error) });
+				const detail = messageOf(error);
+				if (item.kind === 'remote-branch' && looksLikeCredentialError(detail)) {
+					// 无凭据：既不是成功也不是 error，明确记 skipped-needs-credentials。
+					results.push({ ...item, status: 'skipped', code: SKIP.needsCredentials, reason: CREDENTIAL_REASON });
+					continue;
+				}
+				results.push({ ...item, status: 'failed', detail });
 			}
 			continue;
 		}
@@ -275,7 +311,20 @@ function pick(item) {
 		branch: item.branch ?? null,
 		code: item.code ?? item.status ?? null,
 		...(item.reason ? { reason: item.reason } : {}),
+		...(item.warning ? { warning: item.warning } : {}),
 	};
+}
+
+/** tracking ref 清理：没注入就当没做，失败只告警（远端已经删掉了，这步是收尾）。 */
+async function pruneRemoteTracking(deps, branch) {
+	if (!deps.pruneTrackingRef) return null;
+	try {
+		const out = await deps.pruneTrackingRef(branch);
+		if (out === false || out?.ok === false) return `本地 tracking ref 未清理：${out?.detail ?? '原因未知'}`;
+		return null;
+	} catch (error) {
+		return `本地 tracking ref 未清理：${messageOf(error)}`;
+	}
 }
 
 function messageOf(error) {
@@ -312,24 +361,102 @@ export async function readBaseHead(root, baseRef = 'HEAD') {
 	return out.ok && out.stdout ? out.stdout : null;
 }
 
-/** tip 是否已并入 base：true / false / null（查不出来）。 */
-export async function isMergedInto(root, branch, baseHead) {
-	if (!root || !branch || !baseHead) return null;
-	const out = await git(root, ['merge-base', '--is-ancestor', branch, baseHead]);
+/**
+ * `<commit>` 是否已并入 base：true / false / null（查不出来）。
+ * 传入的必须是能直接解析的具体 commit（tip 或 `refs/heads/<branch>`）：
+ * 传裸分支名时 git 会回退到 `refs/remotes/...` 缓存，那就又回到 P2c 的错数据源了。
+ */
+export async function mergeBaseIsAncestor(root, commit, baseHead) {
+	if (!root || !commit || !baseHead) return null;
+	const out = await git(root, ['merge-base', '--is-ancestor', commit, baseHead]);
 	if (out.ok) return true;
 	if (out.code === 1) return false;
 	return null;
 }
 
-/** 三类事实一次查齐，喂给 `planCleanup`。 */
-export async function gatherFacts({ root, branches = [], worktrees = [], remote = 'origin', baseRef = 'HEAD' } = {}) {
+/** 远端分支的存在性与真实 tip：`git ls-remote`（网络查询，权威来源）。 */
+export async function lsRemote(root, remote, branch) {
+	if (!root) return { status: 'unknown', tip: null, detail: '没有工作区根目录' };
+	const out = await git(root, ['ls-remote', '--heads', remote, `refs/heads/${branch}`], 20_000);
+	if (!out.ok) {
+		return looksLikeCredentialError(out.stderr)
+			? { status: 'needs-credentials', tip: null, detail: out.stderr }
+			: { status: 'unknown', tip: null, detail: out.stderr || 'git ls-remote 失败' };
+	}
+	const line = out.stdout
+		.split('\n')
+		.map((item) => item.trim())
+		.find(Boolean);
+	// 没有这一行 = 远端没有这个分支。
+	if (!line) return { status: 'absent', tip: null, detail: null };
+	return { status: 'present', tip: line.split(/\s+/)[0] || null, detail: null };
+}
+
+/** 把远端分支拉到本地，好让 `merge-base` 认得 ls-remote 拿到的那个 commit。 */
+export async function fetchBranch(root, remote, branch) {
+	if (!root) return { ok: false, detail: '没有工作区根目录' };
+	const out = await git(root, ['fetch', '--no-tags', '--quiet', remote, `refs/heads/${branch}`], 60_000);
+	return { ok: out.ok, detail: out.ok ? null : out.stderr || 'git fetch 失败' };
+}
+
+/** 删掉本地 tracking ref：远端分支删掉后它依然在，不清理会让不变量永远报残留。 */
+export async function pruneTrackingRef(root, remote, branch) {
+	if (!root) return { ok: false, detail: '没有工作区根目录' };
+	const out = await git(root, ['update-ref', '-d', `refs/remotes/${remote}/${branch}`]);
+	return { ok: out.ok, detail: out.ok ? null : out.stderr || 'git update-ref -d 失败' };
+}
+
+/**
+ * 单个远端分支的事实：存在性 + 真实 tip + 「tip 已并入 base」。
+ *
+ * 顺序本身就是 P2c 的修复点：ls-remote 拿 tip → 本地认不得这个 commit 就先 fetch
+ * → 对 tip 做 merge-base。绝不拿本地 `refs/remotes/<remote>/<branch>` 当依据。
+ * 依赖注入（`deps`）为的是测试：全部换成桩，不联网、不真 push。
+ */
+export async function probeRemoteBranch({ root, remote = 'origin', branch, baseHead = null, deps = {} } = {}) {
+	const d = { lsRemote, mergeBaseIsAncestor, fetchBranch, ...deps };
+	const probe = await d.lsRemote(root, remote, branch);
+	const status = probe?.status ?? 'unknown';
+	if (status !== 'present') {
+		return { status, tip: probe?.tip ?? null, merged: null, detail: probe?.detail ?? null };
+	}
+	const tip = probe.tip ?? null;
+	if (!tip || !baseHead) return { status: 'present', tip, merged: null, detail: '没有 base tip，判定不了' };
+	let merged = await d.mergeBaseIsAncestor(root, tip, baseHead);
+	if (merged == null) {
+		const fetched = await d.fetchBranch(root, remote, branch);
+		if (!fetched?.ok) {
+			// 拉不下来就不知道合没合：凭据问题单记一档，其余算 unknown，绝不猜成已合并。
+			const detail = `commit ${String(tip).slice(0, 8)} 本地没有，fetch 失败：${fetched?.detail ?? '原因未知'}`;
+			return {
+				status: looksLikeCredentialError(fetched?.detail) ? 'needs-credentials' : 'unknown',
+				tip,
+				merged: null,
+				detail,
+			};
+		}
+		merged = await d.mergeBaseIsAncestor(root, tip, baseHead);
+	}
+	return { status: 'present', tip, merged, detail: null };
+}
+
+/** 事实一次查齐，喂给 `planCleanup`。`deps` 只影响远端三项（ls-remote / merge-base / fetch）。 */
+export async function gatherFacts({
+	root,
+	branches = [],
+	worktrees = [],
+	remote = 'origin',
+	baseRef = 'HEAD',
+	deps = {},
+} = {}) {
 	const baseHead = await readBaseHead(root, baseRef);
 	const branchMerged = {};
 	const localBranch = {};
 	const remoteBranch = {};
+	const remoteMerged = {};
+	const remoteTip = {};
+	const remoteDetail = {};
 	const worktreeDirty = {};
-	// 没配远端（纯本地仓库）时 ls-remote 会报 "does not appear to be a git repository"：
-	// 那不是「查不出来」，是「没有远端可清」。
 	const remotes = root ? await git(root, ['remote']) : { ok: false, stdout: '' };
 	const hasRemote = Boolean(remotes.ok && remotes.stdout.split('\n').map((name) => name.trim()).includes(remote));
 	for (const worktree of worktrees) {
@@ -341,22 +468,44 @@ export async function gatherFacts({ root, branches = [], worktrees = [], remote 
 		}
 	}
 	for (const branch of branches) {
-		branchMerged[branch] = await isMergedInto(root, branch, baseHead);
+		// 本地只认 refs/heads/<branch>：裸分支名会回退到 refs/remotes 缓存。
+		branchMerged[branch] = await mergeBaseIsAncestor(root, `refs/heads/${branch}`, baseHead);
 		const local = await git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
 		// exit 1 = 没有这个分支（正常），其它失败 = 查不出来。
 		localBranch[branch] = local.ok ? Boolean(local.stdout) : local.code === 1 ? false : null;
-		if (!root) remoteBranch[branch] = 'unknown';
-		else if (!hasRemote) remoteBranch[branch] = 'absent'; // 没配远端：没东西可清
-		else {
-			const probe = await git(root, ['ls-remote', '--heads', remote, `refs/heads/${branch}`], 20_000);
-			if (probe.ok) remoteBranch[branch] = probe.stdout ? 'present' : 'absent';
-			else remoteBranch[branch] = looksLikeAuthFailure(probe.stderr) ? 'needs-credentials' : 'unknown';
+		if (!root) {
+			remoteBranch[branch] = 'unknown';
+			remoteMerged[branch] = null;
+			remoteTip[branch] = null;
+		} else if (!hasRemote) {
+			// 没配远端：没东西可清。
+			remoteBranch[branch] = 'absent';
+			remoteMerged[branch] = null;
+			remoteTip[branch] = null;
+		} else {
+			const probed = await probeRemoteBranch({ root, remote, branch, baseHead, deps });
+			remoteBranch[branch] = probed.status;
+			remoteMerged[branch] = probed.merged;
+			remoteTip[branch] = probed.tip;
+			if (probed.detail) remoteDetail[branch] = probed.detail;
 		}
 	}
-	return { root: root ?? null, remote, baseHead, branchMerged, localBranch, remoteBranch, worktreeDirty };
+	return {
+		root: root ?? null,
+		remote,
+		baseHead,
+		branchMerged,
+		localBranch,
+		remoteBranch,
+		remoteMerged,
+		remoteTip,
+		remoteDetail,
+		worktreeDirty,
+	};
 }
 
-function looksLikeAuthFailure(text) {
+/** 凭据类失败的特征串：ls-remote / fetch / push 的说法不一样，统一认这一组。 */
+export function looksLikeCredentialError(text) {
 	return /permission denied|authentication|could not read Username|could not read Password|terminal prompts disabled|access denied|repository .* not found/i.test(
 		text ?? '',
 	);
@@ -396,7 +545,7 @@ export async function deleteLocalBranch(root, branch) {
 	return out.stdout;
 }
 
-/** 远端分支删除（需要凭据；失败就是失败，别静默吞掉）。 */
+/** 远端分支删除（需要凭据；无凭据时抛错，由调用方记 skipped-needs-credentials，绝不静默跳过）。 */
 export async function deleteRemoteBranch(root, branch, remote = 'origin') {
 	const out = await git(root, ['push', remote, '--delete', branch], 60_000);
 	if (!out.ok) throw new Error(out.stderr || 'git push --delete 失败');
