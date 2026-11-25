@@ -577,6 +577,12 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		if (plan.parentSessionId !== caller.sessionId) {
 			throw hubError('E_FORBIDDEN', '只能绑定自己主脑会话的计划');
 		}
+		if (plan.close) {
+			throw hubError(
+				'E_PLAN_CLOSED',
+				`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
+			);
+		}
 		if (plan.status !== 'active') throw hubError('E_PLAN_STATE', `计划 ${plan.id} 当前是 ${plan.status}，不能派新任务`);
 		if (plan.delivery !== delivery) {
 			throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${delivery}`);

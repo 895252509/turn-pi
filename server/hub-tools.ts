@@ -16,10 +16,10 @@ import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
-import { planDerivedStatus } from './hub/plan-derive.ts';
+import { planDerivedStatus, planNeedsClose } from './hub/plan-derive.ts';
 import type { PlanDerivedStatus, TaskStatusLookup } from './hub/plan-derive.ts';
-import { createPlan, getPlan, listPlans, planView, updatePlan } from './hub/plan-store.ts';
-import type { HubPlan, PlanView } from './hub/plan-store.ts';
+import { closePlan, createPlan, getPlan, listPlans, planTaskStatuses, planView, updatePlan } from './hub/plan-store.ts';
+import type { HubPlan, PlanClosedBy, PlanView } from './hub/plan-store.ts';
 import { planDivergence } from './hub/reconcile.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
@@ -159,6 +159,10 @@ const PLAN_GUIDELINES = [
 	'hub_plan 建子计划要同时给 parentPlan + parentStep：子计划不需要审批，但受父计划的 maxDepth / maxFanout 限制；主脑收到的是收件箱汇总，不是决策卡。',
 	'hub_plan 的步骤可以写 verify（一条命令）：验收时在 worktree / base 里跑，退出码非 0 就挂决策卡。文档类任务可以不写，要跑测试的仓库应该写。',
 	'hub_plan 的合并冲突回退：merge step 可标 blocked；把 develop 重开 running 后计划会回到 active；冲突任务验收后把 develop 标 done，再把 merge 置 running 重试。',
+	'hub_plan 的完成不等于关闭：全部步骤 done 后要显式 hub_plan close（outcome + reason + evidence）；服务只会在收件箱提醒一次 [待关闭]，绝不自动关。',
+	'hub_plan 关闭后一律只读：加 steps / 派任务 / 建子计划 / update（含 note、acceptance、verify）全部拒绝（E_PLAN_CLOSED）；要接着干请新开计划并 supersedes 指过去。',
+	'hub_plan close 的 outcome 是判断、derivedAtClose 是事实，两个都落盘；子计划没全终态时父计划不许关（E_PLAN_OPEN_CHILDREN）。',
+	'hub_plan update 可以带 rev（read 输出里有）：带了且磁盘 rev 不匹配 → E_PLAN_STALE（先 read 再改，别拿旧版本覆盖别人的写入）。',
 ];
 
 const hubPlanMeta = {
@@ -169,8 +173,8 @@ const hubPlanMeta = {
 	promptSnippet: 'create or update the orchestrator plan',
 	promptGuidelines: PLAN_GUIDELINES,
 	parameters: Type.Object({
-		op: Type.Union([Type.Literal('create'), Type.Literal('read'), Type.Literal('update')], {
-			description: 'create = new plan; read = current plan(s); update = explicit step/plan write.',
+		op: Type.Union([Type.Literal('create'), Type.Literal('read'), Type.Literal('update'), Type.Literal('close')], {
+			description: 'create = new plan; read = current plan(s); update = explicit step/plan write; close = terminal, read-only afterwards.',
 		}),
 		plan: Type.Optional(Type.String({ description: 'Plan id (p-...). Required for update, optional for read.' })),
 		goal: Type.Optional(Type.String({ description: 'Required for create: one deliverable and how it is judged.' })),
@@ -212,6 +216,24 @@ const hubPlanMeta = {
 		),
 		parentStep: Type.Optional(
 			Type.String({ description: 'Parent step id that owns the sub-plan (pair with parentPlan).' }),
+		),
+		supersedes: Type.Optional(
+			Type.String({
+				description:
+					'create: id of a CLOSED plan this one takes over (history link only, not a parent). Plans are not a growing tree: close then start a new plan.',
+			}),
+		),
+		outcome: Type.Optional(
+			Type.Union([Type.Literal('done'), Type.Literal('blocked'), Type.Literal('cancelled')], {
+				description: 'close: the judgment for this plan (derivedAtClose records the fact separately).',
+			}),
+		),
+		reason: Type.Optional(Type.String({ description: 'close: required. Why this outcome is right (what you judged by).' })),
+		rev: Type.Optional(
+			Type.Number({
+				description:
+					'update / close: optimistic lock. Pass the rev from your last read; mismatch → E_PLAN_STALE. Omit to keep the old behavior.',
+			}),
 		),
 		status: Type.Optional(
 			Type.Union([
@@ -622,11 +644,31 @@ function emitPlan(type: 'created' | 'updated', plan: PlanView): void {
 function renderPlan(plan: PlanView, derived: PlanDerivedStatus): string {
 	const delivery = plan.delivery === 'git' ? 'git 五步' : 'shared 四步';
 	const planFlag = derived.status === derived.recorded ? '' : '（记录值≠派生值）';
+	const closed = plan.close ? `closed:${plan.close.outcome} · ` : '';
+	// 「已完成未关闭」：只提示，绝不自动关（outcome 是判断，服务没有这个判断）。
+	const closable =
+		!plan.close && planNeedsClose([...derived.steps.values()].map((item) => item.status));
 	const lines = [
-		`计划 ${plan.id} · ${delivery} · 记录 ${derived.recorded} / 派生 ${derived.status}${planFlag} · ${plan.progress.done}/${plan.progress.total}`,
+		`计划 ${plan.id} · ${delivery} · ${closed}记录 ${derived.recorded} / 派生 ${derived.status}${planFlag}` +
+			` · ${plan.progress.done}/${plan.progress.total} · rev ${plan.rev}${closable ? ' · [待关闭]' : ''}`,
 		`目标：${plan.goal}`,
 		`主脑会话：${plan.parentSessionId}`,
 	];
+	if (plan.close) {
+		lines.push(
+			`已关闭：${plan.close.outcome} · 关闭时派生 ${plan.close.derivedAtClose} · by ${plan.close.by}` +
+				` · ${new Date(plan.close.at).toISOString()}`,
+			`关闭理由：${plan.close.reason}`,
+			...(plan.close.evidence.length ? [`关闭证据：${plan.close.evidence.join('；')}`] : []),
+			'关闭后只读：要接着干请新开计划（supersedes 指过来），不做「复活」。',
+		);
+	}
+	if (plan.supersedesPlanId) lines.push(`历史：接替已关闭的计划 ${plan.supersedesPlanId}`);
+	if (closable) {
+		lines.push(
+			`[待关闭] 所有步骤已完成但还没关闭：hub_plan close plan=${plan.id} outcome=done reason=...（不会自动关）`,
+		);
+	}
 	for (const step of plan.steps) {
 		const effective = derived.steps.get(step.id);
 		const status = effective
@@ -641,18 +683,6 @@ function renderPlan(plan: PlanView, derived: PlanDerivedStatus): string {
 		if (step.note) lines.push(`  备注：${step.note}`);
 	}
 	return lines.join('\n');
-}
-
-/** 计划绑定的任务状态：派生值的唯一输入。 */
-async function planTaskStatuses(plan: HubPlan): Promise<TaskStatusLookup> {
-	const statuses: TaskStatusLookup = new Map();
-	for (const step of plan.steps) {
-		for (const id of step.taskIds) {
-			const task = await getTask(id).catch(() => undefined);
-			if (task) statuses.set(task.id, task.status);
-		}
-	}
-	return statuses;
 }
 
 /** 计划 + 任务对账：进入工具结果的文本里，主脑不用手算两张表。 */
@@ -738,8 +768,25 @@ export function createHubTools(host: HubToolHost) {
 	const plan = {
 		...hubPlanMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
 			const op = params?.op;
+			// close 是唯一允许活着的班次（worker）调的 op：它只能关自己的子计划，
+			// 能不能关由 closePlan 判（父计划 / 别人的计划一律 E_PLAN_FORBIDDEN）。
+			if (op !== 'close') assertOrchestrator(host);
+			if (op === 'close') {
+				const planId = String(params?.plan ?? '').trim();
+				if (!planId) throw new Error('close 需要 plan id');
+				const by: PlanClosedBy = host.cardKind === 'orchestrator' ? 'main' : 'worker';
+				const closed = await closePlan(planId, {
+					outcome: params?.outcome,
+					reason: String(params?.reason ?? ''),
+					evidence: Array.isArray(params?.evidence) ? params.evidence.map(String) : [],
+					by,
+					actorSessionId: host.sessionId,
+					rev: typeof params?.rev === 'number' ? params.rev : undefined,
+				});
+				emitPlan('updated', planView(closed));
+				return text(`已关闭计划 ${closed.id}（${closed.close?.outcome}），之后只读。\n${await renderPlanWithReality(closed)}`);
+			}
 			if (op === 'create') {
 				const created = await createPlan({
 					parentSessionId: host.sessionId,
@@ -747,6 +794,7 @@ export function createHubTools(host: HubToolHost) {
 					delivery: params?.delivery,
 					parentPlanId: typeof params?.parentPlan === 'string' ? params.parentPlan.trim() || null : null,
 					parentStepId: typeof params?.parentStep === 'string' ? params.parentStep.trim() || null : null,
+					supersedesPlanId: typeof params?.supersedes === 'string' ? params.supersedes.trim() || null : null,
 					createdBy: {
 						sessionId: host.sessionId,
 						taskId: claimed()?.id ?? null,
@@ -783,6 +831,7 @@ export function createHubTools(host: HubToolHost) {
 					note: typeof params?.note === 'string' ? params.note : undefined,
 					acceptance: Array.isArray(params?.acceptance) ? params.acceptance.map(String) : undefined,
 					verify: typeof params?.verify === 'string' ? params.verify : undefined,
+					rev: typeof params?.rev === 'number' ? params.rev : undefined,
 				});
 				emitPlan('updated', planView(updated));
 				return text(`已更新计划。\n${await renderPlanWithReality(updated)}`);
@@ -802,7 +851,7 @@ export function createHubTools(host: HubToolHost) {
 				for (const item of plans) rendered.push(await renderPlanWithReality(item));
 				return text(rendered.join('\n\n'));
 			}
-			throw new Error(`未知操作：${String(op)}；允许 create / read / update`);
+			throw new Error(`未知操作：${String(op)}；允许 create / read / update / close`);
 		},
 	};
 

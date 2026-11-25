@@ -7,8 +7,8 @@
  *
  * 不写盘、不改任何状态：P1 阶段它只是观察窗口（P2 才讨论强制依赖）。
  */
-import { planDerivedStatus } from './plan-derive.ts';
-import type { PlanContext, HubPlan, HubPlanStep, PlanCreatedBy, PlanStatus, PlanStepStatus } from './plan-store.ts';
+import { planDerivedStatus, planNeedsClose } from './plan-derive.ts';
+import type { PlanClose, PlanContext, HubPlan, HubPlanStep, PlanCreatedBy, PlanStatus, PlanStepStatus } from './plan-store.ts';
 import { listPlans } from './plan-store.ts';
 import { activeMsOf, listTasks } from './task-store.ts';
 import type { Task } from './task-store.ts';
@@ -50,6 +50,13 @@ export interface PlanTreeNode {
 	parentStepId: string | null;
 	rootPlanId: string;
 	createdBy: PlanCreatedBy | null;
+	/** 终态（关了就是历史，只读）；`null` = 还活着。 */
+	close: PlanClose | null;
+	closed: boolean;
+	/** 所有步骤生效值都是 done/skipped 但还没关：`[待关闭]`（只提示，不自动关）。 */
+	needsClose: boolean;
+	/** 历史链接：本计划接替了哪些已关闭的计划（不是子节点，不进父子递归）。 */
+	history: string[];
 	/** 上下文摘要：树里不铺全量字段，只说清「在哪儿、基于哪个 commit、能多深」。 */
 	context: Pick<PlanContext, 'workspaceId' | 'delivery' | 'baseCommit' | 'isolation' | 'depth' | 'maxFanout'> | null;
 	steps: PlanTreeStep[];
@@ -102,6 +109,8 @@ export function assemblePlanTree(
 
 	const included = (plan: HubPlan): boolean => {
 		if (options.includeDone) return true;
+		// 关了的计划是历史：默认不进树，显式 includeDone=1 才给。
+		if (plan.close) return false;
 		const derived = planDerivedStatus(plan, statuses);
 		return derived.status !== 'done';
 	};
@@ -152,6 +161,11 @@ export function assemblePlanTree(
 			parentStepId: plan.parentStepId,
 			rootPlanId: plan.rootPlanId,
 			createdBy: plan.createdBy,
+			close: plan.close,
+			closed: Boolean(plan.close),
+			needsClose:
+				!plan.close && planNeedsClose([...derived.steps.values()].map((item) => item.status)),
+			history: plan.supersedesPlanId ? [plan.supersedesPlanId] : [],
 			context: plan.context
 				? {
 						workspaceId: plan.context.workspaceId,

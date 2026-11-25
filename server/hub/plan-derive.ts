@@ -18,6 +18,8 @@ export interface DeriveStep {
 	/** 兼容旧数据：只有单个 taskId 时按一个元素读。 */
 	taskId?: string | null;
 	status?: PlanStepStatus;
+	/** `owner=main` 的步骤（dispatch / accept）没有任务，靠「证据 + 显式写过的状态」算完成。 */
+	evidence?: string[];
 	override?: HubPlanStep['override'];
 }
 
@@ -61,10 +63,18 @@ export function inputSignature(taskIds: readonly string[], statuses: TaskStatusL
  *
  * 注意：**派生值永远不返回 `ready`**。ready 是主脑的判断（依赖满足了没有），
  * 任务状态推不出来，硬造一个 ready 只会让「可以开工」变成假信号。
+ *
+ * `taskIds` 为空的步骤（`owner=main` 的 dispatch / accept）以前恒为 pending，导致
+ * git 计划永远派生不出 done。现在：**有证据 + 状态被显式写过**（不是 pending）才算 done；
+ * 光把状态写成 done、不附任何可核对的东西，仍然派生 pending——派生值不替主脑站台。
  */
 export function deriveStepStatus(step: DeriveStep, statuses: TaskStatusLookup): PlanStepStatus {
 	const ids = idsOf(step);
-	if (!ids.length) return 'pending';
+	if (!ids.length) {
+		const recorded = step.status ?? 'pending';
+		const hasEvidence = Array.isArray(step.evidence) && step.evidence.length > 0;
+		return hasEvidence && recorded !== 'pending' ? 'done' : 'pending';
+	}
 	const states = ids.map((id) => statuses.get(id) ?? 'missing');
 	if (states.every((status) => status === 'done')) return 'done';
 	if (states.some((status) => status === 'reported')) return 'awaiting_accept';
@@ -82,6 +92,15 @@ export function derivePlanStatus(steps: readonly PlanStepStatus[]): PlanStatus {
 		return 'blocked';
 	}
 	return 'active';
+}
+
+/**
+ * 「已完成未关闭」：所有步骤生效值都是 done/skipped，但计划还没 close。
+ * 只用于**提示**（read / tree 里的 `[待关闭]`、启动时的一次收件箱汇总）：
+ * 关闭永远是显式动作，这里不给任何自动关闭的入口。
+ */
+export function planNeedsClose(steps: readonly PlanStepStatus[]): boolean {
+	return steps.length > 0 && steps.every((status) => status === 'done' || status === 'skipped');
 }
 
 export interface EffectiveStepStatus {
