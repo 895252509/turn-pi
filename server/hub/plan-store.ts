@@ -4,10 +4,14 @@
  * 计划是**主脑的检查清单**，不是任务状态机：
  *  - 只有主脑通过 `hub_plan` 显式写入；
  *  - spawn / accept / reject / cancel / closing 都不自动改它；
- *  - 一个计划是扁平的，不做树、不做多计划调度。
+ *  - 计划可以挂子计划（`parentPlanId` / `parentStepId`），但**每个步骤只由本计划的主脑写**；
+ *    子计划是另一份计划，有自己的主脑会话，不共享写权。
  *
  * 这样「计划到哪了」只有一个写者。工具顺手改状态看起来省事，实际上会让
  * Hub 上看到的计划跟主脑脑子里的计划对不上，而且出了问题不知道该信谁。
+ *
+ * P1 起 `rootPlanId` / `createdBy` / `context` / `override` 只是**记录 + 派生**：
+ * 树和派生状态见 `plan-derive.ts` / `plan-tree.ts`，写入路径不变（`hub_plan update` 仍能手写）。
  */
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,8 +21,56 @@ import { clip, hubError, isPlanId, isTaskId, newPlanId, positiveInt } from './ut
 export type PlanDelivery = 'git' | 'shared';
 export type PlanStatus = 'active' | 'done' | 'blocked' | 'cancelled';
 export type PlanStepStatus = 'pending' | 'ready' | 'running' | 'awaiting_accept' | 'done' | 'blocked' | 'skipped';
-export type PlanStepKind = 'dispatch' | 'develop' | 'accept' | 'merge' | 'cleanup';
+export type PlanStepKind =
+	| 'dispatch'
+	| 'develop'
+	| 'accept'
+	| 'merge'
+	| 'cleanup'
+	// P1 新增：不是新的工作流，只是「这一步在干什么」；模板仍是数据（PLAN_TEMPLATES）。
+	| 'review'
+	| 'investigate'
+	| 'verify'
+	| 'spike';
 export type PlanStepOwner = 'main' | 'worker' | 'system';
+
+/** 谁创建了这个计划；子计划由 worker 主动建时记的是 worker 的会话。 */
+export interface PlanCreatedBy {
+	sessionId: string;
+	taskId: string | null;
+	agent: string | null;
+}
+
+/**
+ * 计划的执行上下文快照。`baseCommit` 是**创建时的快照**，读的时候绝不去 `git rev-parse`：
+ * 否则「这个计划基于哪个 commit」会随 base 漂移，回填/审计都对不上。
+ */
+export interface PlanContext {
+	workspaceId: string | null;
+	delivery: PlanDelivery;
+	baseRef: string;
+	baseCommit: string | null;
+	isolation: 'worktree' | 'shared';
+	allowedAgents: string[];
+	/** 本计划在树里的深度（顶层 = 0）。 */
+	depth: number;
+	/** 本计划最多挂多少个子计划。 */
+	maxFanout: number;
+	credentialScopes: string[];
+}
+
+/**
+ * 派生值的覆盖记录。
+ *  - `basedOn` 是写 override 那一刻的输入签名（`plan-derive.ts` 的 `inputSignature`）；
+ *  - 输入一变（任务换了 / 状态变了）签名就对不上，override 自动失效（记录保留，供审计）。
+ */
+export interface PlanStepOverride {
+	status: PlanStepStatus;
+	reason: string;
+	basedOn: string;
+	by: string | null;
+	at: number;
+}
 
 export interface HubPlanStep {
 	id: string;
@@ -26,7 +78,15 @@ export interface HubPlanStep {
 	kind: PlanStepKind;
 	owner: PlanStepOwner;
 	status: PlanStepStatus;
+	/**
+	 * 兼容字段：= `taskIds[0]`。旧计划只写了单个 `taskId`，读的时候映射成 `taskIds`；
+	 * 写盘只写 `taskIds`（见 `savePlan` 的 strip）。新代码请用 `taskIds`。
+	 */
 	taskId: string | null;
+	/** 这一步绑定的全部任务；扇出（一个 step 派多个任务）靠它。 */
+	taskIds: string[];
+	/** 派生值的覆盖；失效后不删除，只标 `overrideStale`。 */
+	override?: PlanStepOverride;
 	dependsOn: string[];
 	acceptance: string[];
 	evidence: string[];
@@ -48,6 +108,17 @@ export interface HubPlan {
 	steps: HubPlanStep[];
 	createdAt: number;
 	updatedAt: number;
+	/** 子计划：父计划 / 父步骤；null = 顶层。 */
+	parentPlanId: string | null;
+	parentStepId: string | null;
+	/** 树根 id：创建时算好存下，查询不递归。旧计划加载时默认 = 自己。 */
+	rootPlanId: string;
+	/** 旧计划没有这个字段：读作 null。 */
+	createdBy: PlanCreatedBy | null;
+	/** 旧计划没有这个字段：读作 null（不要用读时的现场冒充快照）。 */
+	context: PlanContext | null;
+	/** 模板名（如 `git` / `shared` / 自定义）；null = 没记。 */
+	template: string | null;
 }
 
 const DELIVERIES: readonly PlanDelivery[] = ['git', 'shared'];
@@ -61,7 +132,17 @@ const STEP_STATUSES: readonly PlanStepStatus[] = [
 	'blocked',
 	'skipped',
 ];
-const STEP_KINDS: readonly PlanStepKind[] = ['dispatch', 'develop', 'accept', 'merge', 'cleanup'];
+const STEP_KINDS: readonly PlanStepKind[] = [
+	'dispatch',
+	'develop',
+	'accept',
+	'merge',
+	'cleanup',
+	'review',
+	'investigate',
+	'verify',
+	'spike',
+];
 const STEP_OWNERS: readonly PlanStepOwner[] = ['main', 'worker', 'system'];
 
 export function isPlanDelivery(value: unknown): value is PlanDelivery {
@@ -85,7 +166,10 @@ export function isPlanStepOwner(value: unknown): value is PlanStepOwner {
 }
 
 /** 固定工作流模板。PR、测试都在对应步骤里，不是单独一步。 */
-export const PLAN_TEMPLATES: Record<PlanDelivery, readonly Omit<HubPlanStep, 'id' | 'status' | 'taskId' | 'evidence' | 'note' | 'verify'>[]> = {
+export const PLAN_TEMPLATES: Record<
+	PlanDelivery,
+	readonly Omit<HubPlanStep, 'id' | 'status' | 'taskId' | 'taskIds' | 'override' | 'evidence' | 'note' | 'verify'>[]
+> = {
 	git: [
 		{
 			title: '派活',
@@ -171,6 +255,14 @@ export interface CreatePlanInput {
 	/** 不给就用固定模板；给了就按给的步骤走。 */
 	steps?: PlanStepInput[];
 	now?: number;
+	/** 挂到父计划的某个步骤下；两边要么都给，要么都不给。 */
+	parentPlanId?: string | null;
+	parentStepId?: string | null;
+	/** 谁建的；不给就记 parentSessionId。 */
+	createdBy?: PlanCreatedBy | null;
+	/** 上下文快照；只补调用方给的字段，`baseCommit` 不会被现取 HEAD 覆盖。 */
+	context?: Partial<PlanContext> | null;
+	template?: string | null;
 }
 
 export interface UpdatePlanInput {
@@ -213,25 +305,84 @@ function stringList(value: unknown, max: number, itemMax: number): string[] {
 		.slice(0, max);
 }
 
+function normalizeOverride(raw: any): PlanStepOverride | undefined {
+	if (!raw || typeof raw !== 'object') return undefined;
+	if (!isPlanStepStatus(raw.status)) return undefined;
+	// 没有 reason / basedOn 的 override 不能算 override：说不清为什么盖、盖的是哪版输入。
+	const reason = clip(String(raw.reason ?? ''), 300);
+	const basedOn = String(raw.basedOn ?? '');
+	if (!reason || !basedOn) return undefined;
+	return {
+		status: raw.status,
+		reason,
+		basedOn,
+		by: typeof raw.by === 'string' && raw.by ? raw.by : null,
+		at: Number(raw.at) || 0,
+	};
+}
+
 function normalizeStep(raw: any, fallbackId: string): HubPlanStep | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	if (!isPlanStepKind(raw.kind)) return undefined;
 	if (!isPlanStepStatus(raw.status)) return undefined;
 	const owner = isPlanStepOwner(raw.owner) ? raw.owner : raw.kind === 'develop' || raw.kind === 'merge' ? 'worker' : 'main';
 	const id = typeof raw.id === 'string' && /^[a-z0-9-]{1,30}$/.test(raw.id) ? raw.id : fallbackId;
+	// 旧数据只有单个 taskId：读的时候映射成 taskIds，写盘只写 taskIds。
+	const taskIds = Array.isArray(raw.taskIds)
+		? raw.taskIds.filter((item: unknown) => isTaskId(item)).slice(0, 20)
+		: [];
+	if (!taskIds.length && isTaskId(raw.taskId)) taskIds.push(raw.taskId);
 	return {
 		id,
 		title: clip(String(raw.title ?? raw.kind), 80) || String(raw.kind),
 		kind: raw.kind,
 		owner,
 		status: raw.status,
-		taskId: isTaskId(raw.taskId) ? raw.taskId : null,
+		taskId: taskIds[0] ?? null,
+		taskIds,
+		override: normalizeOverride(raw.override),
 		dependsOn: stringList(raw.dependsOn, 10, 30),
 		acceptance: stringList(raw.acceptance, 10, 200),
 		evidence: stringList(raw.evidence, 20, 300),
 		verify: clip(String(raw.verify ?? ''), 500),
 		note: clip(String(raw.note ?? ''), 1000),
 	};
+}
+
+function normalizeCreatedBy(raw: any): PlanCreatedBy | null {
+	if (!raw || typeof raw !== 'object') return null;
+	const sessionId = String(raw.sessionId ?? '').trim();
+	if (!sessionId) return null;
+	return {
+		sessionId,
+		taskId: isTaskId(raw.taskId) ? raw.taskId : null,
+		agent: typeof raw.agent === 'string' && raw.agent ? raw.agent : null,
+	};
+}
+
+function normalizeContext(raw: any, delivery: PlanDelivery): PlanContext | null {
+	if (!raw || typeof raw !== 'object') return null;
+	return {
+		workspaceId: typeof raw.workspaceId === 'string' && raw.workspaceId ? raw.workspaceId : null,
+		// 旧数据可能连 delivery 都没写进 context：用计划的 delivery 兜底。
+		delivery: isPlanDelivery(raw.delivery) ? raw.delivery : delivery,
+		baseRef: String(raw.baseRef ?? 'HEAD') || 'HEAD',
+		baseCommit: typeof raw.baseCommit === 'string' && raw.baseCommit ? raw.baseCommit : null,
+		isolation: raw.isolation === 'worktree' ? 'worktree' : 'shared',
+		allowedAgents: stringList(raw.allowedAgents, 20, 60),
+		depth: Math.max(0, Number(raw.depth) || 0),
+		maxFanout: positiveInt(raw.maxFanout, defaultMaxFanout()),
+		credentialScopes: stringList(raw.credentialScopes, 20, 80),
+	};
+}
+
+/** 计划树的硬上限；env 每次调用现读（测试要能改）。 */
+function defaultMaxDepth(): number {
+	return positiveInt(process.env.PI_HUB_PLAN_MAX_DEPTH, 2);
+}
+
+function defaultMaxFanout(): number {
+	return positiveInt(process.env.PI_HUB_PLAN_MAX_FANOUT, 4);
 }
 
 function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
@@ -254,6 +405,13 @@ function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 		steps: steps as HubPlanStep[],
 		createdAt: Number(raw.createdAt) || Date.now(),
 		updatedAt: Number(raw.updatedAt) || Number(raw.createdAt) || Date.now(),
+		parentPlanId: isPlanId(raw.parentPlanId) ? raw.parentPlanId : null,
+		parentStepId: typeof raw.parentStepId === 'string' && raw.parentStepId ? raw.parentStepId : null,
+		// 旧计划没存 rootPlanId：按「自己就是根」读（回填脚本会把有父的修正掉）。
+		rootPlanId: isPlanId(raw.rootPlanId) ? raw.rootPlanId : raw.id,
+		createdBy: normalizeCreatedBy(raw.createdBy),
+		context: normalizeContext(raw.context, raw.delivery),
+		template: typeof raw.template === 'string' && raw.template ? clip(raw.template, 80) : null,
 	};
 }
 
@@ -295,11 +453,22 @@ function enqueueWrite(work: () => Promise<void>): Promise<void> {
 }
 
 async function savePlan(plan: HubPlan): Promise<HubPlan> {
-	const snapshot: HubPlan = { ...plan, steps: plan.steps.map((step) => ({ ...step })) };
+	const snapshot: HubPlan = {
+		...plan,
+		steps: plan.steps.map((step) => ({ ...step, taskIds: [...step.taskIds] })),
+	};
+	// 写盘只写 taskIds；taskId 是读旧数据时的兼容字段，不再落盘。
+	const persisted = {
+		...snapshot,
+		steps: snapshot.steps.map((step) => {
+			const { taskId: _legacy, ...rest } = step;
+			return rest;
+		}),
+	};
 	await enqueueWrite(async () => {
 		await mkdir(PLANS_DIR, { recursive: true });
 		const tmp = `${planPath(plan.id)}.${process.pid}.tmp`;
-		await writeFile(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
+		await writeFile(tmp, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
 		await rename(tmp, planPath(plan.id));
 	});
 	index?.set(snapshot.id, snapshot);
@@ -322,7 +491,8 @@ function uniqueStepId(kind: PlanStepKind, used: Set<string>): string {
 }
 
 function allowedKinds(delivery: PlanDelivery): readonly PlanStepKind[] {
-	return delivery === 'git' ? STEP_KINDS : ['dispatch', 'develop', 'accept', 'cleanup'];
+	// shared 不跑 PR：只排掉 merge；review / investigate / verify / spike 两种交付都需要。
+	return delivery === 'git' ? STEP_KINDS : STEP_KINDS.filter((kind) => kind !== 'merge');
 }
 
 function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[]): HubPlanStep[] {
@@ -356,6 +526,7 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[]): HubPlan
 					: 'main',
 			status: 'pending' as const,
 			taskId: null,
+			taskIds: [],
 			dependsOn: stringList(raw.dependsOn, 10, 30),
 			acceptance: stringList(raw.acceptance, 10, 200),
 			evidence: [],
@@ -386,6 +557,49 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	let id = newPlanId(now);
 	for (let attempt = 0; index!.has(id) && attempt < 3; attempt += 1) id = newPlanId(now);
 	if (index!.has(id)) throw hubError('E_DUP', `计划 id 冲突：${id}`);
+	// 子计划：不审批，但要有上限（深度 / 同一父计划的扇出）；上限值存在父计划的 context 里。
+	const parentPlanId = input.parentPlanId ? String(input.parentPlanId).trim() : null;
+	const parentStepId = input.parentStepId ? String(input.parentStepId).trim() : null;
+	if (parentPlanId && !parentStepId) throw hubError('E_PLAN_PARENT', '子计划要指明父步骤（parentStepId）');
+	if (parentStepId && !parentPlanId) throw hubError('E_PLAN_PARENT', 'parentStepId 需要同时给 parentPlanId');
+	if (parentPlanId && !isPlanId(parentPlanId)) throw hubError('E_PLAN_PARENT', `父计划 id 不合法：${parentPlanId}`);
+	const parent = parentPlanId ? index!.get(parentPlanId) : undefined;
+	if (parentPlanId && !parent) throw hubError('E_PLAN_PARENT', `父计划不存在：${parentPlanId}`);
+	if (parent && parentStepId && !parent.steps.some((step) => step.id === parentStepId)) {
+		throw hubError('E_PLAN_PARENT', `父计划 ${parent.id} 没有步骤：${parentStepId}`);
+	}
+	const maxDepth = parent?.context?.maxDepth ?? defaultMaxDepth();
+	const depth = parent ? (parent.context?.depth ?? 0) + 1 : 0;
+	if (depth > maxDepth) {
+		throw hubError('E_PLAN_DEPTH', `计划树太深（${depth} > ${maxDepth}）；子计划不该无限套娃`);
+	}
+	const maxFanout = parent?.context?.maxFanout ?? defaultMaxFanout();
+	if (parent) {
+		const children = [...index!.values()].filter((plan) => plan.parentPlanId === parent.id).length;
+		if (children >= maxFanout) {
+			throw hubError('E_PLAN_FANOUT', `父计划 ${parent.id} 的子计划已达上限（${maxFanout}）`);
+		}
+	}
+	const createdBy: PlanCreatedBy | null = input.createdBy
+		? normalizeCreatedBy(input.createdBy)
+		: { sessionId: parentSessionId, taskId: null, agent: null };
+	// 调用方给什么就记什么（过一遍 normalize 做校验/截断）；没给的字段用安全默认。
+	const given = normalizeContext(input.context, input.delivery);
+	const context: PlanContext = {
+		workspaceId: given?.workspaceId ?? null,
+		delivery: input.delivery,
+		baseRef: given?.baseRef ?? 'HEAD',
+		// baseCommit 是快照：调用方不给就记 null，**不在这里现取 HEAD**。
+		baseCommit: given?.baseCommit ?? null,
+		isolation:
+			given?.isolation === 'worktree' || input.context?.isolation === 'worktree'
+				? 'worktree'
+				: parent?.context?.isolation ?? (input.delivery === 'git' ? 'worktree' : 'shared'),
+		allowedAgents: given?.allowedAgents ?? [],
+		depth,
+		maxFanout,
+		credentialScopes: given?.credentialScopes ?? [],
+	};
 	const plan: HubPlan = {
 		v: 1,
 		id,
@@ -396,6 +610,12 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		steps: buildSteps(input.delivery, input.steps),
 		createdAt: now,
 		updatedAt: now,
+		parentPlanId,
+		parentStepId,
+		rootPlanId: parent ? parent.rootPlanId : id,
+		createdBy,
+		context,
+		template: input.template ? clip(input.template, 80) : input.delivery,
 	};
 	return savePlan(plan);
 }
@@ -458,7 +678,9 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 		}
 		if (input.taskId !== undefined) {
 			if (input.taskId !== null && !isTaskId(input.taskId)) throw hubError('E_PLAN_TASK', `任务 id 不合法：${input.taskId}`);
-			step.taskId = input.taskId;
+			// 写入只写 taskIds；taskId 是兼容视图（= taskIds[0]）。
+			step.taskIds = input.taskId ? [input.taskId] : [];
+			step.taskId = step.taskIds[0] ?? null;
 		}
 		if (input.evidence !== undefined) step.evidence = stringList(input.evidence, 20, 300);
 		if (input.note !== undefined) step.note = clip(String(input.note), 1000);
@@ -498,6 +720,8 @@ export function planView(plan: HubPlan): PlanView {
 		...plan,
 		steps: plan.steps.map((step) => ({
 			...step,
+			taskIds: [...step.taskIds],
+			...(step.override ? { override: { ...step.override } } : {}),
 			dependsOn: [...step.dependsOn],
 			acceptance: [...step.acceptance],
 			evidence: [...step.evidence],

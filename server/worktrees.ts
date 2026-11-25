@@ -37,6 +37,10 @@ export interface Worktree {
 	baseRef: string;
 	baseCommit: string;
 	sessionId?: string;
+	/** 计划归属（P1）：这棵树是为哪个计划 / 步骤 / 任务开的；旧数据没有，不强制。 */
+	planId?: string;
+	stepId?: string;
+	taskId?: string;
 	state: WorktreeState;
 	createdAt: string;
 	lastUsedAt: string;
@@ -128,6 +132,9 @@ function normalizeWorktree(raw: any): Worktree | null {
 		baseRef,
 		baseCommit,
 		sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : undefined,
+		planId: typeof raw.planId === 'string' && raw.planId ? raw.planId : undefined,
+		stepId: typeof raw.stepId === 'string' && raw.stepId ? raw.stepId : undefined,
+		taskId: typeof raw.taskId === 'string' && raw.taskId ? raw.taskId : undefined,
 		state,
 		createdAt: String(raw.createdAt ?? new Date().toISOString()),
 		lastUsedAt: String(raw.lastUsedAt ?? raw.createdAt ?? new Date().toISOString()),
@@ -443,6 +450,10 @@ export async function createWorktree(input: {
 	baseRef?: string;
 	/** 仅用于恢复/测试；正常新会话在 Session.init 后绑定。 */
 	sessionId?: string;
+	/** 计划归属：派活时已经知道就一并记下，不知道就走 bindWorktreeSession 补。 */
+	planId?: string;
+	stepId?: string;
+	taskId?: string;
 }): Promise<Worktree> {
 	await initWorktrees();
 	return withLock(async () => {
@@ -474,6 +485,9 @@ export async function createWorktree(input: {
 			baseRef,
 			baseCommit,
 			sessionId: input.sessionId,
+			planId: optionalId(input.planId),
+			stepId: optionalId(input.stepId),
+			taskId: optionalId(input.taskId),
 			state: 'creating',
 			createdAt: now,
 			lastUsedAt: now,
@@ -554,7 +568,20 @@ export async function ensureWorktreeLinks(id: string): Promise<WorktreeLink[]> {
 	});
 }
 
-export async function bindWorktreeSession(id: string, sessionId: string): Promise<Worktree> {
+/** 计划归属的可选字段：空串/非字符串一律当没给。 */
+function optionalId(value: unknown): string | undefined {
+	return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/**
+ * 绑定会话；可选补上计划归属（派活时才已知 plan / step / task）。
+ * 不传 link 就只绑会话，不会清掉已有的计划字段。
+ */
+export async function bindWorktreeSession(
+	id: string,
+	sessionId: string,
+	link: { planId?: string; stepId?: string; taskId?: string } = {},
+): Promise<Worktree> {
 	await initWorktrees();
 	return withLock(async () => {
 		const worktree = getWorktree(id);
@@ -564,6 +591,12 @@ export async function bindWorktreeSession(id: string, sessionId: string): Promis
 			throw new Error(`worktree 已绑定会话 ${worktree.sessionId}，请新建 worktree`);
 		}
 		worktree.sessionId = sessionId;
+		const planId = optionalId(link.planId);
+		const stepId = optionalId(link.stepId);
+		const taskId = optionalId(link.taskId);
+		if (planId) worktree.planId = planId;
+		if (stepId) worktree.stepId = stepId;
+		if (taskId) worktree.taskId = taskId;
 		worktree.lastUsedAt = new Date().toISOString();
 		await save();
 		return snapshot(worktree);
