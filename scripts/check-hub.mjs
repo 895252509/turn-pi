@@ -22,6 +22,8 @@ const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 // 必须在 import 之前定好运行态根，hub.ts 的常量是模块级求值。
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-'));
 // 记忆写在 <runtime>/agents/<id>/memory 下；整个沙箱都要隔离，别碰仓库 runtime。
+// 预算默认只记账（不停任务）；这个脚本锁的是硬停路径，显式打开开关。
+process.env.PI_HUB_BUDGET_ENFORCE = '1';
 process.env.PI_RUNTIME_DIR = sandbox;
 process.env.PI_HUB_DIR = join(sandbox, 'hub');
 // 这组测试要连着起好几个班次；上限本身用显式 limits 单独测。

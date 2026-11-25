@@ -1,0 +1,294 @@
+/**
+ * 效率统计（P5-1）：任务进终态时往 `HUB_DIR/metrics.jsonl` 追加一行。
+ *
+ * 三条约定的理由：
+ *   - **只追加**：一行一个任务，写坏了只丢一行，不会像 `tasks/*.json` 那样一改就整份重写；
+ *   - **按 taskId 幂等**：状态机可能把同一个任务推进终态两次（closing 重试、重复 accept），
+ *     统计口径必须「一个任务一行」，否则均值会被人为放大；
+ *   - **脏行跳过并计数**：盘上的历史数据可能被手改过，报表要能跑，还要能说出跳了几行。
+ *
+ * 只依赖 `paths.ts` 与 `task-store.ts` 的**类型**（type-only import）：
+ * `task-store.ts` 反过来 import 本模块，运行期不能成环。
+ */
+import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { HUB_DIR } from '../paths.ts';
+import type { Task, TaskBudgetFlags, TaskDelivery, TaskStage, TaskStatus } from './task-store.ts';
+
+export const METRICS_FILE = join(HUB_DIR, 'metrics.jsonl');
+export const METRICS_VERSION = 1;
+
+/** 收尾步骤耗时（可选）：取自 `task.closing.data` 里留下的轨迹，取不到就省掉这个字段。 */
+export interface ClosingStepMetric {
+	step: string;
+	ms: number;
+}
+
+/** 一行一个任务的效率记录。字段名进报表和 API，改名等于改口径，别顺手动。 */
+export interface MetricRow {
+	v: number;
+	taskId: string;
+	/** 执行岗位（CARD id）。 */
+	agent: string;
+	workspaceId: string | null;
+	delivery: TaskDelivery;
+	stage: TaskStage;
+	planId: string | null;
+	stepId: string | null;
+	title: string;
+	status: TaskStatus;
+	depth: number;
+	/** 会话累计 token；null = 没有可信数字（不要拿上下文占用冒充）。 */
+	tokens: number | null;
+	calls: number;
+	/** 模型真在跑的毫秒（等答案 / 等审批 / 停机都不算）。 */
+	activeMs: number;
+	/** 墙钟：createdAt → endedAt。 */
+	wallMs: number | null;
+	rejects: number;
+	createdAt: number;
+	endedAt: number | null;
+	/** 只记账模式下越界过的维度；null = 没越界过。 */
+	budgetFlags: TaskBudgetFlags | null;
+	closingSteps?: ClosingStepMetric[];
+}
+
+/** 收尾轨迹：`closing.data.trace` / `closing.data.steps` 里如果有 `{ step, ms }` 就带上。 */
+function closingStepsOf(task: Task): ClosingStepMetric[] | undefined {
+	const data = task.closing?.data as Record<string, unknown> | undefined;
+	const trace = data?.steps ?? data?.trace;
+	if (!Array.isArray(trace)) return undefined;
+	const steps: ClosingStepMetric[] = [];
+	for (const item of trace) {
+		if (!item || typeof item !== 'object') continue;
+		const step = (item as any).step ?? (item as any).name;
+		const ms = Number((item as any).ms ?? (item as any).tookMs);
+		if (typeof step === 'string' && step && Number.isFinite(ms) && ms >= 0) steps.push({ step, ms: Math.round(ms) });
+	}
+	return steps.length ? steps : undefined;
+}
+
+/** 任务 → 一行。终态之外的调用由 `recordMetric` 挡掉。 */
+export function rowFromTask(task: Task, now = Date.now()): MetricRow {
+	const endedAt = task.endedAt ?? now;
+	const activeMs =
+		Math.max(0, task.activeMs ?? 0) + (task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0);
+	const closingSteps = closingStepsOf(task);
+	return {
+		v: METRICS_VERSION,
+		taskId: task.id,
+		agent: task.agent,
+		workspaceId: task.workspaceId,
+		delivery: task.delivery,
+		stage: task.stage,
+		planId: task.planId,
+		stepId: task.stepId,
+		title: task.title,
+		status: task.status,
+		depth: task.depth,
+		tokens: Number.isFinite(task.usage.tokens) ? Number(task.usage.tokens) : null,
+		calls: Math.max(0, Math.floor(Number(task.usage.calls) || 0)),
+		activeMs,
+		wallMs: endedAt >= task.createdAt ? endedAt - task.createdAt : null,
+		rejects: Math.max(0, Math.floor(Number(task.rejects) || 0)),
+		createdAt: task.createdAt,
+		endedAt: task.endedAt ?? null,
+		budgetFlags: task.budgetFlags ?? null,
+		...(closingSteps ? { closingSteps } : {}),
+	};
+}
+
+function parseRow(line: string): MetricRow | null {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(line);
+	} catch {
+		return null;
+	}
+	if (!raw || typeof raw !== 'object') return null;
+	const row = raw as Partial<MetricRow>;
+	if (typeof row.taskId !== 'string' || !row.taskId) return null;
+	if (typeof row.status !== 'string') return null;
+	return raw as MetricRow;
+}
+
+/** 已写过的 taskId：进程内按 taskId 去重，启动时从盘上重建。 */
+let known: Set<string> | null = null;
+let loading: Promise<void> | null = null;
+
+async function ensureKnown(): Promise<void> {
+	if (known) return;
+	loading ??= (async () => {
+		const next = new Set<string>();
+		for (const line of (await readAllLines()).split('\n')) {
+			const row = parseRow(line);
+			if (row) next.add(row.taskId);
+		}
+		known = next;
+	})().finally(() => {
+		loading = null;
+	});
+	await loading;
+}
+
+async function readAllLines(): Promise<string> {
+	try {
+		return await readFile(METRICS_FILE, 'utf8');
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+		throw error;
+	}
+}
+
+/**
+ * 终态任务记一行。返回 false = 不是终态或已经记过（幂等）。
+ * 写盘失败抛出：调用方（`transition`）只记一条警告，不能让统计挡住状态机。
+ */
+export async function recordMetric(task: Task, now = Date.now()): Promise<boolean> {
+	if (!isTerminalStatus(task.status)) return false;
+	await ensureKnown();
+	if (known!.has(task.id)) return false;
+	// 先占位再写：并发两次终态迁移也只写一行。
+	known!.add(task.id);
+	try {
+		await mkdir(dirname(METRICS_FILE), { recursive: true });
+		await appendFile(METRICS_FILE, `${JSON.stringify(rowFromTask(task, now))}\n`, 'utf8');
+	} catch (error) {
+		known!.delete(task.id);
+		throw error;
+	}
+	return true;
+}
+
+function isTerminalStatus(status: TaskStatus): boolean {
+	return status === 'done' || status === 'failed' || status === 'cancelled';
+}
+
+export interface ReadMetricsOptions {
+	/** 只要 `endedAt ?? createdAt` 不早于这个时间的行（报表 `--days` 用）。 */
+	since?: number;
+}
+
+/** 读全部行：坏行跳过并计数，不因为一条脏数据让报表跑不起来。 */
+export async function readMetrics(options: ReadMetricsOptions = {}): Promise<{ rows: MetricRow[]; skipped: number }> {
+	const rows: MetricRow[] = [];
+	let skipped = 0;
+	for (const line of (await readAllLines()).split('\n')) {
+		const text = line.trim();
+		if (!text) continue;
+		const row = parseRow(text);
+		if (!row) {
+			skipped += 1;
+			continue;
+		}
+		if (options.since != null && (row.endedAt ?? row.createdAt ?? 0) < options.since) continue;
+		rows.push(row);
+	}
+	return { rows, skipped };
+}
+
+export interface MetricBucket {
+	key: string;
+	tasks: number;
+	done: number;
+	failed: number;
+	cancelled: number;
+	/** done / tasks；0 任务给 null，别填 0 骗人。 */
+	successRate: number | null;
+	/** 有 tokens 的行之和；一个可信数字都没有时 null。 */
+	tokens: number | null;
+	/** 只按有 tokens 的行平均（缺值不进分母）。 */
+	tokensMean: number | null;
+	/** calls 每行都有（0 也是事实），按全部行平均。 */
+	callsMean: number | null;
+	/** activeMs 每行都有，按全部行平均。 */
+	activeMsMean: number | null;
+	/** token 总和 / 这些行 active 分钟之和。 */
+	tokensPerMinute: number | null;
+	rejects: number;
+}
+
+export type MetricDimension = 'agent' | 'stage' | 'stepId' | 'planId';
+
+export interface MetricsSummary {
+	total: number;
+	agent: MetricBucket[];
+	stage: MetricBucket[];
+	stepId: MetricBucket[];
+	planId: MetricBucket[];
+}
+
+function dimKey(row: MetricRow, dim: MetricDimension): string {
+	const value = row[dim];
+	return typeof value === 'string' && value ? value : '（未填）';
+}
+
+function mean(sum: number, count: number): number | null {
+	return count > 0 ? sum / count : null;
+}
+
+function bucketize(rows: readonly MetricRow[], dim: MetricDimension): MetricBucket[] {
+	const groups = new Map<string, MetricRow[]>();
+	for (const row of rows) {
+		const key = dimKey(row, dim);
+		const list = groups.get(key);
+		if (list) list.push(row);
+		else groups.set(key, [row]);
+	}
+	const buckets: MetricBucket[] = [];
+	for (const [key, list] of groups) {
+		let tokenSum = 0;
+		let tokenRows = 0;
+		let activeWithTokens = 0;
+		let calls = 0;
+		let activeMs = 0;
+		let rejects = 0;
+		let done = 0;
+		let failed = 0;
+		let cancelled = 0;
+		for (const row of list) {
+			const tokens = Number.isFinite(row.tokens) ? Number(row.tokens) : null;
+			const rowActive = Number.isFinite(row.activeMs) ? Number(row.activeMs) : 0;
+			const rowCalls = Number.isFinite(row.calls) ? Number(row.calls) : 0;
+			if (tokens != null) {
+				tokenSum += tokens;
+				tokenRows += 1;
+				activeWithTokens += rowActive;
+			}
+			calls += rowCalls;
+			activeMs += rowActive;
+			rejects += Number.isFinite(row.rejects) ? Number(row.rejects) : 0;
+			if (row.status === 'done') done += 1;
+			else if (row.status === 'failed') failed += 1;
+			else if (row.status === 'cancelled') cancelled += 1;
+		}
+		buckets.push({
+			key,
+			tasks: list.length,
+			done,
+			failed,
+			cancelled,
+			successRate: list.length ? done / list.length : null,
+			tokens: tokenRows ? tokenSum : null,
+			tokensMean: mean(tokenSum, tokenRows),
+			callsMean: mean(calls, list.length),
+			activeMsMean: mean(activeMs, list.length),
+			tokensPerMinute:
+				tokenRows && activeWithTokens > 0 ? tokenSum / (activeWithTokens / 60_000) : null,
+			rejects,
+		});
+	}
+	// 任务多的在前；同量按 key 排，输出稳定（报表/JSON diff 才可读）。
+	return buckets.sort((a, b) => b.tasks - a.tasks || a.key.localeCompare(b.key));
+}
+
+/** 四维聚合：agent(CARD) / stage / stepId / planId。 */
+export function summarize(rows: readonly MetricRow[]): MetricsSummary {
+	return {
+		total: rows.length,
+		agent: bucketize(rows, 'agent'),
+		stage: bucketize(rows, 'stage'),
+		stepId: bucketize(rows, 'stepId'),
+		planId: bucketize(rows, 'planId'),
+	};
+}
