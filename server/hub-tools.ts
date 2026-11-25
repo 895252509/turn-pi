@@ -1066,5 +1066,7 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	return [spawn, plan, send, budget, status, listRoster, cancel, report, accept, say, ask, answer, forward, memory];
+	// 返回顺序必须与 HUB_TOOL_META 一致：注册表顺序就是模型看到的声明顺序，
+	// 两边错位时 CUSTOM_TOOL_META 按下标配到的 description / parameters 会张冠李戴。
+	return [spawn, plan, send, status, listRoster, cancel, report, accept, budget, say, ask, answer, forward, memory];
 }
