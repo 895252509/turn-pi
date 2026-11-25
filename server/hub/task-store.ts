@@ -7,6 +7,7 @@
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { TASKS_DIR } from '../paths.ts';
+import { recordMetric } from './metrics.ts';
 import { clip, hubError, isTaskId, newTaskId, positiveInt } from './util.ts';
 
 export type TaskStatus =
@@ -625,7 +626,10 @@ export async function transition(
 		startedAt: next === 'running' && !current.startedAt ? now : current.startedAt,
 		endedAt: isTerminal(next) ? now : null,
 	};
-	return saveTask(task);
+	const saved = await saveTask(task);
+	// 终态写一行效率统计（`metrics.ts` 按 taskId 幂等）；统计写不进去不能挡住状态机。
+	if (isTerminal(next)) await recordMetric(saved, now).catch((error) => warnOnce('写入效率统计失败', error));
+	return saved;
 }
 
 /** 当前累计 active 时间：已结算 + 这一轮正在跑的部分。 */

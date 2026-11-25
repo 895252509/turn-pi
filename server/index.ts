@@ -79,6 +79,7 @@ import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, write
 import { ageTasks, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import { runClosing } from './hub/closing.ts';
 import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, taskClaim } from './hub/task-store.ts';
+import { readMetrics, summarize } from './hub/metrics.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
@@ -1308,6 +1309,15 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				approvals,
 				limits: HUB_LIMITS,
 			});
+		}
+
+		// 效率统计（P5-1）：默认看最近 30 天，四维聚合一次给齐。
+		if (req.method === 'GET' && path === '/api/hub/metrics') {
+			const raw = Number.parseInt(url.searchParams.get('days') ?? '', 10);
+			const days = Number.isFinite(raw) && raw > 0 ? Math.min(raw, 3650) : 30;
+			const since = Date.now() - days * 86_400_000;
+			const { rows, skipped } = await readMetrics({ since });
+			return json(res, 200, { days, since, skipped, ...summarize(rows) });
 		}
 
 		if (req.method === 'GET' && path === '/api/hub/decisions') {

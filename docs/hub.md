@@ -161,22 +161,64 @@ interrupted|blocked ──hub_send / resume──▶ running
 | 岗位总数 | 50 | `PI_HUB_MAX_AGENTS` |
 | 单任务时长 | 30 分钟 | `PI_HUB_TASK_MAX_MS` |
 | 单任务 token | 200k | `PI_HUB_TASK_MAX_TOKENS` |
+| 预算是否硬停 | 关（只记账） | `PI_HUB_BUDGET_ENFORCE=1` |
 | 单任务打回次数 | 3 | `PI_HUB_MAX_REJECTS` |
 | 凭据审批等待 | 5 分钟 | `PI_CRED_APPROVAL_TIMEOUT_MS` |
 
 - `maxActive` 在 `hub_spawn` 里真正执行；人工开的主脑标签页不受它限制。
 - 子任务默认继承父会话 workspace；目标在已注册的 git 子工作区时，用 `workspaceId` 显式指定。git 交付的开发任务**强制 worktree**（传 `worktree:false` 直接报错）；merge/cleanup 在 base 共享目录；非 git 工作区用 `delivery:'shared'` 走串行。
 - 只读工作区不接写任务：写工具会被摘掉，派了也做不完。
-- 预算由 60 秒心跳对账：它直接读 `chat.stats()` 记 `usage`（所以跑的过程中 `hub_status` 也能看到在烧多少），超过 token 预算就 `abort` 并停成 `exhausted`。仍然是「下一个检查点」语义：轮内停不了 provider 流的最坏误差是 60 秒。
+- **预算默认只记账，不停任务**：60 秒心跳照样用 `chat.stats()` 对账 `usage`（所以跑的过程中 `hub_status` 也能看到在烧多少），越界时只在任务上写 `budgetFlags: { overTokens?, overTimes?, firstSeenAt }`（`Task` 的新字段；旧任务没有就是 `null`，读得到），并在**首次**越界给派活者（`task.parent.sessionId`）发一条 system 收件箱消息。不 `abort`、不 `transition`、不建卡：打断一轮正在产出的活，代价通常比多烧几个 token 大。`budgetFlags` 只增不减，`firstSeenAt` 不会被后续心跳刷新（所以提示只发一次）。
+- 要恢复硬停（旧行为）把 `PI_HUB_BUDGET_ENFORCE` 设成 `1` / `true`（每次调用现读，不用重启就能切）：超 `maxMs` 或超 `maxTokens` → `abort` + 停成 `exhausted` + 给用户一张「加时 / 收尾 / 放弃」的卡；`hub_send` 的 `E_BUDGET` 与 `hub_accept(reject)` 的打回拦截也一起回来。开关关闭时那两处都不拦（预算只是记录）。
+- 无论开关开不开，`hub_budget` 都能用：人 / 主脑主动加额度不需要等「已经停下」。`exhausted` 不是死路：两条出口都有。worker 在烧完的那一轮里如果已经能交卷，`hub_report` 直接落 `reported`（交卷不需要额度）；主脑也可以 `hub_accept` 直接验收一个 `exhausted` 任务。
 - 打回有上限（`PI_HUB_MAX_REJECTS`）：到上限后 `hub_accept(reject)` 直接报错，逼主脑选一个（收下 / 取消重派 / 问用户），而不是无限返修。
 - `exhausted` 不是死路：两条出口都有。worker 在烧完的那一轮里如果已经能交卷，`hub_report` 直接落 `reported`（交卷不需要额度）；主脑也可以 `hub_accept` 直接验收一个 `exhausted` 任务。
 - 主脑能协商额度：预算卡是问**用户**的，一张卡要等一个人点；`hub_budget` 让主脑自己给额度（`addTokens` / `addMs` / `setTokens` / `setMs`）。额度统一按 `max(当前上限, 已用) + 加量` 算（用量已超上限时只加常量等于空操作），`wrap:true` 复用收尾余量（够跑完 `hub_report`）。把 `exhausted` 拉回 `running` 时先 `transition` 再关卡（标 `deferred`），顺序反了会二次加额度。
+
+## 5.1 效率统计
+
+任务进终态（`done` / `failed` / `cancelled`）时，`server/hub/metrics.ts` 往 `runtime/hub/metrics.jsonl` **追加一行**（一任务一行，按 `taskId` 幂等：同一个任务重进终态不会写两行；进程重启后从盘上重建已写的 id）。只追加不重写：一行写坏只丢一行，读的时候跳过并计数。
+
+一行字段：
+
+| 字段 | 含义 |
+|---|---|
+| `v` | 行格式版本（当前 `1`） |
+| `taskId` / `title` / `depth` | 任务身份与派活深度 |
+| `agent` / `workspaceId` / `delivery` / `stage` / `planId` / `stepId` | 岗位（CARD）、工作区、交付方式、阶段、计划、步骤 |
+| `status` | 终态：`done` / `failed` / `cancelled` |
+| `tokens` / `calls` | 会话累计 token / 工具调用数；没有可信 token 时是 `null`（不是 0） |
+| `activeMs` / `wallMs` | 模型真在跑的毫秒 / 墙钟（`createdAt → endedAt`） |
+| `rejects` | 被打回次数（记录的是终态那一刻的累计值） |
+| `createdAt` / `endedAt` | 起止时间 |
+| `budgetFlags` | 只记账模式下的越界记录（`overTokens` / `overTimes` / `firstSeenAt`） |
+| `closingSteps?` | 收尾各步耗时；`task.closing.data` 里有 `{ step, ms }` 轨迹才带，取不到就省 |
+
+四维聚合（`summarize(rows)`，API 与报表共用）：按 **agent(CARD) / stage / stepId / planId** 分组，每组给任务数、完成 / 失败 / 取消、成功率（`done / tasks`）、tokens 总和与均值、calls 均值、activeMs 均值、tokens/分钟、rejects 总数。**缺值不当 0 混进均值**：`tokens` 为 `null` 的行不进 token 总和与均值，也不进 tokens/分钟的分母；一个可信数字都没有时给 `null` 而不是 `0`。没有 `planId` / `stepId` 的行归到「（未填）」，不丢。
+
+报表：
+
+```bash
+node scripts/report-hub-metrics.mjs                    # 最近 30 天，四张表 + 最近 10 条明细
+node scripts/report-hub-metrics.mjs --days 7 --agent backend --stage develop
+node scripts/report-hub-metrics.mjs --json             # 同一份聚合的 JSON，给脚本 / 模型读
+```
+
+接口：`GET /api/hub/metrics?days=N`（默认 30 天，响应 `{ days, since, skipped, total, agent, stage, stepId, planId }`）。
+
+评估口径（看这四件事，别只看成功率）：
+
+1. **每 CARD 的 tokens/分钟**：同一岗位在不同任务上烧得快不快、产出对不对得上；单看 token 总量会被「活多」解释掉。
+2. **单任务 calls 中位数**（报表给均值，明细能看到分布）：调用数暴涨通常意味着在试错，而不是在改代码。
+3. **各 stage 的 token 占比**：`develop` / `merge` / `cleanup` 哪一段最贵；merge 占比高往往说明合并冲突反复，而不是开发本身难。
+4. **同一步的 rejects 次数**：rejects 最能反映**目标写得清不清楚**——同一个 `stepId` 反复被打回，该改的是派活时的验收判据，不是催 worker 返修。
 
 ## 6. 接口
 
 | 接口 | 说明 |
 |---|---|
 | `GET /api/hub` | `{ tasks, plans, agents, unread, approvals, limits }` |
+| `GET /api/hub/metrics?days=N` | 效率统计四维聚合（默认 30 天） |
 | `POST /api/hub/cancel` | `{ id }` |
 | `POST /api/hub/resume` | `{ id }`；对 interrupted/blocked 发一条「继续」 |
 | `GET /api/events?sessionId=hub` | `hub_task`、`hub_plan`、镜像的 `credential_request` |
