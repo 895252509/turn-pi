@@ -194,7 +194,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `budgetFlags` | 只记账模式下的越界记录（`overTokens` / `overTimes` / `firstSeenAt`） |
 | `closingSteps?` | 收尾各步耗时；`task.closing.data` 里有 `{ step, ms }` 轨迹才带，取不到就省 |
 
-四维聚合（`summarize(rows)`，API 与报表共用）：按 **agent(CARD) / stage / stepId / planId** 分组，每组给任务数、完成 / 失败 / 取消、成功率（`done / tasks`）、tokens 总和与均值、calls 均值、activeMs 均值、tokens/分钟、rejects 总数。**缺值不当 0 混进均值**：`tokens` 为 `null` 的行不进 token 总和与均值，也不进 tokens/分钟的分母；一个可信数字都没有时给 `null` 而不是 `0`。没有 `planId` / `stepId` 的行归到「（未填）」，不丢。
+四维聚合（`summarize(rows)`，API 与报表共用）：按 **agent(CARD) / stage / stepId / planId** 分组，每组给任务数、完成 / 失败 / 取消、成功率（`done / tasks`）、tokens 总和与均值、calls 均值、activeMs 均值、tokens/分钟、rejects 总数。**缺值不当 0 混进均值**：`tokens` 为 `null` 的行不进 token 总和与均值，也不进 tokens/分钟的分母；一个可信数字都没有时给 `null` 而不是 `0`；`activeMs` 为 0 / 缺失同样不进 activeMs 均值（那种行等于没测到）。没有 `planId` / `stepId` 的行归到「（未填）」，不丢。
 
 报表：
 

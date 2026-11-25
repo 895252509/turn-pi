@@ -58,29 +58,34 @@ function pad(text, width) {
 	return value + ' '.repeat(Math.max(0, width - displayWidth(value)));
 }
 
+/** 缺值统一显示成 `—`：`-` 太容易和「真的等于 0」混淆，也不能让 0.0 冒充真实值。 */
+const MISSING = '—';
+
 function fmtInt(value) {
-	return value == null ? '-' : Math.round(value).toLocaleString('en-US');
+	return Number.isFinite(value) ? Math.round(value).toLocaleString('en-US') : MISSING;
 }
 
 function fmtK(value) {
-	if (value == null) return '-';
+	if (!Number.isFinite(value) || value === 0) return MISSING;
 	if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
 	if (Math.abs(value) >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
 	return String(Math.round(value));
 }
 
 function fmtMinutes(ms) {
-	if (ms == null) return '-';
+	// activeMs = 0 / 缺失 = 没测到：显示占位符，不要 0.0m。
+	if (!Number.isFinite(ms) || ms <= 0) return MISSING;
 	const minutes = ms / 60_000;
 	return minutes >= 10 ? `${Math.round(minutes)}m` : `${minutes.toFixed(1)}m`;
 }
 
 function fmtRate(rate) {
-	return rate == null ? '-' : `${Math.round(rate * 100)}%`;
+	return Number.isFinite(rate) ? `${Math.round(rate * 100)}%` : MISSING;
 }
 
 function fmtTokensPerMinute(value) {
-	return value == null ? '-' : `${fmtK(value)}/m`;
+	// 算不出来（没 tokens / 没 active 时长）就是 null：`—`，不是 Infinity / 0.0/m。
+	return Number.isFinite(value) && value > 0 ? `${fmtK(value)}/m` : MISSING;
 }
 
 /** 一维一张表：列固定，别按数据变——四张表能竖着对比才有用。 */
@@ -93,7 +98,7 @@ const TABLE_COLUMNS = [
 	{ title: '成功率', get: (bucket) => fmtRate(bucket.successRate), right: true },
 	{ title: 'tokens/任务', get: (bucket) => fmtK(bucket.tokensMean), right: true },
 	{ title: 'tokens/分钟', get: (bucket) => fmtTokensPerMinute(bucket.tokensPerMinute), right: true },
-	{ title: 'calls/任务', get: (bucket) => (bucket.callsMean == null ? '-' : bucket.callsMean.toFixed(1)), right: true },
+	{ title: 'calls/任务', get: (bucket) => (Number.isFinite(bucket.callsMean) ? bucket.callsMean.toFixed(1) : MISSING), right: true },
 	{ title: 'active 均值', get: (bucket) => fmtMinutes(bucket.activeMsMean), right: true },
 	{ title: 'rejects', get: (bucket) => fmtInt(bucket.rejects), right: true },
 ];

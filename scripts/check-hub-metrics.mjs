@@ -4,12 +4,13 @@
  *
  *   node scripts/check-hub-metrics.mjs
  *
- * 锁五件事：
+ * 锁六件事：
  *   1. 任务进终态才写、一个任务一行（内存里重复调用 + 换进程重启都不重复写）；
  *   2. 脏行跳过并计数，坏数据不拖垮报表；
- *   3. 四维聚合（agent / stage / stepId / planId）与手算一致，缺 tokens 不进均值；
+ *   3. 四维聚合（agent / stage / stepId / planId）与手算一致，缺 tokens / activeMs=0 不进均值；
  *   4. 行字段对得上任务（tokens / calls / activeMs / wallMs / rejects / budgetFlags）；
- *   5. `report-hub-metrics.mjs --json` 输出可解析，人读模式不报错。
+ *   5. `report-hub-metrics.mjs --json` 输出可解析，人读模式不报错；
+ *   6. 跑到一半 cancel：进终态前先结算 activeMs（不是 0），缺值显示 `—` 而不是 0.0m / NaN。
  *
  * 退出码：断言失败 → 1。
  */
@@ -248,6 +249,42 @@ await ok('report-hub-metrics.mjs：--json 可解析，人读模式不报错', as
 	assert.match(human, /按计划（planId）/);
 	assert.match(human, /最近 10 条明细/);
 	assert.match(human, /跳过 2 行脏数据/);
+	assert.doesNotMatch(human, /NaN|Infinity/, '算不出来就留白，不能拿 NaN / Infinity 冒充数字');
+});
+
+await ok('cancel 进终态：正在跑的那一轮结算进 activeMs，缺值不算成 0', async () => {
+	// 1) 跑到一半被 cancel：这一段时长必须并进 activeMs（旧代码记成 0）。
+	const runningTask = await hubStore.createTask({ goal: '跑一半取消', agent: 'agent-cancel', parent, now: nextNow() });
+	await hubStore.transition(runningTask.id, 'running', {}, nextNow());
+	const turnStart = nextNow();
+	await hubStore.startTurn(runningTask.id, turnStart);
+	const cancelled = await hubStore.transition(runningTask.id, 'cancelled', {}, turnStart + 120_000);
+	assert.equal(cancelled.turnStartedAt, null, '进终态要清掉起跑时间');
+	assert.equal(cancelled.activeMs, 120_000, 'cancel 之前那一轮不能白跑');
+
+	// 幂等：起跑时间已清空，再结算一次不重复累加。
+	await hubStore.endTurn(runningTask.id, turnStart + 240_000);
+	assert.equal((await hubStore.getTask(runningTask.id)).activeMs, 120_000, '重复结算不能重复累加');
+
+	// 落进 metrics.jsonl 的也是结算后的值，不是 0。
+	const { rows } = await hubMetrics.readMetrics();
+	const row = rows.find((item) => item.taskId === runningTask.id);
+	assert.equal(row.status, 'cancelled');
+	assert.equal(row.activeMs, 120_000);
+
+	// 2) 一单从头到尾没过 turn（activeMs=0）：报表占位符，不能写成 0.0m / 0/m。
+	const quick = await hubStore.createTask({ goal: '没起跑就取消', agent: 'agent-untimed', parent, now: nextNow() });
+	const quickCancelled = await hubStore.transition(quick.id, 'cancelled', {}, nextNow());
+	assert.equal(quickCancelled.activeMs, 0);
+	const human = execFileSync(
+		process.execPath,
+		[join(root, 'scripts/report-hub-metrics.mjs'), '--agent', 'agent-untimed'],
+		{ cwd: root, env: { ...process.env }, encoding: 'utf8' },
+	);
+	assert.doesNotMatch(human, /NaN|Infinity|0\.0m|\d\/m/, '缺值不能变成 0.0m / 0/m');
+	const line = human.split('\n').find((text) => text.trim().startsWith('agent-untimed'));
+	assert.ok(line, 'agent-untimed 要有自己一行');
+	assert.ok((line.match(/—/g) ?? []).length >= 3, `tokens/任务、tokens/分钟、active 均值都该是占位符：${line}`);
 });
 
 rmSync(dir, { recursive: true, force: true });
