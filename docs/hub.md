@@ -133,6 +133,9 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 - **验证命令**：计划步骤的 `verify` 优先，其次是全局 `PI_HUB_VERIFY_CMD`；两者都没有就跳过（服务端猜不到你的测试怎么跑）。失败挂决策（重试 / 人工 / 放弃）。
 - **证据机检**（`evidence`）：`kind=file` 的证据会真的打开文件核——文件在不在、`line` 在不在范围内、`contains` 在不在那一行。它只做「便宜且确定」的那半，语义判断仍归主脑。
+  **路径白名单**：证据路径要落在工作区/worktree 内，**或**落在允许的运行目录内。缺省是 `/runtime`、`/sessions`，用 `PI_HUB_EVIDENCE_ROOTS`（冒号或逗号分隔）覆盖；比较前两边都 `resolve()`，所以容器内是 `/runtime`、宿主机是别的路径也不会判错。
+  为什么运行目录里的证据是合法的：`PI_RUNTIME_DIR` / `PI_SESSION_DIR` 是 bind mount，物理上就不在工作区里；跨挂载任务的证据只能写这些路径，旧规则会把它们全判成越界。越界文案单独写成「路径跑出了工作区（也不在允许的运行目录内）」，跟配置缺失区分开。
+  放宽的只有路径这一条：白名单命中的证据照样要过普通文件、≤2MB、行号范围、`contains` 检查。
   **对不上 = 警告不阻塞**：任务照常往 `done` 走，前三条原因写成 `task.result.warning`（`closing.data.warning` 也留一份），`hub_accept` 的回复与 `hub_status` 里都带出来，**不把任务从 reported 掉进 blocked**。
   为什么：以前失败落 `blocked`，主脑又被预算/状态机卡住，最后只能 cancel 一个已经干完的活。机检只是提醒，收不收归主脑。
   区别对待：`verify` 命令跑失败仍然是真失败（挂决策卡），两者不走同一条路。
@@ -149,6 +152,27 @@ interrupted|blocked ──hub_send / resume──▶ running
 2. 提醒过还是没报告 → 任务标 `blocked`（`error=worker 未调用 hub_report`），在 Hub 里由人决定续跑或取消。
 
 续跑会重置 `nudgedAt`，给一次重新收尾的机会。
+
+### 4.1.1 重启打断怎么自愈（只记账，绝不唤醒）
+
+改 `server/**` 会触发 node --watch 重启，正在跑的班次当场死掉，任务停在 `interrupted`。以前只能靠主脑 `hub_send` 续跑或 `hub_cancel`（后者把会话永久钉在 `interrupted`）。
+
+启动流程在 `reconcileTasks()` 之后跑一遍 `recoverInterruptedTasks()`（`server/hub/task-store.ts`）：
+
+- **已经交过卷的**（`result.did` 有正文）只差记账 → 补回 `reported`，走正常验收（`interrupted → reported` 是状态机里唯一新增的边）。
+- **没有 report 正文的**（干到一半被打断）一律不动，只在启动日志里列出来：续不续跑由主脑决定。
+- **过了时效的**（`now - (endedAt ?? startedAt)` > 阈值，`interrupted` 没有 `endedAt` 就看 `startedAt`）→ 连状态都不改，只打 `task.staleAt`：旧的打断是噪音，不该在每次重启时复活。
+- **数量上限**：单次启动最多处理 N 条，其余只记日志。
+
+| 项 | 默认 | 环境变量 |
+|---|---|---|
+| 开关 | 开（`off` 关掉） | `PI_HUB_STARTUP_RECOVER` |
+| 单次处理上限 | 3 | `PI_HUB_STARTUP_RECOVER_MAX` |
+| 时效阈值 | 30 分钟 | `PI_HUB_STARTUP_RECOVER_STALE_MS` |
+
+三个值都在启动时**现读**。日志是一行可核对的计数：`[hub] 启动归一：reported=x stale=y skipped=z`（有超出上限的会多一个 `deferred=n`）。
+
+为什么绝不自动续跑：续跑意味着起一轮会话、再烧一遍预算；被重启打断的活是不是还要接着做、按哪条判据接着做，只有主脑/用户知道。归一只负责把「已经干完、只差记账」的从 `interrupted` 里救出来；其余全部留给人看。
 
 ## 4.2 任务 aging
 

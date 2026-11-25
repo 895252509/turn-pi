@@ -137,6 +137,25 @@ function parseRef(ref: string): { path: string; line?: number } {
  * 最后只能 cancel 一个已经干完的活（实跑里一天两次）。活是不是真白干，归主脑验收时判断。
  * 两者区别要保住：`verify` 命令跑失败仍然是真失败（挂决策卡），不跟这里混。
  */
+/**
+ * 证据允许引用的运行目录（工作区之外）。
+ *
+ * 实跑里 `PI_RUNTIME_DIR`、`PI_SESSION_DIR` 是 bind mount（容器内 `/runtime`、`/sessions`），
+ * 压根不在 worktree / 工作区里；跨挂载任务的证据就只能写这些目录，旧规则一律报「跑出了工作区」，
+ * warning 直接变成背景噪音。这里给一份可配置白名单：`PI_HUB_EVIDENCE_ROOTS`（冒号或逗号分隔），
+ * 缺省 `/runtime`、`/sessions`。**每一项都 `resolve()`**：容器内与宿主机的路径不一样，不能硬编码。
+ */
+const DEFAULT_EVIDENCE_ROOTS = ['/runtime', '/sessions'];
+
+/** 现读环境变量（不在模块级缓存）：测试与运维都能在运行期改。 */
+function evidenceRoots(): string[] {
+	const configured = (process.env.PI_HUB_EVIDENCE_ROOTS ?? '')
+		.split(/[:,]/)
+		.map((item) => item.trim())
+		.filter(Boolean);
+	return (configured.length ? configured : DEFAULT_EVIDENCE_ROOTS).map((item) => resolve(item));
+}
+
 export const evidenceStep: ClosingStep = {
 	name: 'evidence',
 	async run({ task }) {
@@ -147,14 +166,17 @@ export const evidenceStep: ClosingStep = {
 		const cwd = worktree?.path ?? workspaceInfo(task.workspaceId ?? undefined)?.root;
 		if (!cwd) return { kind: 'done', data: { evidence: 'skipped（找不到目录）' } };
 		const root = resolve(cwd);
+		const allowed = evidenceRoots();
+		const inside = (abs: string, dir: string) => abs === dir || abs.startsWith(dir + sep);
 		const problems: string[] = [];
 		let checked = 0;
 		for (const item of items.slice(0, 20)) {
 			const parsed = parseRef(item.ref);
 			const line = item.line ?? parsed.line;
 			const abs = resolve(root, parsed.path);
-			if (abs !== root && !abs.startsWith(root + sep)) {
-				problems.push(`${item.ref}：路径跑出了工作区`);
+			// 放宽的只有「在不在哪个目录」这一条；下面的普通文件 / 2MB / 行号 / contains 检查照旧。
+			if (!inside(abs, root) && !allowed.some((dir) => inside(abs, dir))) {
+				problems.push(`${item.ref}：路径跑出了工作区（也不在允许的运行目录内）`);
 				continue;
 			}
 			let body: string;

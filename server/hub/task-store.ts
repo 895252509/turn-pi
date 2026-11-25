@@ -161,6 +161,11 @@ export interface Task {
 	/** 已经提醒过「你还没收尾」的时间；null = 没提醒过。 */
 	nudgedAt: number | null;
 	error: string | null;
+	/**
+	 * 启动归一发现「被重启打断、但也过了时效」的时间：**只打标记，不改状态**。
+	 * 旧的打断是噪音，不值得在每次重启时复活；留着这个字段是为了以后查「为什么它没自愈」。
+	 */
+	staleAt?: number | null;
 }
 
 /**
@@ -224,7 +229,9 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
 	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
 	blocked: ['running', 'closing', 'cancelled', 'failed'],
-	interrupted: ['running', 'cancelled'],
+	// interrupted → reported：被重启打断、但已经交过卷的只需补记账（`recoverInterruptedTasks`）。
+	// 它不唤醒会话，也不自动续跑；没 report 正文的仍然卡在 interrupted 等主脑决定。
+	interrupted: ['running', 'cancelled', 'reported'],
 	done: [],
 	failed: [],
 	cancelled: [],
@@ -713,6 +720,71 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 		interrupted.push(task.id);
 	}
 	return { interrupted, closing };
+}
+
+/** 启动归一的结算结果：全是 id 列表，方便日志里直接写出来。 */
+export interface StartupRecovery {
+	/** 补记账成功（interrupted → reported）。 */
+	reported: string[];
+	/** 过了时效：只打 `staleAt`，状态不动。 */
+	stale: string[];
+	/** 没有 report 正文（干到一半被打断）：一律不动，留给主脑决定。 */
+	skipped: string[];
+	/** 超过单次上限、这轮没处理的。 */
+	deferred: string[];
+	/** `PI_HUB_STARTUP_RECOVER=off`：这轮什么都没做。 */
+	disabled: boolean;
+}
+
+/**
+ * 启动归一：被重启打断、但其实已经交过卷的任务只补记账（interrupted → reported）。
+ *
+ * 为什么只做这一步：改 `server/**` 触发 node --watch 重启，正在跑的班次当场死掉，任务停在
+ * `interrupted`。以前只能靠主脑 `hub_send` 续跑或 `hub_cancel`（后者把会话永久钉在 interrupted）。
+ * 这里**绝不唤醒会话**：不起 turn、不 hub_send、不发消息，只改状态；所以只把「只差记账」的
+ * 置成 `reported`，续不续跑仍由主脑验收时决定。
+ *
+ * 三条门槛（都在调用时现读，不缓存成模块级常量）：
+ *   - `PI_HUB_STARTUP_RECOVER`：`off` 关掉；缺省开（它只改盘上的状态，代价最小）；
+ *   - `PI_HUB_STARTUP_RECOVER_STALE_MS`：`now - (endedAt ?? startedAt)` 超过它就只标 `staleAt`
+ *     （旧的打断是噪音，不该在重启时复活）；
+ *   - `PI_HUB_STARTUP_RECOVER_MAX`：单次最多处理几条，剩下的只记日志。
+ *
+ * 没有 report 正文的（`result.did` 为空）一律不动：那是「干到一半被打断」，自动处理会越权。
+ */
+export async function recoverInterruptedTasks(now = Date.now()): Promise<StartupRecovery> {
+	await ensureLoaded();
+	const outcome: StartupRecovery = { reported: [], stale: [], skipped: [], deferred: [], disabled: false };
+	if (String(process.env.PI_HUB_STARTUP_RECOVER ?? '').trim().toLowerCase() === 'off') {
+		outcome.disabled = true;
+		return outcome;
+	}
+	const max = positiveInt(process.env.PI_HUB_STARTUP_RECOVER_MAX, 3);
+	const staleMs = positiveInt(process.env.PI_HUB_STARTUP_RECOVER_STALE_MS, 30 * 60_000);
+	const interrupted = [...index!.values()]
+		.filter((task) => task.status === 'interrupted')
+		.sort((a, b) => a.createdAt - b.createdAt);
+	for (const task of interrupted) {
+		if (!task.result?.did?.trim()) {
+			outcome.skipped.push(task.id);
+			continue;
+		}
+		// interrupted 不是终态，`transition` 不会写 endedAt；退回 startedAt（再退 createdAt）。
+		const ended = task.endedAt ?? task.startedAt ?? task.createdAt;
+		if (now - ended > staleMs) {
+			await patchTask(task.id, { staleAt: now });
+			outcome.stale.push(task.id);
+			continue;
+		}
+		if (outcome.reported.length >= max) {
+			outcome.deferred.push(task.id);
+			continue;
+		}
+		// 只改状态：error 是『process-restart』那条旧原因，补记账后就不成立了。
+		await transition(task.id, 'reported', { error: null, waitingOn: null }, now);
+		outcome.reported.push(task.id);
+	}
+	return outcome;
 }
 
 export async function markReportNudged(taskId: string, now = Date.now()): Promise<void> {
