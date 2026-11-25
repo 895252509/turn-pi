@@ -39,7 +39,7 @@ import { getWorktree } from '../worktrees.ts';
 import { getPlan } from './plan-store.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
-import { ensureExhaustedDecision, exhaustTask } from './budget.ts';
+import { budgetEnforceEnabled, ensureExhaustedDecision, exhaustTask } from './budget.ts';
 export { emitTask, taskView } from './task-view.ts';
 export type { TaskView } from './task-view.ts';
 import type { HubCard, HubChat } from './contracts.ts';
@@ -671,7 +671,7 @@ export async function sendToTask(
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
 	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己派出的班次发话');
 	if (isTerminal(task.status)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再发话`);
-	if (isTaskOverBudget(task)) {
+	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
 		throw hubError(
 			'E_BUDGET',
 			`任务 ${task.id} 已超出 token 预算（${task.usage.tokens ?? '?'}/${task.budget.maxTokens}），不能再发话：先用 hub_budget 加额度（或 wrap:true 只给收尾余量），然后再发话。`,
@@ -719,8 +719,9 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 
 /**
  * 预算扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
- * 超时 → `exhausted`（不是 `failed`），并给用户建「加时 / 收尾 / 放弃」的决策卡。
- * 只 abort 不删会话：人还能打开看它跑到哪了。
+ * **默认只记账**（`PI_HUB_BUDGET_ENFORCE=1` 才硬停）：越界写 `budgetFlags` + 首次越界发一条 inbox，
+ * 不改状态、不 abort、不建卡。硬停模式维持旧行为：超时 / 超 token → `exhausted`
+ * 并给用户建「加时 / 收尾 / 放弃」的决策卡；只 abort 不删会话，人还能打开看它跑到哪了。
  *
  * 顺带做两件「盘上有、状态里没有」的对账（每轮 60 秒）：
  *   1. 用量：模型只在一轮结束时才写 usage，跑的时候主脑在 `hub_status` 里看不到在烧多少；
@@ -744,17 +745,19 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 		const approvalPending = task.sessionId ? isApprovalPending(task.sessionId) : false;
 		let current = await syncApprovalWait(task, approvalPending);
 		current = await syncUsage(current, current.sessionId ? registry.find(current.sessionId) : undefined);
-		if (!isTaskTimedOut(current, now, { approvalPending })) {
-			// token 预算：软预算以前只能拦住「下一次 hub_send」，单轮长任务永远碰不到它。
-			if (isTaskOverBudget(current)) {
-				process.stderr.write(`[hub] 任务 ${current.id} 超出 token 预算（${current.usage.tokens}/${current.budget.maxTokens}），停成 exhausted\n`);
-				const over = await exhaustTask(current, now).catch(() => null);
-				if (over) {
-					void pumpSerialWorkspace(current.workspaceId ?? null).catch(() => undefined);
-					timedOut.push(current.id);
-				}
-			}
+		const overTime = isTaskTimedOut(current, now, { approvalPending });
+		// token 预算：软预算以前只能拦住「下一次 hub_send」，单轮长任务永远碰不到它。
+		const overTokens = isTaskOverBudget(current);
+		if (!overTime && !overTokens) continue;
+		// 默认只记账（`PI_HUB_BUDGET_ENFORCE=1` 才硬停）：超预算不等于活该停下，
+		// abort 掉正在产出的一轮代价比多烧几个 token 大得多。这里只把越界写进任务，
+		// 首次越界给派活者一条 inbox —— 人想看的时候收件箱里有一句话，不用去翻日志。
+		if (!budgetEnforceEnabled()) {
+			await noteBudgetOverrun(current, { overTokens, overTime }, now).catch(() => undefined);
 			continue;
+		}
+		if (overTokens && !overTime) {
+			process.stderr.write(`[hub] 任务 ${current.id} 超出 token 预算（${current.usage.tokens}/${current.budget.maxTokens}），停成 exhausted\n`);
 		}
 		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
 		const exhausted = await exhaustTask(current, now).catch(() => null);
@@ -763,6 +766,43 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 		timedOut.push(current.id);
 	}
 	return timedOut;
+}
+
+/**
+ * 只记账：预算越界时不动状态机、不 abort、不建卡，只写 `budgetFlags`。
+ * 提示只发一次（`firstSeenAt` 已经存在就不再发）：sweep 每 60 秒一跳，重复提示就是刷屏。
+ */
+async function noteBudgetOverrun(
+	task: Task,
+	over: { overTokens: boolean; overTime: boolean },
+	now = Date.now(),
+): Promise<void> {
+	const firstSeenAt = task.budgetFlags?.firstSeenAt ?? now;
+	const alreadyNoticed = Boolean(task.budgetFlags?.firstSeenAt);
+	await patchTask(task.id, {
+		budgetFlags: {
+			...(task.budgetFlags?.overTokens || over.overTokens ? { overTokens: true } : {}),
+			...(task.budgetFlags?.overTimes || over.overTime ? { overTimes: true } : {}),
+			firstSeenAt,
+		},
+	});
+	if (alreadyNoticed) return;
+	const used = task.usage.tokens == null ? '?' : String(task.usage.tokens);
+	const details = [
+		over.overTokens ? `${used}/${task.budget.maxTokens} tokens` : '',
+		over.overTime ? `${Math.round(activeMsOf(task, now) / 60_000)}/${Math.round(task.budget.maxMs / 60_000)} 分钟` : '',
+	]
+		.filter(Boolean)
+		.join('、');
+	await appendInbox(task.parent.sessionId, {
+		v: 2,
+		id: `msg-budget-flag-${task.id}`,
+		kind: 'system',
+		seq: 0,
+		at: now,
+		taskId: task.id,
+		text: `任务「${clip(task.title || task.goal || task.id, 60)}」预算越界（${details}）：默认只记账、没停任务（PI_HUB_BUDGET_ENFORCE=1 才硬停）。要加额度用 hub_budget，要收尾用 hub_accept / hub_cancel。`,
+	}).catch(() => undefined);
 }
 
 /**

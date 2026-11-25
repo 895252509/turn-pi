@@ -27,6 +27,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-exhausted-'));
+// 预算默认只记账（不停任务）；这个脚本锁的是硬停路径，显式打开开关。
+process.env.PI_HUB_BUDGET_ENFORCE = '1';
 process.env.PI_RUNTIME_DIR = join(dir, 'runtime');
 process.env.PI_AGENT_DIR = join(dir, 'runtime', 'agents');
 process.env.PI_HUB_DIR = join(dir, 'hub');

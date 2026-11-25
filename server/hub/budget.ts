@@ -18,6 +18,17 @@ import { activeMsOf, getTask, patchTask, transition } from './task-store.ts';
 import type { Task, TaskBudget, TaskStatus } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
+/**
+ * 预算是否硬停（`1` / `true`）。**默认关**：预算只记账，不停任务。
+ *
+ * 每次都现读 env，不在模块加载时冻成常量：测试靠 set/unset 切换两条路径，
+ * 现网重启不必为了改这个开关再改代码。
+ */
+export function budgetEnforceEnabled(): boolean {
+	const flag = String(process.env.PI_HUB_BUDGET_ENFORCE ?? '').trim().toLowerCase();
+	return flag === '1' || flag === 'true';
+}
+
 /** 加时一次给多少：沿用任务默认预算（默认 30 分钟）。 */
 export const BUDGET_EXTEND_MS = 30 * 60_000;
 /** token 超支加预算一次给多少：一次给够，别让人为了同一单连点几次。 */

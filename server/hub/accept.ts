@@ -21,6 +21,7 @@ import { emitTask } from './task-view.ts';
 import { HUB_LIMITS, getTask, patchTask, transition } from './task-store.ts';
 import { spawnTask } from './spawn.ts';
 import { isTaskOverBudget } from './spawn.ts';
+import { budgetEnforceEnabled } from './budget.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -137,7 +138,7 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 			`任务 ${task.id} 已经被打回 ${task.rejects} 次（上限 ${HUB_LIMITS.maxRejects}）：再打回只会再烧一轮。现在选一个：accept 收下当前版本 / hub_cancel 后把目标写清重派 / 用 hub_ask 让用户决定「按哪条判据继续」。`,
 		);
 	}
-	if (isTaskOverBudget(task)) {
+	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
 		throw hubError(
 			'E_BUDGET',
 			`任务 ${task.id} 已超出 token 预算（${task.usage.tokens ?? '?'}/${task.budget.maxTokens}）：打回会再烧一轮。先加预算或 hub_cancel 后把目标写清重派。`,

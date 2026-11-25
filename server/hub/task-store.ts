@@ -38,6 +38,18 @@ export interface TaskUsage {
 	calls: number;
 }
 
+/**
+ * 预算越界记账（默认只记账、不停任务）：
+ *   - `overTokens` / `overTimes`：越界过哪个维度（一旦越过就留着，不会因为下一跳没超而清掉）；
+ *   - `firstSeenAt`：第一次发现越界的时间；它也当作「已经提示过派活者」的标记。
+ * 旧任务没有这个字段：按 null 读，别在 UI 上留空白。
+ */
+export interface TaskBudgetFlags {
+	overTokens?: boolean;
+	overTimes?: boolean;
+	firstSeenAt: number;
+}
+
 export interface TaskEvidence {
 	kind: 'file' | 'cmd' | 'url' | 'session';
 	ref: string;
@@ -129,6 +141,8 @@ export interface Task {
 	turnStartedAt: number | null;
 	endedAt: number | null;
 	budget: TaskBudget;
+	/** 预算越界记账；null = 没越界过。 */
+	budgetFlags: TaskBudgetFlags | null;
 	usage: TaskUsage;
 	/** 被打回重做的次数（P4-2）；验收时用来判断是不是反复不过。 */
 	rejects: number;
@@ -355,6 +369,14 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 			maxMs: positiveInt(raw.budget?.maxMs, HUB_LIMITS.taskMaxMs),
 			maxTokens: positiveInt(raw.budget?.maxTokens, HUB_LIMITS.taskMaxTokens),
 		},
+		budgetFlags:
+			raw.budgetFlags && typeof raw.budgetFlags === 'object' && Number(raw.budgetFlags.firstSeenAt)
+				? {
+						...(raw.budgetFlags.overTokens ? { overTokens: true } : {}),
+						...(raw.budgetFlags.overTimes ? { overTimes: true } : {}),
+						firstSeenAt: Number(raw.budgetFlags.firstSeenAt),
+					}
+				: null,
 		usage: {
 			tokens: Number.isFinite(raw.usage?.tokens) ? Number(raw.usage.tokens) : null,
 			calls: Number(raw.usage?.calls) || 0,
@@ -547,6 +569,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 			maxMs: positiveInt(input.budget?.maxMs, HUB_LIMITS.taskMaxMs),
 			maxTokens: positiveInt(input.budget?.maxTokens, HUB_LIMITS.taskMaxTokens),
 		},
+		budgetFlags: null,
 		usage: { tokens: null, calls: 0 },
 		rejects: 0,
 		closing: null,

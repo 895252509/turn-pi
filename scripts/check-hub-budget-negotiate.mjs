@@ -26,6 +26,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-budget-negotiate-'));
+// 硬停路径（E_BUDGET / exhausted）在这个脚本里要生效：默认是只记账。
+process.env.PI_HUB_BUDGET_ENFORCE = '1';
 process.env.PI_RUNTIME_DIR = join(dir, 'runtime');
 process.env.PI_AGENT_DIR = join(dir, 'runtime', 'agents');
 process.env.PI_HUB_DIR = join(dir, 'hub');
