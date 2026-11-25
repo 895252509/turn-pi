@@ -46,6 +46,7 @@
 		"check:hub": "node scripts/check-hub.mjs",
 		"check:hub-plan": "node scripts/check-hub-plan.mjs",
 		"check:hub-plan-tree": "node scripts/check-hub-plan-tree.mjs",
+		"check:hub-plan-close": "node scripts/check-hub-plan-close.mjs",
 		"check:hub-inbox": "node scripts/check-hub-inbox.mjs",
 		"check:hub-decisions": "node scripts/check-hub-decisions.mjs",
 		"check:hub-ticker": "node scripts/check-hub-ticker.mjs",
