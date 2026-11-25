@@ -9,12 +9,16 @@
  * （不变量在 `scripts/check-hub-clean.mjs`）。
  *
  * 顺序与自证（每一步先查事实，再动手）：
- *   1. worktree：`state !== 'removed'` 且 tip 已并入 base 当前 HEAD，才走
+ *   1. worktree：`state !== 'removed'` 且 `refs/heads/<branch>` 已并入 base 当前 HEAD，才走
  *      `POST /api/worktrees/remove`（注册表当次更新；裸 git 会留幽灵条目）；
  *   2. 本地分支：确认 `refs/heads/<branch>` 还在、tip 已并入 base → `branch -D`；
- *   3. 远端分支：`ls-remote` 说存在且已并入 → `push --delete`；没凭据记
- *      `skipped-needs-credentials`（不算失败）；
+ *   3. 远端分支：`ls-remote` 说存在、且**它报的 tip** 已并入 base（commit 本地没有就先 fetch）
+ *      → `push --delete`，删成功后 `update-ref -d refs/remotes/origin/<branch>`；
+ *      没凭据记 `skipped-needs-credentials`（不算失败，也绝不裸 push）；
  *   4. 会话：P2b 不做，报告里写明原因。
+ *
+ * 远端不能看本地 `refs/remotes/origin/<branch>`：那是缓存，远端删了它还在、也可能停在旧
+ * commit，用它判「已合并」会误判 unmerged（P2c 修的就是这个）。
  *
  * 幂等：第二遍所有项都是 `skip(already-clean)`，`changed` 为空。
  * 退出码：0 = 没动或动成功了；2 = 有「该删但删不掉」或 API 不可达。
@@ -29,8 +33,10 @@ import {
 	deleteLocalBranch,
 	deleteRemoteBranch,
 	gatherFacts,
-	isMergedInto,
+	mergeBaseIsAncestor,
 	planCleanup,
+	probeRemoteBranch,
+	pruneTrackingRef,
 	readBaseHead,
 	removeViaApi,
 	summarize,
@@ -226,9 +232,16 @@ async function main(argv) {
 		removeViaApi: (id) => removeViaApi(id, { baseUrl, token }),
 		deleteLocalBranch: (branch) => deleteLocalBranch(root, branch),
 		deleteRemoteBranch: (branch) => deleteRemoteBranch(root, branch, 'origin'),
-		confirmMerged: async (branch) => {
+		// 删成功后清本地 tracking ref；失败由 applyCleanup 记成 warning，不影响结论。
+		pruneTrackingRef: (branch) => pruneTrackingRef(root, 'origin', branch),
+		confirmMerged: async (item) => {
 			const baseHead = (await readBaseHead(root)) ?? facts.baseHead;
-			return (await isMergedInto(root, branch, baseHead)) === true;
+			if (item?.kind === 'remote-branch') {
+				// 远端一律现查 ls-remote：本地 refs/remotes/origin/<branch> 是缓存，可能陈旧。
+				const probed = await probeRemoteBranch({ root, remote: 'origin', branch: item.branch, baseHead });
+				return probed.status === 'present' && probed.merged === true;
+			}
+			return (await mergeBaseIsAncestor(root, `refs/heads/${item?.branch ?? ''}`, baseHead)) === true;
 		},
 	});
 	printResults(report.results);
@@ -259,6 +272,8 @@ function printResults(results) {
 	for (const item of results) {
 		const detail = item.detail ? ` (${item.detail})` : '';
 		process.stdout.write(`  - ${item.kind.padEnd(13)} ${item.target ?? '-'} → ${item.status}${detail}\n`);
+		if (item.reason) process.stdout.write(`      ${item.reason}\n`);
+		if (item.warning) process.stdout.write(`      warning: ${item.warning}\n`);
 	}
 }
 
