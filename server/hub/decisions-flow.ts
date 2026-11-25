@@ -575,7 +575,10 @@ export function renderStatus(tasks: readonly Task[]): string {
 			if (task.closing) parts.push(`收尾在 ${task.closing.step}`);
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
 			const line = `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;
-			return task.result ? `${line}\n  结论：${clip(task.result.did, 120)}` : line;
+			if (!task.result) return line;
+			// warning 是平台加的提醒（机检有出入但没拦收尾），别埋在结果里没人看。
+			const warning = task.result.warning ? `\n  警告：${clip(task.result.warning, 160)}` : '';
+			return `${line}\n  结论：${clip(task.result.did, 120)}${warning}`;
 		})
 		.join('\n');
 }

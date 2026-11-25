@@ -79,6 +79,12 @@ export interface TaskResult {
 	tools: string[];
 	evidence: TaskEvidence[];
 	cost?: { tokens?: number; ms?: number };
+	/**
+	 * 平台加的提醒（worker 不填）：机检有出入但**没有拦住收尾**的事情。
+	 * 目前只有证据核对（见 `closing.ts` 的 `evidenceStep`）：活已经干完，不该因为
+	 * 一条证据对不上就把任务从 reported 掉进 blocked；提醒放这里，验收时看得见。
+	 */
+	warning?: string;
 	/** 终态之后才到的交卷（P4-1）：记下来但不改状态。 */
 	late?: boolean;
 }

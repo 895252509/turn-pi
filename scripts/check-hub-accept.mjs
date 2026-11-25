@@ -236,7 +236,7 @@ await ok('打回有上限：到 PI_HUB_MAX_REJECTS 就拒绝，逼主脑换做�
 	assert.equal(after.status, 'reported', '拒绝打回时状态不动，主脑得自己选 accept / cancel / 问用户');
 });
 
-await ok('证据机检：行号在但内容不对 → blocked；对得上 → done', async () => {
+await ok('证据机检：对得上 → done；对不上 → done + warning（不再 blocked）', async () => {
 	writeFileSync(join(dir, 'doc.md'), ['# 标题', '', 'server.py:493 是端口常量', ''].join('\n'), 'utf8');
 	const good = await runningTask('证据对得上', 's-accept-9');
 	await hubSpawn.reportTask(
@@ -250,9 +250,13 @@ await ok('证据机检：行号在但内容不对 → blocked；对得上 → do
 		{ outcome: 'done', did: '写完了', evidence: [{ kind: 'file', ref: 'doc.md:3', line: 3, contains: 'server.py:495' }] },
 		{ sessionId: 's-accept-10', taskId: bad.id },
 	);
-	const blocked = await hubAccept.acceptTask(bad.id, { sessionId: 'web-accept-parent' });
-	assert.equal(blocked.status, 'blocked', '错的证据必须拦下来，不能静默合并');
-	assert.match(blocked.error ?? '', /证据核对失败/);
+	const warned = await hubAccept.acceptTask(bad.id, { sessionId: 'web-accept-parent' });
+	// 证据对不上只提醒不拦收尾：以前这里落 blocked，主脑救不回来只能 cancel 一个已经干完的活。
+	assert.equal(warned.status, 'done', '错的证据不该再把任务从 reported 掉进 blocked');
+	assert.equal(warned.error ?? null, null, '不该再拿证据失败当 error 写');
+	assert.match(warned.result?.warning ?? '', /证据核对失败（1\/1）/, '警告要落到 task.result.warning 上');
+	assert.match(warned.result?.warning ?? '', /那一行没有/, '警告要写清哪一条不过、为什么');
+	assert.match(String(warned.closing?.data?.warning ?? ''), /证据核对失败/, '收尾交接数据里也要留下这条警告');
 });
 
 await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async () => {
