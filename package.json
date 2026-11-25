@@ -33,6 +33,7 @@
 		"smoke:mobile": "node web/scripts/mobile-smoke.mjs",
 		"check:workspace-tools": "node scripts/check-workspace-tools.mjs",
 		"check:worktree-deps": "node scripts/check-worktree-deps.mjs",
+		"check:worktree-reconcile": "node scripts/check-worktree-reconcile.mjs",
 		"pull:idle": "node scripts/pull-when-idle.mjs",
 		"check:search": "node scripts/check-search.mjs",
 		"check:git-panel": "node scripts/check-git-panel.mjs",

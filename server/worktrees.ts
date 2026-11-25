@@ -13,7 +13,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, lstat, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, lstat, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { getWorkspace, type Workspace } from './workspaces.ts';
 import { formatGitError } from './git-preflight.ts';
@@ -180,6 +180,23 @@ async function load(): Promise<void> {
 	}
 }
 
+/**
+ * 目录不在之后顺手收掉空的 workspace 父目录（`<root>/<workspaceId>`）。
+ * 非空、删不掉、或者压根不在根目录下就忽略：这是打扫，不是关键路径。
+ */
+async function pruneEmptyParent(path: string): Promise<void> {
+	const parent = dirname(path);
+	if (parent === WORKTREE_ROOT || !isWithin(parent, WORKTREE_ROOT)) return;
+	await rmdir(parent).catch(() => undefined);
+}
+
+/**
+ * 启动/首次使用时的对账：把注册表和磁盘对齐。
+ *
+ * 目录不存在就直接落 `removed`（不是 `missing`）：`missing` 是「曾经在、现在找不到」的
+ * 临时显示态，留着它会让 Hub 面板永远挂着已经删掉的树（实跑里人工清了 7 条）。
+ * 每次对账都跑同一条逻辑，调用方（server/index.ts 启动、createWorktree、removeWorktree）不再各写一套。
+ */
 export async function initWorktrees(): Promise<Worktree[]> {
 	if (initialized) return worktrees;
 	initialized = true;
@@ -188,10 +205,13 @@ export async function initWorktrees(): Promise<Worktree[]> {
 	for (const worktree of worktrees) {
 		if (worktree.state === 'removed') continue;
 		const available = await pathExists(worktree.path);
-		if (!available && worktree.state !== 'missing') {
-			worktree.state = 'missing';
+		if (!available) {
+			worktree.state = 'removed';
+			worktree.removedAt = new Date().toISOString();
 			changed = true;
-		} else if (available && worktree.state === 'creating') {
+			await pruneEmptyParent(worktree.path);
+		} else if (worktree.state === 'creating' || worktree.state === 'missing') {
+			// 历史 `missing` 条目在目录回来之后也回到 ready（snapshot 一直都是这么展示的）。
 			worktree.state = 'ready';
 			changed = true;
 		}

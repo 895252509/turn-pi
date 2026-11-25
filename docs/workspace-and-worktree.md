@@ -257,12 +257,16 @@ interface Worktree {
 }
 ```
 
-持久化到 `runtime/worktrees.json`，启动时只做对账：
+持久化到 `runtime/worktrees.json`，启动时（`initWorktrees()`）只做对账，注册表跟磁盘对齐：
 
-- 记录有、目录在 → `ready`
-- 记录有、目录不在 → `missing`（不自动删记录）
+- 记录有、目录在，且状态是 `creating` / `missing` → `ready`
+- 记录有、目录不在 → **直接 `removed` + `removedAt`**，顺手 `rmdir` 空的 `<root>/<workspaceId>` 父目录（非空/失败忽略）
 - 已删除 → `removed`（保留审计，不出现在列表）
 - 不自动接管手工创建的 git worktree，也不自动 `prune`
+
+为什么不是 `missing`：`missing` 现在只是「状态值仍然存在」（兼容历史数据），对账跑过之后不该再有它。
+以前目录没了只标 `missing`，于是 cleanup 删掉目录之后条目永远挂在面板上（实跑里人工清了 7 条）。
+启动对账、`createWorktree`、`removeWorktree` 走的都是同一条 `initWorktrees()`，不另写一套。
 
 ### 5.4 会话绑定与并发
 
@@ -297,7 +301,7 @@ git -C <workspace.root> worktree add -b <branch> <worktree.path> <baseRef>
 
 GC：
 
-- 启动时只做**对账**，不自动删除；
+- 启动时只做**对账**，不自动删除（目录已经不在的记录只标 `removed`，这是状态标记，不是 `git worktree remove`）；
 - 进程内定时任务 `worktree-gc` 提供延迟 GC：只回收已归档、无会话占用、干净且超过宽限期的 worktree；默认**干跑**、默认宽限 14 天、单次限量；脏树/打开中的会话/未归档 fork 一律跳过；
 - 仍不执行 `git worktree prune`，也不自动删分支；需要时人工确认后执行。
 
@@ -405,7 +409,7 @@ Worktree：
 - 容器内创建后，容器内 `git worktree list` 能识别，路径为 `/runtime/...`；宿主机不要求识别
 - 删除有未提交改动 → 拒绝；`force` 后才删除；
 - 删除时绑定的会话 busy → 拒绝；
-- 重启后记录与目录对账正确（ready/missing/removed）；
+- 重启后记录与目录对账正确（不会出现「目录没了但状态还不是 `removed`」的条目）；
 - 同一 worktree 已绑定会话时再新建会话 → 明确拒绝；
 - worktree 会话的 fork / 文件树 / 工具路径映射。
 
