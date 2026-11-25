@@ -1,4 +1,4 @@
-# 计划树（P1：schema + 派生状态 + 只读树 API）
+# 计划树（P1：schema + 派生状态 + 只读树 API；P1.5：计划终态化）
 
 计划以前是一张扁平清单：一个计划、几步、主脑手写状态。P1 让它**能嵌套、能扇出、
 能被一棵树看全**，并把步骤状态改成「记录值 + 派生值」两套并排。本阶段**只做
@@ -144,7 +144,94 @@ node scripts/hub-plan-backfill.mjs --runtime /workspace/turn-pi/runtime
 - worktree：用 `sessionId → 任务` 反查回填 `planId / stepId / taskId`，查不到就留空并列出来；
 - 只改这几个字段，其它字节原样保留；默认 **dry-run**，`--write` 才写。
 
-## 9. 范围
+历史计划的**终态**用另一个脚本补（名单写死，见 `scripts/hub-plan-close-backfill.mjs`）：
 
-- 不做：`hub_spawn` 的强 planId 校验、依赖强制（P2）、`closePlan` 递归释放（P4）、暂停冻结。
-- 回归：`node scripts/check-hub-plan-tree.mjs`（派生 / override / 旧数据 / 树组装 / worktree 归属 / 路由注册）。
+```
+node scripts/hub-plan-close-backfill.mjs               # dry-run（默认）
+node scripts/hub-plan-close-backfill.mjs --write       # 写前备份到 /runtime/archive/
+```
+
+它给「PR 已合并、但 merge/develop 班次被重启打断后由主脑凭 refs 收口」的那批计划写 `close`：
+`outcome: done`（主脑的判断）、`derivedAtClose`（当下派生值）、证据只从计划自己的步骤证据里取
+（PR URL / merge commit），**取不到就不写，不编 hash**。
+
+## 9. 计划终态化（P1.5）
+
+**计划不是可生长的树**：原始目标完成 = 关闭；关闭后**不允许再挂 step / 任务 / 子计划**。
+要接着干活 → **新计划 + `supersedesPlanId`**，不做「复活」。
+
+### 9.1 close：显式动作，绝不自动
+
+```
+hub_plan close plan=p-... outcome=done|blocked|cancelled reason=... evidence=[...]
+```
+
+- 谁关：主脑关**自己的**计划；人（`by: 'user'`）关任何计划；worker **只能关自己的子计划**（顶层 / 别人的 → `E_PLAN_FORBIDDEN`）。
+- 落 `plan.close = { outcome, reason, evidence, derivedAtClose, by, at }`：
+  `outcome` 是**判断**（这件事算什么结果，主脑/人给），`derivedAtClose` 是关闭那一刻的**事实**
+  （派生值），两者都留痕，谁也不能冒充谁。历史计划补录时会出现「`outcome: done` + `derivedAtClose: blocked`」——
+  正是要留下「活儿干完了、但当时派生卡住了」这个事实。
+- 展示：`closed:done` 之类，`PlanView.closed === true`；计划行前缀改成 `closed:<outcome>`，
+  并附「关闭理由 / 关闭证据 / 关闭时派生」。
+- **关闭后一律只读**：任何 `hub_plan update`（含 `note` / `acceptance` / `verify`）→ `E_PLAN_CLOSED`。
+- 关闭不自动发生：全部步骤完成只在收件箱提醒一次（见 9.5）。
+
+### 9.2 冻结拒码
+
+| 码 | 什么时候 |
+| --- | --- |
+| `E_PLAN_CLOSED` | 向已关闭计划 `update`、建子计划、`hub_spawn` 带该 `planId`/`stepId`、再关一次 |
+| `E_PLAN_OPEN_CHILDREN` | 子计划没全部终态时关父计划（报文列出还开着的子计划） |
+| `E_PLAN_FORBIDDEN` | worker 关顶层（父）计划 / 关别人的子计划 |
+| `E_PLAN_CLOSE` | close 参数不合法（`outcome` 枚举、`reason` 必填） |
+| `E_PLAN_SUPERSEDES` | `supersedesPlanId` 指向不存在、或**还没关闭**的计划 |
+| `E_PLAN_STALE` | 带了 `rev` 但与磁盘不符（见 9.4） |
+
+「加 step」目前没有工具入口（`hub_plan update` 不能加步骤）；将来任何加步骤的入口必须先查 `closed`，
+冻结现在落在「建子计划 / 派任务 / 改历史」三条路径上。
+
+### 9.3 supersedesPlanId
+
+`hub_plan create` 支持 `supersedes`（落 `supersedesPlanId`）：只能指向**已关闭**的计划。
+它**不是父子关系**——树里不当子节点，只在 read / tree 输出里作为 `history` 链接显示
+（`PlanTreeNode.history`，read 里是「历史：接替已关闭的计划 p-...」）。
+
+### 9.4 `owner=main` 步骤的派生 + rev 乐观锁
+
+`dispatch` / `accept` 这类步骤没有 `taskIds`。以前它们恒为 `pending`，于是**任何 git 计划都派生不出 done**
+（真实故障：五步全走完，派生仍是 active）。现在：`taskIds` 为空时，`evidence.length > 0` **且**
+`status` 被显式写过（≠ `pending`）→ 派生 `done`；否则 `pending`。只有状态说 done、没有任何证据 → 仍然
+`pending`：派生值不替主脑站台。
+
+`HubPlan.rev` 每次写盘 +1。`hub_plan update` / `close` 可以带 `rev`：带了且与磁盘不符 → `E_PLAN_STALE`
+（报文给出当前 rev，提示先 `read`）。不带 `rev` 保持旧行为（兼容老调用方）；`read` 输出里始终显示 `rev N`。
+同一计划并发 `update` 互相覆盖（accept 的 done 被 cleanup 写回 pending）就是这么拦下来的。
+
+### 9.5 待关闭提示（不硬拦）
+
+- `hub_plan read` 与 `GET /api/hub/tree`：所有步骤**生效值**都是 `done` / `skipped` 但 `closed !== true`
+  → 标 `[待关闭]`（`PlanTreeNode.needsClose`）。
+- 服务启动时扫一次「已完成未关闭」的计划，在派活者收件箱留一条汇总；用 `plan.nudgeAt` 去重，**只提一次**
+  （跟任务的 `nudgedAt` 一个写法）。**绝不自动关闭**：`outcome` 是判断，服务没有这个判断能力。
+
+### 9.6 auto-sync：让服务自己跟上远端（`PI_HUB_AUTO_SYNC`）
+
+以前每次合并都要一个班次去跑 `git merge --ff-only`，而 ff 会改 `server/**` → `node --watch` 重启
+→ 执行它的班次当场死掉（现实里 4 次、3 次交付其实已经成功）。现在这件事由**中枢 ticker** 做
+（ticker 不持有任何会话，重启就是重启）：
+
+- 位置：`server/hub/auto-sync.ts`，注入 `startHubTicker` 的额外一跳（`createAutoSyncJob()`）；
+- 守卫（**全部满足才动**）：`PI_HUB_AUTO_SYNC !== '0'`（默认开）、工作区不是只读、
+  工作树完全干净（`git status --porcelain` 为空，没有白名单）、不在 merge / rebase / cherry-pick 中间态、
+  HEAD 在分支上且有 upstream（`origin/<base>`）、HEAD 是 upstream 的祖先且确实落后；
+- 动作：`git fetch` + `git merge --ff-only <upstream>`；
+- 日志：成功 `[hub] auto-sync <ws> ok：…`，跳过 / 失败 `[hub] auto-sync <ws> 跳过|失败：…`；
+- 间隔：`PI_HUB_AUTO_SYNC_MS`（默认 `60_000`，ticker 粒度是 60s，只能调稀）；
+- 失败只记日志：不建决策卡、不改任务状态。ff 触发重启是**预期**的，重启后 ticker 继续。
+
+## 10. 范围
+
+- 不做：依赖强制（P2）、暂停冻结、关闭时的递归释放（P4；P1.5 只关自己，子计划必须各自终态）。
+- 回归：`node scripts/check-hub-plan-tree.mjs`（派生 / override / 旧数据 / 树组装 / worktree 归属 / 路由注册）；
+  `node scripts/check-hub-plan-close.mjs`（close / 冻结拒码 / supersedes / main 步骤派生 / rev 乐观锁 / 待关闭）；
+  `node scripts/check-hub-auto-sync.mjs`（auto-sync 守卫，不真跑 git）。
