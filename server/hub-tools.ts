@@ -16,6 +16,8 @@ import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
+import { planDerivedStatus } from './hub/plan-derive.ts';
+import type { PlanDerivedStatus, TaskStatusLookup } from './hub/plan-derive.ts';
 import { createPlan, getPlan, listPlans, planView, updatePlan } from './hub/plan-store.ts';
 import type { HubPlan, PlanView } from './hub/plan-store.ts';
 import { planDivergence } from './hub/reconcile.ts';
@@ -153,6 +155,8 @@ const PLAN_GUIDELINES = [
 	'hub_plan 的 planId / stepId 绑定只由 hub_spawn 做校验和任务追溯，不会替你写计划；工具结果里的提醒不是可选项。',
 	'hub_plan 的步骤 done 要带证据（commit、命令、PR、merge commit）；没有证据就别标 done——标 done 却不给 evidence / note 会被直接拒绝（E_PLAN_EVIDENCE）。',
 	'hub_plan 的 read / update 会附带「计划与任务对不上」清单（step 写着 awaiting_accept 但任务其实 running 等）；以任务状态为准，用 update 改计划。',
+	'hub_plan 的状态有两个来源：记录值（你 update 写的）和派生值（步骤绑定的任务状态算的）；read 会并排显示，不一致时以任务现实为准。',
+	'hub_plan 建子计划要同时给 parentPlan + parentStep：子计划不需要审批，但受父计划的 maxDepth / maxFanout 限制；主脑收到的是收件箱汇总，不是决策卡。',
 	'hub_plan 的步骤可以写 verify（一条命令）：验收时在 worktree / base 里跑，退出码非 0 就挂决策卡。文档类任务可以不写，要跑测试的仓库应该写。',
 	'hub_plan 的合并冲突回退：merge step 可标 blocked；把 develop 重开 running 后计划会回到 active；冲突任务验收后把 develop 标 done，再把 merge 置 running 重试。',
 ];
@@ -185,6 +189,10 @@ const hubPlanMeta = {
 						Type.Literal('accept'),
 						Type.Literal('merge'),
 						Type.Literal('cleanup'),
+						Type.Literal('review'),
+						Type.Literal('investigate'),
+						Type.Literal('verify'),
+						Type.Literal('spike'),
 					]),
 					owner: Type.Optional(
 						Type.Union([Type.Literal('main'), Type.Literal('worker'), Type.Literal('system')]),
@@ -199,6 +207,12 @@ const hubPlanMeta = {
 			),
 		),
 		step: Type.Optional(Type.String({ description: 'Step id for update, e.g. develop / accept / merge / cleanup.' })),
+		parentPlan: Type.Optional(
+			Type.String({ description: 'Create a sub-plan under this plan id (pair with parentStep). Sub-plans need no approval.' }),
+		),
+		parentStep: Type.Optional(
+			Type.String({ description: 'Parent step id that owns the sub-plan (pair with parentPlan).' }),
+		),
 		status: Type.Optional(
 			Type.Union([
 				Type.Literal('pending'),
@@ -605,17 +619,22 @@ function emitPlan(type: 'created' | 'updated', plan: PlanView): void {
 	}
 }
 
-function renderPlan(plan: PlanView): string {
+function renderPlan(plan: PlanView, derived: PlanDerivedStatus): string {
 	const delivery = plan.delivery === 'git' ? 'git 五步' : 'shared 四步';
+	const planFlag = derived.status === derived.recorded ? '' : '（记录值≠派生值）';
 	const lines = [
-		`计划 ${plan.id} · ${delivery} · ${plan.status} · ${plan.progress.done}/${plan.progress.total}`,
+		`计划 ${plan.id} · ${delivery} · 记录 ${derived.recorded} / 派生 ${derived.status}${planFlag} · ${plan.progress.done}/${plan.progress.total}`,
 		`目标：${plan.goal}`,
 		`主脑会话：${plan.parentSessionId}`,
 	];
 	for (const step of plan.steps) {
-		const task = step.taskId ? ` · task=${step.taskId}` : '';
+		const effective = derived.steps.get(step.id);
+		const status = effective
+			? `记录 ${effective.recorded} / 派生 ${effective.status}${effective.overrideStale ? ' / override 已失效' : ''}`
+			: `记录 ${step.status}`;
+		const task = step.taskIds.length ? ` · task=${step.taskIds.join(',')}` : '';
 		const deps = step.dependsOn.length ? ` · depends=${step.dependsOn.join(',')}` : '';
-		lines.push(`- [${step.status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
+		lines.push(`- [${status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
 		if (step.acceptance.length) lines.push(`  验收：${step.acceptance.join('；')}`);
 		if (step.verify) lines.push(`  验证命令：${step.verify}`);
 		if (step.evidence.length) lines.push(`  证据：${step.evidence.join('；')}`);
@@ -624,9 +643,22 @@ function renderPlan(plan: PlanView): string {
 	return lines.join('\n');
 }
 
+/** 计划绑定的任务状态：派生值的唯一输入。 */
+async function planTaskStatuses(plan: HubPlan): Promise<TaskStatusLookup> {
+	const statuses: TaskStatusLookup = new Map();
+	for (const step of plan.steps) {
+		for (const id of step.taskIds) {
+			const task = await getTask(id).catch(() => undefined);
+			if (task) statuses.set(task.id, task.status);
+		}
+	}
+	return statuses;
+}
+
 /** 计划 + 任务对账：进入工具结果的文本里，主脑不用手算两张表。 */
 async function renderPlanWithReality(plan: HubPlan): Promise<string> {
-	const text = renderPlan(planView(plan));
+	const statuses = await planTaskStatuses(plan);
+	const text = renderPlan(planView(plan), planDerivedStatus(plan, statuses));
 	const diff = await planDivergence(plan).catch(() => []);
 	return diff.length ? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}` : text;
 }
@@ -713,6 +745,14 @@ export function createHubTools(host: HubToolHost) {
 					parentSessionId: host.sessionId,
 					goal: String(params?.goal ?? ''),
 					delivery: params?.delivery,
+					parentPlanId: typeof params?.parentPlan === 'string' ? params.parentPlan.trim() || null : null,
+					parentStepId: typeof params?.parentStep === 'string' ? params.parentStep.trim() || null : null,
+					createdBy: {
+						sessionId: host.sessionId,
+						taskId: claimed()?.id ?? null,
+						agent: host.agentId ?? null,
+					},
+					context: host.workspaceId ? { workspaceId: host.workspaceId } : null,
 					steps: Array.isArray(params?.steps)
 						? params.steps.map((step: any) => ({
 							title: String(step?.title ?? ''),
@@ -725,7 +765,7 @@ export function createHubTools(host: HubToolHost) {
 						: undefined,
 				});
 				emitPlan('created', planView(created));
-				return text(`已建计划。\n${renderPlan(planView(created))}`);
+				return text(`已建计划。\n${await renderPlanWithReality(created)}`);
 			}
 			if (op === 'update') {
 				const planId = String(params?.plan ?? '').trim();
