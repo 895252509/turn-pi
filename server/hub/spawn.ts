@@ -35,7 +35,7 @@ import type {
 	TaskUsage,
 	TaskWaitingOn,
 } from './task-store.ts';
-import { getWorktree } from '../worktrees.ts';
+import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
 import { getPlan } from './plan-store.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
@@ -401,6 +401,19 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 		worktreeId: chat.worktreeId ?? null,
 		isolation,
 	});
+	// worktree 注册表记下计划归属（P1）：树 / 回填 / 审计都靠它反查，不猜。
+	// 注册表里没有这棵树（测试桩 / 手工会话）就跳过：这不是派活的关键路径。
+	if (chat.worktreeId && getWorktree(chat.worktreeId)) {
+		await bindWorktreeSession(chat.worktreeId, chat.sessionId, {
+			planId: running.planId ?? undefined,
+			stepId: running.stepId ?? undefined,
+			taskId: running.id,
+		}).catch((error) => {
+			process.stderr.write(
+				`[hub] worktree 计划归属写入失败 ${chat.worktreeId}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		});
+	}
 	emitTask(running, 'spawned');
 	attachTaskLifecycle(running, chat);
 

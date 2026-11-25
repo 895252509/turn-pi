@@ -73,6 +73,7 @@ import { ensureGitSafeDirectories } from './git-preflight.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import { initHub } from './hub/contracts.ts';
 import { listPlanViews } from './hub/plan-store.ts';
+import { readPlanTree } from './hub/plan-tree.ts';
 import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
@@ -1309,6 +1310,14 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				approvals,
 				limits: HUB_LIMITS,
 			});
+		}
+
+		// 计划树（P1）：只读嵌套结构，派生状态；不写盘、不改任何状态。
+		if (req.method === 'GET' && path === '/api/hub/tree') {
+			const rootPlanId = (url.searchParams.get('rootPlanId') ?? '').trim() || undefined;
+			const flag = url.searchParams.get('includeDone');
+			const includeDone = flag === '1' || flag === 'true';
+			return json(res, 200, await readPlanTree({ rootPlanId, includeDone }));
 		}
 
 		// 效率统计（P5-1）：默认看最近 30 天，四维聚合一次给齐。
