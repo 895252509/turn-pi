@@ -153,6 +153,27 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 续跑会重置 `nudgedAt`，给一次重新收尾的机会。
 
+### 4.1.1 重启打断怎么自愈（只记账，绝不唤醒）
+
+改 `server/**` 会触发 node --watch 重启，正在跑的班次当场死掉，任务停在 `interrupted`。以前只能靠主脑 `hub_send` 续跑或 `hub_cancel`（后者把会话永久钉在 `interrupted`）。
+
+启动流程在 `reconcileTasks()` 之后跑一遍 `recoverInterruptedTasks()`（`server/hub/task-store.ts`）：
+
+- **已经交过卷的**（`result.did` 有正文）只差记账 → 补回 `reported`，走正常验收（`interrupted → reported` 是状态机里唯一新增的边）。
+- **没有 report 正文的**（干到一半被打断）一律不动，只在启动日志里列出来：续不续跑由主脑决定。
+- **过了时效的**（`now - (endedAt ?? startedAt)` > 阈值，`interrupted` 没有 `endedAt` 就看 `startedAt`）→ 连状态都不改，只打 `task.staleAt`：旧的打断是噪音，不该在每次重启时复活。
+- **数量上限**：单次启动最多处理 N 条，其余只记日志。
+
+| 项 | 默认 | 环境变量 |
+|---|---|---|
+| 开关 | 开（`off` 关掉） | `PI_HUB_STARTUP_RECOVER` |
+| 单次处理上限 | 3 | `PI_HUB_STARTUP_RECOVER_MAX` |
+| 时效阈值 | 30 分钟 | `PI_HUB_STARTUP_RECOVER_STALE_MS` |
+
+三个值都在启动时**现读**。日志是一行可核对的计数：`[hub] 启动归一：reported=x stale=y skipped=z`（有超出上限的会多一个 `deferred=n`）。
+
+为什么绝不自动续跑：续跑意味着起一轮会话、再烧一遍预算；被重启打断的活是不是还要接着做、按哪条判据接着做，只有主脑/用户知道。归一只负责把「已经干完、只差记账」的从 `interrupted` 里救出来；其余全部留给人看。
+
 ## 4.2 任务 aging
 
 `reported`（等验收）/ `blocked` / `interrupted`（等续跑）都是「停着但没人在看」的状态。满 30 分钟在**派活者**收件箱留一条 system 消息（只提醒一次、不叫醒）：决策有 aging，任务以前没有，主脑关掉页面就再没人管这一单。

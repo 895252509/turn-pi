@@ -78,7 +78,7 @@ import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { ageTasks, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import { runClosing } from './hub/closing.ts';
-import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, taskClaim } from './hub/task-store.ts';
+import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim } from './hub/task-store.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
@@ -1695,6 +1695,21 @@ for (const taskId of reconciled.closing) {
 }
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
+}
+// 启动归一（只记账、绝不唤醒会话）：已经交过卷的被重启打断 → 补回 reported，
+// 没交卷的一律不碰，续跑由主脑验收时决定。阈值/上限每次启动现读。
+const recovered = await recoverInterruptedTasks();
+process.stdout.write(
+	`[hub] 启动归一：reported=${recovered.reported.length} stale=${recovered.stale.length} skipped=${recovered.skipped.length}` +
+		`${recovered.deferred.length ? ` deferred=${recovered.deferred.length}` : ''}` +
+		`${recovered.disabled ? '（PI_HUB_STARTUP_RECOVER=off）' : ''}\n`,
+);
+// 这些被打断、又没有交卷内容的，只列出来：不 hub_send、不 spawn，主脑自己决定续跑还是取消。
+if (recovered.skipped.length) {
+	process.stdout.write(`[hub] 重启打断且没交卷（不自动处理）：${recovered.skipped.join('、')}\n`);
+}
+if (recovered.deferred.length) {
+	process.stdout.write(`[hub] 超出单次启动归一上限、这轮没处理：${recovered.deferred.join('、')}\n`);
 }
 // 预约唤醒（wake_me）：重启后把磁盘上的记录读回来，到点在原会话里起一轮。
 // 它只用到会话层（registry / wire / prompt），所以接在 engine 侧，不进中枢。
