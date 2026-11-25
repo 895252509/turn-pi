@@ -617,6 +617,9 @@ export async function transition(
 	const current = index!.get(id);
 	if (!current) throw hubError('E_NOT_FOUND', `任务不存在：${id}`);
 	assertTransition(current.status, next);
+	// 进终态时先把正在跑的这一轮结算掉：cancel / abort 走不到 turn-settled，漏了这里
+	// activeMs 就停在 0，tokens/分钟 跟着失真。非终态迁移不动它（那一轮还在跑）。
+	const settle = isTerminal(next) && current.turnStartedAt ? settleTurn(current, now) : null;
 	const task: Task = {
 		...current,
 		...patch,
@@ -625,6 +628,7 @@ export async function transition(
 		createdAt: current.createdAt,
 		startedAt: next === 'running' && !current.startedAt ? now : current.startedAt,
 		endedAt: isTerminal(next) ? now : null,
+		...(settle ?? {}),
 	};
 	const saved = await saveTask(task);
 	// 终态写一行效率统计（`metrics.ts` 按 taskId 幂等）；统计写不进去不能挡住状态机。
@@ -646,16 +650,25 @@ export async function startTurn(taskId: string, at = Date.now()): Promise<void> 
 	await saveTask({ ...task, turnStartedAt: at });
 }
 
+/**
+ * 结算当前这一轮：把 `turnStartedAt → at` 并进 activeMs，并清掉起跑时间。
+ * `endTurn` 与「迁移进终态」共用这一份口径；没有在跑的轮次时 elapsed 记 0（幂等）。
+ */
+function settleTurn(
+	task: Pick<Task, 'activeMs' | 'turnStartedAt'>,
+	at: number,
+): Pick<Task, 'activeMs' | 'turnStartedAt'> {
+	const base = Math.max(0, task.activeMs ?? 0);
+	const elapsed = task.turnStartedAt ? Math.max(0, at - task.turnStartedAt) : 0;
+	return { activeMs: base + elapsed, turnStartedAt: null };
+}
+
 /** 一轮结束：把这一轮的时长并进 activeMs。没在跑就什么都不做。 */
 export async function endTurn(taskId: string, at = Date.now()): Promise<void> {
 	await ensureLoaded();
 	const task = index!.get(taskId);
 	if (!task || !task.turnStartedAt) return;
-	await saveTask({
-		...task,
-		activeMs: task.activeMs + Math.max(0, at - task.turnStartedAt),
-		turnStartedAt: null,
-	});
+	await saveTask({ ...task, ...settleTurn(task, at) });
 }
 
 /** 只改字段、不动状态；给 waitingOn 这类「不是状态迁移」的补齐用。 */

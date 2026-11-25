@@ -201,7 +201,7 @@ export interface MetricBucket {
 	tokensMean: number | null;
 	/** calls 每行都有（0 也是事实），按全部行平均。 */
 	callsMean: number | null;
-	/** activeMs 每行都有，按全部行平均。 */
+	/** 只按 activeMs > 0 的行平均（0 / 缺值不进分母，那种行等于没测到）。 */
 	activeMsMean: number | null;
 	/** token 总和 / 这些行 active 分钟之和。 */
 	tokensPerMinute: number | null;
@@ -242,6 +242,7 @@ function bucketize(rows: readonly MetricRow[], dim: MetricDimension): MetricBuck
 		let activeWithTokens = 0;
 		let calls = 0;
 		let activeMs = 0;
+		let activeRows = 0;
 		let rejects = 0;
 		let done = 0;
 		let failed = 0;
@@ -249,6 +250,8 @@ function bucketize(rows: readonly MetricRow[], dim: MetricDimension): MetricBuck
 		for (const row of list) {
 			const tokens = Number.isFinite(row.tokens) ? Number(row.tokens) : null;
 			const rowActive = Number.isFinite(row.activeMs) ? Number(row.activeMs) : 0;
+			// activeMs = 0 是「没测到」（旧数据 / 还没结算），和缺值一样不进均值。
+			const hasActive = rowActive > 0;
 			const rowCalls = Number.isFinite(row.calls) ? Number(row.calls) : 0;
 			if (tokens != null) {
 				tokenSum += tokens;
@@ -256,7 +259,10 @@ function bucketize(rows: readonly MetricRow[], dim: MetricDimension): MetricBuck
 				activeWithTokens += rowActive;
 			}
 			calls += rowCalls;
-			activeMs += rowActive;
+			if (hasActive) {
+				activeMs += rowActive;
+				activeRows += 1;
+			}
 			rejects += Number.isFinite(row.rejects) ? Number(row.rejects) : 0;
 			if (row.status === 'done') done += 1;
 			else if (row.status === 'failed') failed += 1;
@@ -272,7 +278,7 @@ function bucketize(rows: readonly MetricRow[], dim: MetricDimension): MetricBuck
 			tokens: tokenRows ? tokenSum : null,
 			tokensMean: mean(tokenSum, tokenRows),
 			callsMean: mean(calls, list.length),
-			activeMsMean: mean(activeMs, list.length),
+			activeMsMean: mean(activeMs, activeRows),
 			tokensPerMinute:
 				tokenRows && activeWithTokens > 0 ? tokenSum / (activeWithTokens / 60_000) : null,
 			rejects,
