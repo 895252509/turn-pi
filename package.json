@@ -77,7 +77,8 @@
 		"check:mcp": "node scripts/check-mcp.mjs",
 		"check:credentials": "node scripts/check-credentials.mjs",
 		"check:credential-policy": "node scripts/check-credential-policy.mjs",
-		"check:worktree-guidance": "node scripts/check-worktree-guidance.mjs"
+		"check:worktree-guidance": "node scripts/check-worktree-guidance.mjs",
+		"check:hub-clean": "node scripts/check-hub-clean.mjs"
 	},
 	"dependencies": {
 		"@codemirror/language": "^6.13.1",
