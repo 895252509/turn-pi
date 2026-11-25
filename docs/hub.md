@@ -133,6 +133,9 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 - **验证命令**：计划步骤的 `verify` 优先，其次是全局 `PI_HUB_VERIFY_CMD`；两者都没有就跳过（服务端猜不到你的测试怎么跑）。失败挂决策（重试 / 人工 / 放弃）。
 - **证据机检**（`evidence`）：`kind=file` 的证据会真的打开文件核——文件在不在、`line` 在不在范围内、`contains` 在不在那一行。它只做「便宜且确定」的那半，语义判断仍归主脑。
+  **路径白名单**：证据路径要落在工作区/worktree 内，**或**落在允许的运行目录内。缺省是 `/runtime`、`/sessions`，用 `PI_HUB_EVIDENCE_ROOTS`（冒号或逗号分隔）覆盖；比较前两边都 `resolve()`，所以容器内是 `/runtime`、宿主机是别的路径也不会判错。
+  为什么运行目录里的证据是合法的：`PI_RUNTIME_DIR` / `PI_SESSION_DIR` 是 bind mount，物理上就不在工作区里；跨挂载任务的证据只能写这些路径，旧规则会把它们全判成越界。越界文案单独写成「路径跑出了工作区（也不在允许的运行目录内）」，跟配置缺失区分开。
+  放宽的只有路径这一条：白名单命中的证据照样要过普通文件、≤2MB、行号范围、`contains` 检查。
   **对不上 = 警告不阻塞**：任务照常往 `done` 走，前三条原因写成 `task.result.warning`（`closing.data.warning` 也留一份），`hub_accept` 的回复与 `hub_status` 里都带出来，**不把任务从 reported 掉进 blocked**。
   为什么：以前失败落 `blocked`，主脑又被预算/状态机卡住，最后只能 cancel 一个已经干完的活。机检只是提醒，收不收归主脑。
   区别对待：`verify` 命令跑失败仍然是真失败（挂决策卡），两者不走同一条路。
