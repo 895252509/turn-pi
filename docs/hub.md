@@ -132,7 +132,10 @@ interrupted|blocked ──hub_send / resume──▶ running
 步骤：`freeze → verify → evidence → merge → remove → memory → archive`（git 开发任务跳过 `merge`）。
 
 - **验证命令**：计划步骤的 `verify` 优先，其次是全局 `PI_HUB_VERIFY_CMD`；两者都没有就跳过（服务端猜不到你的测试怎么跑）。失败挂决策（重试 / 人工 / 放弃）。
-- **证据机检**（`evidence`）：`kind=file` 的证据会真的打开文件核——文件在不在、`line` 在不在范围内、`contains` 在不在那一行。任何一条不过就落 `blocked` 并列出前三条原因（worktree 留着，主脑 `hub_send` 让 worker 改完再交卷）。它只做「便宜且确定」的那半，语义判断仍归主脑。
+- **证据机检**（`evidence`）：`kind=file` 的证据会真的打开文件核——文件在不在、`line` 在不在范围内、`contains` 在不在那一行。它只做「便宜且确定」的那半，语义判断仍归主脑。
+  **对不上 = 警告不阻塞**：任务照常往 `done` 走，前三条原因写成 `task.result.warning`（`closing.data.warning` 也留一份），`hub_accept` 的回复与 `hub_status` 里都带出来，**不把任务从 reported 掉进 blocked**。
+  为什么：以前失败落 `blocked`，主脑又被预算/状态机卡住，最后只能 cancel 一个已经干完的活。机检只是提醒，收不收归主脑。
+  区别对待：`verify` 命令跑失败仍然是真失败（挂决策卡），两者不走同一条路。
 - `PI_HUB_CLOSING_MERGE=off`：只冻结与记账，不合并不删 worktree——出事时的熔断，现场留着给人看。
 
 `remove` 只在**真的合过**之后才删树；树如果还被别的活任务用着（委托解冲突的子任务与父任务共用一棵），先保留。

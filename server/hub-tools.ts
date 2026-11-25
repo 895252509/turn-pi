@@ -935,7 +935,10 @@ export function createHubTools(host: HubToolHost) {
 				return text(`已打回：${task.id}（第 ${task.rejects} 次），反馈已投递给 worker。`);
 			}
 			const task = await acceptTask(taskId, { sessionId: host.sessionId });
-			return text(`已验收：${task.id}（${task.status}）。记忆已写入本岗位。`);
+			// 机检有出入但不拦收尾时，这里必须把它说出来：不然主脑只看到「已验收」，
+			// 把一条错证据当成核过的（以前失败直接进 blocked，现在改成警告）。
+			const warning = task.result?.warning ? `\n警告：${task.result.warning}` : '';
+			return text(`已验收：${task.id}（${task.status}）。记忆已写入本岗位。${warning}`);
 		},
 	};
 

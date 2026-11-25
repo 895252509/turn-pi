@@ -132,7 +132,10 @@ function parseRef(ref: string): { path: string; line?: number } {
  * 真发生过「行号在范围内但指向另一行」（worker 写 493、主脑记成 495）。这里做三件事：
  * 文件在不在、行号在不在范围内、声明的 `contains` 在不在那一行里。更贵的语义判断仍归主脑。
  *
- * 失败落 `blocked`（不落 failed）：worktree 还在，主脑 hub_send 让 worker 修正证据再交卷即可。
+ * 失败**不拦收尾**：只把一条 `warning` 写到 `task.result`（和 `closing.data`），任务照常往 done 走。
+ * 以前失败落 `blocked`，整个任务从「已交卷」掉进 blocked，主脑又被预算/状态机卡住，
+ * 最后只能 cancel 一个已经干完的活（实跑里一天两次）。活是不是真白干，归主脑验收时判断。
+ * 两者区别要保住：`verify` 命令跑失败仍然是真失败（挂决策卡），不跟这里混。
  */
 export const evidenceStep: ClosingStep = {
 	name: 'evidence',
@@ -181,9 +184,13 @@ export const evidenceStep: ClosingStep = {
 			checked += 1;
 		}
 		if (!problems.length) return { kind: 'done', data: { evidence: `${checked} 条通过` } };
+		// 对不上只提醒：活已经干完，自述里一条证据写错不该把任务判死。
+		const warning = `证据核对失败（${problems.length}/${items.length}）：${clip(problems.slice(0, 3).join('；'), 280)}`;
+		if (task.result) await patchTask(task.id, { result: { ...task.result, warning } });
+		process.stderr.write(`[hub] 证据核对有出入（${task.id}）：${clip(warning, 280)}\n`);
 		return {
-			kind: 'blocked',
-			reason: `证据核对失败（${problems.length}/${items.length}）：${clip(problems.slice(0, 3).join('；'), 280)}`,
+			kind: 'done',
+			data: { evidence: `核对未通过（${problems.length}/${items.length}），已改为警告`, warning },
 		};
 	},
 };
