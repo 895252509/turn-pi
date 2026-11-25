@@ -12,14 +12,25 @@
  *
  * P1 起 `rootPlanId` / `createdBy` / `context` / `override` 只是**记录 + 派生**：
  * 树和派生状态见 `plan-derive.ts` / `plan-tree.ts`，写入路径不变（`hub_plan update` 仍能手写）。
+ *
+ * P1.5 起计划有**终态**（`close`）：关闭是显式动作（`closePlan`），关闭后一律只读；
+ * 计划不是可生长的树——要接着干请新开计划并 `supersedesPlanId` 指过来，没有「复活」。
  */
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PLANS_DIR } from '../paths.ts';
+import { planDerivedStatus, planNeedsClose } from './plan-derive.ts';
+import type { TaskStatusLookup } from './plan-derive.ts';
+import { appendInbox } from './inbox.ts';
+import { getTask } from './task-store.ts';
 import { clip, hubError, isPlanId, isTaskId, newPlanId, positiveInt } from './util.ts';
 
 export type PlanDelivery = 'git' | 'shared';
 export type PlanStatus = 'active' | 'done' | 'blocked' | 'cancelled';
+/** 关闭时给的**判断**（跟 `derivedAtClose` 的事实分开留痕）。 */
+export type PlanOutcome = 'done' | 'blocked' | 'cancelled';
+/** 谁关的：主脑 / 人 / 干活的那班（worker 只能关自己的子计划）。 */
+export type PlanClosedBy = 'main' | 'user' | 'worker';
 export type PlanStepStatus = 'pending' | 'ready' | 'running' | 'awaiting_accept' | 'done' | 'blocked' | 'skipped';
 export type PlanStepKind =
 	| 'dispatch'
@@ -98,6 +109,19 @@ export interface HubPlanStep {
 	note: string;
 }
 
+/**
+ * 计划终态。`outcome` 是**判断**（主脑/人决定这件事算什么结果），
+ * `derivedAtClose` 是**事实**（关的那一刻派生值是多少）——两个都要留，别互相冒充。
+ */
+export interface PlanClose {
+	outcome: PlanOutcome;
+	reason: string;
+	evidence: string[];
+	derivedAtClose: PlanStatus;
+	by: PlanClosedBy;
+	at: number;
+}
+
 export interface HubPlan {
 	v: 1;
 	id: string;
@@ -108,6 +132,14 @@ export interface HubPlan {
 	steps: HubPlanStep[];
 	createdAt: number;
 	updatedAt: number;
+	/** 终态；`null` = 还活着。活着随便改，关了只读。 */
+	close: PlanClose | null;
+	/** 接替哪个**已关闭**的计划（历史链接，不是子计划：树里不当子节点）。 */
+	supersedesPlanId: string | null;
+	/** 乐观锁版本号：每次写盘 +1；`hub_plan update` 带 `rev` 时对不上就报 E_PLAN_STALE。 */
+	rev: number;
+	/** 「已完成未关闭」提示只提一次的去重标记（绝不据此自动关闭）。 */
+	nudgeAt: number | null;
 	/** 子计划：父计划 / 父步骤；null = 顶层。 */
 	parentPlanId: string | null;
 	parentStepId: string | null;
@@ -123,6 +155,7 @@ export interface HubPlan {
 
 const DELIVERIES: readonly PlanDelivery[] = ['git', 'shared'];
 const PLAN_STATUSES: readonly PlanStatus[] = ['active', 'done', 'blocked', 'cancelled'];
+const PLAN_OUTCOMES: readonly PlanOutcome[] = ['done', 'blocked', 'cancelled'];
 const STEP_STATUSES: readonly PlanStepStatus[] = [
 	'pending',
 	'ready',
@@ -151,6 +184,15 @@ export function isPlanDelivery(value: unknown): value is PlanDelivery {
 
 export function isPlanStatus(value: unknown): value is PlanStatus {
 	return typeof value === 'string' && (PLAN_STATUSES as readonly string[]).includes(value);
+}
+
+export function isPlanOutcome(value: unknown): value is PlanOutcome {
+	return typeof value === 'string' && (PLAN_OUTCOMES as readonly string[]).includes(value);
+}
+
+/** 关了没有。判断一律走它，别各处自己 `plan.close !== null`。 */
+export function isPlanClosed(plan: HubPlan): boolean {
+	return Boolean(plan.close);
 }
 
 export function isPlanStepStatus(value: unknown): value is PlanStepStatus {
@@ -263,6 +305,8 @@ export interface CreatePlanInput {
 	/** 上下文快照；只补调用方给的字段，`baseCommit` 不会被现取 HEAD 覆盖。 */
 	context?: Partial<PlanContext> | null;
 	template?: string | null;
+	/** 接替哪个已关闭的计划（历史链接，不建父子关系）。 */
+	supersedesPlanId?: string | null;
 }
 
 export interface UpdatePlanInput {
@@ -275,11 +319,27 @@ export interface UpdatePlanInput {
 	note?: string;
 	acceptance?: string[];
 	verify?: string;
+	/** 乐观锁：带了就与磁盘 rev 对比，不符报 E_PLAN_STALE；不带保持旧行为。 */
+	rev?: number;
+}
+
+export interface ClosePlanInput {
+	outcome: PlanOutcome;
+	reason: string;
+	evidence?: unknown;
+	/** 谁在关；默认 main。worker 只能关自己的子计划。 */
+	by?: PlanClosedBy;
+	/** 谁在调：`by=worker` / `by=main` 时用它判「是不是自己的计划」。 */
+	actorSessionId?: string | null;
+	rev?: number;
+	now?: number;
 }
 
 export interface PlanView extends Omit<HubPlan, 'steps'> {
 	steps: HubPlanStep[];
 	progress: { done: number; total: number };
+	/** 关了没有（= `close !== null`）：展示用，免得每个调用方自己判。 */
+	closed: boolean;
 }
 
 function planPath(id: string): string {
@@ -385,6 +445,20 @@ function defaultMaxFanout(): number {
 	return positiveInt(process.env.PI_HUB_PLAN_MAX_FANOUT, 4);
 }
 
+function normalizeClose(raw: any): PlanClose | null {
+	if (!raw || typeof raw !== 'object') return null;
+	if (!isPlanOutcome(raw.outcome)) return null;
+	return {
+		outcome: raw.outcome,
+		reason: clip(String(raw.reason ?? ''), 1000),
+		evidence: stringList(raw.evidence, 20, 300),
+		// 旧记录缺 derivedAtClose 时给 active：宁可标「未知」也不要编一个 done。
+		derivedAtClose: isPlanStatus(raw.derivedAtClose) ? raw.derivedAtClose : 'active',
+		by: raw.by === 'user' || raw.by === 'worker' ? raw.by : 'main',
+		at: Number(raw.at) || 0,
+	};
+}
+
 function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	if (raw.id !== expectedId || !isPlanId(raw.id)) return undefined;
@@ -405,6 +479,10 @@ function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 		steps: steps as HubPlanStep[],
 		createdAt: Number(raw.createdAt) || Date.now(),
 		updatedAt: Number(raw.updatedAt) || Number(raw.createdAt) || Date.now(),
+		close: normalizeClose(raw.close),
+		supersedesPlanId: isPlanId(raw.supersedesPlanId) ? raw.supersedesPlanId : null,
+		rev: Number.isFinite(Number(raw.rev)) && Number(raw.rev) >= 1 ? Math.trunc(Number(raw.rev)) : 1,
+		nudgeAt: Number(raw.nudgeAt) || null,
 		parentPlanId: isPlanId(raw.parentPlanId) ? raw.parentPlanId : null,
 		parentStepId: typeof raw.parentStepId === 'string' && raw.parentStepId ? raw.parentStepId : null,
 		// 旧计划没存 rootPlanId：按「自己就是根」读（回填脚本会把有父的修正掉）。
@@ -455,6 +533,8 @@ function enqueueWrite(work: () => Promise<void>): Promise<void> {
 async function savePlan(plan: HubPlan): Promise<HubPlan> {
 	const snapshot: HubPlan = {
 		...plan,
+		// 每次写盘 rev +1：乐观锁靠它判断「你读到的版本是不是已经被别人改过」。
+		rev: Number.isFinite(plan.rev) ? Math.trunc(plan.rev) + 1 : 1,
 		steps: plan.steps.map((step) => ({ ...step, taskIds: [...step.taskIds] })),
 	};
 	// 写盘只写 taskIds；taskId 是读旧数据时的兼容字段，不再落盘。
@@ -565,6 +645,26 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	if (parentPlanId && !isPlanId(parentPlanId)) throw hubError('E_PLAN_PARENT', `父计划 id 不合法：${parentPlanId}`);
 	const parent = parentPlanId ? index!.get(parentPlanId) : undefined;
 	if (parentPlanId && !parent) throw hubError('E_PLAN_PARENT', `父计划不存在：${parentPlanId}`);
+	// 关闭后一律只读：不许再挂子计划（计划不是可生长的树，要接着干请新开计划）。
+	if (parent && isPlanClosed(parent)) {
+		throw hubError(
+			'E_PLAN_CLOSED',
+			`父计划 ${parent.id} 已关闭（${parent.close?.outcome}）：不能再挂子计划；要接着干请新开计划并 supersedes 指过去`,
+		);
+	}
+	// supersedesPlanId 只是历史链接：目标必须存在且已关闭，建新计划接替它。
+	const supersedesPlanId = input.supersedesPlanId ? String(input.supersedesPlanId).trim() : null;
+	if (supersedesPlanId) {
+		if (!isPlanId(supersedesPlanId)) throw hubError('E_PLAN_SUPERSEDES', `supersedes 的目标 id 不合法：${supersedesPlanId}`);
+		const target = index!.get(supersedesPlanId);
+		if (!target) throw hubError('E_PLAN_SUPERSEDES', `supersedes 的目标计划不存在：${supersedesPlanId}`);
+		if (!isPlanClosed(target)) {
+			throw hubError(
+				'E_PLAN_SUPERSEDES',
+				`supersedes 的目标计划 ${supersedesPlanId} 还没关闭；旧计划没关就不算「接着干」，先 hub_plan close 它`,
+			);
+		}
+	}
 	if (parent && parentStepId && !parent.steps.some((step) => step.id === parentStepId)) {
 		throw hubError('E_PLAN_PARENT', `父计划 ${parent.id} 没有步骤：${parentStepId}`);
 	}
@@ -610,6 +710,11 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		steps: buildSteps(input.delivery, input.steps),
 		createdAt: now,
 		updatedAt: now,
+		close: null,
+		supersedesPlanId,
+		// savePlan 会 +1：新建的计划落到盘上是 rev 1。
+		rev: 0,
+		nudgeAt: null,
 		parentPlanId,
 		parentStepId,
 		rootPlanId: parent ? parent.rootPlanId : id,
@@ -654,14 +759,37 @@ function recomputeStatus(plan: HubPlan): PlanStatus {
 	return 'active';
 }
 
+/** 乐观锁：带了 rev 就必须与当前一致（不带保持旧行为，兼容老调用方）。 */
+function assertRev(plan: HubPlan, rev: number | undefined): void {
+	if (rev === undefined || rev === null) return;
+	if (!Number.isFinite(Number(rev))) {
+		throw hubError('E_PLAN_STALE', `rev 必须是数字；计划 ${plan.id} 当前 rev=${plan.rev}`);
+	}
+	if (Math.trunc(Number(rev)) !== plan.rev) {
+		throw hubError(
+			'E_PLAN_STALE',
+			`计划 ${plan.id} 已被其他写入改过（磁盘 rev=${plan.rev}，你给的 rev=${Number(rev)}）；先 hub_plan read 拿最新 rev 再改`,
+		);
+	}
+}
+
 /**
  * 主脑显式更新。计划状态由「步骤都完成」推导，但这个推导只在主脑调用
  * `hub_plan update` 时发生——不是状态钩子，也不是工具副作用。
+ *
+ * 关闭后一律只读（E_PLAN_CLOSED）：终态是历史，改历史等于让两个人对同一段过去各说一套。
  */
 export async function updatePlan(id: string, input: UpdatePlanInput): Promise<HubPlan> {
 	await ensurePlansLoaded();
 	const current = index!.get(id);
 	if (!current) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${id}`);
+	if (isPlanClosed(current)) {
+		throw hubError(
+			'E_PLAN_CLOSED',
+			`计划 ${id} 已关闭（${current.close?.outcome}）；关闭后一律只读（含 note / acceptance / verify）。要接着干请新开计划`,
+		);
+	}
+	assertRev(current, input.rev);
 	const now = Date.now();
 	const plan: HubPlan = { ...current, steps: current.steps.map((step) => ({ ...step })) };
 
@@ -714,6 +842,125 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 	return savePlan(plan);
 }
 
+/** 计划绑定的任务状态：派生值的唯一输入（`read` 与 `close` 共用）。 */
+export async function planTaskStatuses(plan: HubPlan): Promise<TaskStatusLookup> {
+	const statuses: TaskStatusLookup = new Map();
+	for (const step of plan.steps) {
+		for (const id of step.taskIds) {
+			const task = await getTask(id).catch(() => undefined);
+			if (task) statuses.set(task.id, task.status);
+		}
+	}
+	return statuses;
+}
+
+/** 当前派生值（需要读任务）。关计划时把它当**事实**记下。 */
+export async function currentDerivedStatus(plan: HubPlan): Promise<PlanStatus> {
+	const statuses = await planTaskStatuses(plan);
+	return planDerivedStatus(plan, statuses).status;
+}
+
+/**
+ * 关计划（P1.5）：显式动作，不自动发生。
+ *
+ * 不满足就拒绝，而不是「顺手帮你关」：
+ *  - 已经关了 → `E_PLAN_CLOSED`（关了就是历史）；
+ *  - 子计划还有没终态的 → `E_PLAN_OPEN_CHILDREN`（父计划不能越过它）；
+ *  - worker 关父（顶层）计划 / 关别人的子计划 → `E_PLAN_FORBIDDEN`（只能关自己的子计划）。
+ *
+ * `outcome` 是判断，`derivedAtClose` 是关那一刻的事实，两个都落盘。
+ */
+export async function closePlan(id: string, input: ClosePlanInput): Promise<HubPlan> {
+	await ensurePlansLoaded();
+	const current = index!.get(id);
+	if (!current) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${id}`);
+	if (isPlanClosed(current)) {
+		throw hubError(
+			'E_PLAN_CLOSED',
+			`计划 ${id} 已经关闭（${current.close?.outcome}）；关闭后只读，要接着干请新开计划并 supersedes 指过去`,
+		);
+	}
+	assertRev(current, input.rev);
+	if (!isPlanOutcome(input.outcome)) {
+		throw hubError('E_PLAN_CLOSE', `关闭计划要给 outcome（done / blocked / cancelled）：收到 ${String(input.outcome)}`);
+	}
+	const reason = clip(String(input.reason ?? ''), 1000);
+	if (!reason.trim()) {
+		throw hubError('E_PLAN_CLOSE', `关闭计划要写 reason（为什么算 done/blocked/cancelled，靠什么判断的）`);
+	}
+	const by: PlanClosedBy = input.by === 'user' ? 'user' : input.by === 'worker' ? 'worker' : 'main';
+	const actor = String(input.actorSessionId ?? '').trim();
+	if (by === 'worker') {
+		// worker 只能关自己的子计划：父（顶层）计划没有别人替它收口的余地。
+		if (!current.parentPlanId) {
+			throw hubError(
+				'E_PLAN_FORBIDDEN',
+				`worker 只能关自己的子计划：${id} 是顶层计划，关它由它的主脑或人来做`,
+			);
+		}
+		if (!actor || current.parentSessionId !== actor) {
+			throw hubError('E_PLAN_FORBIDDEN', `worker 只能关自己的子计划：${id} 属于会话 ${current.parentSessionId}`);
+		}
+	} else if (by === 'main' && actor && current.parentSessionId !== actor) {
+		throw hubError('E_PLAN_FORBIDDEN', `只能关自己主脑会话的计划：${id} 属于 ${current.parentSessionId}`);
+	}
+	const openChildren = [...index!.values()].filter((plan) => plan.parentPlanId === id && !isPlanClosed(plan));
+	if (openChildren.length) {
+		throw hubError(
+			'E_PLAN_OPEN_CHILDREN',
+			`子计划还没终态：${openChildren.map((plan) => plan.id).join('、')}；先关子计划（或它们自己关）再关父计划 ${id}`,
+		);
+	}
+	const now = input.now ?? Date.now();
+	const derivedAtClose = await currentDerivedStatus(current);
+	return savePlan({
+		...current,
+		steps: current.steps.map((step) => ({ ...step })),
+		close: {
+			outcome: input.outcome,
+			reason,
+			evidence: stringList(input.evidence, 20, 300),
+			derivedAtClose,
+			by,
+			at: now,
+		},
+		updatedAt: now,
+	});
+}
+
+/**
+ * 「已完成未关闭」提示：启动时扫一次，在派活者收件箱留一条，**只提一次**
+ * （`plan.nudgeAt` 去重，跟任务的 `nudgedAt` 一个写法）。
+ *
+ * 绝不自动关闭：`outcome` 是判断，服务没有这个判断能力。
+ * 返回本轮提醒到的计划 id（测试与启动日志都用它）。
+ */
+export async function nudgeClosablePlans(now = Date.now()): Promise<string[]> {
+	await ensurePlansLoaded();
+	const nudged: string[] = [];
+	for (const plan of [...index!.values()]) {
+		if (isPlanClosed(plan) || plan.nudgeAt) continue;
+		const statuses = await planTaskStatuses(plan);
+		const derived = planDerivedStatus(plan, statuses);
+		if (!planNeedsClose([...derived.steps.values()].map((item) => item.status))) continue;
+		await appendInbox(plan.parentSessionId, {
+			v: 2,
+			id: `msg-plan-closable-${plan.id}`,
+			kind: 'system',
+			seq: 0,
+			at: now,
+			text:
+				`计划 ${plan.id} 的步骤已全部完成，但还没关闭（不会自动关）：` +
+				`确定完成后 hub_plan close plan=${plan.id} outcome=done reason=...；` +
+				`关闭后只读，要接着干请新开计划并 supersedesPlanId 指过去。`,
+		}).catch(() => undefined);
+		// 只改 nudgeAt，不动 updatedAt / status：提示不是状态变化。
+		await savePlan({ ...plan, steps: plan.steps.map((step) => ({ ...step })), nudgeAt: now });
+		nudged.push(plan.id);
+	}
+	return nudged;
+}
+
 export function planView(plan: HubPlan): PlanView {
 	const done = plan.steps.filter((step) => step.status === 'done' || step.status === 'skipped').length;
 	return {
@@ -727,6 +974,7 @@ export function planView(plan: HubPlan): PlanView {
 			evidence: [...step.evidence],
 		})),
 		progress: { done, total: plan.steps.length },
+		closed: isPlanClosed(plan),
 	};
 }
 

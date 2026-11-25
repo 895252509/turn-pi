@@ -72,7 +72,8 @@ import { getWorktree, initWorktrees, listWorktrees, removeWorktree, worktreeStat
 import { ensureGitSafeDirectories } from './git-preflight.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import { initHub } from './hub/contracts.ts';
-import { listPlanViews } from './hub/plan-store.ts';
+import { createAutoSyncJob } from './hub/auto-sync.ts';
+import { listPlanViews, nudgeClosablePlans } from './hub/plan-store.ts';
 import { readPlanTree } from './hub/plan-tree.ts';
 import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
@@ -1720,6 +1721,13 @@ if (recovered.skipped.length) {
 if (recovered.deferred.length) {
 	process.stdout.write(`[hub] 超出单次启动归一上限、这轮没处理：${recovered.deferred.join('、')}\n`);
 }
+// 计划终态化提示（P1.5）：步骤全完成、却还没 close 的计划，在派活者收件箱里**提一次**
+// （plan.nudgeAt 去重）。绝不自动关闭：outcome 是判断，只有主脑 / 人能给。
+const closablePlans = await nudgeClosablePlans().catch((error) => {
+	process.stderr.write(`[hub] 待关闭计划扫描失败：${error instanceof Error ? error.message : String(error)}\n`);
+	return [] as string[];
+});
+process.stdout.write(`[hub] 已完成未关闭的计划：${closablePlans.length ? closablePlans.join('、') : '无'}\n`);
 // 预约唤醒（wake_me）：重启后把磁盘上的记录读回来，到点在原会话里起一轮。
 // 它只用到会话层（registry / wire / prompt），所以接在 engine 侧，不进中枢。
 await initWakeme({
@@ -1736,6 +1744,10 @@ startHubTicker(60_000, [
 	{ label: '决策 aging 提醒', run: () => ageDecisions() },
 	// 任务 aging：reported 等验收 / blocked 等续跑，卡久了在派活者收件箱留一条。
 	{ label: '任务 aging 提醒', run: () => ageTasks() },
+	// 工作区自动同步（P1.5）：base 落后远端时由服务自己 ff。必须在**不持有任何会话**的
+	// ticker 里做：ff 改 server/** 会触发 node --watch 重启，班次自己干必死。
+	// 开关 PI_HUB_AUTO_SYNC=0 / 间隔 PI_HUB_AUTO_SYNC_MS（每轮现读）。
+	createAutoSyncJob(),
 ]);
 registerJob(
 	createWorktreeGcJob({
