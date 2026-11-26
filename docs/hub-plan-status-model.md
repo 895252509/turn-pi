@@ -73,6 +73,12 @@ phase：没任务 = `idle`；全 `settled` = `settled`；其余 = `active`。
 `rejected` → active、`pending` → idle。`close.derivedAtClose` 就用这份快照
 （`{ phase, counts, steps }`），**值必须来自投影，不许手填**。
 
+**读路径同一套投影**：`/api/hub` 的 PlanView（`steps[].progress` / `steps[].acceptance`）与
+`hub_plan read`、tree API 用的是同一套投影（`plan-progress.ts` 的纯函数），视图层不另写算法，
+也不拿记录状态冒充进度。`plan-store.ts` 用 `planTaskLookup` 一次把任务表读成 map 再逐计划投影
+（不让每个 step 各查一遍）；老数据没有 `taskIds` / `history`、或任务已删时降级成 `idle`，
+缺 `acceptance` 时是 `pending`，接口不报错。
+
 ## 3. 判断层：`step.acceptance`
 
 ```ts
