@@ -40,13 +40,28 @@ interface HubTask {
 	isolation?: { mode: 'worktree' | 'shared'; reason: string; write: boolean; blockedBy?: string | null };
 }
 
+/** 步骤种类；P1 起扩到 9 种。运行时遇到未知值按原字符串降级，不要崩。 */
+type PlanStepKind =
+	| 'dispatch'
+	| 'develop'
+	| 'accept'
+	| 'merge'
+	| 'cleanup'
+	| 'review'
+	| 'investigate'
+	| 'verify'
+	| 'spike';
+
 interface HubPlanStep {
 	id: string;
 	title: string;
-	kind: 'dispatch' | 'develop' | 'accept' | 'merge' | 'cleanup';
+	kind: PlanStepKind | string;
 	owner: 'main' | 'worker' | 'system';
 	status: 'pending' | 'ready' | 'running' | 'awaiting_accept' | 'done' | 'blocked' | 'skipped';
+	/** 兼容字段：= `taskIds[0]`；旧后端 / 旧计划可能只有它。 */
 	taskId: string | null;
+	/** P1 起一个步骤可绑多个任务（扇出）；旧数据缺失时回退到 `taskId`。 */
+	taskIds?: string[];
 	dependsOn: string[];
 	/** 判据列表（怎么算过）。 */
 	criteria: string[];
@@ -165,6 +180,11 @@ const PLAN_STEP_KIND_LABELS: Record<string, string> = {
 	accept: '验收',
 	merge: '合并',
 	cleanup: '清理',
+	// P1 新增的四种 kind（完成判据见 docs/hub-plan-tree.md §4）。
+	review: '复核',
+	investigate: '调研',
+	verify: '校验',
+	spike: '试验',
 };
 
 const OUTCOME_LABELS: Record<string, string> = {
@@ -574,7 +594,8 @@ export function HubView() {
 										</header>
 										<ol className="hub-plan-steps">
 											{plan.steps.map((step) => {
-												const linked = step.taskId ? taskById.get(step.taskId) : undefined;
+												// 旧数据只有单个 taskId：按单元素数组处理；新数据用 taskIds（可扇出）。
+												const taskIds = step.taskIds?.length ? step.taskIds : step.taskId ? [step.taskId] : [];
 												return (
 													<li className={`hub-plan-step status-${step.status}`} key={step.id}>
 														<span className="hub-plan-dot" aria-hidden="true" />
@@ -599,18 +620,32 @@ export function HubView() {
 															{step.note ? (
 																<span className="hub-plan-step-meta">备注：{step.note}</span>
 															) : null}
-															{step.taskId ? (
+															{taskIds.length ? (
 																<span className="hub-plan-step-meta">
-																	任务：{step.taskId}
-																	{linked?.sessionId ? (
-																		<Button
-																			variant="unstyled"
-																			className="ghost"
-																			onClick={() => void openSession(linked.sessionId!)}
-																		>
-																			打开会话
-																		</Button>
-																	) : null}
+																	任务：
+																	{taskIds.map((id, index) => {
+																		const linked = taskById.get(id);
+																		return (
+																			<span className="hub-plan-step-task" key={`${id}-${index}`}>
+																				{index ? '、' : ''}
+																				<code className="hub-decision-task">{id}</code>
+																				{linked ? (
+																					<span className="hub-muted">
+																						（{STATUS_LABELS[linked.status] ?? linked.status}）
+																					</span>
+																				) : null}
+																				{linked?.sessionId ? (
+																					<Button
+																						variant="unstyled"
+																						className="ghost"
+																						onClick={() => void openSession(linked.sessionId!)}
+																					>
+																						打开会话
+																					</Button>
+																				) : null}
+																			</span>
+																		);
+																	})}
 																</span>
 															) : null}
 														</div>
