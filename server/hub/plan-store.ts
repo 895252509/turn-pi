@@ -545,8 +545,8 @@ function normalizeContext(raw: any, delivery: PlanDelivery): PlanContext | null 
 	};
 }
 
-/** 计划树的硬上限；env 每次调用现读（测试要能改）。 */
-function defaultMaxDepth(): number {
+/** 计划树的硬上限；env 每次调用现读（测试要能改）。导出给取消级联（P2d2）用同一个口径。 */
+export function defaultMaxDepth(): number {
 	return positiveInt(process.env.PI_HUB_PLAN_MAX_DEPTH, 2);
 }
 
