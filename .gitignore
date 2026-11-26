@@ -67,3 +67,6 @@ runtime/search-audit.jsonl.*
 sessions.bak.*/
 .scratch/
 *.bak.*
+
+# 旧运行产物备份（2026 迁移写在这里，76 个文件；不是源码）
+runtime/archive/
