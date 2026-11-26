@@ -35,6 +35,8 @@ export interface MetricRow {
 	stage: TaskStage;
 	planId: string | null;
 	stepId: string | null;
+	/** 沿 `parentPlanId` 链解析到顶：子计划的消耗归到这里；解析不出来时 = planId。 */
+	rootPlanId: string | null;
 	title: string;
 	status: TaskStatus;
 	depth: number;
@@ -68,8 +70,8 @@ function closingStepsOf(task: Task): ClosingStepMetric[] | undefined {
 	return steps.length ? steps : undefined;
 }
 
-/** 任务 → 一行。终态之外的调用由 `recordMetric` 挡掉。 */
-export function rowFromTask(task: Task, now = Date.now()): MetricRow {
+/** 任务 → 一行。终态之外的调用由 `recordMetric` 挡掉。`rootPlanId` 由调用方解析好传进来（缺省 = 自己）。 */
+export function rowFromTask(task: Task, now = Date.now(), rootPlanId: string | null = task.planId): MetricRow {
 	const endedAt = task.endedAt ?? now;
 	const activeMs =
 		Math.max(0, task.activeMs ?? 0) + (task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0);
@@ -83,6 +85,7 @@ export function rowFromTask(task: Task, now = Date.now()): MetricRow {
 		stage: task.stage,
 		planId: task.planId,
 		stepId: task.stepId,
+		rootPlanId,
 		title: task.title,
 		status: task.status,
 		depth: task.depth,
@@ -141,6 +144,33 @@ async function readAllLines(): Promise<string> {
 }
 
 /**
+ * 根计划解析器：真正的实现是 `plan-store.ts` 的 `rootPlanIdFor`（同步读内存索引）。
+ *
+ * 这里用**动态 import**：`task-store.ts` 已经静态 import 本模块，本模块若再静态 import
+ * `plan-store.ts`（它也 import task-store）就在运行期成环；动态 import 发生在调用时，
+ * 那时三个模块都已初始化完，环就绕开了。拿不到就退化成「根 = 自己」。
+ */
+let planStorePromise: Promise<typeof import('./plan-store.ts') | null> | null = null;
+
+async function rootPlanIdOf(planId: string | null): Promise<string | null> {
+	if (!planId) return null;
+	planStorePromise ??= import('./plan-store.ts')
+		.then(async (mod) => {
+			await mod.ensurePlansLoaded();
+			return mod;
+		})
+		.catch(() => null);
+	const mod = await planStorePromise;
+	if (!mod) return null;
+	try {
+		return mod.rootPlanIdFor(planId);
+	} catch {
+		// 解析只是记账的加成，坏了不能挡住状态机。
+		return null;
+	}
+}
+
+/**
  * 终态任务记一行。返回 false = 不是终态或已经记过（幂等）。
  * 写盘失败抛出：调用方（`transition`）只记一条警告，不能让统计挡住状态机。
  */
@@ -151,8 +181,9 @@ export async function recordMetric(task: Task, now = Date.now()): Promise<boolea
 	// 先占位再写：并发两次终态迁移也只写一行。
 	known!.add(task.id);
 	try {
+		const rootPlanId = await rootPlanIdOf(task.planId);
 		await mkdir(dirname(METRICS_FILE), { recursive: true });
-		await appendFile(METRICS_FILE, `${JSON.stringify(rowFromTask(task, now))}\n`, 'utf8');
+		await appendFile(METRICS_FILE, `${JSON.stringify(rowFromTask(task, now, rootPlanId ?? task.planId))}\n`, 'utf8');
 	} catch (error) {
 		known!.delete(task.id);
 		throw error;
@@ -181,6 +212,8 @@ export async function readMetrics(options: ReadMetricsOptions = {}): Promise<{ r
 			skipped += 1;
 			continue;
 		}
+		// 旧行没有 rootPlanId：读作「根 = 自己」（planId 也没有就是 null）。**不重写历史行**。
+		if (typeof row.rootPlanId !== 'string' || !row.rootPlanId) row.rootPlanId = row.planId ?? null;
 		if (options.since != null && (row.endedAt ?? row.createdAt ?? 0) < options.since) continue;
 		rows.push(row);
 	}
@@ -208,7 +241,7 @@ export interface MetricBucket {
 	rejects: number;
 }
 
-export type MetricDimension = 'agent' | 'stage' | 'stepId' | 'planId';
+export type MetricDimension = 'agent' | 'stage' | 'stepId' | 'planId' | 'rootPlanId';
 
 export interface MetricsSummary {
 	total: number;
@@ -216,6 +249,7 @@ export interface MetricsSummary {
 	stage: MetricBucket[];
 	stepId: MetricBucket[];
 	planId: MetricBucket[];
+	rootPlanId: MetricBucket[];
 }
 
 function dimKey(row: MetricRow, dim: MetricDimension): string {
@@ -288,7 +322,7 @@ function bucketize(rows: readonly MetricRow[], dim: MetricDimension): MetricBuck
 	return buckets.sort((a, b) => b.tasks - a.tasks || a.key.localeCompare(b.key));
 }
 
-/** 四维聚合：agent(CARD) / stage / stepId / planId。 */
+/** 五维聚合：agent(CARD) / stage / stepId / planId / rootPlanId（子计划归到根）。 */
 export function summarize(rows: readonly MetricRow[]): MetricsSummary {
 	return {
 		total: rows.length,
@@ -296,5 +330,6 @@ export function summarize(rows: readonly MetricRow[]): MetricsSummary {
 		stage: bucketize(rows, 'stage'),
 		stepId: bucketize(rows, 'stepId'),
 		planId: bucketize(rows, 'planId'),
+		rootPlanId: bucketize(rows, 'rootPlanId'),
 	};
 }

@@ -669,6 +669,41 @@ export async function ensurePlansLoaded(): Promise<void> {
 	await loading;
 }
 
+/**
+ * 沿 `parentPlanId` 链解析顶层计划 id——**同步、只读内存索引**（效率统计记账用）。
+ *
+ * 为什么不用存下的 `plan.rootPlanId`：那是创建时的快照，回填脚本 / 手改过父链之后就对不上了；
+ * 记账要的是「现在这条链的顶」，所以真走一遍父链。
+ *
+ * 三条保护（脏数据不能把报表拖死）：
+ *  - 索引没加载 / 计划不存在 → `null`，调用方自己退回「根 = 自己」（`planId`）；
+ *  - 环（A→B→A、自己指自己）→ visited 命中就停在当前节点，不抛、不死循环；
+ *  - 深度上限与 `defaultMaxDepth()` 同量级（树本来就很浅），超限停在能到的最外层。
+ *
+ * 关闭状态**不参与**判断：关闭只写 `close`，父子关系一直在。
+ */
+export function rootPlanIdFor(planId: string): string | null {
+	if (!isPlanId(planId) || !index) return null;
+	let current = planId;
+	const visited = new Set<string>([planId]);
+	for (let hops = 0; hops < maxRootHops(); hops += 1) {
+		const plan = index.get(current);
+		// 起点就不认识 → null；父链中间那段不认识 → 按记录到的那个父 id 归（比退回自己更接近真相）。
+		if (!plan) return current === planId ? null : current;
+		const parentId = plan.parentPlanId;
+		if (!parentId) return current;
+		if (visited.has(parentId)) return current;
+		visited.add(parentId);
+		current = parentId;
+	}
+	return current;
+}
+
+/** 父链解析的深度硬上限：跟 `defaultMaxDepth()` 同量级，只兜脏数据，不是业务限制。 */
+function maxRootHops(): number {
+	return Math.max(8, defaultMaxDepth() * 4);
+}
+
 function enqueueWrite(work: () => Promise<void>): Promise<void> {
 	const next = writeQueue.then(work, work);
 	writeQueue = next.catch(() => undefined);
