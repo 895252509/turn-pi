@@ -97,6 +97,7 @@ const SEND_GUIDELINES = [
 const CANCEL_GUIDELINES = [
 	'hub_cancel 取消是不可逆的：任务落 cancelled，班次会话保留可看，但不能再 hub_report。',
 	'hub_cancel 用于派错了（岗位不对、目标写错）：先取消再重派，不要用 hub_send 硬掰。',
+	'hub_cancel 会级联取消它派生出来的子计划里的活（queued/running/waiting/blocked/exhausted/paused）；reported 不动，子计划也不自动 close。',
 ];
 
 const PAUSE_GUIDELINES = [
@@ -1066,7 +1067,14 @@ export function createHubTools(host: HubToolHost) {
 		async execute(_toolCallId: string, params: any) {
 			assertOrchestrator(host);
 			const task = await cancelTask(String(params?.task ?? '').trim(), { sessionId: host.sessionId });
-			return text(`任务 ${task.id} 已取消（${task.status}）。`);
+			const cascade = task.cascade;
+			// 让人看见「顺带停了几个」：主脑取消根任务时，派生出来的活一起停了（P2d2）。
+			const extra =
+				cascade && (cascade.tasks > 0 || cascade.plans.length > 0)
+					? ` 级联取消 ${cascade.tasks} 个任务（${cascade.plans.length} 个计划）` +
+						(cascade.plans.length ? `：${cascade.plans.join('、')}；子计划未自动关闭，请判断是否 close。` : '。')
+					: '';
+			return text(`任务 ${task.id} 已取消（${task.status}）。${extra}`);
 		},
 	};
 
