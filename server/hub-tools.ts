@@ -12,7 +12,7 @@
 import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
-import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
+import { cancelTask, pauseTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
 import type { SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
@@ -97,6 +97,13 @@ const SEND_GUIDELINES = [
 const CANCEL_GUIDELINES = [
 	'hub_cancel 取消是不可逆的：任务落 cancelled，班次会话保留可看，但不能再 hub_report。',
 	'hub_cancel 用于派错了（岗位不对、目标写错）：先取消再重派，不要用 hub_send 硬掰。',
+];
+
+const PAUSE_GUIDELINES = [
+	'hub_pause 是安全点冻结：不 abort 正在进行的调用，等这一轮自然结束再停（中断会留下半截产物）。',
+	'hub_pause 只接受 running；queued 还没起会话，要放弃用 hub_cancel；paused 上再调是幂等（不报错）。',
+	'hub_pause 冻结后会话与模型上下文都还在，恢复用 hub_send，断点摘要由系统自动带上，不用手写前情。',
+	'hub_pause 冻结会腾出并发额度（可以派别的活），但班次仍是 live：同一个活不要再派一次。',
 ];
 
 const hubSpawnMeta = {
@@ -451,6 +458,24 @@ const hubCancelMeta = {
 	defaultOn: false,
 } satisfies ToolMeta;
 
+const hubPauseMeta = {
+	name: 'hub_pause',
+	label: 'Freeze a worker task at a safe point',
+	description:
+		'Pause a running task at a safe point: the current turn finishes (no abort), the session is kept, and hub_send resumes it with the same context plus an automatic progress summary.',
+	promptSnippet: 'freeze a worker task at a safe point',
+	promptGuidelines: PAUSE_GUIDELINES,
+	parameters: Type.Object({
+		task: Type.String({ description: 'Task id returned by hub_spawn (t-...).' }),
+		reason: Type.Optional(
+			Type.String({ description: 'Why it is paused; carried into the resume summary. ≤200 chars.' }),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: false,
+} satisfies ToolMeta;
+
 const STATUS_GUIDELINES = [
 	'查进度用 hub_status，不要在 hub_spawn 之后反复 hub_send 催。',
 	'hub_status 不用轮询：结果到了会进你的收件箱，下一次你运行时自动带上。',
@@ -637,6 +662,7 @@ export const HUB_TOOL_META: ToolMeta[] = [
 	hubStatusMeta,
 	hubRosterMeta,
 	hubCancelMeta,
+	hubPauseMeta,
 	hubReportMeta,
 	hubAcceptMeta,
 	hubBudgetMeta,
@@ -1044,6 +1070,32 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
+	const pause = {
+		...hubPauseMeta,
+		async execute(_toolCallId: string, params: any) {
+			assertOrchestrator(host);
+			const result = await pauseTask(
+				{
+					task: String(params?.task ?? '').trim(),
+					reason: typeof params?.reason === 'string' ? params.reason : undefined,
+				},
+				{ sessionId: host.sessionId },
+			);
+			if (result.already) {
+				return text(
+					result.status === 'paused'
+						? `任务 ${result.taskId} 已经暂停（幂等：没有重复注入）。`
+						: `任务 ${result.taskId} 已经请求过暂停，正在等这一轮停稳；到点没停会自动 abort。`,
+				);
+			}
+			return text(
+				result.injected
+					? `已请求暂停 ${result.taskId}：这一轮结束（下一次模型调用前）会冻结；会话保留，恢复用 hub_send。到点没停会自动 abort。`
+					: `任务 ${result.taskId} 当时没有在跑，已直接冻结；会话保留，恢复用 hub_send。`,
+			);
+		},
+	};
+
 	const report = {
 		...hubReportMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -1126,5 +1178,5 @@ export function createHubTools(host: HubToolHost) {
 
 	// 返回顺序必须与 HUB_TOOL_META 一致：注册表顺序就是模型看到的声明顺序，
 	// 两边错位时 CUSTOM_TOOL_META 按下标配到的 description / parameters 会张冠李戴。
-	return [spawn, plan, send, status, listRoster, cancel, report, accept, budget, say, ask, answer, forward, memory];
+	return [spawn, plan, send, status, listRoster, cancel, pause, report, accept, budget, say, ask, answer, forward, memory];
 }

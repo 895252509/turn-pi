@@ -57,6 +57,7 @@
 		"check:hub-budget": "node scripts/check-hub-budget.mjs",
 		"check:hub-exhausted": "node scripts/check-hub-exhausted.mjs",
 		"check:hub-aging": "node scripts/check-hub-aging.mjs",
+		"check:hub-pause": "node scripts/check-hub-pause.mjs",
 		"check:hub-accept": "node scripts/check-hub-accept.mjs",
 		"check:hub-evidence-roots": "node scripts/check-hub-evidence-roots.mjs",
 		"check:hub-startup-recover": "node scripts/check-hub-startup-recover.mjs",

@@ -19,6 +19,7 @@ import {
 	patchTask,
 	recordUsage,
 	saveTask,
+	settleTurn,
 	startTurn,
 	transition,
 } from './task-store.ts';
@@ -44,7 +45,7 @@ import { budgetEnforceEnabled, ensureExhaustedDecision, exhaustTask } from './bu
 export { emitTask, taskView } from './task-view.ts';
 export type { TaskView } from './task-view.ts';
 import type { HubCard, HubChat } from './contracts.ts';
-import { clip, hubError } from './util.ts';
+import { clip, hubError, positiveInt } from './util.ts';
 import { taskPrompt } from './prompts.ts';
 import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
@@ -395,8 +396,17 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	chat.on?.('turn', ({ at }) => {
 		void startTurn(task.id, at).catch(() => undefined);
 	});
+	// 轮次结束：先结算这一轮，再消化暂停请求（安全点 = 这一轮的边界）。
+	// 两步必须在同一个回调里串着做：分开注册时 endTurn 与 transition 会抢着写同一份快照。
 	chat.on?.('settled', () => {
-		void endTurn(task.id).catch(() => undefined);
+		void (async () => {
+			await endTurn(task.id).catch(() => undefined);
+			await settlePause(task.id, { ref: 'turn-boundary' }).catch((error) => {
+				process.stderr.write(
+					`[hub] 暂停消化失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
+				);
+			});
+		})();
 	});
 	chat.on?.('settled', syncUsage);
 	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
@@ -408,6 +418,8 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 			try {
 				const current = await getTask(task.id);
 				if (!current || current.status !== 'running') return;
+				// 有暂停请求就别再催交卷了：这一次停顿是主脑要的，不是 worker 忘了收尾。
+				if (current.pauseRequestedAt) return;
 				if (!current.nudgedAt) {
 					await markReportNudged(task.id);
 					await chat
@@ -802,7 +814,6 @@ export async function sendToTask(
 	}
 	const text = String(input.text ?? '').trim();
 	if (!text) throw hubError('E_TEXT', '要发的内容不能为空');
-
 	let chat = task.sessionId ? registry.find(task.sessionId) : undefined;
 	if (!chat && task.sessionId) {
 		chat = await registry.open({
@@ -816,13 +827,209 @@ export async function sendToTask(
 	if (!chat) throw hubError('E_NO_SESSION', '任务还没有班次会话');
 
 	const mode = input.mode ?? (chat.busy ? 'followUp' : 'prompt');
-	if (task.status === 'interrupted' || task.status === 'blocked') {
+	let body = text;
+	if (task.status === 'paused') {
+		// 恢复：累加冻结时长，回到 running（会话不重开，模型上下文还在）。
+		// 断点摘要由系统注入——主脑会漏、会写错，恢复后的第一句必须自己带上现场。
+		const now = Date.now();
+		const pausedMs = Math.max(0, (task.pausedMs ?? 0) + (task.pausedAt ? now - task.pausedAt : 0));
+		const reason = task.pauseReason?.trim() || '未说明';
+		body = `${resumeBrief(task, now)}${text}`;
+		await transition(
+			task.id,
+			'running',
+			{
+				pausedMs,
+				pausedAt: null,
+				pauseRequestedAt: null,
+				pauseReason: null,
+				waitingOn: null,
+				error: null,
+				result: null,
+				nudgedAt: null,
+			},
+			now,
+			{ ref: 'resume', reason: `恢复（暂停原因：${reason}）` },
+		);
+	} else if (task.status === 'interrupted' || task.status === 'blocked') {
 		// 续跑时清掉上一次的结论：它是「停在这里」的记录，不是这次的结果；
 		// 同时重置收尾提醒，给 worker 一次重新收尾的机会。
 		await transition(task.id, 'running', { error: null, result: null, nudgedAt: null });
 	}
-	chat.prompt(text, mode).catch(() => undefined);
+	chat.prompt(body, mode).catch(() => undefined);
 	return { taskId: task.id, status: 'running', mode };
+}
+
+/* ------------------------------ 暂停（安全点冻结，P2d1） ------------------------------ */
+
+export interface PauseInput {
+	task: string;
+	reason?: string;
+}
+
+export interface PauseResult {
+	taskId: string;
+	status: TaskStatus;
+	/** true = 之前已经暂停 / 已经请求过（幂等：没重复注入、没重置超时）。 */
+	already: boolean;
+	/** 是否真的注入了「停止」指令（会话没在跑时直接冻结，不注入）。 */
+	injected: boolean;
+}
+
+/** 请求发出后这么久还没停稳 → abort（每次现读，测试能改）。 */
+function pauseTimeoutMs(): number {
+	return positiveInt(process.env.PI_HUB_PAUSE_TIMEOUT_MS, 120_000);
+}
+
+/** 一任务一个一次性定时器，不是新的常驻循环（ticker 已经够多了）。 */
+const pauseTimers = new Map<string, NodeJS.Timeout>();
+
+function clearPauseTimer(taskId: string): void {
+	const timer = pauseTimers.get(taskId);
+	if (timer) clearTimeout(timer);
+	pauseTimers.delete(taskId);
+}
+
+function humanTime(ms: number): string {
+	const date = new Date(ms);
+	const pad = (value: number) => String(value).padStart(2, '0');
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/**
+ * 恢复消息的断点摘要：末 3 条 history + 最后一次 report / decision 的标题与时间。
+ * 由系统注入（不让主脑手写）：它看不到 worker 的 history，手写必漏。
+ */
+export function resumeBrief(task: Task, now = Date.now()): string {
+	const at = task.pausedAt ?? now;
+	const reason = task.pauseReason?.trim() || '未说明';
+	const history = (task.history ?? []).slice(-3).map((entry) => {
+		const ref = entry.ref ? `(${entry.ref})` : '';
+		return `${humanTime(entry.t)} ${entry.s}${ref}`;
+	});
+	const reversed = [...(task.history ?? [])].reverse();
+	const lastReport = reversed.find((entry) => entry.s === 'reported' || String(entry.ref ?? '').startsWith('report'));
+	const lastDecision = reversed.find((entry) => entry.by === 'main' || entry.by === 'user');
+	const lines = [
+		`【恢复】你在 ${humanTime(at)} 因「${reason}」暂停。`,
+		`之前进度：${history.length ? history.join('；') : '（没有 history）'}。`,
+	];
+	if (lastReport) lines.push(`最后一次 report：${lastReport.ref ?? lastReport.s}（${humanTime(lastReport.t)}）。`);
+	else if (lastDecision) lines.push(`最后一次 decision：${lastDecision.ref ?? lastDecision.s}（${humanTime(lastDecision.t)}）。`);
+	lines.push('继续未完成的步骤，不要从头重做。');
+	return `${lines.join('')}\n\n`;
+}
+
+/**
+ * 系统消化暂停请求：running → paused。
+ *
+ * `ref` 说明停在哪一步：`turn-boundary`（这一轮正常结束，安全点）/ `pause-request`
+ * （请求时本来就没在跑，直接冻结）/ `pause-timeout-abort`（等太久没停稳，abort 后冻结）。
+ * 导出给「轮次结束」回调与测试用；状态只由这里写，主脑只写 `pauseRequestedAt`。
+ */
+export async function settlePause(taskId: string, meta: { ref: string; now?: number }): Promise<Task | null> {
+	const now = meta.now ?? Date.now();
+	clearPauseTimer(taskId);
+	const task = await getTask(taskId);
+	if (!task || task.status !== 'running' || !task.pauseRequestedAt) return null;
+	const paused = await transition(
+		taskId,
+		'paused',
+		{
+			pauseRequestedAt: null,
+			pausedAt: now,
+			// 冻结后就不在等审批 / 等决策了：这些等待点属于「在跑」的那一轮，恢复后会重新对账。
+			waitingOn: null,
+			// 这一轮可能还没结算（idle 直接冻结 / 超时 abort）：把结算写进同一次迁移，别留半截 turnStartedAt。
+			...(task.turnStartedAt ? settleTurn(task, now) : {}),
+		},
+		now,
+		{ ref: meta.ref },
+	);
+	emitTask(paused, 'paused');
+	// 冻结必须腾出并发额度：paused 仍是 live，但不再占 maxLive；顺带推一下串行队列。
+	void pumpSerialWorkspace(paused.workspaceId ?? null).catch(() => undefined);
+	return paused;
+}
+
+/** 超时升级：到点还没停稳（`chat.busy` 仍为 true）就 abort，再落成 paused。 */
+function schedulePauseTimeout(taskId: string): void {
+	clearPauseTimer(taskId);
+	const timer = setTimeout(() => {
+		pauseTimers.delete(taskId);
+		void (async () => {
+			const task = await getTask(taskId).catch(() => undefined);
+			if (!task || task.status !== 'running' || !task.pauseRequestedAt) return;
+			const chat = task.sessionId ? deps().registry.find(task.sessionId) : undefined;
+			await chat?.abort().catch(() => undefined);
+			await settlePause(taskId, { ref: 'pause-timeout-abort' }).catch((error) => {
+				process.stderr.write(
+					`[hub] 暂停超时升级失败 ${taskId}：${error instanceof Error ? error.message : String(error)}\n`,
+				);
+			});
+		})();
+	}, pauseTimeoutMs());
+	timer.unref?.();
+	pauseTimers.set(taskId, timer);
+}
+
+/**
+ * 暂停 = 安全点冻结。语义定死的，别改：
+ *  - 停在「当前工具调用返回后、下一次模型调用前」：**不 abort 正在进行的调用**（会留下半截产物）；
+ *  - 会话不销毁：恢复用同一个 session，模型上下文还在；
+ *  - 状态迁移仍由系统写：这里只写 `pauseRequestedAt` / `pauseReason`，`status` 还是 running。
+ *
+ * 只接受 running；paused 幂等返回「已经暂停」；queued 还没起会话（没东西可冻结）→ E_PAUSE_STATE，
+ * 让主脑改用 hub_cancel。其它状态同样是 E_PAUSE_STATE。
+ */
+export async function pauseTask(input: PauseInput, caller: { sessionId: string }): Promise<PauseResult> {
+	const { registry } = deps();
+	const task = await getTask(input.task);
+	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
+	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能暂停自己派出的班次');
+	if (task.status === 'paused') return { taskId: task.id, status: 'paused', already: true, injected: false };
+	if (task.status === 'queued') {
+		throw hubError(
+			'E_PAUSE_STATE',
+			`任务 ${task.id} 还没起会话（queued），没有可冻结的一轮；要放弃请用 hub_cancel。`,
+		);
+	}
+	if (task.status !== 'running') {
+		throw hubError(
+			'E_PAUSE_STATE',
+			`任务 ${task.id} 当前是 ${task.status}，只有 running 能在安全点暂停（冻结后恢复用 hub_send）。`,
+		);
+	}
+	if (task.pauseRequestedAt) {
+		// 已经请求过、还在等这一轮停稳：幂等，不重复注入（重复 steer 会污染当前轮）。
+		return { taskId: task.id, status: task.status, already: true, injected: false };
+	}
+	const now = Date.now();
+	const reason = clip(String(input.reason ?? '').trim(), 200) || null;
+	// 只写请求，不改状态：改状态是系统消化的那一步。
+	await patchTask(task.id, { pauseRequestedAt: now, pauseReason: reason });
+	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
+	if (!chat?.busy) {
+		// 当前没在跑（两轮之间 / 会话不在内存）：不用等轮次边界，直接冻结。
+		await settlePause(task.id, { ref: 'pause-request', now });
+		return { taskId: task.id, status: 'paused', already: false, injected: false };
+	}
+	const stop =
+		`主脑要求暂停（原因：${reason ?? '未说明'}）。立刻停止：不要再发起新的工具调用，` +
+		'把已做完的部分和停在哪一步写清楚，结束本轮。';
+	let injected = false;
+	try {
+		// steer = 插进当前轮，不 abort；中断正在进行的调用会留下半截产物。
+		await sendToTask({ task: task.id, text: stop, mode: 'steer' }, caller);
+		injected = true;
+	} catch (error) {
+		// 预算 / 文本等闸门不该把暂停卡死：仍然按超时升级处理（到点 abort）。
+		process.stderr.write(
+			`[hub] 暂停指令注入失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+	}
+	schedulePauseTimeout(task.id);
+	return { taskId: task.id, status: 'running', already: false, injected };
 }
 
 /** 取消：先 abort 再落状态；终态幂等返回，不重复写。 */
@@ -832,6 +1039,8 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能取消自己派出的班次');
 	if (isTerminal(task.status)) return task;
+	// 取消会吞掉未结算的暂停：先把定时器收掉，别让超时升级再对一个已取消的任务动手。
+	clearPauseTimer(task.id);
 	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
