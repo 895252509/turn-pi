@@ -26,6 +26,8 @@ interface HubTask {
 	approvalPending: boolean;
 	/** 真正在跑的累计时长（P3-1）；0/缺省 = 还没跑过。 */
 	activeMs?: number;
+	/** 累计冻结毫秒（P2d1）；旧后端没有这个字段，按 0 读。 */
+	pausedMs?: number;
 	budget?: { maxMs: number; maxTokens: number };
 	/** 被打回重做的次数（P4-2）。 */
 	rejects?: number;
@@ -247,7 +249,8 @@ const OUTCOME_LABELS: Record<string, string> = {
 function elapsed(task: HubTask): string {
 	const started = task.startedAt ?? task.createdAt;
 	const ended = task.endedAt ?? Date.now();
-	const ms = Math.max(0, ended - started);
+	// 冻结那段不该算进「耗时」：暂停期间任务没在推进，扣掉它（P2d1）。
+	const ms = Math.max(0, ended - started - (task.pausedMs ?? 0));
 	if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
 	if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`;
 	return `${(ms / 3_600_000).toFixed(1)}h`;

@@ -13,6 +13,12 @@ import { clip, hubError, isTaskId, newTaskId, positiveInt } from './util.ts';
 export type TaskStatus =
 	| 'queued'
 	| 'running'
+	/**
+	 * 安全点冻结（P2d1）：这一轮已经停稳，会话与模型上下文都还在，等主脑 `hub_send` 恢复。
+	 * 冻结**必须腾出并发额度**（`occupiesSlot` = false），否则暂停等于白停；但班次还在，
+	 * 所以 `isLive` = true（不许把同一个活再派一次）。
+	 */
+	| 'paused'
 	| 'waiting'
 	| 'blocked'
 	/** 预算用尽：停在这里等用户决定（加时 / 收尾 / 放弃），不是失败。 */
@@ -177,6 +183,14 @@ export interface Task {
 	/** 预算越界记账；null = 没越界过。 */
 	budgetFlags: TaskBudgetFlags | null;
 	usage: TaskUsage;
+	/** 暂停请求（系统消化前）：非 null = 主脑要求在这一轮结束前停，此时 `status` 仍是 running。 */
+	pauseRequestedAt: number | null;
+	/** 真正冻结的墙钟；null = 没在冻结。恢复时用它累加 `pausedMs`。 */
+	pausedAt: number | null;
+	/** 累计冻结毫秒：每次恢复时累加；旧任务读作 0。 */
+	pausedMs: number;
+	/** 主脑给的暂停原因；恢复摘要里原样带上。 */
+	pauseReason: string | null;
 	/** 被打回重做的次数（P4-2）；验收时用来判断是不是反复不过。 */
 	rejects: number;
 	/** 收尾流水线的游标（P4-3）：停在哪一步、重试了几次、步骤留下的数据。 */
@@ -221,6 +235,7 @@ export const HUB_LIMITS = {
 const STATUSES: readonly TaskStatus[] = [
 	'queued',
 	'running',
+	'paused',
 	'waiting',
 	'blocked',
 	'exhausted',
@@ -234,8 +249,8 @@ const STATUSES: readonly TaskStatus[] = [
 
 /** 终态：不可再变；任务文件保留，会话文件也保留。 */
 const TERMINAL: readonly TaskStatus[] = ['done', 'failed', 'cancelled'];
-/** 活班次：占并发额度。interrupted 不算 —— 进程已经没了。 */
-const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked', 'exhausted', 'closing'];
+/** 活班次（还会被推进）：interrupted 不算 —— 进程已经没了。paused 算：班次还在，只是冻着。 */
+const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'paused', 'waiting', 'blocked', 'exhausted', 'closing'];
 
 /** 只允许这些边；其余一律 E_TRANSITION（状态机写死，避免「顺手」跳状态）。 */
 const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
@@ -243,7 +258,14 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	// prompt 发不出去）是真实存在的路径。缺这条边时，那些 `.catch(() => undefined)` 会把
 	// E_TRANSITION 吞掉，任务永久停在 queued —— 磁盘上留下一个「有人派了活但没人跑」的僵尸。
 	queued: ['running', 'failed', 'cancelled', 'interrupted'],
-	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted', 'reported'],
+	// running → paused：暂停请求被系统在轮次边界（或超时 abort 后）消化；**不 abort 正在进行的调用**，
+	// 否则会留下半截产物。状态只由系统写：主脑只写 pauseRequestedAt，改 status 是消化那一步的事。
+	running: ['done', 'waiting', 'blocked', 'failed', 'cancelled', 'interrupted', 'exhausted', 'reported', 'paused'],
+	// paused = 安全点冻结：会话与上下文都还在。
+	// running：hub_send 恢复（累加 pausedMs，注入断点摘要）；
+	// cancelled：主脑放弃；interrupted：进程重启打断（重启不自动继续，只是记下事实）；
+	// failed：恢复时发现会话已经坏了（旧会话打不开、起不来），只能判死。
+	paused: ['running', 'cancelled', 'failed', 'interrupted'],
 	// exhausted = 等用户决定：加时回 running，放弃走 cancelled；也能被进程重启打断。
 	// reported 必须留着：预算用尽不等于活没干完 —— worker 在烧完的那一轮里可能已经能交卷，
 	// 缺这条边时 `hub_report` 直接撞 E_TRANSITION，只能靠人手动改盘。closing 同理（直接验收）。
@@ -275,9 +297,17 @@ export function isActive(status: TaskStatus): boolean {
 	return ACTIVE.includes(status);
 }
 
-/** 真在跑的（有会话、占并发额度）；`queued` 只是排队，不该挤掉别人。 */
+/**
+ * 班次还在（会话没有销毁，随时可能接着跑）：`queued` 只是排队，不该挤掉别人。
+ * `paused` 算：冻结的是这一轮，不是任务本身——同一个活不许再派一次。
+ */
 export function isLive(status: TaskStatus): boolean {
-	return status === 'running' || status === 'blocked';
+	return status === 'running' || status === 'blocked' || status === 'paused';
+}
+
+/** 冻结中：会话与上下文都还在，只是不推进；恢复要等主脑 `hub_send`。 */
+export function isFrozen(status: TaskStatus): boolean {
+	return status === 'paused';
 }
 
 /**
@@ -286,6 +316,7 @@ export function isLive(status: TaskStatus): boolean {
  * 只有「模型正在跑」和「随时会被叫起来跑」（waiting 等决策）算。
  * `blocked` / `exhausted` 不算：它们已经停了、等的是人，把额度记在它们头上会变成死锁——
  * 两个 blocked 就能吃光 maxLive=2，之后任何派活都是 E_LIMIT_LIVE，而人还不知道该点哪里。
+ * `paused` 也不算：冻结语义就是「把额度让出来」，否则暂停之后还是派不出活，等于白停。
  */
 export function occupiesSlot(status: TaskStatus): boolean {
 	return status === 'running' || status === 'waiting';
@@ -446,6 +477,11 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		// 旧任务没有这两个字段：按「没跑过」补，别把历史任务的墙钟时间误算成 active。
 		activeMs: Number.isFinite(raw.activeMs) && Number(raw.activeMs) > 0 ? Number(raw.activeMs) : 0,
 		turnStartedAt: Number(raw.turnStartedAt) || null,
+		// 暂停字段（P2d1）：旧任务没这四个字段，按「没暂停过」读，别在 UI 上留空白。
+		pauseRequestedAt: Number(raw.pauseRequestedAt) || null,
+		pausedAt: Number(raw.pausedAt) || null,
+		pausedMs: Number.isFinite(raw.pausedMs) && Number(raw.pausedMs) > 0 ? Number(raw.pausedMs) : 0,
+		pauseReason: typeof raw.pauseReason === 'string' && raw.pauseReason.trim() ? clip(raw.pauseReason, 200) : null,
 		endedAt: Number(raw.endedAt) || null,
 		budget: {
 			maxMs: positiveInt(raw.budget?.maxMs, HUB_LIMITS.taskMaxMs),
@@ -664,6 +700,10 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		startedAt: null,
 		activeMs: 0,
 		turnStartedAt: null,
+		pauseRequestedAt: null,
+		pausedAt: null,
+		pausedMs: 0,
+		pauseReason: null,
 		endedAt: null,
 		budget: {
 			maxMs: positiveInt(input.budget?.maxMs, HUB_LIMITS.taskMaxMs),
@@ -807,8 +847,9 @@ export async function startTurn(taskId: string, at = Date.now()): Promise<void> 
 /**
  * 结算当前这一轮：把 `turnStartedAt → at` 并进 activeMs，并清掉起跑时间。
  * `endTurn` 与「迁移进终态」共用这一份口径；没有在跑的轮次时 elapsed 记 0（幂等）。
+ * 导出来给「轮次边界冻结」用：那一步要把「结算这一轮 + running → paused」写成同一次迁移。
  */
-function settleTurn(
+export function settleTurn(
 	task: Pick<Task, 'activeMs' | 'turnStartedAt'>,
 	at: number,
 ): Pick<Task, 'activeMs' | 'turnStartedAt'> {

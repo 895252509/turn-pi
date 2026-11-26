@@ -32,6 +32,8 @@ export interface TaskView {
 	error: string | null;
 	/** 真正在跑的累计时长（P3-1）：UI 用它显示「已跑」，不是墙钟。 */
 	activeMs: number;
+	/** 累计冻结毫秒（P2d1）：UI 用它把暂停那段从墙钟里扣掉；旧后端没有这个字段。 */
+	pausedMs: number;
 	budget: { maxMs: number; maxTokens: number };
 	/** 被打回重做的次数（P4-2）。 */
 	rejects: number;
@@ -63,6 +65,7 @@ export function taskView(task: Task): TaskView {
 		outcome: task.result?.outcome ?? null,
 		error: task.error,
 		activeMs: task.activeMs ?? 0,
+		pausedMs: task.pausedMs ?? 0,
 		budget: { ...task.budget },
 		rejects: task.rejects ?? 0,
 		closing: task.closing ? { step: task.closing.step, retries: task.closing.retries } : null,

@@ -32,8 +32,8 @@ export type TaskStatusLookup = Map<string, string>;
 
 /** in-flight：还在跑 / 在排队 / 在收尾。 */
 const RUNNING = new Set(['queued', 'running', 'waiting', 'closing']);
-/** 停住了：等决策 / 等加时 / 被重启打断。都算 blocked，不是 done。 */
-const STOPPED = new Set(['blocked', 'exhausted', 'interrupted']);
+/** 停住了：等决策 / 等加时 / 被重启打断 / 被暂停冻结。都算 blocked，不是 done。 */
+const STOPPED = new Set(['blocked', 'exhausted', 'interrupted', 'paused']);
 /** 终态且没做成。 */
 const FAILED = new Set(['cancelled', 'failed']);
 

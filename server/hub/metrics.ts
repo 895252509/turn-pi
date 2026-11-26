@@ -45,6 +45,10 @@ export interface MetricRow {
 	calls: number;
 	/** 模型真在跑的毫秒（等答案 / 等审批 / 停机都不算）。 */
 	activeMs: number;
+	/** 累计冻结（paused）毫秒（P2d1）；旧行没有这个字段，读作 0。 */
+	pausedMs: number;
+	/** 墙钟扣除冻结：`startedAt`（缺省 `createdAt`）→ `endedAt` 再减 `pausedMs`，永不为负。 */
+	elapsedMs: number | null;
 	/** 墙钟：createdAt → endedAt。 */
 	wallMs: number | null;
 	rejects: number;
@@ -75,6 +79,9 @@ export function rowFromTask(task: Task, now = Date.now(), rootPlanId: string | n
 	const endedAt = task.endedAt ?? now;
 	const activeMs =
 		Math.max(0, task.activeMs ?? 0) + (task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0);
+	const pausedMs = Math.max(0, Number(task.pausedMs) || 0);
+	// 暂停不该被算成「在干活」：墙钟（startedAt → endedAt）里扣掉冻结那段。
+	const startedAt = task.startedAt ?? task.createdAt;
 	const closingSteps = closingStepsOf(task);
 	return {
 		v: METRICS_VERSION,
@@ -92,6 +99,8 @@ export function rowFromTask(task: Task, now = Date.now(), rootPlanId: string | n
 		tokens: Number.isFinite(task.usage.tokens) ? Number(task.usage.tokens) : null,
 		calls: Math.max(0, Math.floor(Number(task.usage.calls) || 0)),
 		activeMs,
+		pausedMs,
+		elapsedMs: Math.max(0, endedAt - startedAt - pausedMs),
 		wallMs: endedAt >= task.createdAt ? endedAt - task.createdAt : null,
 		rejects: Math.max(0, Math.floor(Number(task.rejects) || 0)),
 		createdAt: task.createdAt,
@@ -214,6 +223,9 @@ export async function readMetrics(options: ReadMetricsOptions = {}): Promise<{ r
 		}
 		// 旧行没有 rootPlanId：读作「根 = 自己」（planId 也没有就是 null）。**不重写历史行**。
 		if (typeof row.rootPlanId !== 'string' || !row.rootPlanId) row.rootPlanId = row.planId ?? null;
+		// 旧行没有 pausedMs / elapsedMs（P2d1）：读作 0 / null，同样不重写历史行。
+		if (!Number.isFinite(Number(row.pausedMs)) || Number(row.pausedMs) < 0) row.pausedMs = 0;
+		if (!Number.isFinite(Number(row.elapsedMs))) row.elapsedMs = null;
 		if (options.since != null && (row.endedAt ?? row.createdAt ?? 0) < options.since) continue;
 		rows.push(row);
 	}
