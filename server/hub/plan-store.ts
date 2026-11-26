@@ -187,6 +187,13 @@ export interface HubPlan {
 	context: PlanContext | null;
 	/** 模板名（如 `git` / `shared` / 自定义）；null = 没记。 */
 	template: string | null;
+	/**
+	 * 自动生成的计划（ad-hoc）：`hub_spawn` 没给 `planId` 时为「琐碎任务」补的归属。
+	 * 这是**结构化字段**，不是文案：UI / 收尾提示 / 统计都按它判，别去 goal 里找字符串。
+	 */
+	adhoc: boolean;
+	/** 为什么自动建（哪条路径触发的）；`adhoc=false` 读作 null。 */
+	adhocReason: string | null;
 }
 
 const DELIVERIES: readonly PlanDelivery[] = ['git', 'shared'];
@@ -213,6 +220,8 @@ const STEP_KINDS: readonly PlanStepKind[] = [
 	'spike',
 ];
 const STEP_OWNERS: readonly PlanStepOwner[] = ['main', 'worker', 'system'];
+/** 显式步骤 id 的字符集（会出现在工具报文 / 任务字段里，只用小写 + 数字 + 连字符）。 */
+const STEP_ID_RE = /^[a-z][a-z0-9-]{0,39}$/;
 
 export function isPlanDelivery(value: unknown): value is PlanDelivery {
 	return typeof value === 'string' && (DELIVERIES as readonly string[]).includes(value);
@@ -321,6 +330,8 @@ export const PLAN_TEMPLATES: Record<
 };
 
 export interface PlanStepInput {
+	/** 固定步骤 id（可选，如 ad-hoc 计划的 `task`）；不给就按 kind 取 `develop` / `develop-2`。 */
+	id?: string;
 	title: string;
 	kind: PlanStepKind;
 	owner?: PlanStepOwner;
@@ -349,6 +360,9 @@ export interface CreatePlanInput {
 	template?: string | null;
 	/** 接替哪个已关闭的计划（历史链接，不建父子关系）。 */
 	supersedesPlanId?: string | null;
+	/** 自动生成的计划（`hub_spawn` 没给 planId 时补的归属）；`true` 必须配 `adhocReason`。 */
+	adhoc?: boolean;
+	adhocReason?: string | null;
 }
 
 export interface UpdatePlanInput {
@@ -613,6 +627,9 @@ function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 		createdBy: normalizeCreatedBy(raw.createdBy),
 		context: normalizeContext(raw.context, raw.delivery),
 		template: typeof raw.template === 'string' && raw.template ? clip(raw.template, 80) : null,
+		// 旧计划没有这两个字段：读作「不是自动生成的」。
+		adhoc: raw.adhoc === true,
+		adhocReason: raw.adhoc === true && typeof raw.adhocReason === 'string' ? clip(raw.adhocReason, 200) || null : null,
 	};
 }
 
@@ -718,8 +735,15 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[], createdA
 		}
 		const title = clip(String(raw.title ?? ''), 80);
 		if (!title) throw hubError('E_PLAN_STEP', `第 ${index + 1} 步缺少标题`);
+		// 显式 id 只做校验，不参与 kind 去重（ad-hoc 计划要一个认得出的固定 id）。
+		const explicitId = raw.id === undefined ? '' : String(raw.id).trim();
+		if (explicitId) {
+			if (!STEP_ID_RE.test(explicitId)) throw hubError('E_PLAN_STEP', `第 ${index + 1} 步的 id 不合法：${explicitId}`);
+			if (used.has(explicitId)) throw hubError('E_PLAN_STEP', `步骤 id 冲突：${explicitId}`);
+			used.add(explicitId);
+		}
 		return {
-			id: uniqueStepId(raw.kind, used),
+			id: explicitId || uniqueStepId(raw.kind, used),
 			title,
 			kind: raw.kind,
 			owner: isPlanStepOwner(raw.owner)
@@ -808,6 +832,12 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	const createdBy: PlanCreatedBy | null = input.createdBy
 		? normalizeCreatedBy(input.createdBy)
 		: { sessionId: parentSessionId, taskId: null, agent: null };
+	// ad-hoc 计划：结构化标记 + 理由，两者一起才看得出「这是自动补的归属」。
+	const adhoc = input.adhoc === true;
+	const adhocReason = clip(String(input.adhocReason ?? ''), 200).trim();
+	if (adhoc && !adhocReason) {
+		throw hubError('E_PLAN_ADHOC', 'ad-hoc 计划必须写 adhocReason：告诉后来人它是怎么被自动建出来的');
+	}
 	// 调用方给什么就记什么（过一遍 normalize 做校验/截断）；没给的字段用安全默认。
 	const given = normalizeContext(input.context, input.delivery);
 	const context: PlanContext = {
@@ -846,6 +876,8 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		createdBy,
 		context,
 		template: input.template ? clip(input.template, 80) : input.delivery,
+		adhoc,
+		adhocReason: adhoc ? adhocReason : null,
 	};
 	return savePlan(plan);
 }
