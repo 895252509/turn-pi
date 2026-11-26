@@ -3,7 +3,7 @@
  * 不变量检查：一个计划名下的清理真的干净了吗（P2b）。
  *
  *   node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--ignore-task t-xxx]
- *   node scripts/check-hub-clean.mjs [--workspace turn-pi]     # 工作区体检（不带 --plan）
+ *   node scripts/check-hub-clean.mjs [--workspace turn-pi] [--strict]   # 工作区体检（不带 --plan）
  *   node scripts/check-hub-clean.mjs --selftest
  *
  * 只读：不写盘、不改注册表；远端用 `git ls-remote`（`--no-network` 时改看本地 ref 并标 `unknown`）。
@@ -19,7 +19,9 @@
  *      远端删了本地引用还在，就算分支真删干净了也会永远报违反（P2c 的误报根因）；
  *   7. 会话归档：该计划下 `cancelled / failed` 任务的会话三件套必须已进
  *      `sessions/archive/<YYYY-MM>/`，根目录还留着就是违反（给出 taskId + sessionId + 建议命令）。
- *      带 `--plan` 时只管本计划的账；不带 `--plan` 的工作区体检里，这些残留只算警告。
+ *      带 `--plan` 时只管本计划的账；不带 `--plan` 的工作区体检里，这些残留默认只算警告，
+ *      加 `--strict` 后「无主（planId 为空）未归档会话」升级为违反（exit 1）——
+ *      它对应 `hub-clean --workspace` 的收口范围。归属漂移在 `--strict` 下仍是警告：那不是能自动修的。
  *      done / reported / running 的会话**不在不变量里**（它们可能还要回看）。
  *
  * 退出码：0 = 干净；1 = 有违反项；3 = 只有警告（如归属漂移 / 远端 unknown）。
@@ -47,7 +49,9 @@ import {
 	cleanupExitCode,
 	collectPlanResources,
 	collectSessionTargets,
+	collectWorkspaceResources,
 	gatherSessionFacts,
+	isOrphanTask,
 	lsRemote,
 	planCleanup,
 	probeRemoteBranch,
@@ -260,7 +264,10 @@ export async function runCheck(options = {}) {
 
 	// 6. 会话归档：cancelled / failed 任务的会话三件套必须在 sessions/archive/<YYYY-MM>/。
 	//    根目录还留着 → 违反（带 --plan：本计划的账）/ 警告（工作区体检）。
+	//    `--strict`（只用于工作区体检）：无主（planId 为空）且属于本 workspace 的残留升级为违反。
+	//    归属漂移等其他警告不升级：那不是 hub-clean 能自动修的。
 	//    done / reported / running 的会话一律不查：它们可能还要回看，没被要求归档。
+	const strict = options.strict === true;
 	const sessionCandidates = tasks.filter((raw) => raw?.id && ARCHIVABLE_STATUSES.includes(raw.status));
 	if (sessionCandidates.length) {
 		const sessionFacts = await gatherSessionFacts({
@@ -269,6 +276,7 @@ export async function runCheck(options = {}) {
 				sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : null,
 				status: raw.status,
 				planId: raw.planId ?? null,
+				workspaceId: raw.workspaceId ?? null,
 				endedAt: typeof raw.endedAt === 'number' ? raw.endedAt : null,
 				updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : null,
 			})),
@@ -280,13 +288,25 @@ export async function runCheck(options = {}) {
 			// --plan 语境只管本计划的账；不带 --plan（工作区体检）才看全量。
 			const mine = planId ? entry.planId === planId || planTaskIds.has(entry.taskId) : false;
 			if (planId && !mine) continue;
+			// 「无主」= planId 为空的无主账 —— 那正是 `hub-clean --workspace` 的收口范围。
+			const orphan = !entry.planId;
+			const orphanMine = orphan && isOrphanTask(entry, workspaceId);
+			if (!planId && strict && orphan && !orphanMine && entry.state === 'root') {
+				// 别的 workspace 的无主账不归本次体检升级：叫人用那个 workspace 跑。
+				notes.push(
+					`任务 ${entry.taskId} 是无主任务但 workspaceId=${entry.workspaceId} 不是 ${workspaceId}：--strict 不升级`,
+				);
+			}
 			if (entry.state === 'root') {
 				const label = entry.files.length ? entry.files.join('、') : '（文件名列不出来）';
-				const fix = `node scripts/hub-clean.mjs --workspace ${workspaceId} --plan ${entry.planId ?? '<计划>'} --yes`;
+				// 无主会话只能靠工作区模式收口，建议命令也换成工作区模式。
+				const fix = entry.planId
+					? `node scripts/hub-clean.mjs --workspace ${workspaceId} --plan ${entry.planId} --yes`
+					: `node scripts/hub-clean.mjs --workspace ${workspaceId} --yes`;
 				const text =
-					`任务 ${entry.taskId}（${entry.status}）的会话 ${entry.sessionId} 还没归档：` +
+					`任务 ${entry.taskId}（${entry.status}）${orphan ? '无主任务' : ''}的会话 ${entry.sessionId} 还没归档：` +
 					`${entry.files.length} 个对象在 ${sessionsRoot} 根（${label}）—— 修复：${fix}`;
-				if (mine) violations.push(text);
+				if (mine || (!planId && strict && orphanMine)) violations.push(text);
 				else warnings.push(text);
 			} else if (entry.state === 'none') {
 				const why = entry.sessionId ? '会话文件不存在（根与 archive/ 都没有）' : '任务没有 sessionId';
@@ -677,6 +697,113 @@ async function selftest() {
 		rmSync(fx.sandbox, { recursive: true, force: true });
 	});
 
+	/* ---- 无主会话（planId 为空）：--strict 升级 + 工作区模式收口 ---- */
+
+	const orphanTask = (extra = {}) =>
+		task({ id: 't-orphan0001', status: 'cancelled', planId: null, workspaceId: 'turn-pi', worktreeId: null, ...extra });
+
+	await ok('检查器（工作区体检 --strict）：无主 cancelled 会话在根 → 违反 exit 1，点名 taskId', async () => {
+		const sid = sidOf('7');
+		const fx = makeFixture({ tasks: [orphanTask({ sessionId: sid })], sessions: triplet(sid) });
+		const result = await runCheck({ workspaceId: 'turn-pi', strict: true, ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 1, result.lines.join('\n'));
+		const text = result.lines.join('\n');
+		assert.match(text, new RegExp(`违反：任务 t-orphan0001（cancelled）无主任务的会话 ${sid} 还没归档：3 个对象`));
+		// 无主账只能靠工作区模式收口，建议命令不该再带 --plan。
+		assert.match(text, /修复：node scripts\/hub-clean\.mjs --workspace turn-pi --yes/);
+		assert.ok(!/--plan/.test(text.split('修复：')[1] ?? ''), '无主会话的建议命令不该带 --plan');
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器（工作区体检）：同一现场不带 --strict → 仍是警告 exit 3', async () => {
+		const sid = sidOf('8');
+		const fx = makeFixture({ tasks: [orphanTask({ sessionId: sid })], sessions: triplet(sid) });
+		const result = await runCheck({ workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 3, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.match(result.lines.join('\n'), /警告：任务 t-orphan0001（cancelled）无主任务的会话 .* 还没归档/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器（工作区体检 --strict）：无主会话归档后 → exit 0', async () => {
+		const sid = sidOf('9');
+		const fx = makeFixture({ tasks: [orphanTask({ sessionId: sid })], archived: { '2026-11': triplet(sid) } });
+		const result = await runCheck({ workspaceId: 'turn-pi', strict: true, ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 0, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器（工作区体检 --strict）：归属漂移仍只算警告 exit 3（不升级）', async () => {
+		// 归属漂移不是 hub-clean 能自动修的，--strict 也不能把它变成违反。
+		const fx = makeFixture({
+			worktrees: [tree({ id: 'wt_eeeeeeee', branch: 'pi/turn-pi/eeeeeeee', path: join(tmpdir(), 'x') })],
+		});
+		placeTree(fx, 'wt_eeeeeeee');
+		const result = await runCheck({ workspaceId: 'turn-pi', strict: true, ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 3, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.match(result.lines.join('\n'), /警告：归属漂移（工作区 turn-pi）：wt_eeeeeeee/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('工作区模式：带 planId 的 cancelled 任务不进清单、不被归档', async () => {
+		// 口径分工：计划名下的账归 --plan，工作区模式只收 planId 为空的无主任务。
+		const orphanSid = sidOf('a');
+		const planSid = sidOf('b');
+		const tasks = [
+			orphanTask({ sessionId: orphanSid }),
+			task({ id: 't-planned0002', status: 'cancelled', sessionId: planSid }),
+		];
+		const resources = collectWorkspaceResources({ workspaceId: 'turn-pi', tasks });
+		assert.deepEqual(
+			resources.tasks.map((one) => one.id),
+			['t-orphan0001'],
+			'工作区模式只收无主任务',
+		);
+		assert.ok(
+			resources.notes.some((note) => note.includes('t-planned0002') && note.includes('--plan 模式')),
+			'带 planId 的任务要在说明里点名「归 --plan」',
+		);
+		const fx = makeFixture({ tasks, sessions: [...triplet(orphanSid), ...triplet(planSid)] });
+		const plan = planCleanup({
+			resources,
+			facts: {},
+			sessions: await gatherSessionFacts({ targets: collectSessionTargets(resources), root: fx.sessionsRoot }),
+		});
+		assert.equal(plan.mode, 'workspace');
+		const report = await applyCleanup(plan, {
+			archiveSession: (item) => archiveSessionObjects({ root: fx.sessionsRoot, item }),
+		});
+		const summary = summarize(report);
+		assert.equal(summary.mode, 'workspace');
+		assert.deepEqual(
+			summary.changed.map((item) => item.taskId),
+			['t-orphan0001'],
+			'changed 里不该有带 planId 的任务',
+		);
+		assert.ok(
+			!summary.changed.some((item) => item.taskId === 't-planned0002'),
+			'带 planId 的任务不能被工作区模式处理',
+		);
+		assert.equal(existsSync(join(fx.sessionsRoot, triplet(planSid)[0])), true, '计划名下的会话不该被搬走');
+		assert.equal(existsSync(join(fx.sessionsRoot, triplet(orphanSid)[0])), false, '无主会话应搬进 archive/');
+
+		// 幂等：第二遍 changed 为空，只有 skip(already-archived|no-session)。
+		const plan2 = planCleanup({
+			resources,
+			facts: {},
+			sessions: await gatherSessionFacts({ targets: collectSessionTargets(resources), root: fx.sessionsRoot }),
+		});
+		const report2 = await applyCleanup(plan2, {
+			archiveSession: (item) => archiveSessionObjects({ root: fx.sessionsRoot, item }),
+		});
+		const summary2 = summarize(report2);
+		assert.deepEqual(summary2.changed, []);
+		assert.ok(summary2.skipped.every((item) => ['already-archived', 'no-session'].includes(item.code)));
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
 	/* ---- hub-clean 的决策部分：假数据 + 桩，不真删树、不真调 API ---- */
 
 	const sessionResources = (planTasks) =>
@@ -1040,7 +1167,7 @@ async function selftest() {
 
 async function main(argv) {
 	if (argv.includes('--selftest')) return selftest();
-	const options = { planId: null, workspaceId: null, runtimeDir: null, network: true, ignoreTasks: [] };
+	const options = { planId: null, workspaceId: null, runtimeDir: null, network: true, ignoreTasks: [], strict: false };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		const value = () => {
@@ -1053,12 +1180,15 @@ async function main(argv) {
 		else if (arg === '--workspace') options.workspaceId = value();
 		else if (arg === '--runtime') options.runtimeDir = resolve(value());
 		else if (arg === '--ignore-task') options.ignoreTasks.push(value());
+		else if (arg === '--strict') options.strict = true;
 		else if (arg === '--no-network') options.network = false;
 		else if (arg === '-h' || arg === '--help') {
 			process.stdout.write(
 				'用法：node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--runtime dir] [--no-network] [--ignore-task t-xxx] [--selftest]\n' +
-					'      node scripts/check-hub-clean.mjs [--workspace turn-pi] [--runtime dir]   # 工作区体检（不带 --plan）\n' +
+					'      node scripts/check-hub-clean.mjs [--workspace turn-pi] [--strict] [--runtime dir]   # 工作区体检（不带 --plan）\n' +
 					'  --workspace   默认 turn-pi；别的 workspace 的树不参与判定\n' +
+					'  --strict      只用于工作区体检：无主（planId 为空）未归档会话算违反（exit 1）；\n' +
+					'                归属漂移等其他警告不升级（不是能自动修的）\n' +
 					'  --ignore-task  不算违反的任务 id（可重复；cleanup 步骤自身的任务已默认排除）\n' +
 					'  --no-network  不动网络：远端只标 unknown（不再看本地 refs/remotes 当结论）\n',
 			);
@@ -1069,7 +1199,9 @@ async function main(argv) {
 	const result = await runCheck(options);
 	for (const line of result.lines) process.stdout.write(`${line}\n`);
 	const summary = result.exitCode === 0 ? 'ok' : result.exitCode === 1 ? 'FAIL' : 'WARN';
-	const subject = result.planId ? `计划 ${result.planId}` : `工作区 ${result.workspaceId}（体检）`;
+	const subject = result.planId
+		? `计划 ${result.planId}`
+		: `工作区 ${result.workspaceId}（体检${options.strict && !result.planId ? '，--strict' : ''}）`;
 	process.stdout.write(
 		`[check-hub-clean] ${summary} ${subject}：${result.violations.length} 条违反、${result.warnings.length} 条警告、${result.notes.length} 条说明\n`,
 	);

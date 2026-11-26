@@ -8,10 +8,27 @@ cleanup 班次合计烧掉约 760k token。现在这些动作由两条脚本承�
 
 ```
 node scripts/hub-clean.mjs       --workspace turn-pi --plan p-xxxx [--dry-run] [--yes]
+node scripts/hub-clean.mjs       --workspace turn-pi [--dry-run] [--yes]   # 工作区模式：无主会话归档
 node scripts/check-hub-clean.mjs --workspace turn-pi --plan p-xxxx [--no-network] [--ignore-task t-xxx]
-node scripts/check-hub-clean.mjs --workspace turn-pi           # 工作区体检（不带 --plan）
+node scripts/check-hub-clean.mjs --workspace turn-pi [--strict]   # 工作区体检（不带 --plan）
 node scripts/check-hub-clean.mjs --selftest
 ```
+
+## 三种模式的分工
+
+| 模式 | 命令 | 管什么 | 不管什么 |
+| --- | --- | --- | --- |
+| 计划模式 | `hub-clean --workspace <id> --plan <p-xxxx>` | 该计划名下的 worktree / 本地分支 / 远端分支 / 会话 | 无主（`planId` 为空）的历史账 |
+| 工作区模式 | `hub-clean --workspace <id>`（不带 `--plan`） | 该 workspace 下**无主**（`planId` 为空）的 `cancelled/failed` 任务会话归档 | 任何树与分支（那是各自计划或人的事）、计划名下的账 |
+| 工作区体检 `--strict` | `check-hub-clean --workspace <id> --strict` | 把「无主未归档会话」当违反（exit 1），即工作区模式能收口的那部分 | 归属漂移（仍是警告）、计划名下的会话（仍是警告） |
+
+一句话：**计划名下的账归 plan 模式，无主历史账归 workspace 模式**。
+两条路径不重叠：`planId` 非空的 `cancelled/failed` 任务在工作区模式下会被点名跳过
+（说明里写明「归 `--plan` 模式」），工作区模式下也不会删任何树 / 分支。
+
+工作区模式认「本 workspace」的规则：任务的 `workspaceId` 等于 `--workspace`，或为 `null`
+（`workspaceId` 字段后加，旧任务没有它，但都在 turn-pi 里跑）；明确是别的 workspace 的无主任务
+会被跳过并在说明里点名。工作区模式**不查 git、不调 API、不读令牌**。
 
 ## 以后的 cleanup 步骤
 
@@ -45,6 +62,9 @@ node scripts/check-hub-clean.mjs --selftest
 | 2. 本地分支 | `refs/heads/<branch>` 还在，且动手前再复核一次已并入 base | `git branch -D` |
 | 3. 远端分支 | `git ls-remote --heads origin refs/heads/<branch>` 给出真实 tip，且该 tip 已并入 base | `git push origin --delete <branch>`，随后 `git update-ref -d refs/remotes/origin/<branch>` |
 | 4. 会话 | 任务状态 ∈ `{cancelled, failed}`（只看这两种），会话三件套还在 `<sessions>/` 根 | `rename` 到 `<sessions>/archive/<YYYY-MM>/`（同设备 rename，**只 move、绝不删**） |
+
+工作区模式（不带 `--plan`）**只跑第 4 步**，而且只跑无主（`planId` 为空）的那部分：
+1–3 步（树 / 分支）一步不跑，所以也不需要工作区根目录、API 与令牌。
 
 **远端事实只认 `ls-remote`。** 本地 `refs/remotes/origin/<branch>` 是缓存：远端分支删掉后它
 还在，也可能停在旧 commit。拿它判断「远端已合并」会误判 `unmerged`、也不会发现
@@ -105,7 +125,7 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 
 ```
 --workspace <id>   工作区 id（runtime/workspaces.json 里的 id，如 turn-pi）
---plan <p-xxxx>    计划 id
+--plan <p-xxxx>    计划 id；不给就是工作区模式（只归档无主会话）
 --dry-run          只打印计划动作
 --yes              真的动手；不加只打印计划（不会交互提问）
 --port <n>         API 端口，默认 $PI_PORT 或 44100
@@ -118,12 +138,15 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 输出 = 人类可读的动作清单 + 一行 JSON 摘要：
 
 ```json
-{"planId":"p-xxxx","baseHead":"a7072d1","changed":[],"planned":[],"skipped":[...],"failed":[],"blocked":[]}
+{"mode":"plan","planId":"p-xxxx","baseHead":"a7072d1","changed":[],"planned":[],"skipped":[...],"failed":[],"blocked":[]}
 ```
 
+`mode` 区分两种模式（`plan` / `workspace`，工作区模式 `planId` 为 `null`）；
 `changed` 是这一遍真的动过的资源（会话是 `archived`，`files` 列出搬走的名字）；
 `planned` 只在 `--dry-run`/未加 `--yes` 时出现；
 `blocked` 是「该删但不敢删」（目前只有 `dirty-worktree`）。
+
+只有清单里真有 `remove` 的树时才需要 API 与令牌；纯会话归档（工作区模式）不联网、不读令牌。
 
 ### 退出码
 
@@ -154,16 +177,20 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
    收尾的那个）与 `--ignore-task` 点名的一律只进「说明」：否则 cleanup 的 verify 永远绿不了；
 8. **会话归档**：该计划下 `cancelled` / `failed` 任务的会话三件套必须已进
    `<sessions>/archive/<YYYY-MM>/`；根目录还留着 → 违反（报文给出 taskId + sessionId +
-   建议命令 `node scripts/hub-clean.mjs --workspace <id> --plan <p-xxxx> --yes`）。
+   建议命令：有计划就 `node scripts/hub-clean.mjs --workspace <id> --plan <p-xxxx> --yes`，
+   无主就给 `node scripts/hub-clean.mjs --workspace <id> --yes`）。
    `done` / `reported` / `running` 的会话**不在不变量里**（它们可能还要回看）。
-   带 `--plan` 时只管本计划的账；不带 `--plan` 的工作区体检里这些残留只算警告（exit 3）。
+   带 `--plan` 时只管本计划的账；不带 `--plan` 的工作区体检里这些残留默认只算警告（exit 3），
+   加 `--strict` 后**无主（`planId` 为空、属于本 workspace）未归档会话**升级为违反（exit 1）——
+   那正是 `hub-clean --workspace` 能收口的部分。归属漂移在 `--strict` 下**仍是警告**：
+   那不是脚本能自动修的。别的 workspace 的无主任务也只警告（用那个 workspace 跑）。
    会话目录可以注入（`runCheck({ sessionsRoot })`），自始至终**只读**。
 
 | 码 | 含义 |
 | --- | --- |
 | 0 | 干净 |
 | 1 | 有违反项 |
-| 3 | 只有警告（工作区体检的归属漂移 / 远端 unknown / interrupted 任务） |
+| 3 | 只有警告（工作区体检的归属漂移 / 远端 unknown / interrupted 任务 / 计划名下的未归档会话） |
 
 `--selftest` 用 `mkdtemp` 造假 `runtime/`（tasks / worktrees.json / workspaces.json /
 `sessions/` 与会话文件），覆盖「干净 / 有活树 / tracking ref 残留 / 注册表不一致 / 归属漂移」
@@ -174,6 +201,14 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 - 归档后 → 通过、exit 0；
 - `done` 任务的会话仍在根目录 → **不算违反**（证明没过度扩张）；
 - 工作区体检（不带 `--plan`）里别的计划还剩开会话 → 只警告、exit 3。
+
+无主账（`planId` 为空）另加四条：
+
+- 工作区体检 `--strict`：无主 `cancelled` 会话还在根 → 违反、exit 1（点名 taskId，建议命令不带 `--plan`）；
+- 同一现场不带 `--strict` → 仍是警告、exit 3；
+- 归档后 → `--strict` 下 exit 0；
+- `--strict` 不升级归属漂移（仍 exit 3），也不碰带 `planId` 的 `cancelled` 任务
+  （`collectWorkspaceResources` 的清单里没有它，`changed` 也不含它，计划名下的会话原地不动）。
 
 并用桩 + 注入依赖（`lsRemote` / `mergeBaseIsAncestor` / `fetchBranch` / `deleteRemoteBranch` /
 `pruneTrackingRef` / 会话目录）断言 `hub-clean` 的决策：
