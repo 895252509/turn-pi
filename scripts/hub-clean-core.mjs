@@ -3,6 +3,7 @@
  *
  * 分两层，都是为了能被 fake 数据直接断言：
  *   - 纯函数：`collectPlanResources`（从注册表 + 任务文件收集计划归属的资源）、
+ *     `collectWorkspaceResources`（工作区模式的资源：只收 planId 为空的无主 cancelled/failed 任务）、
  *     `planCleanup`（该不该删 / 删什么，一张动作清单）、`summarize`（JSON 摘要）；
  *   - 副作用：`gatherFacts`（git 查分支存在与是否已并入 base）、`applyCleanup`（按清单动手，
  *     删除函数由调用方注入 —— 测试里塞桩，绝不真删树、绝不真调 API）。
@@ -15,7 +16,9 @@
  *     裸 `git worktree remove` 会留下幽灵条目；
  *   - 先在事实层面自证「已并入 base」才动手，同一件事不重复删（幂等）；
  *   - 会话只归档到 archive/<YYYY-MM>/，**只 move、绝不删**；只动 cancelled/failed 任务的会话，
- *     done / reported / running / awaiting_accept 的一律不碰（见 `collectSessionTargets`）。
+ *     done / reported / running / awaiting_accept 的一律不碰（见 `collectSessionTargets`）；
+ *   - 两种模式口径不混：`--plan` 管计划名下的树 / 分支 / 会话；工作区模式只管无主历史账
+ *     （planId 为空）的会话，不碰任何树与分支。
  */
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
@@ -206,9 +209,75 @@ export function planCleanup({ resources, facts = {}, includeRemote = true, sessi
 	}
 
 	// 会话：只归档 cancelled/failed 任务的三件套（`planSessionArchive`），不看别的状态。
-	items.push(...planSessionArchive({ planId: resources?.planId ?? null, sessions }));
+	items.push(
+		...planSessionArchive({
+			planId: resources?.planId ?? null,
+			workspaceId: resources?.workspaceId ?? null,
+			sessions,
+		}),
+	);
 
-	return { planId: resources?.planId ?? null, baseHead, items };
+	// `mode` 一路带下去：摘要要能区分「计划名下的账」与「无主历史账」。
+	return { planId: resources?.planId ?? null, mode: resources?.mode ?? 'plan', baseHead, items };
+}
+
+/**
+ * 无主任务：**没有 planId** 的 cancelled/failed 任务（计划名下的账归 `--plan` 模式，别抢）。
+ *
+ * workspaceId 认定：等于 `--workspace` 的算本工作区；`null` 视为本工作区（workspaceId 字段
+ * 是后加的，旧任务没有它，但它们都在 turn-pi 里跑）；明确是别的 workspace 的一律不算。
+ */
+export function isOrphanTask(task, workspaceId = null) {
+	if (!task || task.planId) return false;
+	const ws = task.workspaceId ?? null;
+	if (!workspaceId) return true;
+	return ws === null || ws === workspaceId;
+}
+
+/**
+ * 工作区模式的资源：只收集「无主」的 cancelled/failed 任务，**不做任何 git 侧动作**。
+ *
+ * 两条路径口径分工（见 docs/hub-clean.md）：`--plan` 管计划名下的树 / 分支 / 会话，
+ * 工作区模式只管无主历史账（planId 为空）的会话归档。所以这里 `worktrees: []`：
+ * 工作区级的活树该由各自的计划或人处理，不能借「无主」名义删树。
+ *
+ * 带 planId 的 cancelled/failed 任务故意不进来，只在 notes 里点名 —— 那是 `--plan` 的职责。
+ */
+export function collectWorkspaceResources({ workspaceId = null, tasks = [] } = {}) {
+	const notes = [];
+	const picked = [];
+	const planned = [];
+	const foreign = [];
+	for (const task of tasks ?? []) {
+		if (!task || !ARCHIVABLE_STATUSES.includes(task.status)) continue;
+		if (task.planId) {
+			planned.push(task.id);
+			continue;
+		}
+		if (!isOrphanTask(task, workspaceId)) {
+			foreign.push(`${task.id}(workspaceId=${task.workspaceId})`);
+			continue;
+		}
+		picked.push({
+			id: task.id,
+			status: task.status,
+			worktreeId: task.worktreeId ?? null,
+			planId: null,
+			sessionId: typeof task.sessionId === 'string' && task.sessionId ? task.sessionId : null,
+			endedAt: typeof task.endedAt === 'number' ? task.endedAt : null,
+			updatedAt: typeof task.updatedAt === 'number' ? task.updatedAt : null,
+		});
+	}
+	if (planned.length) {
+		notes.push(
+			`跳过 ${planned.length} 个带 planId 的 cancelled/failed 任务（${planned.join('、')}）：` +
+				'计划名下的账归 --plan 模式，工作区模式不碰',
+		);
+	}
+	if (foreign.length) {
+		notes.push(`跳过 ${foreign.length} 个别的 workspace 的无主任务（${foreign.join('、')}）：不是 --workspace ${workspaceId ?? '-'}`);
+	}
+	return { mode: 'workspace', planId: null, workspaceId, worktrees: [], tasks: picked, notes };
 }
 
 /* ------------------------------------------------------------ 会话归档（决策层） */
@@ -360,17 +429,19 @@ export async function gatherSessionFacts({ targets = [], root = null, deps = {} 
 /**
  * 纯决策：一条会话一项。`archive` 是唯一会动手的动作（move，不删）。
  */
-export function planSessionArchive({ planId = null, sessions = null, entries = null } = {}) {
+export function planSessionArchive({ planId = null, workspaceId = null, sessions = null, entries = null } = {}) {
 	const list = entries ?? sessions?.entries ?? [];
 	if (!list.length) {
 		return [
 			{
 				kind: 'session',
-				target: planId,
+				target: planId ?? workspaceId,
 				branch: null,
 				plan: 'skip',
 				code: SKIP.noSession,
-				reason: '本计划没有 cancelled/failed 任务，没有会话要归档',
+				reason: planId
+					? '本计划没有 cancelled/failed 任务，没有会话要归档'
+					: '本工作区没有无主的 cancelled/failed 任务，没有会话要归档',
 			},
 		];
 	}
@@ -540,7 +611,7 @@ export async function applyCleanup(plan, deps = {}) {
 		results.push({ ...item, status: 'skipped', code: SKIP.deferredPhase });
 	}
 
-	return { planId: plan.planId ?? null, baseHead: plan.baseHead ?? null, results };
+	return { planId: plan.planId ?? null, mode: plan.mode ?? 'plan', baseHead: plan.baseHead ?? null, results };
 }
 
 /** JSON 摘要：`changed` 为空 = 这一遍什么都没动（幂等）。 */
@@ -553,6 +624,7 @@ export function summarize(report) {
 	const skipped = (report.results ?? []).filter((item) => item.status === 'skipped');
 	const planned = (report.results ?? []).filter((item) => item.status === 'planned');
 	return {
+		mode: report.mode ?? 'plan',
 		planId: report.planId ?? null,
 		baseHead: report.baseHead ?? null,
 		changed: changed.map(pick),

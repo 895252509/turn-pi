@@ -3,6 +3,7 @@
  * hub-clean：一条幂等的清理命令（P2b）。
  *
  *   node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx [--dry-run] [--yes]
+ *   node scripts/hub-clean.mjs --workspace turn-pi [--dry-run] [--yes]   # 工作区模式：无主会话归档
  *
  * 以前 cleanup 是一个「派 AI 班次」的步骤：5 次班次烧掉约 760k token，动作却全是
  * 确定性的（删 worktree、删已合并分支、跑 check）。这里把它变成一条命令 + 一组不变量
@@ -19,6 +20,11 @@
  *      `<sessions>/archive/<YYYY-MM>/`（只 move、绝不删）；done / reported / running /
  *      awaiting_accept 的一律不碰，archive 里已有同名对象就跳过（幂等）。
  *
+ * 两种模式（口径不混，见 docs/hub-clean.md）：
+ *   - `--plan`：计划名下的 worktree / 本地分支 / 远端分支 / 会话；
+ *   - 不带 `--plan`（工作区模式）：只归档**无主**（`planId` 为空）的 cancelled/failed 任务的
+ *     会话，**不碰任何树与分支**（那是各自计划或人的事），也不需要 API / 凭据。
+ *
  * 远端不能看本地 `refs/remotes/origin/<branch>`：那是缓存，远端删了它还在、也可能停在旧
  * commit，用它判「已合并」会误判 unmerged（P2c 修的就是这个）。
  *
@@ -34,6 +40,7 @@ import {
 	cleanupExitCode,
 	collectPlanResources,
 	collectSessionTargets,
+	collectWorkspaceResources,
 	deleteLocalBranch,
 	deleteRemoteBranch,
 	gatherFacts,
@@ -54,9 +61,11 @@ function usage() {
 	process.stderr.write(
 		[
 			'用法：node scripts/hub-clean.mjs --workspace <id> --plan <p-xxxx> [选项]',
+			'      node scripts/hub-clean.mjs --workspace <id> [选项]   # 工作区模式：只归档无主会话',
 			'',
 			'  --workspace <id>   工作区 id（注册表里的 id，如 turn-pi）',
-			'  --plan <p-xxxx>    计划 id；清理这个计划名下的 worktree / 分支',
+			'  --plan <p-xxxx>    计划 id；清理这个计划名下的 worktree / 分支 / 会话',
+			'                     不给 --plan 就是工作区模式：只归档 planId 为空的 cancelled/failed 任务会话',
 			'  --dry-run          只打印计划动作，不动手',
 			'  --yes              真的动手（不加只会打印计划）',
 			'  --port <n>         API 端口，默认 $PI_PORT 或 44100',
@@ -128,14 +137,14 @@ function parseArgs(argv) {
 				throw new Error(`未知参数：${arg}`);
 		}
 	}
-	if (!options.plan) throw new Error('缺少 --plan');
+	if (!options.plan && !options.workspace) throw new Error('缺少 --plan（计划模式）或 --workspace（工作区模式）');
 	// 会话目录与 --runtime 解耦：`PI_SESSION_DIR` 优先（容器内是 /sessions），否则 <runtime>/sessions。
 	if (!options.sessions) {
 		options.sessions = process.env.PI_SESSION_DIR
 			? resolve(process.env.PI_SESSION_DIR)
 			: join(options.runtime, 'sessions');
 	}
-	if (!/^p-[a-z0-9-]{4,40}$/.test(options.plan)) throw new Error(`计划 id 不合法：${options.plan}`);
+	if (options.plan && !/^p-[a-z0-9-]{4,40}$/.test(options.plan)) throw new Error(`计划 id 不合法：${options.plan}`);
 	if (!Number.isInteger(options.port) || options.port <= 0) throw new Error('--port 必须是正整数');
 	return options;
 }
@@ -178,36 +187,56 @@ async function main(argv) {
 	const workspaces = readJson(workspacesFile, { version: 1, workspaces: [] });
 	const tasks = readTasks(hubDir);
 
-	const resources = collectPlanResources({
-		planId: options.plan,
-		workspaceId: options.workspace,
-		tasks,
-		worktrees: registry.worktrees ?? [],
-	});
+	// 两种模式口径不混（见 docs/hub-clean.md）：
+	//   有 --plan → 计划名下的树 / 分支 / 会话；
+	//   没 --plan → 工作区模式，只收无主（planId 为空）的 cancelled/failed 任务会话。
+	const planMode = Boolean(options.plan);
+	const resources = planMode
+		? collectPlanResources({
+				planId: options.plan,
+				workspaceId: options.workspace,
+				tasks,
+				worktrees: registry.worktrees ?? [],
+			})
+		: collectWorkspaceResources({ workspaceId: options.workspace, tasks });
 	// 会话事实单独查：只读两个目录，不发 git、不联网。
 	const sessions = await gatherSessionFacts({
 		targets: collectSessionTargets(resources),
 		root: options.sessions,
 	});
 	for (const note of resources.notes) process.stdout.write(`note: ${note}\n`);
-	process.stdout.write(
-		`[hub-clean] 计划 ${options.plan}：${resources.worktrees.length} 棵树、${resources.tasks.length} 个任务、` +
-			`${collectSessionTargets(resources).length} 条待归档会话（${options.sessions}）\n`,
-	);
-	if (resources.worktrees.length === 0) {
-		process.stdout.write('[hub-clean] 这个计划名下没有登记的资源（已清干净，或从未开过树）\n');
+	if (planMode) {
+		process.stdout.write(
+			`[hub-clean] 计划模式 ${options.plan}：${resources.worktrees.length} 棵树、${resources.tasks.length} 个任务、` +
+				`${collectSessionTargets(resources).length} 条待归档会话（${options.sessions}）\n`,
+		);
+		if (resources.worktrees.length === 0) {
+			process.stdout.write('[hub-clean] 这个计划名下没有登记的资源（已清干净，或从未开过树）\n');
+		}
+	} else {
+		process.stdout.write(
+			`[hub-clean] 工作区模式 ${options.workspace}（无主任务，不碰树与分支）：${resources.tasks.length} 个待查任务、` +
+				`${collectSessionTargets(resources).length} 条待归档会话（${options.sessions}）\n`,
+		);
 	}
 
 	const workspace = (workspaces.workspaces ?? []).find((item) => item.id === options.workspace);
 	const root = workspace?.root ?? null;
-	if (options.workspace && !root) {
+	if (planMode && options.workspace && !root) {
 		process.stderr.write(`[hub-clean] 工作区 ${options.workspace} 不在 ${workspacesFile} 里，无法自证「已并入 base」\n`);
 		return 2;
 	}
+	if (!planMode && options.workspace && !workspace) {
+		// 工作区模式只动会话文件（在 <sessions>/ 下），不需要 git 根目录；但归属对不上要说一声。
+		process.stdout.write(`note: 工作区 ${options.workspace} 不在 ${workspacesFile} 里；工作区模式不需要 git 根目录，继续\n`);
+	}
 
-	const branches = [...new Set(resources.worktrees.map((worktree) => worktree.branch).filter(Boolean))];
-	const facts = await gatherFacts({ root, branches, worktrees: resources.worktrees, remote: 'origin' });
-	if (options.workspace) facts.root = root;
+	// 工作区模式不查任何 git 事实：没有树也没有分支要判。
+	const branches = planMode ? [...new Set(resources.worktrees.map((worktree) => worktree.branch).filter(Boolean))] : [];
+	const facts = planMode
+		? await gatherFacts({ root, branches, worktrees: resources.worktrees, remote: 'origin' })
+		: {};
+	if (planMode && options.workspace) facts.root = root;
 
 	const planned = planCleanup({ resources, facts, includeRemote: options.remote, sessions });
 	printItems(planned.items);
@@ -226,28 +255,33 @@ async function main(argv) {
 		return 0;
 	}
 
+	// 只有真要删树时才需要 API + 令牌：工作区模式（或全是会话归档的清单）不联网、不读令牌。
+	const needsApi = planned.items.some((item) => item.plan === 'remove' && item.kind === 'worktree');
 	const port = options.port;
 	const baseUrl = `http://127.0.0.1:${port}`;
-	const apiError = await pingApi(baseUrl);
-	if (apiError) {
-		process.stderr.write(
-			`[hub-clean] API 不可达（${baseUrl}）：${apiError}\n` +
-				'删除必须走 API，否则注册表会留下幽灵条目；这里不会退回裸 git 命令。先确认服务在跑。\n',
-		);
-		return 2;
-	}
-	let token = process.env.PI_ACCESS_TOKEN ?? '';
-	if (!token) {
-		try {
-			token = readFileSync(options.tokenFile, 'utf8').trim();
-		} catch (error) {
-			process.stderr.write(`[hub-clean] 读不到访问令牌 ${options.tokenFile}：${messageOf(error)}\n`);
+	let token = '';
+	if (needsApi) {
+		const apiError = await pingApi(baseUrl);
+		if (apiError) {
+			process.stderr.write(
+				`[hub-clean] API 不可达（${baseUrl}）：${apiError}\n` +
+					'删除必须走 API，否则注册表会留下幽灵条目；这里不会退回裸 git 命令。先确认服务在跑。\n',
+			);
 			return 2;
 		}
-	}
-	if (!token) {
-		process.stderr.write(`[hub-clean] 访问令牌为空：${options.tokenFile}\n`);
-		return 2;
+		token = process.env.PI_ACCESS_TOKEN ?? '';
+		if (!token) {
+			try {
+				token = readFileSync(options.tokenFile, 'utf8').trim();
+			} catch (error) {
+				process.stderr.write(`[hub-clean] 读不到访问令牌 ${options.tokenFile}：${messageOf(error)}\n`);
+				return 2;
+			}
+		}
+		if (!token) {
+			process.stderr.write(`[hub-clean] 访问令牌为空：${options.tokenFile}\n`);
+			return 2;
+		}
 	}
 
 	const report = await applyCleanup(planned, {
