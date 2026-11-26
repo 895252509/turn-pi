@@ -387,8 +387,17 @@ export interface ClosePlanInput {
 	now?: number;
 }
 
+/** 视图里的步骤：原字段 + 一层**读时投影**（不落盘）。 */
+export interface PlanViewStep extends HubPlanStep {
+	/**
+	 * 进度层：由该 step `taskIds` 的任务 history 投影（`plan-progress.ts` 的 `stepProgress`），
+	 * **不是**记录状态。没任务 / 老数据没有 history / 任务已删 → 降级成 `idle`。
+	 */
+	progress: StepProgress;
+}
+
 export interface PlanView extends Omit<HubPlan, 'steps'> {
-	steps: HubPlanStep[];
+	steps: PlanViewStep[];
 	progress: { done: number; total: number };
 	/** 关了没有（= `close !== null`）：展示用，免得每个调用方自己判。 */
 	closed: boolean;
@@ -914,12 +923,47 @@ async function tasksOfStep(step: HubPlanStep): Promise<Task[]> {
 	return tasks;
 }
 
+/** 一次读好的任务表（`id` → 任务）：进度投影的输入，去重后每个任务只查一遍。 */
+export type TaskLookup = Map<string, Task>;
+
+/**
+ * 把计划绑定的任务一次读成 map（读路径共用）。
+ *
+ * 投影是纯函数，IO 只发生在这里：`/api/hub` 一次要吐几十个计划，
+ * 让每个 step 各查一遍就是 N+1。缺的任务不放进来，投影按「没任务」降级。
+ */
+export async function planTaskLookup(plans: readonly HubPlan[]): Promise<TaskLookup> {
+	const out: TaskLookup = new Map();
+	for (const plan of plans) {
+		for (const step of plan.steps) {
+			for (const id of step.taskIds) {
+				if (out.has(id)) continue;
+				const task = await getTask(id).catch(() => undefined);
+				if (task) out.set(task.id, task);
+			}
+		}
+	}
+	return out;
+}
+
+/** 一步的进度投影（纯函数 `stepProgress`）：老数据没 `taskIds` / 任务不在 → `idle`。 */
+function stepProgressOf(step: HubPlanStep, tasks: TaskLookup): StepProgress {
+	const rows: Task[] = [];
+	for (const id of step.taskIds) {
+		const task = tasks.get(id);
+		if (task) rows.push(task);
+	}
+	return stepProgress(rows);
+}
+
 /** 计划级进度快照：`close.derivedAtClose` 的值必须来自它（不许手填）。 */
 async function progressOfPlan(plan: HubPlan): Promise<PlanProgress> {
-	const rows: { id: string; progress: ReturnType<typeof stepProgress>; acceptance: HubPlanStep['acceptance'] }[] = [];
-	for (const step of plan.steps) {
-		rows.push({ id: step.id, progress: stepProgress(await tasksOfStep(step)), acceptance: step.acceptance });
-	}
+	const tasks = await planTaskLookup([plan]);
+	const rows = plan.steps.map((step) => ({
+		id: step.id,
+		progress: stepProgressOf(step, tasks),
+		acceptance: step.acceptance,
+	}));
 	return planProgress(rows);
 }
 
@@ -1073,8 +1117,9 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 
 /** 每步的进度投影（读路径用：`hub_plan read` 把 done / 跑 / 待验收计数摆出来）。 */
 export async function planStepProgress(plan: HubPlan): Promise<Map<string, StepProgress>> {
+	const tasks = await planTaskLookup([plan]);
 	const out = new Map<string, StepProgress>();
-	for (const step of plan.steps) out.set(step.id, stepProgress(await tasksOfStep(step)));
+	for (const step of plan.steps) out.set(step.id, stepProgressOf(step, tasks));
 	return out;
 }
 
@@ -1221,7 +1266,14 @@ export async function nudgeClosablePlans(now = Date.now()): Promise<string[]> {
 	return nudged;
 }
 
-export function planView(plan: HubPlan): PlanView {
+/**
+ * 视图投影。`step.progress` 由 `plan-progress.ts` 从任务 history 投影，`step.acceptance` 是持久字段；
+ * `/api/hub`、`hub_plan read`、tree API 必须用**同一套**投影，别在视图里另写一份算法。
+ *
+ * `tasks` 传一次读好的任务表（`planTaskLookup`）：不传就按「没有任务」降级成 `idle`——
+ * 同步调用点（SSE 事件）不因此去查盘。
+ */
+export function planView(plan: HubPlan, tasks: TaskLookup = new Map()): PlanView {
 	const done = plan.steps.filter((step) => step.status === 'done' || step.status === 'skipped').length;
 	return {
 		...plan,
@@ -1233,6 +1285,7 @@ export function planView(plan: HubPlan): PlanView {
 			criteria: [...step.criteria],
 			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
 			evidence: [...step.evidence],
+			progress: stepProgressOf(step, tasks),
 		})),
 		progress: { done, total: plan.steps.length },
 		closed: isPlanClosed(plan),
@@ -1240,5 +1293,8 @@ export function planView(plan: HubPlan): PlanView {
 }
 
 export async function listPlanViews(options: ListPlansOptions = {}): Promise<PlanView[]> {
-	return (await listPlans(options)).map(planView);
+	const plans = await listPlans(options);
+	// 任务只读一遍：每个 step 各查一遍是 N+1（/api/hub 一次吐几十个计划）。
+	const tasks = await planTaskLookup(plans);
+	return plans.map((plan) => planView(plan, tasks));
 }
