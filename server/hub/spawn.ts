@@ -39,6 +39,8 @@ import type {
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
 import { createPlan, getPlan, updatePlan } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
+import { cascadeCancel } from './cascade.ts';
+import type { CascadeResult } from './cascade.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
 import { budgetEnforceEnabled, ensureExhaustedDecision, exhaustTask } from './budget.ts';
@@ -1032,8 +1034,17 @@ export async function pauseTask(input: PauseInput, caller: { sessionId: string }
 	return { taskId: task.id, status: 'running', already: false, injected };
 }
 
-/** 取消：先 abort 再落状态；终态幂等返回，不重复写。 */
-export async function cancelTask(taskId: string, caller: { sessionId: string }): Promise<Task> {
+/** `cancelTask` 的返回：任务本身 + 级联统计（P2d2，可选字段，UI / 工具层用来显示「顺带停了几个」）。 */
+export type CancelledTask = Task & { cascade?: CascadeResult };
+
+/**
+ * 取消：先 abort 再落状态；终态幂等返回，不重复写。
+ *
+ * 落状态之后、pump 之前**级联取消**它派生出来的活（`cascade.ts`）：根任务被放弃时，
+ * 它开出来的子计划里的班次不能变成孤儿继续烧钱。级联失败不回滚取消——根任务已经是
+ * 终态，这里只是收拾残局，失败只写 stderr。
+ */
+export async function cancelTask(taskId: string, caller: { sessionId: string }): Promise<CancelledTask> {
 	const { registry } = deps();
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
@@ -1045,8 +1056,22 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
 	chat?.setHubLocked?.(false);
+	const cascade = await cascadeCancel(cancelled, 'hub_cancel', {
+		stopSession: async (sessionId, abort) => {
+			const target = registry.find(sessionId);
+			if (!target) return;
+			if (abort && target.busy) await target.abort().catch(() => undefined);
+			target.setHubLocked?.(false);
+		},
+		clearPauseTimer,
+	}).catch((error) => {
+		process.stderr.write(
+			`[hub] 任务 ${cancelled.id} 的取消级联失败：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+		return undefined;
+	});
 	void pumpSerialWorkspace(cancelled.workspaceId ?? null).catch(() => undefined);
-	return cancelled;
+	return cascade ? { ...cancelled, cascade } : cancelled;
 }
 
 /**
