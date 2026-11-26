@@ -36,7 +36,8 @@ import type {
 	TaskWaitingOn,
 } from './task-store.ts';
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
-import { getPlan } from './plan-store.ts';
+import { createPlan, getPlan, updatePlan } from './plan-store.ts';
+import type { HubPlan } from './plan-store.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
 import { budgetEnforceEnabled, ensureExhaustedDecision, exhaustTask } from './budget.ts';
@@ -136,8 +137,9 @@ export interface SpawnInput {
 	/** 交付方式与流程位置；不传时按工作区/岗位自动判断，保持旧调用兼容。 */
 	delivery?: TaskDelivery;
 	stage?: TaskStage;
-	/** 绑定计划步骤；只写进 task 做追溯，不改计划状态。 */
+	/** 绑定计划步骤；只写进 task 做追溯，不改计划状态。不给 planId 时自动建 ad-hoc 计划。 */
 	planId?: string;
+	/** 步骤 id；给了 planId 但缺 stepId 时，默认绑到第一个判断未决定的同 stage 步骤。 */
 	stepId?: string;
 	budget?: Partial<TaskBudget>;
 }
@@ -155,6 +157,8 @@ export interface SpawnResult {
 	worktreeId: string | null;
 	isolation: TaskIsolation;
 	queued: boolean;
+	/** 本次派活是否自动建了 ad-hoc 计划（没给 planId 时）；排队/起会话两种路径都可能带。 */
+	adhoc?: boolean;
 }
 
 /** 紧凑视图：SSE / `/api/hub` / `hub_status` 共用，不把 goal 和 result 整段带出去。 */
@@ -186,6 +190,109 @@ function isolationReason(
 	if (git && stage === 'develop') return `git 工作区 ${workspace.id}：每个班次一个 worktree`;
 	if (git) return `git 工作区 ${workspace.id}：${stage} 在 base 共享目录执行`;
 	return `工作区 ${workspace.id} 不是 git 仓库（kind=${workspace.kind}），只能共享目录`;
+}
+
+/** ad-hoc 计划里那一步的固定 id：一眼认得出它不是主脑排的。 */
+export const ADHOC_STEP_ID = 'task';
+/** 写进 `plan.adhocReason` 的原文：结构化字段，不靠 goal 文案冒充。 */
+export const ADHOC_REASON = 'hub_spawn 未指定 planId，自动建 adhoc 计划';
+
+export interface PlanBinding {
+	planId: string;
+	stepId: string;
+}
+
+/**
+ * 显式 `planId` / `stepId` 的校验与补全，**不写计划**（计划只由主脑和 ad-hoc 路径写）。
+ *
+ *  - 只给 stepId：`E_PLAN_STEP`（不知道是哪个计划）；
+ *  - 给 planId 缺 stepId：绑到第一个「同 stage + 判断未决定 + 没终结」的步骤；
+ *    找不到就报错并列出候选，不猜；
+ *  - 一个都不给：返回 `undefined`，由 `runSpawn` 自动建 ad-hoc 计划（琐碎任务也要有归属）。
+ */
+async function resolvePlanBinding(
+	input: SpawnInput,
+	caller: SpawnCaller,
+	facts: { delivery: TaskDelivery; stage: TaskStage },
+): Promise<PlanBinding | undefined> {
+	const planId = input.planId?.trim();
+	if (!planId) {
+		if (input.stepId) throw hubError('E_PLAN_STEP', 'stepId 必须和 planId 一起给：只给 stepId 不知道绑到哪个计划');
+		return undefined;
+	}
+	const plan = await getPlan(planId);
+	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${planId}`);
+	if (plan.parentSessionId !== caller.sessionId) {
+		throw hubError('E_FORBIDDEN', '只能绑定自己主脑会话的计划');
+	}
+	if (plan.close) {
+		throw hubError(
+			'E_PLAN_CLOSED',
+			`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
+		);
+	}
+	if (plan.status !== 'active') throw hubError('E_PLAN_STATE', `计划 ${plan.id} 当前是 ${plan.status}，不能派新任务`);
+	if (plan.delivery !== facts.delivery) {
+		throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${facts.delivery}`);
+	}
+	const explicit = input.stepId?.trim();
+	let step = explicit ? plan.steps.find((item) => item.id === explicit) : undefined;
+	if (explicit && !step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${explicit}`);
+	if (!step) {
+		// 缺 stepId：默认绑第一个「同 stage + 判断未决定 + 还没终结」的步骤。
+		step = plan.steps.find(
+			(item) =>
+				item.kind === facts.stage &&
+				item.acceptance.state === 'pending' &&
+				item.status !== 'done' &&
+				item.status !== 'skipped',
+		);
+		if (!step) {
+			const sameKind = plan.steps.filter((item) => item.kind === facts.stage);
+			const listed = (sameKind.length ? sameKind : plan.steps).map(
+				(item) => `${item.id}（${item.kind} · 判断 ${item.acceptance.state} · 记录 ${item.status}）`,
+			);
+			throw hubError(
+				'E_PLAN_STEP',
+				`计划 ${plan.id} 里没有可自动绑定的 ${facts.stage} 步骤（判断已下或步骤已终结）：请显式给 stepId；可选：${listed.join('；') || '（这个计划没有步骤）'}`,
+			);
+		}
+	}
+	if (step.kind !== facts.stage) {
+		throw hubError('E_PLAN_STAGE', `步骤 ${step.id} 是 ${step.kind}，不能跑 ${facts.stage} 任务`);
+	}
+	if (step.status === 'done' || step.status === 'skipped') {
+		throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已经是 ${step.status}，不能再派任务`);
+	}
+	return { planId: plan.id, stepId: step.id };
+}
+
+/**
+ * 自动建 ad-hoc 计划：`hub_spawn` 没给 `planId` 时给琐碎任务补一个归属。
+ *
+ * 固定的两步：`adhoc: true` + `adhocReason`（结构化标记，后来人一眼看得出是自动建的）。
+ * 计划只有一步：id 固定 `task`、kind 跟任务 stage 对齐（否则 spawn 自己的 kind/stage 校验会不成立）。
+ * `close` 走既有前置：判断已下 + 无 running 任务；不做任何特殊通道。
+ */
+async function createAdhocPlan(
+	input: SpawnInput,
+	caller: SpawnCaller,
+	facts: { delivery: TaskDelivery; stage: TaskStage; workspaceId: string | null; isolation: IsolationMode },
+): Promise<HubPlan> {
+	// goal 只要摘要：ad-hoc 计划是索引，不是任务书的副本（完整目标在任务上）。
+	const goal = clip(String(input.title ?? '').trim() || String(input.goal ?? '').trim(), 200);
+	const titles: Record<TaskStage, string> = { develop: '开发', merge: '合并', cleanup: '清理' };
+	return createPlan({
+		parentSessionId: caller.sessionId,
+		goal,
+		delivery: facts.delivery,
+		steps: [{ id: ADHOC_STEP_ID, title: `${titles[facts.stage]}（ad-hoc 派活）`, kind: facts.stage, owner: 'worker' }],
+		createdBy: { sessionId: caller.sessionId, taskId: caller.taskId ?? null, agent: caller.agent?.trim() || null },
+		context: { workspaceId: facts.workspaceId, isolation: facts.isolation },
+		template: 'adhoc',
+		adhoc: true,
+		adhocReason: ADHOC_REASON,
+	});
 }
 
 /** 同工作区里正在跑的写任务：有它，就不能再并一个写任务进来。 */
@@ -569,34 +676,9 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		}
 	}
 
-	// 计划绑定只做校验；不写 plan。主脑随后必须自己调用 hub_plan update。
-	if (input.planId || input.stepId) {
-		if (!input.planId || !input.stepId) throw hubError('E_PLAN_STEP', 'planId 和 stepId 必须一起给');
-		const plan = await getPlan(input.planId);
-		if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${input.planId}`);
-		if (plan.parentSessionId !== caller.sessionId) {
-			throw hubError('E_FORBIDDEN', '只能绑定自己主脑会话的计划');
-		}
-		if (plan.close) {
-			throw hubError(
-				'E_PLAN_CLOSED',
-				`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
-			);
-		}
-		if (plan.status !== 'active') throw hubError('E_PLAN_STATE', `计划 ${plan.id} 当前是 ${plan.status}，不能派新任务`);
-		if (plan.delivery !== delivery) {
-			throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${delivery}`);
-		}
-		const step = plan.steps.find((item) => item.id === input.stepId);
-		if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${input.stepId}`);
-		if (step.kind !== stage) {
-			throw hubError('E_PLAN_STAGE', `步骤 ${step.id} 是 ${step.kind}，不能跑 ${stage} 任务`);
-		}
-		if (step.status === 'done' || step.status === 'skipped') {
-			throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已经是 ${step.status}，不能再派任务`);
-		}
-	}
-
+	// 计划绑定：显式绑定先校验（缺 stepId 时补第一个未决的同 stage 步骤）；
+	// 一个都不给的琐碎任务在 runSpawn 里自动建 ad-hoc 计划——无主任务从此不存在。
+	const binding = await resolvePlanBinding(input, caller, { delivery, stage });
 	// 开发任务在 worktree；合并/清理在 base 共享目录；shared 交付永远不开树。
 	const mode: IsolationMode = input.intoWorktree
 		? 'worktree'
@@ -621,6 +703,16 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		});
 		if (!limit.ok) throw hubError(`E_LIMIT_${limit.code.toUpperCase()}`, limit.message);
 
+		// 没有 planId 的任务也要有归属：先建 ad-hoc 计划（adhoc: true），任务落到它的 taskIds。
+		let planId = binding?.planId ?? null;
+		let stepId = binding?.stepId ?? null;
+		let adhocPlan: HubPlan | null = null;
+		if (!planId) {
+			adhocPlan = await createAdhocPlan(input, caller, { delivery, stage, workspaceId: workspace?.id ?? null, isolation: mode });
+			planId = adhocPlan.id;
+			stepId = ADHOC_STEP_ID;
+		}
+
 		const task = await createTask({
 			goal: input.goal,
 			title: input.title,
@@ -634,8 +726,8 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 			depth,
 			delivery,
 			stage,
-			planId: input.planId ?? null,
-			stepId: input.stepId ?? null,
+			planId,
+			stepId,
 			workspaceId: workspace?.id ?? null,
 			worktreeId: input.intoWorktree ?? null,
 			isolation: {
@@ -646,6 +738,16 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 			},
 			budget: input.budget,
 		});
+
+		// 任务 id 只有 createTask 才知道：ad-hoc 计划先建、任务后建，绑定是第二笔写。
+		// 绑定失败只记日志（任务已经在了，不能让它变成一个报错就丢掉的幽灵）。
+		if (adhocPlan) {
+			await updatePlan(adhocPlan.id, { step: ADHOC_STEP_ID, taskId: task.id }).catch((error) => {
+				process.stderr.write(
+					`[hub] ad-hoc 计划 ${adhocPlan?.id} 绑定任务失败：${error instanceof Error ? error.message : String(error)}\n`,
+				);
+			});
+		}
 
 		if (blockedBy) {
 			await patchTask(task.id, {
@@ -664,9 +766,11 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 				worktreeId: null,
 				isolation: task.isolation,
 				queued: true,
+				...(adhocPlan ? { adhoc: true } : {}),
 			};
 		}
-		return launchTask(task.id, card);
+		const launched = await launchTask(task.id, card);
+		return adhocPlan ? { ...launched, adhoc: true } : launched;
 	};
 
 	// 只有「共享目录 + 写任务」需要闸门；worktree 与只读任务直接跑，并行面一点不缩。
