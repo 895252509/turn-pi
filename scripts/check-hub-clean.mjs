@@ -16,7 +16,11 @@
  *   5. 该计划下没有 running / awaiting_accept（reported）任务 —— 但 cleanup 步骤自己的任务
  *      （正在跑这次收尾的那个）与 `--ignore-task` 点名的不算：否则 verify 永远不可能绿；
  *   6. 本地 tracking ref（refs/remotes/origin/<branch>）不残留 —— 独立一条：
- *      远端删了本地引用还在，就算分支真删干净了也会永远报违反（P2c 的误报根因）。
+ *      远端删了本地引用还在，就算分支真删干净了也会永远报违反（P2c 的误报根因）；
+ *   7. 会话归档：该计划下 `cancelled / failed` 任务的会话三件套必须已进
+ *      `sessions/archive/<YYYY-MM>/`，根目录还留着就是违反（给出 taskId + sessionId + 建议命令）。
+ *      带 `--plan` 时只管本计划的账；不带 `--plan` 的工作区体检里，这些残留只算警告。
+ *      done / reported / running 的会话**不在不变量里**（它们可能还要回看）。
  *
  * 退出码：0 = 干净；1 = 有违反项；3 = 只有警告（如归属漂移 / 远端 unknown）。
  *
@@ -38,8 +42,12 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
 	applyCleanup,
+	ARCHIVABLE_STATUSES,
+	archiveSessionObjects,
 	cleanupExitCode,
 	collectPlanResources,
+	collectSessionTargets,
+	gatherSessionFacts,
 	lsRemote,
 	planCleanup,
 	probeRemoteBranch,
@@ -133,6 +141,10 @@ export async function runCheck(options = {}) {
 	const worktreesFile = options.worktreesFile ?? (process.env.PI_WORKTREES_FILE ? resolve(process.env.PI_WORKTREES_FILE) : join(runtimeDir, 'worktrees.json'));
 	const workspacesFile = options.workspacesFile ?? (process.env.PI_WORKSPACES_FILE ? resolve(process.env.PI_WORKSPACES_FILE) : join(runtimeDir, 'workspaces.json'));
 	const worktreeRoot = options.worktreeRoot ?? join(runtimeDir, 'worktrees');
+	// 会话目录：可注入假目录（测试），只读，不存在就当空。
+	const sessionsRoot =
+		options.sessionsRoot ??
+		(process.env.PI_SESSION_DIR ? resolve(process.env.PI_SESSION_DIR) : join(runtimeDir, 'sessions'));
 
 	const registry = readJson(worktreesFile, { version: 1, worktrees: [] });
 	const worktrees = Array.isArray(registry.worktrees) ? registry.worktrees : [];
@@ -246,13 +258,50 @@ export async function runCheck(options = {}) {
 		}
 	}
 
+	// 6. 会话归档：cancelled / failed 任务的会话三件套必须在 sessions/archive/<YYYY-MM>/。
+	//    根目录还留着 → 违反（带 --plan：本计划的账）/ 警告（工作区体检）。
+	//    done / reported / running 的会话一律不查：它们可能还要回看，没被要求归档。
+	const sessionCandidates = tasks.filter((raw) => raw?.id && ARCHIVABLE_STATUSES.includes(raw.status));
+	if (sessionCandidates.length) {
+		const sessionFacts = await gatherSessionFacts({
+			targets: sessionCandidates.map((raw) => ({
+				taskId: raw.id,
+				sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : null,
+				status: raw.status,
+				planId: raw.planId ?? null,
+				endedAt: typeof raw.endedAt === 'number' ? raw.endedAt : null,
+				updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : null,
+			})),
+			root: sessionsRoot,
+		});
+		const planTaskIds = new Set(resources.tasks.map((one) => one.id));
+		for (const entry of sessionFacts.entries) {
+			if (ignoreTaskIds.has(entry.taskId)) continue;
+			// --plan 语境只管本计划的账；不带 --plan（工作区体检）才看全量。
+			const mine = planId ? entry.planId === planId || planTaskIds.has(entry.taskId) : false;
+			if (planId && !mine) continue;
+			if (entry.state === 'root') {
+				const label = entry.files.length ? entry.files.join('、') : '（文件名列不出来）';
+				const fix = `node scripts/hub-clean.mjs --workspace ${workspaceId} --plan ${entry.planId ?? '<计划>'} --yes`;
+				const text =
+					`任务 ${entry.taskId}（${entry.status}）的会话 ${entry.sessionId} 还没归档：` +
+					`${entry.files.length} 个对象在 ${sessionsRoot} 根（${label}）—— 修复：${fix}`;
+				if (mine) violations.push(text);
+				else warnings.push(text);
+			} else if (entry.state === 'none') {
+				const why = entry.sessionId ? '会话文件不存在（根与 archive/ 都没有）' : '任务没有 sessionId';
+				notes.push(`任务 ${entry.taskId} 已 ${entry.status}，但${why}，无会话要归档`);
+			}
+		}
+	}
+
 	const exitCode = violations.length ? 1 : warnings.length ? 3 : 0;
 	const lines = [
 		...violations.map((text) => `违反：${text}`),
 		...warnings.map((text) => `警告：${text}`),
 		...notes.map((text) => `说明：${text}`),
 	];
-	return { planId, workspaceId, runtimeDir, exitCode, violations, warnings, notes, lines };
+	return { planId, workspaceId, runtimeDir, sessionsRoot, exitCode, violations, warnings, notes, lines };
 }
 
 /** `<worktreeRoot>/<workspaceId>/<worktreeId>` 两级；只列目录。 */
@@ -297,21 +346,30 @@ function ok(name, fn) {
 		});
 }
 
-function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [], plans = [] }) {
+function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [], plans = [], sessions = [], archived = {} }) {
 	const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-clean-'));
 	const hubDir = join(sandbox, 'hub');
 	const tasksDir = join(hubDir, 'tasks');
 	const plansDir = join(hubDir, 'plans');
 	const root = join(sandbox, 'worktrees');
+	const sessionsDir = join(sandbox, 'sessions');
 	mkdirSync(tasksDir, { recursive: true });
 	mkdirSync(plansDir, { recursive: true });
 	mkdirSync(root, { recursive: true });
+	mkdirSync(sessionsDir, { recursive: true });
 	for (const task of tasks) writeFileSync(join(tasksDir, `${task.id}.json`), JSON.stringify(task), 'utf8');
 	for (const plan of plans) writeFileSync(join(plansDir, `${plan.id}.json`), JSON.stringify(plan), 'utf8');
 	writeFileSync(join(sandbox, 'worktrees.json'), JSON.stringify({ version: 1, worktrees }), 'utf8');
 	writeFileSync(join(sandbox, 'workspaces.json'), JSON.stringify({ version: 1, workspaces }), 'utf8');
 	for (const dir of dirs) mkdirSync(join(root, dir), { recursive: true });
-	return { sandbox, runtimeDir: sandbox, hubDir, worktreeRoot: root };
+	// 假会话目录：`sessions/` 根 + `sessions/archive/<YYYY-MM>/`，不碰真会话。
+	for (const name of sessions) writeFileSync(join(sessionsDir, name), '', 'utf8');
+	for (const [month, names] of Object.entries(archived)) {
+		const monthDir = join(sessionsDir, 'archive', month);
+		mkdirSync(monthDir, { recursive: true });
+		for (const name of names) writeFileSync(join(monthDir, name), '', 'utf8');
+	}
+	return { sandbox, runtimeDir: sandbox, hubDir, worktreeRoot: root, sessionsRoot: sessionsDir };
 }
 
 const tree = (extra = {}) => ({
@@ -555,7 +613,76 @@ async function selftest() {
 		rmSync(fx.sandbox, { recursive: true, force: true });
 	});
 
+	/* ---- 会话归档不变量：cancelled/failed 必须已归档，done 不管 ---- */
+
+	const sidOf = (n) => `01a1e795-3e0e-71c0-91ab-6740092bec7${n}`;
+	const triplet = (sessionId, base = '2026-11-17T03-38-00-078Z') => [
+		`${base}_${sessionId}.jsonl`,
+		`${base}_${sessionId}.jsonl.calls.ndjson`,
+		`${base}_${sessionId}.jsonl.payloads`,
+	];
+
+	await ok('检查器：cancelled 任务的会话还在根目录 → 违反 exit 1（点名 taskId + sessionId）', async () => {
+		const sid = sidOf('1');
+		const fx = makeFixture({
+			tasks: [task({ id: 't-cancel0001', status: 'cancelled', sessionId: sid })],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+			sessions: triplet(sid),
+		});
+		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 1, result.lines.join('\n'));
+		const text = result.lines.join('\n');
+		assert.match(text, new RegExp(`违反：任务 t-cancel0001（cancelled）的会话 ${sid} 还没归档：3 个对象`));
+		assert.match(text, /修复：node scripts\/hub-clean\.mjs --workspace turn-pi --plan p-aaaa0000-0001 --yes/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：会话已归档 → exit 0', async () => {
+		const sid = sidOf('2');
+		const fx = makeFixture({
+			tasks: [task({ id: 't-failed0002', status: 'failed', sessionId: sid })],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+			archived: { '2026-11': triplet(sid) },
+		});
+		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 0, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器：done 任务的会话仍在根目录 → 不算违反（没有过度扩张）', async () => {
+		const sid = sidOf('3');
+		const fx = makeFixture({
+			tasks: [task({ id: 't-done0003', status: 'done', sessionId: sid })],
+			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
+			sessions: triplet(sid),
+		});
+		const result = await runCheck({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 0, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.ok(!result.lines.join('\n').includes('还没归档'), 'done 任务的会话不该出现在报文里');
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('检查器（工作区体检）：别的计划还剩未归档会话 → 只警告 exit 3', async () => {
+		const sid = sidOf('4');
+		const fx = makeFixture({
+			tasks: [task({ id: 't-cancel0004', status: 'cancelled', sessionId: sid, planId: 'p-bbbb0000-0002' })],
+			sessions: triplet(sid),
+		});
+		const result = await runCheck({ workspaceId: 'turn-pi', ...fx, probe: probeNone });
+		assert.equal(result.exitCode, 3, result.lines.join('\n'));
+		assert.deepEqual(result.violations, []);
+		assert.match(result.lines.join('\n'), /警告：任务 t-cancel0004（cancelled）的会话 .* 还没归档/);
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
 	/* ---- hub-clean 的决策部分：假数据 + 桩，不真删树、不真调 API ---- */
+
+	const sessionResources = (planTasks) =>
+		collectPlanResources({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', tasks: planTasks, worktrees: [] });
+	const SID = sidOf('5');
+	const SID2 = sidOf('6');
 
 	const resourcesOf = (worktrees, tasks = [task()]) =>
 		collectPlanResources({ planId: 'p-aaaa0000-0001', workspaceId: 'turn-pi', tasks, worktrees });
@@ -625,7 +752,7 @@ async function selftest() {
 		const summary = summarize(report);
 		assert.equal(called, 0, '第二遍不该调任何删除函数');
 		assert.deepEqual(summary.changed, []);
-		assert.ok(summary.skipped.every((item) => item.code === 'already-clean' || item.code === 'deferred-phase'));
+		assert.ok(summary.skipped.every((item) => ['already-clean', 'already-archived', 'no-session'].includes(item.code)));
 		assert.equal(cleanupExitCode(summary), 0);
 	});
 
@@ -833,11 +960,76 @@ async function selftest() {
 		assert.ok(report.results.filter((item) => item.status === 'skipped').length >= 2);
 	});
 
-	await ok('决策：会话清理显式 skip(deferred-phase)', async () => {
-		const plan = planCleanup({ resources: resourcesOf([]), facts: {} });
-		const session = plan.items.find((item) => item.kind === 'session');
-		assert.equal(session.code, 'deferred-phase');
-		assert.match(session.reason, /P2b 不含会话清理/);
+	await ok('会话：三态（根有 / 已归档 / 不存在）与 done 任务不碰', async () => {
+		const tasks = [
+			task({ id: 't-cancel0001', status: 'cancelled', sessionId: SID }),
+			task({ id: 't-failed0002', status: 'failed', sessionId: SID2 }),
+			task({ id: 't-cancel0003', status: 'cancelled', sessionId: 'cccc-never-started' }),
+			task({ id: 't-cancel0004', status: 'cancelled', sessionId: null }),
+			task({ id: 't-done0005', status: 'done', sessionId: 'dddd-live' }),
+		];
+		const resources = sessionResources(tasks);
+		const targets = collectSessionTargets(resources);
+		assert.equal(targets.length, 4, '只挑 cancelled/failed 的任务');
+		const fx = makeFixture({
+			tasks,
+			sessions: [...triplet(SID), ...triplet('dddd-live')],
+			archived: { '2026-11': triplet(SID2) },
+		});
+		const plan = planCleanup({
+			resources,
+			facts: {},
+			sessions: await gatherSessionFacts({ targets, root: fx.sessionsRoot }),
+		});
+		const byTask = new Map(plan.items.filter((item) => item.kind === 'session').map((item) => [item.taskId, item]));
+		assert.equal(byTask.get('t-cancel0001').plan, 'archive');
+		assert.equal(byTask.get('t-cancel0001').month, '2026-11');
+		assert.equal(byTask.get('t-cancel0001').files.length, 3);
+		assert.equal(byTask.get('t-failed0002').code, 'already-archived', '已在 archive → skip');
+		assert.equal(byTask.get('t-cancel0003').code, 'no-session', '文件从未存在 → skip(no-session)');
+		assert.equal(byTask.get('t-cancel0004').code, 'no-session', '没有 sessionId → skip(no-session)');
+		assert.ok(!byTask.has('t-done0005'), 'done 任务的会话不该出现在清单里');
+
+		const report = await applyCleanup(plan, {
+			archiveSession: (item) => archiveSessionObjects({ root: fx.sessionsRoot, item }),
+		});
+		const archived = report.results.find((item) => item.taskId === 't-cancel0001');
+		assert.equal(archived.status, 'archived');
+		assert.equal(existsSync(join(fx.sessionsRoot, 'archive', '2026-11', triplet(SID)[0])), true, '应搬到 archive/2026-11/');
+		assert.equal(existsSync(join(fx.sessionsRoot, triplet(SID)[0])), false, '根目录不该还有');
+		assert.equal(existsSync(join(fx.sessionsRoot, triplet('dddd-live')[0])), true, 'done 任务的会话不该动');
+		assert.equal(summarize(report).changed.filter((item) => item.kind === 'session').length, 1);
+
+		// 第二遍：那条会话已在 archive → skip(already-archived)，changed 为空。
+		const plan2 = planCleanup({
+			resources,
+			facts: {},
+			sessions: await gatherSessionFacts({ targets, root: fx.sessionsRoot }),
+		});
+		assert.equal(plan2.items.filter((item) => item.kind === 'session' && item.plan === 'archive').length, 0);
+		const report2 = await applyCleanup(plan2, {
+			archiveSession: (item) => archiveSessionObjects({ root: fx.sessionsRoot, item }),
+		});
+		assert.deepEqual(summarize(report2).changed, []);
+		assert.equal(plan2.items.find((item) => item.taskId === 't-cancel0001').code, 'already-archived');
+		rmSync(fx.sandbox, { recursive: true, force: true });
+	});
+
+	await ok('会话：archive 里已有同名对象 → 跳过不覆盖（重名不重复移动）', async () => {
+		const fx = makeFixture({ sessions: triplet(SID), archived: { '2026-11': [triplet(SID)[0]] } });
+		const name = triplet(SID)[0];
+		writeFileSync(join(fx.sessionsRoot, name), 'root', 'utf8');
+		writeFileSync(join(fx.sessionsRoot, 'archive', '2026-11', name), 'archived', 'utf8');
+		const item = { month: '2026-11', sessionId: SID, files: triplet(SID) };
+		const out = await archiveSessionObjects({ root: fx.sessionsRoot, item });
+		assert.deepEqual(out.skipped, [name], '目标已有同名对象 → 跳过');
+		assert.deepEqual(out.moved, triplet(SID).slice(1), '其余两个对象照常搬');
+		assert.equal(readFileSync(join(fx.sessionsRoot, 'archive', '2026-11', name), 'utf8'), 'archived', '绝不覆盖已有对象');
+		assert.equal(existsSync(join(fx.sessionsRoot, name)), true, '同名对象留在根里（不删）');
+		const again = await archiveSessionObjects({ root: fx.sessionsRoot, item });
+		assert.deepEqual(again.moved, [], '重跑不再搬');
+		assert.equal(again.skipped.length, 3);
+		rmSync(fx.sandbox, { recursive: true, force: true });
 	});
 
 	console.log(`\n[check-hub-clean --selftest] ${passed} 项全过`);
