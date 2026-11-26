@@ -52,6 +52,32 @@ type PlanStepKind =
 	| 'verify'
 	| 'spike';
 
+/** 进度层（P3，读时投影）：事实，由系统从 task.history 算出；旧后端没有这个字段。 */
+interface HubStepProgressCounts {
+	done: number;
+	failed: number;
+	cancelledAfterReport: number;
+	cancelledBare: number;
+	running: number;
+	awaitingAccept: number;
+}
+
+interface HubStepProgress {
+	phase: 'idle' | 'active' | 'settled';
+	counts: HubStepProgressCounts;
+	tasks?: { id: string; status: string; outcomeClass: string; lastAt: number }[];
+}
+
+/** 判断层（P3）：主脑/人下的判断（过没过）；旧后端可能缺失，缺失时按未判断降级。 */
+interface HubStepAcceptance {
+	state: 'pending' | 'accepted' | 'rejected';
+	by: 'main' | 'user' | 'migrated';
+	at: number;
+	basedOnT: number;
+	reason?: string;
+	evidence: string[];
+}
+
 interface HubPlanStep {
 	id: string;
 	title: string;
@@ -62,18 +88,13 @@ interface HubPlanStep {
 	taskId: string | null;
 	/** P1 起一个步骤可绑多个任务（扇出）；旧数据缺失时回退到 `taskId`。 */
 	taskIds?: string[];
+	/** 事实进度投影；字段缺失（旧后端）时事实行显示「无进度投影」，不影响其他内容。 */
+	progress?: HubStepProgress;
 	dependsOn: string[];
 	/** 判据列表（怎么算过）。 */
 	criteria: string[];
 	/** 判断层：主脑/人下的判断（过没过）。 */
-	acceptance: {
-		state: 'pending' | 'accepted' | 'rejected';
-		by: 'main' | 'user' | 'migrated';
-		at: number;
-		basedOnT: number;
-		reason?: string;
-		evidence: string[];
-	};
+	acceptance?: HubStepAcceptance;
 	evidence: string[];
 	note: string;
 }
@@ -88,6 +109,15 @@ interface HubPlan {
 	createdAt: number;
 	updatedAt: number;
 	progress: { done: number; total: number };
+	/** 终态（P1.5）：关了就是历史，只读。旧后端缺失时按活计划展示。 */
+	closed?: boolean;
+	close?: {
+		outcome: 'done' | 'blocked' | 'cancelled';
+		reason: string;
+		evidence: string[];
+		by: string;
+		at: number;
+	} | null;
 }
 
 interface HubAgent {
@@ -174,6 +204,26 @@ const PLAN_STEP_STATUS_LABELS: Record<string, string> = {
 	skipped: '跳过',
 };
 
+/** 进度层 phase（事实）；旧后端没有阶段时整行不渲染。 */
+const PLAN_STEP_PHASE_LABELS: Record<string, string> = {
+	idle: '未开始',
+	active: '进行中',
+	settled: '已结算',
+};
+
+/** 判断层 acceptance.state；pending 用中性色，accepted 成功色，rejected 警告色。 */
+const ACCEPTANCE_STATE_LABELS: Record<string, string> = {
+	pending: '未判断',
+	accepted: '已接受',
+	rejected: '已驳回',
+};
+
+const ACCEPTANCE_BY_LABELS: Record<string, string> = {
+	main: '主脑',
+	user: '人',
+	migrated: '迁移',
+};
+
 const PLAN_STEP_KIND_LABELS: Record<string, string> = {
 	dispatch: '派活',
 	develop: '开发',
@@ -209,6 +259,29 @@ function when(at: number): string {
 	if (ms < 3_600_000) return `${Math.round(ms / 60_000)} 分钟前`;
 	if (ms < 86_400_000) return `${Math.round(ms / 3_600_000)} 小时前`;
 	return new Date(at).toISOString().slice(0, 10);
+}
+
+/** 事实层一行：如「已结算 · 完成 1 / 取消 1」；没有投影（旧后端）返回 null。 */
+function stepProgressText(progress: HubStepProgress | undefined): string | null {
+	if (!progress) return null;
+	const phase = PLAN_STEP_PHASE_LABELS[progress.phase] ?? progress.phase;
+	const counts: Partial<HubStepProgressCounts> = progress.counts ?? {};
+	const parts: string[] = [];
+	if (counts.done) parts.push(`完成 ${counts.done}`);
+	if (counts.running) parts.push(`在跑 ${counts.running}`);
+	if (counts.awaitingAccept) parts.push(`待验收 ${counts.awaitingAccept}`);
+	if (counts.failed) parts.push(`失败 ${counts.failed}`);
+	const cancelled = (counts.cancelledAfterReport ?? 0) + (counts.cancelledBare ?? 0);
+	if (cancelled) parts.push(`取消 ${cancelled}`);
+	return `${phase} · ${parts.length ? parts.join(' / ') : '无任务'}`;
+}
+
+/** 判断层的「谁 · 何时」；没有判断记录返回 null。 */
+function acceptanceMeta(acceptance: HubStepAcceptance | undefined): string | null {
+	if (!acceptance) return null;
+	const by = ACCEPTANCE_BY_LABELS[acceptance.by] ?? acceptance.by;
+	const at = acceptance.at ? when(acceptance.at) : '';
+	return at ? `${by} · ${at}` : by;
 }
 
 /**
@@ -590,12 +663,25 @@ export function HubView() {
 												<span className="hub-muted">
 													{plan.progress.done}/{plan.progress.total}
 												</span>
+												{plan.closed ? (
+													<span className="hub-muted">
+														已关闭
+														{plan.close?.outcome
+															? `（${PLAN_STATUS_LABELS[plan.close.outcome] ?? plan.close.outcome}）`
+															: ''}
+													</span>
+												) : null}
 											</span>
 										</header>
 										<ol className="hub-plan-steps">
 											{plan.steps.map((step) => {
 												// 旧数据只有单个 taskId：按单元素数组处理；新数据用 taskIds（可扇出）。
 												const taskIds = step.taskIds?.length ? step.taskIds : step.taskId ? [step.taskId] : [];
+												const progressText = stepProgressText(step.progress);
+												const acceptance = step.acceptance;
+												const acceptanceText = acceptanceMeta(acceptance);
+												// 事实已 settled、判断还 pending：最容易漏看的一格。
+												const needsJudgement = acceptance?.state === 'pending' && step.progress?.phase === 'settled';
 												return (
 													<li className={`hub-plan-step status-${step.status}`} key={step.id}>
 														<span className="hub-plan-dot" aria-hidden="true" />
@@ -610,10 +696,26 @@ export function HubView() {
 															{step.criteria.length ? (
 																<span className="hub-plan-step-meta">验收判据：{step.criteria.join('；')}</span>
 															) : null}
-															<span className="hub-plan-step-meta">
-																判断：{step.acceptance.state}
-																{step.acceptance.reason ? `（${step.acceptance.reason}）` : ''}
-															</span>
+															<div className="hub-plan-step-layer">
+																<span className="hub-plan-step-layer-tag">事实</span>
+																<span className="hub-plan-step-meta">{progressText ?? '无进度投影'}</span>
+															</div>
+															<div className="hub-plan-step-layer">
+																<span className="hub-plan-step-layer-tag">判断</span>
+																<span className={`hub-plan-step-acceptance state-${acceptance?.state ?? 'none'}`}>
+																	{ACCEPTANCE_STATE_LABELS[acceptance?.state ?? ''] ?? '未判断'}
+																</span>
+																{acceptanceText ? <span className="hub-plan-step-meta">{acceptanceText}</span> : null}
+																{needsJudgement ? (
+																	<span className="hub-plan-step-needs-judgement">待判断</span>
+																) : null}
+																{acceptance?.reason ? (
+																	<details className="hub-plan-step-reason">
+																		<summary>判断理由</summary>
+																		<span>{acceptance.reason}</span>
+																	</details>
+																) : null}
+															</div>
 															{step.evidence.length ? (
 																<span className="hub-plan-step-meta">证据：{step.evidence.join('；')}</span>
 															) : null}

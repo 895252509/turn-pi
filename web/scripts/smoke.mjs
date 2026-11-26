@@ -1223,6 +1223,72 @@ globalThis.fetch = async (url, options = {}) => {
 					approvalPending: true,
 				},
 			],
+			plans: [
+				{
+					id: 'p-mock-1',
+					parentSessionId: 'web-main',
+					goal: 'P3 三层显示',
+					delivery: 'git',
+					status: 'active',
+					createdAt: now - 600_000,
+					updatedAt: now - 60_000,
+					progress: { done: 0, total: 2 },
+					closed: false,
+					close: null,
+					steps: [
+						{
+							id: 'step-1',
+							title: '调研旧 schema',
+							kind: 'investigate',
+							owner: 'worker',
+							status: 'running',
+							taskId: 't-mock-1',
+							taskIds: ['t-mock-1', 't-missing'],
+							progress: {
+								phase: 'active',
+								counts: {
+									done: 0,
+									failed: 0,
+									cancelledAfterReport: 0,
+									cancelledBare: 0,
+									running: 1,
+									awaitingAccept: 0,
+								},
+							},
+							dependsOn: [],
+							criteria: [],
+							acceptance: { state: 'pending', by: 'main', at: 0, basedOnT: 0, evidence: [] },
+							evidence: [],
+							note: '',
+						},
+						{
+							id: 'step-2',
+							title: '复核结论',
+							kind: 'review',
+							owner: 'main',
+							status: 'awaiting_accept',
+							// 旧数据：只有单个 taskId，前端要按单元素回退。
+							taskId: 't-mock-1',
+							progress: {
+								phase: 'settled',
+								counts: {
+									done: 1,
+									failed: 0,
+									cancelledAfterReport: 0,
+									cancelledBare: 1,
+									running: 0,
+									awaitingAccept: 0,
+								},
+							},
+							dependsOn: [],
+							criteria: [],
+							acceptance: { state: 'pending', by: 'main', at: 0, basedOnT: 0, evidence: [] },
+							evidence: [],
+							note: '',
+						},
+					],
+				},
+			],
 			agents: [
 				{
 					id: 'agent-ci',
@@ -3043,6 +3109,12 @@ assert(text('#module-hub').includes('修凭据前缀'), '任务行显示标题')
 assert(text('#module-hub').includes('agent-ci'), '任务行显示岗位');
 assert($('#module-hub .hub-approval') !== null, '收件箱显示待审批');
 assert(text('#module-hub').includes('写完了'), '团队显示最近记忆');
+assert(text('#module-hub').includes('调研'), '计划步骤：investigate 显示中文短名「调研」');
+assert($('#module-hub .hub-plan-step-layer') !== null, '计划步骤：事实 / 判断两层并排渲染');
+assert(text('#module-hub').includes('已结算 · 完成 1 / 取消 1'), '计划步骤：事实层显示 phase + 计数');
+assert(text('#module-hub').includes('待判断'), '计划步骤：事实 settled + 判断 pending 时显式标「待判断」');
+assert(text('#module-hub').includes('t-missing'), '计划步骤：taskIds[] 每个 id 都渲染');
+assert($('#module-hub .hub-plan-step-task code') !== null, '计划步骤：旧数据只有 taskId 时回退成单元素任务行');
 $('.rail-nav-btn[data-module="chat"]').click();
 await waitFor('回到对话模块', () => $('.chat') !== null);
 assert($('#module-hub') === null, '离开后中枢卸载');
