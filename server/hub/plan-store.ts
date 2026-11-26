@@ -19,10 +19,13 @@
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PLANS_DIR } from '../paths.ts';
-import { planDerivedStatus, planNeedsClose } from './plan-derive.ts';
+import { deriveStepStatus, planDerivedStatus, planNeedsClose } from './plan-derive.ts';
 import type { TaskStatusLookup } from './plan-derive.ts';
-import { appendInbox } from './inbox.ts';
 import { getTask } from './task-store.ts';
+import type { Task } from './task-store.ts';
+import { planProgress, latestFactT, stepProgress } from './plan-progress.ts';
+import type { PlanProgress, StepProgressCounts, StepProgress } from './plan-progress.ts';
+import { appendInbox } from './inbox.ts';
 import { clip, hubError, isPlanId, isTaskId, newPlanId, positiveInt } from './util.ts';
 
 export type PlanDelivery = 'git' | 'shared';
@@ -70,10 +73,32 @@ export interface PlanContext {
 	credentialScopes: string[];
 }
 
+/** 判断层的结论：pending = 没人下过判断（默认）；rejected 必须写 reason。 */
+export type PlanStepAcceptanceState = 'pending' | 'accepted' | 'rejected';
+
+/**
+ * 判断层（P3）：这一步**过没过**，只由主脑 / 人下判断。
+ *
+ * 跟进度层分工：`step.progress` 说事实（干完没），这里说判断（算不算过）。
+ * `basedOnT` 是下判断时的历史末条时间戳——以后事实变了，能一眼看出判断基于哪一版事实。
+ */
+export interface PlanStepAcceptance {
+	state: PlanStepAcceptanceState;
+	by: 'main' | 'user' | 'migrated';
+	at: number;
+	/** 下判断时这一步名下任务 history 的最新 t（没任务记 0）。 */
+	basedOnT: number;
+	/** rejected 必填：到底要改什么。 */
+	reason?: string;
+	evidence: string[];
+}
+
 /**
  * 派生值的覆盖记录。
  *  - `basedOn` 是写 override 那一刻的输入签名（`plan-derive.ts` 的 `inputSignature`）；
  *  - 输入一变（任务换了 / 状态变了）签名就对不上，override 自动失效（记录保留，供审计）。
+ *
+ * P3 起**只读兼容**：`hub_plan update` 不再接受 override 写入（判断请走 `acceptance`）。
  */
 export interface PlanStepOverride {
 	status: PlanStepStatus;
@@ -88,6 +113,10 @@ export interface HubPlanStep {
 	title: string;
 	kind: PlanStepKind;
 	owner: PlanStepOwner;
+	/**
+	 * 状态投影：**只读**，由「事实（任务 history 投影）+ 判断（acceptance）」算出来。
+	 * `hub_plan update status` 从 P3 起一律报 `E_PLAN_DERIVED`。
+	 */
 	status: PlanStepStatus;
 	/**
 	 * 兼容字段：= `taskIds[0]`。旧计划只写了单个 `taskId`，读的时候映射成 `taskIds`；
@@ -96,10 +125,16 @@ export interface HubPlanStep {
 	taskId: string | null;
 	/** 这一步绑定的全部任务；扇出（一个 step 派多个任务）靠它。 */
 	taskIds: string[];
-	/** 派生值的覆盖；失效后不删除，只标 `overrideStale`。 */
+	/** 派生值的覆盖；失效后不删除，只标 `overrideStale`。P3 起只读兼容，不再接受新写入。 */
 	override?: PlanStepOverride;
 	dependsOn: string[];
-	acceptance: string[];
+	/**
+	 * 判据列表：这一步「怎么算过」的验收条件（创建时给）。
+	 * 旧计划把它存在 `acceptance` 里（字符串数组）——读的时候搬到这里，写盘只写 `criteria`。
+	 */
+	criteria: string[];
+	/** 判断层：这一步过没过。默认 pending（谁都没下判断）。 */
+	acceptance: PlanStepAcceptance;
 	evidence: string[];
 	/**
 	 * 这一步的验证命令（跑在 worktree / base 里）；空 = 不验证。
@@ -111,13 +146,14 @@ export interface HubPlanStep {
 
 /**
  * 计划终态。`outcome` 是**判断**（主脑/人决定这件事算什么结果），
- * `derivedAtClose` 是**事实**（关的那一刻派生值是多少）——两个都要留，别互相冒充。
+ * `derivedAtClose` 是**事实**（关的那一刻进度层投影出的 phase + counts 快照）。
+ * 两个都要留，别互相冒充；旧记录里的字符串形式按 legacy 读。
  */
 export interface PlanClose {
 	outcome: PlanOutcome;
 	reason: string;
 	evidence: string[];
-	derivedAtClose: PlanStatus;
+	derivedAtClose: PlanProgress;
 	by: PlanClosedBy;
 	at: number;
 }
@@ -210,7 +246,10 @@ export function isPlanStepOwner(value: unknown): value is PlanStepOwner {
 /** 固定工作流模板。PR、测试都在对应步骤里，不是单独一步。 */
 export const PLAN_TEMPLATES: Record<
 	PlanDelivery,
-	readonly Omit<HubPlanStep, 'id' | 'status' | 'taskId' | 'taskIds' | 'override' | 'evidence' | 'note' | 'verify'>[]
+	readonly Omit<
+		HubPlanStep,
+		'id' | 'status' | 'taskId' | 'taskIds' | 'override' | 'evidence' | 'note' | 'verify' | 'acceptance'
+	>[]
 > = {
 	git: [
 		{
@@ -218,35 +257,35 @@ export const PLAN_TEMPLATES: Record<
 			kind: 'dispatch',
 			owner: 'main',
 			dependsOn: [],
-			acceptance: ['工作区与隔离方式已确定', '开发任务已启动'],
+			criteria: ['工作区与隔离方式已确定', '开发任务已启动'],
 		},
 		{
 			title: '开发',
 			kind: 'develop',
 			owner: 'worker',
 			dependsOn: ['dispatch'],
-			acceptance: ['代码已提交，测试结果可核对', '改动只在 worktree 分支'],
+			criteria: ['代码已提交，测试结果可核对', '改动只在 worktree 分支'],
 		},
 		{
 			title: '验收',
 			kind: 'accept',
 			owner: 'main',
 			dependsOn: ['develop'],
-			acceptance: ['主脑核对证据并接受'],
+			criteria: ['主脑核对证据并接受'],
 		},
 		{
 			title: '合并',
 			kind: 'merge',
 			owner: 'worker',
 			dependsOn: ['accept'],
-			acceptance: ['分支已 push', 'PR 已合并', 'base 已同步', '合并后验证通过'],
+			criteria: ['分支已 push', 'PR 已合并', 'base 已同步', '合并后验证通过'],
 		},
 		{
 			title: '清理',
 			kind: 'cleanup',
 			owner: 'main',
 			dependsOn: ['merge'],
-			acceptance: ['开发 worktree 已删除', '本地/远端分支已清理', 'base 工作区干净'],
+			criteria: ['开发 worktree 已删除', '本地/远端分支已清理', 'base 工作区干净'],
 		},
 	],
 	shared: [
@@ -255,28 +294,28 @@ export const PLAN_TEMPLATES: Record<
 			kind: 'dispatch',
 			owner: 'main',
 			dependsOn: [],
-			acceptance: ['工作区已确定', '写任务按串行队列启动'],
+			criteria: ['工作区已确定', '写任务按串行队列启动'],
 		},
 		{
 			title: '开发',
 			kind: 'develop',
 			owner: 'worker',
 			dependsOn: ['dispatch'],
-			acceptance: ['改动已写入共享目录', '没有并发写者'],
+			criteria: ['改动已写入共享目录', '没有并发写者'],
 		},
 		{
 			title: '验收',
 			kind: 'accept',
 			owner: 'main',
 			dependsOn: ['develop'],
-			acceptance: ['主脑核对证据并接受'],
+			criteria: ['主脑核对证据并接受'],
 		},
 		{
 			title: '清理',
 			kind: 'cleanup',
 			owner: 'main',
 			dependsOn: ['accept'],
-			acceptance: ['没有残留的排队写任务', '现场可交给用户'],
+			criteria: ['没有残留的排队写任务', '现场可交给用户'],
 		},
 	],
 };
@@ -286,7 +325,10 @@ export interface PlanStepInput {
 	kind: PlanStepKind;
 	owner?: PlanStepOwner;
 	dependsOn?: string[];
+	/** 判据列表（怎么算过）；**不是**判断层——判断是 `hub_plan update acceptance=...`。 */
 	acceptance?: string[];
+	/** 新名字：跟存储字段对齐；两个名字等价，同时给时以 `criteria` 为准。 */
+	criteria?: string[];
 	verify?: string;
 }
 
@@ -312,13 +354,23 @@ export interface CreatePlanInput {
 export interface UpdatePlanInput {
 	planStatus?: PlanStatus;
 	step?: string;
+	/** 已停用：传了就报 `E_PLAN_DERIVED`（状态由事实投影 + acceptance 决定）。 */
 	status?: PlanStepStatus;
+	/** 判断层：这一步过没过。`rejected` 必须给 reason。 */
+	acceptance?: Exclude<PlanStepAcceptanceState, 'pending'>;
+	/** 判断的理由（rejected 必填；accepted 建议写）。 */
+	reason?: string;
+	/** 谁下的判断；默认 main。 */
+	acceptanceBy?: 'main' | 'user';
 	/** 绑定任务；null = 解绑。 */
 	taskId?: string | null;
 	evidence?: string[];
 	note?: string;
-	acceptance?: string[];
+	/** 判据列表（旧名字也是这个；P3 起 `acceptance` 是判断，判据用 criteria 写）。 */
+	criteria?: string[];
 	verify?: string;
+	/** 已停用：override 只保留读取兼容，传了就报 `E_PLAN_OVERRIDE`。 */
+	override?: unknown;
 	/** 乐观锁：带了就与磁盘 rev 对比，不符报 E_PLAN_STALE；不带保持旧行为。 */
 	rev?: number;
 }
@@ -381,7 +433,33 @@ function normalizeOverride(raw: any): PlanStepOverride | undefined {
 	};
 }
 
-function normalizeStep(raw: any, fallbackId: string): HubPlanStep | undefined {
+function normalizeAcceptanceState(value: unknown): PlanStepAcceptanceState | undefined {
+	if (value === 'pending' || value === 'accepted' || value === 'rejected') return value;
+	return undefined;
+}
+
+/**
+ * 判断层归一。旧计划的 `step.acceptance` 是**判据字符串数组**（P3 之前就这个含义）：
+ * 数组 → 当判据读（`criteria`），判断层给默认 `pending`（`by: 'migrated'`）。
+ */
+function normalizeAcceptance(raw: any, createdAt: number): PlanStepAcceptance {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+		return { state: 'pending', by: 'migrated', at: createdAt, basedOnT: 0, evidence: [] };
+	}
+	const state = normalizeAcceptanceState(raw.state) ?? 'pending';
+	const by = raw.by === 'user' ? 'user' : raw.by === 'main' ? 'main' : 'migrated';
+	const reason = clip(String(raw.reason ?? ''), 500);
+	return {
+		state,
+		by,
+		at: Number(raw.at) || createdAt,
+		basedOnT: Number(raw.basedOnT) || 0,
+		...(reason ? { reason } : {}),
+		evidence: stringList(raw.evidence, 20, 300),
+	};
+}
+
+function normalizeStep(raw: any, fallbackId: string, createdAt: number): HubPlanStep | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	if (!isPlanStepKind(raw.kind)) return undefined;
 	if (!isPlanStepStatus(raw.status)) return undefined;
@@ -392,6 +470,8 @@ function normalizeStep(raw: any, fallbackId: string): HubPlanStep | undefined {
 		? raw.taskIds.filter((item: unknown) => isTaskId(item)).slice(0, 20)
 		: [];
 	if (!taskIds.length && isTaskId(raw.taskId)) taskIds.push(raw.taskId);
+	// 旧计划把判据存在 acceptance（字符串数组）：搬进 criteria，写盘只写 criteria。
+	const criteria = stringList(Array.isArray(raw.acceptance) ? raw.acceptance : raw.criteria, 10, 200);
 	return {
 		id,
 		title: clip(String(raw.title ?? raw.kind), 80) || String(raw.kind),
@@ -402,7 +482,8 @@ function normalizeStep(raw: any, fallbackId: string): HubPlanStep | undefined {
 		taskIds,
 		override: normalizeOverride(raw.override),
 		dependsOn: stringList(raw.dependsOn, 10, 30),
-		acceptance: stringList(raw.acceptance, 10, 200),
+		criteria,
+		acceptance: normalizeAcceptance(raw.acceptance, createdAt),
 		evidence: stringList(raw.evidence, 20, 300),
 		verify: clip(String(raw.verify ?? ''), 500),
 		note: clip(String(raw.note ?? ''), 1000),
@@ -445,6 +526,36 @@ function defaultMaxFanout(): number {
 	return positiveInt(process.env.PI_HUB_PLAN_MAX_FANOUT, 4);
 }
 
+function normalizePlanProgress(raw: any): PlanProgress {
+	if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+		const counts: StepProgressCounts = {
+			done: Number(raw.counts?.done) || 0,
+			failed: Number(raw.counts?.failed) || 0,
+			cancelledAfterReport: Number(raw.counts?.cancelledAfterReport) || 0,
+			cancelledBare: Number(raw.counts?.cancelledBare) || 0,
+			running: Number(raw.counts?.running) || 0,
+			awaitingAccept: Number(raw.counts?.awaitingAccept) || 0,
+		};
+		const phase = raw.phase === 'active' || raw.phase === 'settled' ? raw.phase : 'idle';
+		const steps = Array.isArray(raw.steps)
+			? raw.steps
+					.filter((step: any) => typeof step?.id === 'string')
+					.map((step: any) => ({
+						id: step.id,
+						phase: step.phase === 'active' || step.phase === 'settled' ? step.phase : ('idle' as const),
+					}))
+			: [];
+		return { phase, counts, steps };
+	}
+	// 旧记录（P3 之前）是计划状态字符串：只能折成等价 phase，counts 没有就不编。
+	const legacy = isPlanStatus(raw) ? raw : null;
+	return {
+		phase: legacy === 'done' ? 'settled' : legacy ? 'active' : 'idle',
+		counts: { done: 0, failed: 0, cancelledAfterReport: 0, cancelledBare: 0, running: 0, awaitingAccept: 0 },
+		steps: [],
+	};
+}
+
 function normalizeClose(raw: any): PlanClose | null {
 	if (!raw || typeof raw !== 'object') return null;
 	if (!isPlanOutcome(raw.outcome)) return null;
@@ -452,8 +563,8 @@ function normalizeClose(raw: any): PlanClose | null {
 		outcome: raw.outcome,
 		reason: clip(String(raw.reason ?? ''), 1000),
 		evidence: stringList(raw.evidence, 20, 300),
-		// 旧记录缺 derivedAtClose 时给 active：宁可标「未知」也不要编一个 done。
-		derivedAtClose: isPlanStatus(raw.derivedAtClose) ? raw.derivedAtClose : 'active',
+		// P3 起是进度快照；旧记录是计划状态字符串 → 折成等价快照（不编 counts）。
+		derivedAtClose: normalizePlanProgress(raw.derivedAtClose),
 		by: raw.by === 'user' || raw.by === 'worker' ? raw.by : 'main',
 		at: Number(raw.at) || 0,
 	};
@@ -465,8 +576,11 @@ function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 	if (!isPlanDelivery(raw.delivery) || !isPlanStatus(raw.status)) return undefined;
 	const parentSessionId = String(raw.parentSessionId ?? '').trim();
 	if (!parentSessionId) return undefined;
+	const createdAt = Number(raw.createdAt) || Date.now();
 	const steps = Array.isArray(raw.steps)
-		? raw.steps.map((step: unknown, index: number) => normalizeStep(step, `step-${index + 1}`)).filter(Boolean)
+		? raw.steps
+				.map((step: unknown, index: number) => normalizeStep(step, `step-${index + 1}`, createdAt))
+				.filter(Boolean)
 		: [];
 	if (!steps.length) return undefined;
 	return {
@@ -477,8 +591,8 @@ function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 		delivery: raw.delivery,
 		status: raw.status,
 		steps: steps as HubPlanStep[],
-		createdAt: Number(raw.createdAt) || Date.now(),
-		updatedAt: Number(raw.updatedAt) || Number(raw.createdAt) || Date.now(),
+		createdAt,
+		updatedAt: Number(raw.updatedAt) || createdAt,
 		close: normalizeClose(raw.close),
 		supersedesPlanId: isPlanId(raw.supersedesPlanId) ? raw.supersedesPlanId : null,
 		rev: Number.isFinite(Number(raw.rev)) && Number(raw.rev) >= 1 ? Math.trunc(Number(raw.rev)) : 1,
@@ -575,7 +689,7 @@ function allowedKinds(delivery: PlanDelivery): readonly PlanStepKind[] {
 	return delivery === 'git' ? STEP_KINDS : STEP_KINDS.filter((kind) => kind !== 'merge');
 }
 
-function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[]): HubPlanStep[] {
+function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[], createdAt = Date.now()): HubPlanStep[] {
 	const source = provided?.length
 		? provided
 		: PLAN_TEMPLATES[delivery].map((step) => ({
@@ -583,7 +697,7 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[]): HubPlan
 				kind: step.kind,
 				owner: step.owner,
 				dependsOn: step.dependsOn,
-				acceptance: step.acceptance,
+				criteria: step.criteria,
 				verify: step.verify,
 			}));
 	const allowed = allowedKinds(delivery);
@@ -608,7 +722,9 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[]): HubPlan
 			taskId: null,
 			taskIds: [],
 			dependsOn: stringList(raw.dependsOn, 10, 30),
-			acceptance: stringList(raw.acceptance, 10, 200),
+			criteria: stringList(raw.criteria ?? raw.acceptance, 10, 200),
+			// 判断层默认 pending：新建计划里谁都没下过判断（判断是主脑逐条写的，不是建时编的）。
+			acceptance: { state: 'pending' as const, by: 'main' as const, at: createdAt, basedOnT: 0, evidence: [] },
 			evidence: [],
 			verify: clip(String(raw.verify ?? ''), 500),
 			note: '',
@@ -707,7 +823,7 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		goal: clip(goal, 4000),
 		delivery: input.delivery,
 		status: 'active',
-		steps: buildSteps(input.delivery, input.steps),
+		steps: buildSteps(input.delivery, input.steps, now),
 		createdAt: now,
 		updatedAt: now,
 		close: null,
@@ -774,8 +890,107 @@ function assertRev(plan: HubPlan, rev: number | undefined): void {
 }
 
 /**
- * 主脑显式更新。计划状态由「步骤都完成」推导，但这个推导只在主脑调用
- * `hub_plan update` 时发生——不是状态钩子，也不是工具副作用。
+ * 计划状态是**投影**：步骤生效状态推出来的（`recomputeStatus` 只在写入时刷一次）。
+ *
+ * 步骤自己也是投影：`status = 事实（任务 history → plan-progress）+ 判断（step.acceptance）`。
+ * 所以每次写盘前都拿最新任务事实重算一遍，`recorded` 与 `derived` 不各说一套。
+ */
+async function syncProjection(plan: HubPlan): Promise<HubPlan> {
+	const statuses = await planTaskStatuses(plan);
+	for (const step of plan.steps) {
+		step.status = deriveStepStatus(step, statuses);
+	}
+	plan.status = recomputeStatus(plan);
+	return plan;
+}
+
+/** 这一步名下任务的进度投影（纯函数，只读任务）。 */
+async function tasksOfStep(step: HubPlanStep): Promise<Task[]> {
+	const tasks: Task[] = [];
+	for (const id of step.taskIds) {
+		const task = await getTask(id).catch(() => undefined);
+		if (task) tasks.push(task);
+	}
+	return tasks;
+}
+
+/** 计划级进度快照：`close.derivedAtClose` 的值必须来自它（不许手填）。 */
+async function progressOfPlan(plan: HubPlan): Promise<PlanProgress> {
+	const rows: { id: string; progress: ReturnType<typeof stepProgress>; acceptance: HubPlanStep['acceptance'] }[] = [];
+	for (const step of plan.steps) {
+		rows.push({ id: step.id, progress: stepProgress(await tasksOfStep(step)), acceptance: step.acceptance });
+	}
+	return planProgress(rows);
+}
+
+/**
+ * 判断层落库。rejected 必写 reason（不写等于「你不行，但我不说为什么」）；
+ * develop / merge 判 accepted 要有可核对的东西（旧规则 `E_PLAN_EVIDENCE` 的延伸）。
+ */
+function buildAcceptance(
+	state: Exclude<PlanStepAcceptanceState, 'pending'>,
+	step: HubPlanStep,
+	input: { reason?: string; acceptanceBy?: 'main' | 'user' },
+	now: number,
+	tasks: readonly Task[],
+): PlanStepAcceptance {
+	const reason = clip(String(input.reason ?? ''), 500);
+	if (state === 'rejected' && !reason.trim()) {
+		throw hubError('E_PLAN_ACCEPTANCE', `步骤 ${step.id} 判 rejected 要写 reason（到底要改什么）`);
+	}
+	if (
+		state === 'accepted' &&
+		(step.kind === 'develop' || step.kind === 'merge') &&
+		!step.evidence.length &&
+		!step.note.trim()
+	) {
+		throw hubError(
+			'E_PLAN_EVIDENCE',
+			`步骤 ${step.id}（${step.kind}）判 accepted 要给证据（commit / 命令 / PR / merge commit）；至少写一条 note，没有可核对的东西就不要算过`,
+		);
+	}
+	return {
+		state,
+		by: input.acceptanceBy === 'user' ? 'user' : 'main',
+		at: now,
+		// 判断基于哪一版事实：取这一名下任务 history 的最新 t。
+		basedOnT: latestFactT(tasks),
+		...(reason.trim() ? { reason } : {}),
+		evidence: [...step.evidence],
+	};
+}
+
+/** 验收工具用的入口（`hub_accept`）：只写目标 step 的判断，不碰别的字段。 */
+export async function setStepAcceptance(
+	planId: string,
+	stepId: string,
+	input: { state: 'accepted' | 'rejected'; by?: 'main' | 'user'; reason?: string; now?: number },
+): Promise<HubPlan> {
+	await ensurePlansLoaded();
+	const current = index!.get(planId);
+	if (!current) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${planId}`);
+	if (isPlanClosed(current)) {
+		throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读`);
+	}
+	const now = input.now ?? Date.now();
+	const plan: HubPlan = {
+		...current,
+		steps: current.steps.map((step) => ({
+			...step,
+			taskIds: [...step.taskIds],
+			criteria: [...step.criteria],
+			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
+		})),
+	};
+	const step = plan.steps.find((item) => item.id === stepId);
+	if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${planId} 没有步骤：${stepId}`);
+	step.acceptance = buildAcceptance(input.state, step, input, now, await tasksOfStep(step));
+	plan.updatedAt = now;
+	return savePlan(await syncProjection(plan));
+}
+
+/**
+ * 主脑显式更新。步骤状态**不能手写**了（P3）：它由事实投影 + 判断（acceptance）算出来。
  *
  * 关闭后一律只读（E_PLAN_CLOSED）：终态是历史，改历史等于让两个人对同一段过去各说一套。
  */
@@ -789,9 +1004,31 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 			`计划 ${id} 已关闭（${current.close?.outcome}）；关闭后一律只读（含 note / acceptance / verify）。要接着干请新开计划`,
 		);
 	}
+	// 状态是投影：手写会变成两个真相（主脑记一个、任务事实一个），一开始就不接受。
+	if (input.status !== undefined) {
+		throw hubError(
+			'E_PLAN_DERIVED',
+			`步骤状态不可手写：它由事实投影（任务 history → progress）+ 判断（acceptance）决定。` +
+				`要表达「这一步过没过」用 acceptance=accepted|rejected（配 reason / evidence）；要绑任务用 taskId。`,
+		);
+	}
+	if (input.override !== undefined) {
+		throw hubError(
+			'E_PLAN_OVERRIDE',
+			`override 已停用（P3）：旧记录保留读取兼容，但不再接受新写入；判断请用 acceptance=accepted|rejected。`,
+		);
+	}
 	assertRev(current, input.rev);
 	const now = Date.now();
-	const plan: HubPlan = { ...current, steps: current.steps.map((step) => ({ ...step })) };
+	const plan: HubPlan = {
+		...current,
+		steps: current.steps.map((step) => ({
+			...step,
+			taskIds: [...step.taskIds],
+			criteria: [...step.criteria],
+			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
+		})),
+	};
 
 	if (input.planStatus !== undefined) {
 		if (!isPlanStatus(input.planStatus)) throw hubError('E_PLAN_STATUS', `未知计划状态：${input.planStatus}`);
@@ -800,10 +1037,6 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 	if (input.step) {
 		const step = plan.steps.find((item) => item.id === input.step);
 		if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${id} 没有步骤：${input.step}`);
-		if (input.status !== undefined) {
-			if (!isPlanStepStatus(input.status)) throw hubError('E_PLAN_STEP_STATUS', `未知步骤状态：${input.status}`);
-			step.status = input.status;
-		}
 		if (input.taskId !== undefined) {
 			if (input.taskId !== null && !isTaskId(input.taskId)) throw hubError('E_PLAN_TASK', `任务 id 不合法：${input.taskId}`);
 			// 写入只写 taskIds；taskId 是兼容视图（= taskIds[0]）。
@@ -812,34 +1045,37 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 		}
 		if (input.evidence !== undefined) step.evidence = stringList(input.evidence, 20, 300);
 		if (input.note !== undefined) step.note = clip(String(input.note), 1000);
-		if (input.acceptance !== undefined) step.acceptance = stringList(input.acceptance, 10, 200);
+		if (input.criteria !== undefined) step.criteria = stringList(input.criteria, 10, 200);
 		if (input.verify !== undefined) step.verify = clip(String(input.verify), 500);
-		// 「done 要带证据」以前只是 guideline 里的一句话。真产出物（develop / merge）标 done
-		// 却不留任何可核对的痕迹，等于把验收责任丢给下一个人。派活 / 验收这类主脑步骤不强制。
-		if (
-			step.status === 'done' &&
-			(step.kind === 'develop' || step.kind === 'merge') &&
-			!step.evidence.length &&
-			!step.note.trim()
-		) {
-			throw hubError(
-				'E_PLAN_EVIDENCE',
-				`步骤 ${step.id}（${step.kind}）标 done 要给证据（commit / 命令 / PR / merge commit）；至少写一条 note，没有可核对的东西就不要算完成`,
-			);
+		if (input.acceptance !== undefined) {
+			const state = normalizeAcceptanceState(input.acceptance);
+			if (state !== 'accepted' && state !== 'rejected') {
+				throw hubError('E_PLAN_ACCEPTANCE', `acceptance 只能是 accepted / rejected：收到 ${String(input.acceptance)}`);
+			}
+			step.acceptance = buildAcceptance(state, step, input, now, await tasksOfStep(step));
 		}
 	} else if (
-		input.status !== undefined ||
 		input.taskId !== undefined ||
 		input.evidence !== undefined ||
 		input.note !== undefined ||
+		input.criteria !== undefined ||
 		input.acceptance !== undefined ||
 		input.verify !== undefined
 	) {
 		throw hubError('E_PLAN_STEP', '更新步骤字段时必须给 step');
 	}
-	if (input.planStatus === undefined) plan.status = recomputeStatus(plan);
 	plan.updatedAt = now;
-	return savePlan(plan);
+	const synced = await syncProjection(plan);
+	// 计划级手写状态是旧通道（P3 只管步骤）：显式写了就以它为准，其余时候一律投影。
+	if (input.planStatus !== undefined) synced.status = input.planStatus;
+	return savePlan(synced);
+}
+
+/** 每步的进度投影（读路径用：`hub_plan read` 把 done / 跑 / 待验收计数摆出来）。 */
+export async function planStepProgress(plan: HubPlan): Promise<Map<string, StepProgress>> {
+	const out = new Map<string, StepProgress>();
+	for (const step of plan.steps) out.set(step.id, stepProgress(await tasksOfStep(step)));
+	return out;
 }
 
 /** 计划绑定的任务状态：派生值的唯一输入（`read` 与 `close` 共用）。 */
@@ -904,6 +1140,24 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 	} else if (by === 'main' && actor && current.parentSessionId !== actor) {
 		throw hubError('E_PLAN_FORBIDDEN', `只能关自己主脑会话的计划：${id} 属于 ${current.parentSessionId}`);
 	}
+	// 关计划 = 每个 step 都有人下过判断（P3）：计划级 pending 等于「没人说它过没过」。
+	const pending = current.steps.filter((step) => step.acceptance.state === 'pending');
+	if (pending.length) {
+		throw hubError(
+			'E_PLAN_ACCEPTANCE',
+			`还有步骤没下判断（acceptance=pending）：${pending.map((step) => step.id).join('、')}；` +
+				`逐个 hub_plan update step=<id> acceptance=accepted|rejected（rejected 要写 reason）再关计划 ${id}`,
+		);
+	}
+	// 事实层还开着（running / reported）就不能关：稿子还在路上，收口等于把它丢了。
+	const statuses = await planTaskStatuses(current);
+	const openTasks = [...statuses.entries()].filter(([, status]) => status === 'running' || status === 'reported');
+	if (openTasks.length) {
+		throw hubError(
+			'E_PLAN_OPEN_TASKS',
+			`还有任务在跑 / 待验收：${openTasks.map(([taskId, status]) => `${taskId}(${status})`).join('、')}；先等它收口（hub_accept / hub_cancel）再关计划 ${id}`,
+		);
+	}
 	const openChildren = [...index!.values()].filter((plan) => plan.parentPlanId === id && !isPlanClosed(plan));
 	if (openChildren.length) {
 		throw hubError(
@@ -912,10 +1166,16 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 		);
 	}
 	const now = input.now ?? Date.now();
-	const derivedAtClose = await currentDerivedStatus(current);
+	// 事实快照必须来自进度层投影（`plan-progress.ts`），不许手填、也不许拿记录状态冒充。
+	const derivedAtClose = await progressOfPlan(current);
 	return savePlan({
 		...current,
-		steps: current.steps.map((step) => ({ ...step })),
+		steps: current.steps.map((step) => ({
+			...step,
+			taskIds: [...step.taskIds],
+			criteria: [...step.criteria],
+			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
+		})),
 		close: {
 			outcome: input.outcome,
 			reason,
@@ -970,7 +1230,8 @@ export function planView(plan: HubPlan): PlanView {
 			taskIds: [...step.taskIds],
 			...(step.override ? { override: { ...step.override } } : {}),
 			dependsOn: [...step.dependsOn],
-			acceptance: [...step.acceptance],
+			criteria: [...step.criteria],
+			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
 			evidence: [...step.evidence],
 		})),
 		progress: { done, total: plan.steps.length },

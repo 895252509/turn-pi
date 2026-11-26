@@ -17,6 +17,7 @@ import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { appendInbox } from './inbox.ts';
 import { runClosing, setClosingDelegate } from './closing.ts';
+import { setStepAcceptance } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { HUB_LIMITS, getTask, patchTask, transition } from './task-store.ts';
 import { spawnTask } from './spawn.ts';
@@ -106,8 +107,16 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 	}
 	try {
 		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。
-		const done = await runClosing(task.id, { delegate: delegateClosingWorker });
-		if (done.status === 'done') await resumeParentOf(done);
+		// 验收是主脑的动作：事实层（history）记 by=main + reason，判断层写 step.acceptance。
+		const done = await runClosing(task.id, {
+			delegate: delegateClosingWorker,
+			historyBy: 'main',
+			historyReason: `hub_accept：验收通过（${caller.sessionId}）`,
+		});
+		if (done.status === 'done') {
+			await markStepAccepted(done);
+			await resumeParentOf(done);
+		}
 		return done;
 	} catch (error) {
 		// 意外错误（磁盘、并发 accept）不落 failed：收尾可以重跑，任务还是 closing，
@@ -119,6 +128,28 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 			if (patched) emitTask(patched, 'closing');
 		}
 		throw error;
+	}
+}
+
+/**
+ * 验收顺带写判断层：任务所属的 step 记 `accepted`（`by: 'main'`），
+ * `basedOnT` 取这一步名下任务 history 的最新 t（`plan-store.setStepAcceptance`）。
+ *
+ * 计划侧写失败**不能**把已经收完的任务打回去：任务是既成事实，判断可以补；
+ * 这里只告警。没绑计划 / 计划已关闭也同样跳过。
+ */
+async function markStepAccepted(task: Task): Promise<void> {
+	if (!task.planId || !task.stepId) return;
+	try {
+		await setStepAcceptance(task.planId, task.stepId, {
+			state: 'accepted',
+			by: 'main',
+			reason: `hub_accept：任务 ${task.id} 验收通过`,
+		});
+	} catch (error) {
+		process.stderr.write(
+			`[hub] 写计划步骤判断失败（${task.planId}/${task.stepId}）：${error instanceof Error ? error.message : String(error)}\n`,
+		);
 	}
 }
 

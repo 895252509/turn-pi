@@ -68,6 +68,10 @@ export interface ClosingOptions {
 	steps: ClosingStep[];
 	/** 决策答完后的重跑：把答案带进来，让步骤知道人选了什么。 */
 	answer?: { optionIds: string[]; text?: string };
+	/** 谁在推进这次收尾（写进事实层 history）：hub_accept 传 main，其余默认 system。 */
+	historyBy?: 'main' | 'worker' | 'system';
+	/** 事实层的 reason：主脑/人推进时必须给（见 `transition` 的 meta）。 */
+	historyReason?: string;
 	/** `needs-worker` 的落点：默认由 accept.ts 起一个同 worktree 的子任务。 */
 	delegate?: (input: { task: Task; step: string; goal: string; agent?: string }) => Promise<{ taskId: string }>;
 }
@@ -407,11 +411,18 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	if (task.status === 'done') return task;
 	// reported 是正常入口；exhausted 也能直接验收：预算烧完但稿子已经在手上的任务，
 	// 不该逼人先去点一张预算卡（那张卡此时已经没人会去答了，见 hub_budget）。
+	const history = { by: options.historyBy ?? ('system' as const), reason: options.historyReason };
 	if (task.status === 'reported' || task.status === 'exhausted') {
-		task = await transition(task.id, 'closing', {
-			waitingOn: null,
-			closing: { step: steps[0].name, retries: 0 },
-		});
+		task = await transition(
+			task.id,
+			'closing',
+			{
+				waitingOn: null,
+				closing: { step: steps[0].name, retries: 0 },
+			},
+			undefined,
+			history,
+		);
 		emitTask(task, 'closing');
 	}
 	if (task.status !== 'closing') throw hubError('E_STATE', `任务在 ${task.status}，不能在收尾`);
@@ -526,7 +537,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		return waiting;
 	}
 
-	const done = await transition(task.id, 'done', { waitingOn: null, endedAt: Date.now() });
+	const done = await transition(task.id, 'done', { waitingOn: null, endedAt: Date.now() }, undefined, history);
 	emitTask(done, 'done');
 	return done;
 }

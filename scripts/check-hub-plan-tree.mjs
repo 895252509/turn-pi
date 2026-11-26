@@ -65,8 +65,25 @@ async function rejectionCode(fn, code) {
 
 const mapOf = (pairs) => new Map(pairs);
 
-await ok('派生步骤状态：全 done / 有 reported / 有 running / 全 cancelled', () => {
-	assert.equal(derive.deriveStepStatus({ taskIds: ['t1', 't2'] }, mapOf([['t1', 'done'], ['t2', 'done']])), 'done');
+await ok('派生步骤状态：事实 + 判断（accepted 才 done）', () => {
+	const judged = (state) => ({ taskIds: [], acceptance: { state } });
+	// 任务全 done 只说明干完了；判断 accepted 才是 done（P3：事实与判断分开）。
+	assert.equal(derive.deriveStepStatus({ taskIds: ['t1', 't2'] }, mapOf([['t1', 'done'], ['t2', 'done']])), 'awaiting_accept');
+	assert.equal(
+		derive.deriveStepStatus(
+			{ taskIds: ['t1', 't2'], acceptance: { state: 'accepted' } },
+			mapOf([['t1', 'done'], ['t2', 'done']]),
+		),
+		'done',
+	);
+	// 判 rejected：活干完了也不收。
+	assert.equal(
+		derive.deriveStepStatus(
+			{ taskIds: ['t1', 't2'], acceptance: { state: 'rejected' } },
+			mapOf([['t1', 'done'], ['t2', 'done']]),
+		),
+		'blocked',
+	);
 	assert.equal(
 		derive.deriveStepStatus({ taskIds: ['t1', 't2'] }, mapOf([['t1', 'done'], ['t2', 'reported']])),
 		'awaiting_accept',
@@ -87,8 +104,9 @@ await ok('派生步骤状态：全 done / 有 reported / 有 running / 全 cance
 	assert.equal(derive.deriveStepStatus({ taskIds: [] }, mapOf([])), 'pending');
 	// 没任务时不伪造 ready（ready 是主脑对依赖的判断，任务状态推不出来）。
 	assert.notEqual(derive.deriveStepStatus({ taskIds: [] }, mapOf([])), 'ready');
-	// 兼容只有单个 taskId 的旧数据。
-	assert.equal(derive.deriveStepStatus({ taskId: 't1' }, mapOf([['t1', 'done']])), 'done');
+	// 兼容只有单个 taskId 的旧数据（没判断 → 待验收）。
+	assert.equal(derive.deriveStepStatus({ taskId: 't1' }, mapOf([['t1', 'done']])), 'awaiting_accept');
+	assert.equal(derive.deriveStepStatus(judged('pending'), mapOf([])), 'pending');
 });
 
 await ok('派生计划状态：全 done → done；有 blocked 且无 running → blocked；否则 active', () => {
@@ -284,7 +302,8 @@ await ok('树组装：父子嵌套到步骤下，状态用派生值', () => {
 		taskId: 't-a',
 		taskIds: ['t-a'],
 		dependsOn: [],
-		acceptance: [],
+		criteria: [],
+		acceptance: { state: 'pending', by: 'migrated', at: 1, basedOnT: 0, evidence: [] },
 		evidence: [],
 		verify: '',
 		note: '',
@@ -311,7 +330,17 @@ await ok('树组装：父子嵌套到步骤下，状态用派生值', () => {
 	const fakePlans = [
 		planOf('p-root-0001'),
 		planOf('p-child-001', { parentPlanId: 'p-root-0001', parentStepId: 'develop', rootPlanId: 'p-root-0001' }),
-		planOf('p-done-0001', { steps: [step({ status: 'done', taskId: 't-d', taskIds: ['t-d'] })], status: 'done' }),
+		planOf('p-done-0001', {
+			steps: [
+				step({
+					status: 'done',
+					taskId: 't-d',
+					taskIds: ['t-d'],
+					acceptance: { state: 'accepted', by: 'main', at: 1, basedOnT: 1, evidence: [] },
+				}),
+			],
+			status: 'done',
+		}),
 		planOf('p-orphan-01', { parentPlanId: 'p-root-0001', rootPlanId: 'p-root-0001' }), // 没 parentStepId
 	];
 	const fakeTasks = [
@@ -398,8 +427,11 @@ await ok('hub_plan read：记录值 / 派生值并排，override 失效显式标
 		parent: { sessionId: 'web-main' },
 	});
 	await taskStore.transition(task.id, 'running');
-	// 记录值手写成 awaiting_accept，任务现实是 running：两边必须都出现。
-	await planStore.updatePlan(plan.id, { step: 'develop', status: 'awaiting_accept', taskId: task.id });
+	await planStore.updatePlan(plan.id, { step: 'develop', taskId: task.id });
+	// 交卷时盘上的投影是 awaiting_accept；主脑打回把任务改回 running，盘还没刷 → 两边并排。
+	await taskStore.transition(task.id, 'reported');
+	await planStore.updatePlan(plan.id, { step: 'develop', note: '等验收' });
+	await taskStore.transition(task.id, 'running');
 	const tool = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator', agentId: 'main' }).find(
 		(item) => item.name === 'hub_plan',
 	);

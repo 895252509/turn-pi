@@ -28,6 +28,28 @@ export type TaskStatus =
 
 export type TaskOutcome = 'done' | 'partial' | 'blocked' | 'failed';
 
+/** 谁推进了这条迁移：系统 / 干活的那班 / 主脑 / 人；`migrated` 只由读旧数据时合成。 */
+export type TaskHistoryBy = 'system' | 'worker' | 'main' | 'user' | 'migrated';
+
+/**
+ * 事实层（P3）：**状态迁移的唯一事实来源**。
+ *
+ * 一条 = 一次状态变化；`status` 只是它的只读投影（= 末条 `s`）。
+ * 硬规则：**history 只由系统追加**，主脑/人的意见只能进计划步骤的 `acceptance`，永不进这里。
+ * `ref` 记「因为什么」（`process-restart` / `turn#12` / PR URL…），`reason` 只在主脑/人的
+ * 显式动作里必填——系统自己迁移不需要解释。
+ */
+export interface TaskHistoryEntry {
+	t: number;
+	s: TaskStatus;
+	by: TaskHistoryBy;
+	ref?: string;
+	reason?: string;
+}
+
+/** history 保留的条数上限：只留最近 20 条，但永远留着第 1 条（知道从哪来）。 */
+export const HISTORY_LIMIT = 20;
+
 export interface TaskBudget {
 	maxMs: number;
 	maxTokens: number;
@@ -141,6 +163,10 @@ export interface Task {
 	/** 停在哪、为什么停、该谁动；null = 没在等。 */
 	waitingOn: TaskWaitingOn | null;
 	createdAt: number;
+	/** 最后一次状态迁移的墙钟；旧任务没有这个字段时按 createdAt 读。 */
+	updatedAt: number;
+	/** 事实层：每次状态迁移一条，最近 `HISTORY_LIMIT` 条（首条常驻）；`status` 是它的投影。 */
+	history: TaskHistoryEntry[];
 	startedAt: number | null;
 	/** 累计「真在跑」的毫秒：只算模型 turn 执行期间，等答案 / 等审批 / 停机都不算。 */
 	activeMs: number;
@@ -343,6 +369,41 @@ function normalizeWaitingOn(raw: any): TaskWaitingOn | null {
 	};
 }
 
+const HISTORY_BY: readonly TaskHistoryBy[] = ['system', 'worker', 'main', 'user', 'migrated'];
+
+/** 超出上限时丢最旧的，但首条常驻：出问题了得能回答「这个任务从哪来」。 */
+function trimHistory(history: readonly TaskHistoryEntry[]): TaskHistoryEntry[] {
+	if (history.length <= HISTORY_LIMIT) return [...history];
+	return [history[0], ...history.slice(history.length - (HISTORY_LIMIT - 1))];
+}
+
+function normalizeHistoryEntry(raw: any, fallbackT: number): TaskHistoryEntry | undefined {
+	if (!raw || typeof raw !== 'object' || !isTaskStatus(raw.s)) return undefined;
+	const by = HISTORY_BY.includes(raw.by) ? (raw.by as TaskHistoryBy) : 'system';
+	const entry: TaskHistoryEntry = { t: Number(raw.t) || fallbackT, s: raw.s, by };
+	if (typeof raw.ref === 'string' && raw.ref.trim()) entry.ref = clip(raw.ref, 200);
+	if (typeof raw.reason === 'string' && raw.reason.trim()) entry.reason = clip(raw.reason, 500);
+	return entry;
+}
+
+/**
+ * 事实层归一（P3）：
+ *  - 有 history：校验并截断，`status` 一律取末条（两个字段永不打假）；末条跟顶层 status
+ *    对不上（半截写入 / 手改过的盘）时补一条 `by: 'migrated'`，让投影回到盘上的事实；
+ *  - 没 history（旧任务）：合成一条 `by: 'migrated'`，`t` 用 updatedAt ?? createdAt。
+ */
+function normalizeHistory(raw: any, status: TaskStatus, updatedAt: number): TaskHistoryEntry[] {
+	const list = Array.isArray(raw?.history)
+		? (raw.history
+				.map((entry: unknown) => normalizeHistoryEntry(entry, updatedAt))
+				.filter(Boolean) as TaskHistoryEntry[])
+		: [];
+	if (!list.length) return [{ t: updatedAt, s: status, by: 'migrated' }];
+	const last = list[list.length - 1];
+	if (last.s !== status) list.push({ t: Math.max(updatedAt, last.t), s: status, by: 'migrated' });
+	return trimHistory(list);
+}
+
 function normalizeTask(raw: any, expectedId: string): Task | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	if (raw.id !== expectedId || !isTaskId(raw.id)) return undefined;
@@ -350,12 +411,17 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 	const parent = raw.parent && typeof raw.parent === 'object' ? raw.parent : {};
 	const parentSessionId = typeof parent.sessionId === 'string' ? parent.sessionId : '';
 	if (!parentSessionId) return undefined;
+	const createdAt = Number(raw.createdAt) || Date.now();
+	const updatedAt =
+		Number(raw.updatedAt) || Number(raw.endedAt) || Number(raw.startedAt) || createdAt;
+	// 事实层先归一，`status` 再取它的投影（旧数据在这里补出 `by: 'migrated'` 的首条）。
+	const history = normalizeHistory(raw, raw.status, updatedAt);
 	return {
 		v: 1,
 		id: raw.id,
 		title: typeof raw.title === 'string' ? raw.title : deriveTitle(String(raw.goal ?? '')),
 		goal: typeof raw.goal === 'string' ? raw.goal : '',
-		status: raw.status,
+		status: history[history.length - 1].s,
 		agent: typeof raw.agent === 'string' ? raw.agent : '',
 		sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : null,
 		parent: {
@@ -373,7 +439,9 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		worktreeId: typeof raw.worktreeId === 'string' ? raw.worktreeId : null,
 		isolation: normalizeIsolation(raw),
 		waitingOn: normalizeWaitingOn(raw),
-		createdAt: Number(raw.createdAt) || Date.now(),
+		createdAt,
+		updatedAt,
+		history,
 		startedAt: Number(raw.startedAt) || null,
 		// 旧任务没有这两个字段：按「没跑过」补，别把历史任务的墙钟时间误算成 active。
 		activeMs: Number.isFinite(raw.activeMs) && Number(raw.activeMs) > 0 ? Number(raw.activeMs) : 0,
@@ -488,16 +556,32 @@ function enqueueWrite(work: () => Promise<void>): Promise<void> {
 }
 
 export async function saveTask(task: Task): Promise<Task> {
-	const snapshot: Task = { ...task };
+	let snapshot: Task = { ...task, history: trimHistory(task.history ?? []) };
+	// 不经过 `transition` 直接写 status 的路径也要留事实：末条对不上新状态就补一条。
+	// （`transition` 自己会先追加，所以这里不会重复。）
+	const previous = index?.get(task.id);
+	const last = snapshot.history[snapshot.history.length - 1];
+	if ((previous && previous.status !== snapshot.status) || !last) {
+		if (!last || last.s !== snapshot.status) {
+			snapshot = {
+				...snapshot,
+				history: trimHistory([
+					...snapshot.history,
+					{ t: Math.max(snapshot.updatedAt ?? 0, last?.t ?? 0), s: snapshot.status, by: 'system' },
+				]),
+			};
+		}
+	}
+	const persisted = snapshot;
 	await enqueueWrite(async () => {
 		await mkdir(TASKS_DIR, { recursive: true });
 		const tmp = `${taskPath(task.id)}.${process.pid}.tmp`;
-		await writeFile(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
+		await writeFile(tmp, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
 		await rename(tmp, taskPath(task.id));
 	});
-	index?.set(snapshot.id, snapshot);
-	if (index) indexSession(snapshot);
-	return snapshot;
+	index?.set(persisted.id, persisted);
+	if (index) indexSession(persisted);
+	return persisted;
 }
 
 /* ------------------------------ 读写 API ------------------------------ */
@@ -575,6 +659,8 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		isolation: input.isolation ?? { mode: 'shared', reason: '未指定隔离', write: false, blockedBy: null },
 		waitingOn: null,
 		createdAt: now,
+		updatedAt: now,
+		history: [{ t: now, s: 'queued', by: 'system', ref: 'created' }],
 		startedAt: null,
 		activeMs: 0,
 		turnStartedAt: null,
@@ -619,17 +705,70 @@ export async function listTasks(options: ListTasksOptions = {}): Promise<Task[]>
 /**
  * 改状态。`patch` 不能覆盖 id / status / createdAt —— 那几个字段由状态机说了算。
  * 终态写 `endedAt`；回到 running（续跑）清掉 `endedAt`，任务重新算时间。
+ *
+ * `meta` 描述**是谁、因为什么**推进的（写进事实层 history）：默认 `by: 'system'`；
+ * 主脑/人的显式动作必须给 `reason`（事实层不接受「只看到动作、不知道原因」）。
  */
-export async function transition(
+export interface TransitionMeta {
+	by?: TaskHistoryBy;
+	ref?: string;
+	reason?: string;
+}
+
+let transitionQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * 状态迁移**整段**串行化（读 + 改 + 写）。
+ *
+ * 只串行写盘不够：两个并发 `transition` 会读到同一份 current，各自追加一条 history，
+ * 后写的把先写的盖掉——事件凭空消失。所以队列要在 `ensureLoaded` 之前排：
+ * 一次只让一个迁移完成「读当前 → 追加事实 → 落盘」。
+ */
+export function transition(
 	id: string,
 	next: TaskStatus,
 	patch: Partial<Omit<Task, 'id' | 'status' | 'createdAt'>> = {},
 	now = Date.now(),
+	meta: TransitionMeta = {},
+): Promise<Task> {
+	const run = transitionQueue.then(
+		() => transitionNow(id, next, patch, now, meta),
+		() => transitionNow(id, next, patch, now, meta),
+	);
+	transitionQueue = run.catch(() => undefined);
+	return run;
+}
+
+async function transitionNow(
+	id: string,
+	next: TaskStatus,
+	patch: Partial<Omit<Task, 'id' | 'status' | 'createdAt'>> = {},
+	now = Date.now(),
+	meta: TransitionMeta = {},
 ): Promise<Task> {
 	await ensureLoaded();
 	const current = index!.get(id);
 	if (!current) throw hubError('E_NOT_FOUND', `任务不存在：${id}`);
 	assertTransition(current.status, next);
+	const by: TaskHistoryBy = meta.by ?? 'system';
+	const reason = String(meta.reason ?? '').trim();
+	if ((by === 'main' || by === 'user') && !reason) {
+		throw hubError(
+			'E_HISTORY_REASON',
+			`主脑/人的状态迁移要写 reason（${current.status} → ${next}）：事实层不能只有动作、没有原因`,
+		);
+	}
+	// 从 error 里认得出来的原因进 ref：process-restart 是最常见的一类（重启打断）。
+	const ref =
+		meta.ref ?? (/process-restart/i.test(String(patch.error ?? '')) ? 'process-restart' : undefined);
+	const entry: TaskHistoryEntry = {
+		t: now,
+		s: next,
+		by,
+		...(ref ? { ref: clip(ref, 200) } : {}),
+		...(reason ? { reason: clip(reason, 500) } : {}),
+	};
+	const history = trimHistory([...(current.history ?? []), entry]);
 	// 进终态时先把正在跑的这一轮结算掉：cancel / abort 走不到 turn-settled，漏了这里
 	// activeMs 就停在 0，tokens/分钟 跟着失真。非终态迁移不动它（那一轮还在跑）。
 	const settle = isTerminal(next) && current.turnStartedAt ? settleTurn(current, now) : null;
@@ -639,6 +778,8 @@ export async function transition(
 		id: current.id,
 		status: next,
 		createdAt: current.createdAt,
+		updatedAt: now,
+		history,
 		startedAt: next === 'running' && !current.startedAt ? now : current.startedAt,
 		endedAt: isTerminal(next) ? now : null,
 		...(settle ?? {}),
