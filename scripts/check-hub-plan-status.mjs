@@ -308,6 +308,107 @@ await ok('判断层：每一步都有自己的 acceptance（默认 pending），
 	await taskStore.transition(task.id, 'cancelled', { error: null }).catch(() => undefined);
 });
 
+await ok('PlanView 契约：step.progress 由任务 history 投影 / acceptance 取持久字段（与 hub_plan read 同口径）', async () => {
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '视图契约', delivery: 'git' });
+	// 干完的任务 → done 1
+	const finished = await newTask('干完');
+	await taskStore.transition(finished.id, 'running');
+	await taskStore.transition(finished.id, 'done');
+	// 交卷后被取消（取消之前有 reported）→ cancelledAfterReport 1
+	const reported = await newTask('被打断');
+	await taskStore.transition(reported.id, 'running');
+	await taskStore.transition(reported.id, 'reported');
+	await taskStore.transition(reported.id, 'cancelled');
+	await planStore.updatePlan(plan.id, { step: 'develop', taskId: finished.id, evidence: ['commit abc1234'] });
+	await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'accepted' });
+	await planStore.updatePlan(plan.id, { step: 'merge', taskId: reported.id });
+
+	// /api/hub 走的这条读路径：listPlanViews → planView
+	const view = (await planStore.listPlanViews({ limit: 50 })).find((item) => item.id === plan.id);
+	assert.ok(view, 'listPlanViews 要能拿到计划');
+	const develop = view.steps.find((step) => step.id === 'develop');
+	assert.equal(develop.progress.phase, 'settled');
+	assert.equal(develop.progress.counts.done, 1, '任务 done → counts.done = 1');
+	assert.deepEqual(
+		develop.progress.tasks.map((row) => [row.id, row.outcomeClass]),
+		[[finished.id, 'settled']],
+	);
+	assert.equal(develop.acceptance.state, 'accepted', 'acceptance 是持久字段，视图直接带出来');
+	const merge = view.steps.find((step) => step.id === 'merge');
+	assert.equal(merge.progress.counts.cancelledAfterReport, 1, 'cancelled 前有 reported → cancelledAfterReport = 1');
+	assert.equal(merge.progress.counts.cancelledBare, 0);
+	assert.equal(merge.progress.phase, 'active');
+	assert.equal(merge.acceptance.state, 'pending', '没人下判断就是 pending');
+	// 没任务的步骤降级成 idle，不伪造事实。
+	assert.equal(view.steps.find((step) => step.id === 'dispatch').progress.phase, 'idle');
+
+	// 三处同口径：视图的 counts 必须与 hub_plan read 用的投影一模一样。
+	const readProgress = await planStore.planStepProgress(await planStore.getPlan(plan.id));
+	assert.deepEqual(readProgress.get('merge').counts, merge.progress.counts, '视图与 read 的投影一致');
+
+	// 同步调用（不传任务表）也要能降级，不能去查盘、不能抛。
+	const sync = planStore.planView(await planStore.getPlan(plan.id));
+	assert.equal(sync.steps.find((step) => step.id === 'develop').progress.phase, 'idle');
+});
+
+await ok('PlanView 老数据兼容：缺 taskIds / 任务不存在 → progress 降级 idle、acceptance pending，不报错', async () => {
+	writeFileSync(
+		join(plansDir, 'p-view-old-01.json'),
+		JSON.stringify({
+			v: 1,
+			id: 'p-view-old-01',
+			parentSessionId: 'web-main',
+			goal: '老计划视图',
+			delivery: 'git',
+			status: 'active',
+			steps: [
+				{
+					id: 'develop',
+					title: '开发',
+					kind: 'develop',
+					owner: 'worker',
+					status: 'running',
+					dependsOn: [],
+					acceptance: [],
+					evidence: [],
+					note: '',
+				},
+				{
+					id: 'merge',
+					title: '合并',
+					kind: 'merge',
+					owner: 'main',
+					status: 'pending',
+					taskIds: ['t-nope-0001'],
+					dependsOn: [],
+					evidence: [],
+					note: '',
+				},
+			],
+			createdAt: 1,
+			updatedAt: 1,
+		}),
+		'utf8',
+	);
+	await planStore.loadPlans();
+	const view = (await planStore.listPlanViews({ limit: 200 })).find((item) => item.id === 'p-view-old-01');
+	assert.ok(view, '老计划要能在视图里读出来');
+	for (const step of view.steps) {
+		assert.equal(step.progress.phase, 'idle', `${step.id} 没有可用任务事实 → idle`);
+		assert.deepEqual(step.progress.counts, {
+			done: 0,
+			failed: 0,
+			cancelledAfterReport: 0,
+			cancelledBare: 0,
+			running: 0,
+			awaitingAccept: 0,
+		});
+		assert.equal(step.acceptance.state, 'pending', `${step.id} 缺 acceptance → pending`);
+	}
+	assert.deepEqual(view.steps[0].taskIds, [], '缺 taskIds → []');
+	assert.deepEqual(view.steps[1].taskIds, ['t-nope-0001'], '任务不存在也照原样带出 id，不丢');
+});
+
 await ok('update 语义：status 报 E_PLAN_DERIVED，override 报 E_PLAN_OVERRIDE，verify/note/evidence 仍可写', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '写入收紧', delivery: 'shared' });
 	const derivedError = await rejectionCode(() => planStore.updatePlan(plan.id, { step: 'develop', status: 'done' }), 'E_PLAN_DERIVED');
