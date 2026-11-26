@@ -13,6 +13,7 @@ import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
+import type { SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
@@ -56,6 +57,8 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的 git 交付走五步：派活 → 开发（worktree + 测试 + commit）→ 验收 → 合并（push + PR + 合并执行者 + base 验证）→ 清理。非 git 交付走四步：派活 → 开发 → 验收 → 清理，没有合并/PR。',
 	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
+	'hub_spawn 不给 planId 时服务会自动建一个 adhoc 计划（adhoc:true + adhocReason，单步 id=task 绑这个任务）：任务不会无主，但收尾后记得 hub_plan close 它；能提前排计划就先 hub_plan create 再带 planId 派活。',
+	'hub_spawn 带 planId 却缺 stepId 时，默认绑到计划里第一个「同 stage + 判断未决定」的步骤；找不到会报 E_PLAN_STEP 并列出可选 step id，别猜。',
 ];
 
 const SAY_GUIDELINES = [
@@ -137,8 +140,18 @@ const hubSpawnMeta = {
 					'develop = code + tests + commit in worktree; merge = push/PR/merge in base; cleanup = remove worktree/branches.',
 			}),
 		),
-		planId: Type.Optional(Type.String({ description: 'Plan id (p-...). Must be paired with stepId.' })),
-		stepId: Type.Optional(Type.String({ description: 'Plan step id (develop / merge / cleanup). Must be paired with planId.' })),
+		planId: Type.Optional(
+			Type.String({
+				description:
+					'Plan id (p-...). Omit it and an adhoc plan (adhoc:true, one step id=task) is created automatically and bound to this task. Must be active and not closed.',
+			}),
+		),
+		stepId: Type.Optional(
+			Type.String({
+				description:
+					'Plan step id. With planId but no stepId, binds to the first same-stage step whose acceptance is still undecided; error lists the candidates.',
+			}),
+		),
 		allowShared: Type.Optional(
 			Type.Boolean({
 				description:
@@ -671,6 +684,8 @@ function renderPlan(
 		`目标：${plan.goal}`,
 		`主脑会话：${plan.parentSessionId}`,
 	];
+	// ad-hoc 计划是服务自动建的（hub_spawn 没给 planId）：要让人看到它是自动补的归属。
+	if (plan.adhoc) lines.push(`自动生成（adhoc）：${plan.adhocReason ?? '未写理由'}；收尾后 hub_plan close 它。`);
 	if (plan.close) {
 		// derivedAtClose 是进度层快照（phase + counts），不是主脑写的状态。
 		const snapshot = plan.close.derivedAtClose;
@@ -727,6 +742,16 @@ async function renderPlanWithReality(plan: HubPlan): Promise<string> {
 	return diff.length ? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}` : text;
 }
 
+/** 派活结果里的计划归属行：ad-hoc 计划要说清它是自动建的、收尾要关。 */
+function spawnPlanLine(result: SpawnResult): string[] {
+	if (!result.planId || !result.stepId) return [];
+	const adhoc = result.adhoc ? '（adhoc：服务自动建的，任务已绑进 taskIds）' : '';
+	return [
+		`计划：${result.planId}/${result.stepId}${adhoc}；步骤状态是派生值不要手写，验收走 hub_accept` +
+			(result.adhoc ? '；收尾后记得 hub_plan close 它。' : '。'),
+	];
+}
+
 export function createHubTools(host: HubToolHost) {
 	/**
 	 * 本会话领的任务：按 sessionId 反查，不再让 Session 转交 taskId。
@@ -774,9 +799,7 @@ export function createHubTools(host: HubToolHost) {
 						`岗位：${result.agent}`,
 						`为什么排队：${result.isolation.reason}；前面还有 ${result.isolation.blockedBy} 在跑。`,
 						'前一个写任务收尾后会自动起这个；进度用 hub_status 查。不要重复派同一个任务。',
-						...(result.planId && result.stepId
-							? [`计划：${result.planId}/${result.stepId}；记得调用 hub_plan update 把 step 置 running 并写 taskId。`]
-							: []),
+						...spawnPlanLine(result),
 					].join('\n'),
 				);
 			}
@@ -790,9 +813,7 @@ export function createHubTools(host: HubToolHost) {
 					`岗位：${result.agent}`,
 					`会话：${result.sessionId}`,
 					isolation,
-					...(result.planId && result.stepId
-						? [`计划：${result.planId}/${result.stepId}；记得调用 hub_plan update 把 step 置 running 并写 taskId。`]
-						: []),
+					...spawnPlanLine(result),
 					'worker 在后台跑；进度用 hub_status 查，别在这里等它跑完。',
 				].join('\n'),
 			);
