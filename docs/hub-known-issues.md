@@ -1,0 +1,88 @@
+# hub 已知问题清单（下次开工先看这里）
+
+本文是「该做什么、什么还没验过、什么别信」的一张勾选表。流程语义不在这里重复：
+派活模板与坑见 `docs/hub-workflow-playbook.md`，清理命令见 `docs/hub-clean.md`，
+状态机见 `docs/hub.md`，三层状态见 `docs/hub-plan-status-model.md`。
+
+## 怎么用这张表
+
+1. 每条都带状态和证据；先按状态筛一遍，决定这一班动手、实测还是跳过。
+2. 证据是 `文件:行号` 或一条命令；行号会漂移，定位以函数名 / 命令输出为准。
+3. 引用任何「省了多少」「已验证」之前，先看本文的 LIMIT 与 VERIFY 两张表。
+
+| 状态 | 含义 | 什么时候看 |
+| --- | --- | --- |
+| `TODO` | 待做，还没有实现 | 排下一班活 |
+| `VERIFY` | 代码已实现，但没在真实现场跑过 | 想写「已验证」之前 |
+| `LIMIT` | 已知限制，不打算修 | 引用数字或结论时排除 |
+| `DECIDED-NO` | 已决定不做，写清是谁的决定 | 有人再提同一件事时 |
+| `PITFALL` | 会让人白跑的坑 | 动手之前 |
+
+## 表 1 该做的事（TODO）
+
+| 编号 | 事项 | 影响面 | 建议做法 | 证据 |
+| --- | --- | --- | --- | --- |
+| K1 | 班次没有轮次上限（影响最大的一条） | 成本 ≈ 调用次数 × 每轮上下文：`t-mwwzwuno-d5c6` 7,067,825 tokens / 110 calls ≈ 64k/轮，多 10 轮就多 640k | goal 里写死「同类失败 ≥2 次或调用 >N 次就停下来报」；引擎侧在 `calls` 到阈值时给主脑一条提醒 | `docs/hub-workflow-playbook.md` §3.1；轮数唯一可量的字段是 `MetricRow.calls`（`server/hub/metrics.ts`） |
+| K2 | `blocked` 任务没有超预算加时通道 | 开着硬停时：`hub_send` 被 `E_BUDGET` 拦、`hub_budget` 只认 running/exhausted → 加不了时也推不动，只能人工改盘。默认 `PI_HUB_BUDGET_ENFORCE` 未开（只记账不硬停），所以多数现场暂时看不出来 | 让 `hub_budget` 接受 blocked，或给 blocked 一条「只够收尾」的 `wrap` 通道 | `server/hub/budget.ts:296-297`；`server/hub/spawn.ts:814`；默认只记账见 `server/hub/spawn.ts:1161` |
+| K3 | 主脑自身开销未入账 | 所有「省了多少 token」的结论只覆盖 worker 班次，缺主脑那一半 | 暂缓（用户 2026-11-26「先不管」）；在那之前引用经济性数字必须注明「只算班次」 | `recordMetric` 只在任务终态被调用（`server/hub/task-store.ts:829` 的 `isTerminal(next)`） |
+| K4 | PAUSE 反复恢复没有上限 —— `未验证` | 暂停 / 恢复可以无限循环，没有计数也没有熔断；是否真的会打转没实测，以下是设计推理 | 引擎侧记 `resumeCount`，超阈值拒绝恢复或转 blocked；先按表 2 的 V1 实测再定阈值 | 未验证：`grep -rn "resumeCount\|pauseCount" server/` 无命中；`pausedMs` 只累计时长（`server/hub/spawn.ts:837`） |
+
+## 表 2 已实现但没实测（VERIFY）
+
+| 编号 | 事项 | 现状 | 下一步 | 证据 |
+| --- | --- | --- | --- | --- |
+| V1 | `hub_pause` 端到端没跑过 | 10 项测试是打桩（假 chat），没对真实班次暂停过一次 | 新会话里对一个 running 任务真跑「pause → `hub_send` 恢复」，核对 `pausedAt` / `pausedMs` 落盘与恢复摘要 | 10 项 = `grep -c '^await ok(' scripts/check-hub-pause.mjs`；工具清单在会话开始按 `isOrchestrator` 下发（`server/tools.ts:291`），旧会话调不到新工具，必须开新会话 |
+| V2 | 取消级联在真实多计划场景没跑过 | 11 项也是夹具测试，没在「父任务 + 子计划 + 子任务」现场取消过 | 造一个三层真实现场 cancel 一次，核对回执里的级联统计与子计划 note | 11 项 = `grep -c '^await ok(' scripts/check-hub-cancel-cascade.mjs` |
+
+## 表 3 已知限制（LIMIT，不打算修）
+
+| 编号 | 事项 | 为什么不修 | 引用时注意 | 证据 |
+| --- | --- | --- | --- | --- |
+| L1 | `wt_59e5efda` 归属漂移 | 别人的常驻工作树，按规矩不动 | `check-hub-clean --strict` 会常驻 exit=3（0 违反 / 1 警告），那不是失败 | 本轮实测 exit=3、1 条 WARN「既无 planId 也无 taskId」；码表见 `docs/hub-clean.md:210` |
+| L2 | 历史 pending acceptance | 已关闭计划只读（`E_PLAN_CLOSED`），补判断等于改历史 | 想区分「历史未判断」与「待判断」要加 `legacy/unjudged` 状态，可选但不排期 | 本轮实测 26 条（27 个计划；其中 7 条落在 7 个已关闭计划里），命令见文末；早先记录 21 条，样本随新计划增长 |
+| L3 | metrics 里 `planId` / `stepId` 为 null 的历史行 | C 之前的派活没有归属，回填不了 | 读侧把旧行读成「根 = 自己」且不重写历史行，别把 null 当异常 | `/runtime/hub/metrics.jsonl` 本轮 67 行里 22 行 `planId` 为 null；`server/hub/metrics.ts:224` |
+| L4 | adhoc 计划与正式计划在列表里并列 | 用户已明确要求不隐藏（见 D2） | 看到 adhoc 不是 bug：它只是归属索引，不能加步骤 | `docs/hub-plan-tree.md:254-265`；树不按 adhoc 过滤（`server/hub/plan-tree.ts:196`） |
+
+## 表 4 已决定不做（DECIDED-NO）
+
+| 编号 | 事项 | 决定 | 谁定的 | 证据 |
+| --- | --- | --- | --- | --- |
+| D1 | 主脑自身开销入账 | 不做 | 用户 2026-11-26「先不管」 | 与 K3 同一条，别重复提 |
+| D2 | 隐藏 adhoc 计划 | 不隐藏，跟正常 plan 一样显示 | 用户 | 与 L4 同一条 |
+| D3 | adhoc 计划追加 step | 不允许；要长大就新建正式计划（可用 `supersedes` 指过去） | 代码即决策 | `E_PLAN_ADHOC_LOCKED`（`server/hub/plan-store.ts:1221`） |
+| D4 | 计划自动关闭 | 不做：`outcome` 是判断，自动关闭会抹平事实差异 | 架构决策 | `docs/hub-plan-tree.md:237`；`server/hub/cascade.ts:11-12` |
+
+## 表 5 易踩坑（PITFALL）
+
+| 编号 | 坑 | 正确做法 | 证据 / 条目 |
+| --- | --- | --- | --- |
+| P1 | `hub-clean` 不读 git config | 外层注入 `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!node scripts/git-credential-pi.mjs'` | playbook §4 第 1 条；`scripts/hub-clean-core.mjs` 的 git 调用只透传 `process.env`（本轮三单各踩一次） |
+| P2 | 把路径拼在 cred proxy URL 后面 | 目标只走 `x-pi-target: <完整 URL>` 头，proxy URL 本身不带后缀 | playbook §4「把路径拼在 cred proxy URL 后面」 |
+| P3 | `git push origin A:<sha>` | 远端会多出一个叫 `<sha>` 的分支；必须写全限定 `A:refs/heads/B` | 本轮 `/tmp` 复现：推送后远端出现 `refs/heads/9cc69a3f52b6…` |
+| P4 | 分支没 push 就 `ls-remote` | 返回空且 exit=0，别据此判断「远端没有」；先 push 再建 PR | 本轮 `/tmp` 复现：`git ls-remote --heads origin feat` 无输出、exit=0 |
+| P5 | 把 `--strict` 的 exit=3 当失败 | 3 = 有警告无违反；失败是 1（还有活资源） | `docs/hub-clean.md:210`；本轮实测 exit=3 / 0 违反 1 警告 |
+| P6 | 重启打断 ≠ ff 没完成 | 先 `git rev-parse HEAD` 再决定是否重跑；合并本身幂等（`merge-base --is-ancestor` 命中就返回 alreadyMerged） | `server/worktrees.ts:679-686` |
+| P7 | 派活给的行号锚点会漂移 | 写「以函数名为准」，核对用 `sed -n '<行>p'` | 本轮实例：任务书写 `server/hub/metrics.ts:147 recordMetric`，实际在 186 行 |
+| P8 | `/api/hub/tasks` 不存在 | 探活用 `/api/hub/tree` 或 `/api/hub/metrics` | 路由只有 `server/index.ts:1317`（tree）与 `:1325`（metrics） |
+| P9 | 报表里有那张表 ≠ 新字段生效 | 读侧会兼容旧行（缺字段补默认值），判断新字段要看磁盘新行有没有它 | `server/hub/metrics.ts:224-226`「旧行……不重写历史行」 |
+
+## 证据怎么复算
+
+所有数字都是 2026-11-26 在 `pi/turn-pi/22223d94`（base `a4e8de9`）上量的，口径写在命令里，
+样本会随新班次增长，复算时以当场输出为准。
+
+```bash
+# metrics 行数与 planId 为 null 的行数（本轮：67 / 22）
+node -e 'const fs=require("fs");const ls=fs.readFileSync("/runtime/hub/metrics.jsonl","utf8").trim().split("\n");
+let n=0;for(const l of ls)if(!JSON.parse(l).planId)n++;console.log("lines",ls.length,"planId-null",n)'
+
+# pending acceptance 计数（本轮：27 个计划 / 26 条 pending）
+node -e 'const fs=require("fs"),d="/runtime/hub/plans";let p=0,f=0;for(const x of fs.readdirSync(d)){
+if(!x.endsWith(".json"))continue;f++;const pl=JSON.parse(fs.readFileSync(d+"/"+x,"utf8"));
+for(const s of pl.steps||[])if(s.acceptance?.state==="pending")p++;}console.log("plans",f,"pending",p)'
+
+# 工作区体检（本轮：exit=3，0 违反 1 警告）
+unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --strict; echo "exit=$?"
+```
+
+跑 check 前 `unset PI_SESSION_DIR`：本机它是 `/sessions`，不摘会让脚本对真实会话目录读。
