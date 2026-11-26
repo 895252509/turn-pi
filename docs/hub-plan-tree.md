@@ -231,9 +231,48 @@ hub_plan close plan=p-... outcome=done|blocked|cancelled reason=... evidence=[..
 - 间隔：`PI_HUB_AUTO_SYNC_MS`（默认 `60_000`，ticker 粒度是 60s，只能调稀）；
 - 失败只记日志：不建决策卡、不改任务状态。ff 触发重启是**预期**的，重启后 ticker 继续。
 
-## 10. 范围
+## 10. ad-hoc 计划（`adhoc: true`）：无主任务从此不存在
+
+以前 `hub_spawn` 可以不带 `planId` 直接派活，于是「跑个报表」这类琐碎任务在计划树里没有归属：
+`/api/hub/tree` 看不到它，收尾也没有可关的东西。现在派活**强制有归属**，但**不硬拒**（硬拒会打断这类活）：
+
+- 不给 `planId`：服务自动建一个 ad-hoc（即席）计划，并把新任务绑进去；返回值带 `adhoc: true` 自证。
+- 给了 `planId` 但缺 `stepId`：绑到该计划里第一个「同 stage + 判断（`acceptance`）未决定 + 没终结」的步骤；
+  找不到就报 `E_PLAN_STEP`，报文列出候选 step id 和它们的判断 / 记录状态（不猜）。
+- 给了已关闭的计划：`E_PLAN_CLOSED`（跟 §9.2 一致，关闭后只读）。
+- 只给 `stepId` 不给 `planId`：`E_PLAN_STEP`（不知道是哪个计划）。
+
+自动生成的样子（`adhoc` / `adhocReason` 是**结构化字段**，别去 `goal` 文案里找字符串）：
+
+```json
+{
+  "adhoc": true,
+  "adhocReason": "hub_spawn 未指定 planId，自动建 adhoc 计划",
+  "goal": "<任务 title；没有 title 就取 goal 前 200 字>",
+  "template": "adhoc",
+  "createdBy": { "sessionId": "web-main", "taskId": null, "agent": "main" },
+  "context": { "workspaceId": "turn-pi", "isolation": "worktree" },
+  "steps": [{ "id": "task", "kind": "develop", "owner": "worker", "taskIds": ["t-..."] }]
+}
+```
+
+- 单步 `id` 固定是 `task`，`kind` 跟任务 `stage` 对齐（`develop` / `merge` / `cleanup`）：
+  跟显式绑定遵守同一条「step kind = task stage」规则（否则 spawn 自己的校验不成立）。
+- `taskIds` 是**第二笔写**：任务 id 只有 `createTask` 知道，所以顺序是「建计划 → 建任务 → 把任务写进 step」。
+  第二笔写失败只记日志（任务已经在了，不能让它被一个报错丢掉）。
+- 区分办法：`plan.adhoc === true`（主脑手排的计划和旧计划都是 `false`）；`hub_plan read` 会多一行
+  `自动生成（adhoc）：<adhocReason>`。
+- 关闭：**没有特殊通道**，走 §9.1 的既有前置（每个 step 都下过判断 + 没有 `running` / `reported` 任务）。
+  `develop` 类步骤判 `accepted` 仍要可核对的东西（`evidence` 或至少一条 `note`），所以琐碎任务的收尾顺序通常是
+  `hub_accept` → `hub_plan update step=task acceptance=accepted evidence=[...]` → `hub_plan close`。
+- 不做：ad-hoc 计划**不自动关闭**，也不挂父计划（它是顶层计划，`parentPlanId = null`）；
+  重复的琐碎任务各得一个计划，想合并就先 `hub_plan create` 再带 `planId` 派活。
+- 回归：`node scripts/check-hub-adhoc.mjs`（自动生成 / 落盘字段 / 缺 stepId 补全与报错 / 关闭）。
+
+## 11. 范围
 
 - 不做：依赖强制（P2）、暂停冻结、关闭时的递归释放（P4；P1.5 只关自己，子计划必须各自终态）。
 - 回归：`node scripts/check-hub-plan-tree.mjs`（派生 / override / 旧数据 / 树组装 / worktree 归属 / 路由注册）；
   `node scripts/check-hub-plan-close.mjs`（close / 冻结拒码 / supersedes / main 步骤派生 / rev 乐观锁 / 待关闭）；
+  `node scripts/check-hub-adhoc.mjs`（ad-hoc 计划：自动生成 / 缺 stepId 补全 / 关闭）；
   `node scripts/check-hub-auto-sync.mjs`（auto-sync 守卫，不真跑 git）。

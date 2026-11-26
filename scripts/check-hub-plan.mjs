@@ -401,13 +401,15 @@ await ok('report 不改计划；accept 只写判断（不绑任务、不手写�
 	state.kind = 'git';
 });
 
-await ok('绑定校验：缺 step / 工作流不匹配 / 步骤不匹配 / 计划完成 / 非 git 开发', async () => {
+await ok('绑定校验：缺 step 自动补 / 工作流不匹配 / 步骤不匹配 / 计划完成 / 非 git 开发', async () => {
 	state.git = true;
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '校验', delivery: 'git' });
-	await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-dev', delivery: 'git', planId: plan.id }, caller),
-		'E_PLAN_STEP',
-	);
+	// 缺 stepId：不再报错，绑到第一个「判断未决定」的 develop 步（任务不能无主）。
+	const auto = await hubSpawn.spawnTask({ goal: 'x', agent: 'agent-dev', delivery: 'git', planId: plan.id }, caller);
+	assert.equal(auto.planId, plan.id);
+	assert.equal(auto.stepId, 'develop', '缺 stepId 时绑到第一个未决的 develop 步');
+	assert.notEqual(auto.adhoc, true, '显式给了 planId 就不是 ad-hoc 计划');
+	await cleanup(auto.taskId);
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
