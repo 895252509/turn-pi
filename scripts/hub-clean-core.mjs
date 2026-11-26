@@ -14,10 +14,12 @@
  *   - worktree 只能走 `POST /api/worktrees/remove`，因为注册表要在当次更新；
  *     裸 `git worktree remove` 会留下幽灵条目；
  *   - 先在事实层面自证「已并入 base」才动手，同一件事不重复删（幂等）；
- *   - 会话清理不在 P2b 范围，清单里显式留一条 skip 说明原因。
+ *   - 会话只归档到 archive/<YYYY-MM>/，**只 move、绝不删**；只动 cancelled/failed 任务的会话，
+ *     done / reported / running / awaiting_accept 的一律不碰（见 `collectSessionTargets`）。
  */
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -36,7 +38,12 @@ export const SKIP = {
 	remoteUnknown: 'remote-unknown',
 	deferredPhase: 'deferred-phase',
 	blockedByWorktree: 'blocked-by-worktree',
+	alreadyArchived: 'already-archived',
+	noSession: 'no-session',
 };
+
+/** 会话可以归档的任务状态：只有这两种是「已收场、不会再用这条会话」。 */
+export const ARCHIVABLE_STATUSES = ['cancelled', 'failed'];
 
 /** 无凭据时的统一提示：不裸 push、不静默跳过、也不算 success。 */
 export const CREDENTIAL_REASON =
@@ -88,7 +95,15 @@ export function collectPlanResources({ planId, workspaceId = null, tasks = [], w
 		planId,
 		workspaceId,
 		worktrees: trees,
-		tasks: planTasks.map((task) => ({ id: task.id, status: task.status, worktreeId: task.worktreeId ?? null })),
+		tasks: planTasks.map((task) => ({
+			id: task.id,
+			status: task.status,
+			worktreeId: task.worktreeId ?? null,
+			planId: task.planId ?? null,
+			sessionId: typeof task.sessionId === 'string' && task.sessionId ? task.sessionId : null,
+			endedAt: typeof task.endedAt === 'number' ? task.endedAt : null,
+			updatedAt: typeof task.updatedAt === 'number' ? task.updatedAt : null,
+		})),
 		notes,
 	};
 }
@@ -107,10 +122,13 @@ export function collectPlanResources({ planId, workspaceId = null, tasks = [], w
  * 远端分支的「已合并」只认 `remoteMerged`：`branchMerged` 是本地分支的事，
  * 两者混用正是 P2c 修掉的那个 bug。
  *
- * 每项：`{ kind, target, branch, plan: 'remove'|'skip', code, reason }`。
- * `plan: 'skip'` 的项也要出现在结果里 —— 报告要能回答「为什么没删」。
+ * 每项：`{ kind, target, branch, plan: 'remove'|'skip'|'archive', code, reason }`。
+ * `plan: 'skip'` 的项也要出现在结果里 —— 报告要能回答「为什么没动」。
+ *
+ * `sessions` 是 `gatherSessionFacts` 的结果（会话三件套在哪）；不给就只记一条「没有会话要归档」。
+ * 它单独走一条事实链：git 查不到会话文件，所以不塞进 `gatherFacts`。
  */
-export function planCleanup({ resources, facts = {}, includeRemote = true } = {}) {
+export function planCleanup({ resources, facts = {}, includeRemote = true, sessions = null } = {}) {
 	const items = [];
 	const branches = new Map();
 	const baseHead = facts.baseHead ?? null;
@@ -187,18 +205,241 @@ export function planCleanup({ resources, facts = {}, includeRemote = true } = {}
 		}
 	}
 
-	// 会话：P2b 不做。逐会话判定归属（谁是这条计划、谁还在跑）是另一套逻辑，
-	// 顺手删会打断正在跑/等待验收的会话，留给后续阶段。
-	items.push({
-		kind: 'session',
-		target: resources?.planId ?? null,
-		branch: null,
-		plan: 'skip',
-		code: SKIP.deferredPhase,
-		reason: 'P2b 不含会话清理：需要逐会话判定归属与活跃状态',
-	});
+	// 会话：只归档 cancelled/failed 任务的三件套（`planSessionArchive`），不看别的状态。
+	items.push(...planSessionArchive({ planId: resources?.planId ?? null, sessions }));
 
 	return { planId: resources?.planId ?? null, baseHead, items };
+}
+
+/* ------------------------------------------------------------ 会话归档（决策层） */
+
+/**
+ * 会话三件套在文件名里的形状：`<ISO时间戳>_<sessionId>.jsonl[.calls.ndjson|.payloads]`。
+ * 后缀拼在 `.jsonl` 后面，所以只认这三种，别的名字一律不碰（`.session-snapshots.json` 就靠这个排除）。
+ */
+export const SESSION_SUFFIXES = ['', '.calls.ndjson', '.payloads'];
+
+/** 文件名前缀是会话起始时间（`2026-11-17T03-38-00-078Z`）：月份直接从前 7 个字符读。 */
+export function monthOfSessionBase(base) {
+	const match = /^(\d{4}-\d{2})-\d{2}T/.exec(typeof base === 'string' ? base : '');
+	return match ? match[1] : null;
+}
+
+/** 把一批文件名按会话归组：`base -> 三件套里实际存在的那些`。纯函数。 */
+export function groupSessionObjects(names = [], sessionId = null) {
+	const out = new Map();
+	if (!sessionId) return out;
+	const needle = `_${sessionId}.jsonl`;
+	for (const name of names ?? []) {
+		if (typeof name !== 'string') continue;
+		const at = name.indexOf(needle);
+		if (at <= 0) continue;
+		const rest = name.slice(at + needle.length);
+		if (!SESSION_SUFFIXES.includes(rest)) continue;
+		const base = name.slice(0, at);
+		const list = out.get(base) ?? [];
+		list.push(name);
+		out.set(base, list);
+	}
+	return out;
+}
+
+/**
+ * 一条会话的三态判定（纯函数）：
+ *   - `root`：根目录里还有对象 → 该归档（`files` **只**列根目录的那些，archive 里已有的不重列）；
+ *   - `archived`：根目录没了、archive/ 里有 → `skip(already-archived)`；
+ *   - `none`：两处都没有（或任务根本没有 sessionId）→ `skip(no-session)`。
+ */
+export function sessionState({ sessionId = null, rootNames = [], archiveNames = [] } = {}) {
+	if (!sessionId) {
+		return { state: 'none', reason: '任务没有 sessionId（从未起过会话）', files: [], bases: [], month: null };
+	}
+	const inRoot = groupSessionObjects(rootNames, sessionId);
+	const archived = groupSessionObjects(archiveNames, sessionId);
+	if (inRoot.size) {
+		const bases = [...inRoot.keys()].sort();
+		const files = [...inRoot.values()].flat().sort();
+		return {
+			state: 'root',
+			reason: `${files.length} 个对象还在会话根目录`,
+			files,
+			bases,
+			month: monthOfSessionBase(bases[bases.length - 1]),
+		};
+	}
+	if (archived.size) {
+		const bases = [...archived.keys()].sort();
+		const files = [...archived.values()].flat().sort();
+		return {
+			state: 'archived',
+			reason: `${files.length} 个对象已在 archive/`,
+			files,
+			bases,
+			month: monthOfSessionBase(bases[bases.length - 1]),
+		};
+	}
+	return { state: 'none', reason: '会话文件不存在（根与 archive/ 都没有）', files: [], bases: [], month: null };
+}
+
+/**
+ * 从计划资源里挑出「会话可能该归档」的任务：**只有 cancelled / failed**。
+ * done / reported / running / awaiting_accept 一律不进来 —— 它们可能还要回看会话。
+ * 同一 sessionId 只出一项（重名不重复移动）。
+ */
+export function collectSessionTargets(resources) {
+	const seen = new Set();
+	const targets = [];
+	for (const task of resources?.tasks ?? []) {
+		if (!task || !ARCHIVABLE_STATUSES.includes(task.status)) continue;
+		const sessionId = typeof task.sessionId === 'string' && task.sessionId ? task.sessionId : null;
+		const key = sessionId ?? `task:${task.id}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		targets.push({
+			taskId: task.id,
+			sessionId,
+			status: task.status,
+			endedAt: task.endedAt ?? null,
+			updatedAt: task.updatedAt ?? null,
+		});
+	}
+	return targets;
+}
+
+/** 目录列表（只读）：不存在就返回空数组，不抛。`{ name, isDir }` 形状便于区分 archive 的月份目录。 */
+export function listDirEntries(dir) {
+	try {
+		return readdirSync(dir, { withFileTypes: true }).map((entry) => ({ name: entry.name, isDir: entry.isDirectory() }));
+	} catch {
+		return [];
+	}
+}
+
+function monthOfTask(target) {
+	const stamp = target?.endedAt ?? target?.updatedAt ?? null;
+	if (typeof stamp !== 'number' || !Number.isFinite(stamp)) return null;
+	try {
+		return new Date(stamp).toISOString().slice(0, 7);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * 会话事实：根目录有哪些对象、archive/<YYYY-MM>/ 下有哪些对象。
+ * 只读；`deps.listDir` 可注入（测试缝假目录，绝不碰真会话目录）。
+ */
+export async function gatherSessionFacts({ targets = [], root = null, deps = {} } = {}) {
+	const d = { listDir: listDirEntries, now: () => Date.now(), ...deps };
+	const at = (dir) => {
+		if (!dir) return [];
+		return (d.listDir(dir) ?? []).map((entry) =>
+			typeof entry === 'string' ? { name: entry, isDir: false } : entry,
+		);
+	};
+	const rootEntries = at(root);
+	const rootNames = rootEntries.map((entry) => entry.name);
+	const archiveRoot = root ? join(root, 'archive') : null;
+	const months = [];
+	const archiveNames = [];
+	for (const entry of at(archiveRoot)) {
+		if (!entry.isDir) continue;
+		months.push(entry.name);
+		for (const one of at(join(archiveRoot, entry.name))) archiveNames.push(one.name);
+	}
+	const nowMonth = new Date(d.now()).toISOString().slice(0, 7);
+	const entries = [];
+	for (const target of targets) {
+		const state = sessionState({ sessionId: target.sessionId, rootNames, archiveNames });
+		// 归档到「会话起始时间」那个月；文件名读不出来才退回任务结束时间 / 当前月。
+		entries.push({ ...target, ...state, month: state.month ?? monthOfTask(target) ?? nowMonth });
+	}
+	return { root, months, rootNames, archiveNames, entries };
+}
+
+/**
+ * 纯决策：一条会话一项。`archive` 是唯一会动手的动作（move，不删）。
+ */
+export function planSessionArchive({ planId = null, sessions = null, entries = null } = {}) {
+	const list = entries ?? sessions?.entries ?? [];
+	if (!list.length) {
+		return [
+			{
+				kind: 'session',
+				target: planId,
+				branch: null,
+				plan: 'skip',
+				code: SKIP.noSession,
+				reason: '本计划没有 cancelled/failed 任务，没有会话要归档',
+			},
+		];
+	}
+	return list.map((entry) => {
+		const base = {
+			kind: 'session',
+			target: entry.sessionId ?? entry.taskId,
+			branch: null,
+			taskId: entry.taskId,
+			sessionId: entry.sessionId ?? null,
+			status: entry.status,
+		};
+		if (entry.state === 'archived') {
+			return {
+				...base,
+				plan: 'skip',
+				code: SKIP.alreadyArchived,
+				files: entry.files ?? [],
+				reason: `任务 ${entry.taskId} 已 ${entry.status}：会话已在 archive/，不重复动`,
+			};
+		}
+		if (entry.state === 'none') {
+			return {
+				...base,
+				plan: 'skip',
+				code: SKIP.noSession,
+				files: [],
+				reason: `任务 ${entry.taskId} 已 ${entry.status}：${entry.reason ?? '会话文件不存在'}`,
+			};
+		}
+		return {
+			...base,
+			plan: 'archive',
+			code: 'archive',
+			month: entry.month,
+			files: entry.files ?? [],
+			reason: `任务 ${entry.taskId} 已 ${entry.status}：${(entry.files ?? []).length} 个对象在根目录，归档到 archive/${entry.month}`,
+		};
+	});
+}
+
+/**
+ * 真动手：把三件套 `rename` 到 `archive/<YYYY-MM>/`（同设备 rename，不拷贝、不删）。
+ * 目标已有同名对象就**跳过**（绝不覆盖），所以重跑不会搬第二遍。
+ * `deps` 的 listDir / moveFile / ensureDir 都可注入。
+ */
+export async function archiveSessionObjects({ root, item, deps = {} } = {}) {
+	if (!root) throw new Error('缺少会话根目录');
+	if (!item?.month) throw new Error(`会话 ${item?.sessionId ?? '-'} 没有归档月份`);
+	const d = {
+		listDir: (dir) => listDirEntries(dir).map((entry) => entry.name),
+		moveFile: async (from, to) => renameSync(from, to),
+		ensureDir: (dir) => mkdirSync(dir, { recursive: true }),
+		...deps,
+	};
+	const destDir = join(root, 'archive', item.month);
+	const existing = new Set((await d.listDir(destDir)) ?? []);
+	const moved = [];
+	const skipped = [];
+	for (const name of item.files ?? []) {
+		if (existing.has(name)) {
+			skipped.push(name);
+			continue;
+		}
+		await d.ensureDir(destDir);
+		await d.moveFile(join(root, name), join(destDir, name));
+		moved.push(name);
+	}
+	return { destDir, moved, skipped };
 }
 
 /** 按清单动手。所有副作用通过 `deps` 注入，测试里换成桩。 */
@@ -208,7 +449,7 @@ export async function applyCleanup(plan, deps = {}) {
 	let worktreeFailed = false;
 
 	for (const item of plan.items ?? []) {
-		if (item.plan !== 'remove') {
+		if (item.plan !== 'remove' && !(item.kind === 'session' && item.plan === 'archive')) {
 			const status = item.code === SKIP.dirtyWorktree ? 'blocked' : 'skipped';
 			// 树还在（有未提交改动）：它的分支也不能动。
 			if (item.kind === 'worktree' && item.code === SKIP.dirtyWorktree) worktreeFailed = true;
@@ -217,6 +458,27 @@ export async function applyCleanup(plan, deps = {}) {
 		}
 		if (dryRun) {
 			results.push({ ...item, status: 'planned' });
+			continue;
+		}
+		if (item.kind === 'session') {
+			// 只 move、绝不删；目标已有同名对象就跳过（幂等：第二遍不会搬第二遍）。
+			if (!deps.archiveSession) {
+				results.push({ ...item, status: 'failed', detail: '没有注入 archiveSession，不做隐式移动' });
+				continue;
+			}
+			try {
+				const out = await deps.archiveSession(item);
+				const moved = Array.isArray(out?.moved) ? out.moved : [];
+				const duplicated = Array.isArray(out?.skipped) ? out.skipped : [];
+				const detail = `${moved.length} 个对象 → ${out?.destDir ?? '-'}${duplicated.length ? `；已存在跳过 ${duplicated.length}` : ''}`;
+				results.push(
+					moved.length
+						? { ...item, status: 'archived', files: moved, detail }
+						: { ...item, status: 'skipped', code: SKIP.alreadyArchived, detail },
+				);
+			} catch (error) {
+				results.push({ ...item, status: 'failed', detail: messageOf(error) });
+			}
 			continue;
 		}
 		if (item.kind === 'worktree') {
@@ -283,7 +545,9 @@ export async function applyCleanup(plan, deps = {}) {
 
 /** JSON 摘要：`changed` 为空 = 这一遍什么都没动（幂等）。 */
 export function summarize(report) {
-	const changed = (report.results ?? []).filter((item) => item.status === 'removed' || item.status === 'deleted');
+	const changed = (report.results ?? []).filter(
+		(item) => item.status === 'removed' || item.status === 'deleted' || item.status === 'archived',
+	);
 	const failed = (report.results ?? []).filter((item) => item.status === 'failed');
 	const blocked = (report.results ?? []).filter((item) => item.status === 'blocked');
 	const skipped = (report.results ?? []).filter((item) => item.status === 'skipped');
@@ -310,6 +574,8 @@ function pick(item) {
 		target: item.target,
 		branch: item.branch ?? null,
 		code: item.code ?? item.status ?? null,
+		...(item.taskId ? { taskId: item.taskId } : {}),
+		...(item.files?.length ? { files: item.files } : {}),
 		...(item.reason ? { reason: item.reason } : {}),
 		...(item.warning ? { warning: item.warning } : {}),
 	};

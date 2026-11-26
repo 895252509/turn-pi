@@ -15,7 +15,9 @@
  *   3. 远端分支：`ls-remote` 说存在、且**它报的 tip** 已并入 base（commit 本地没有就先 fetch）
  *      → `push --delete`，删成功后 `update-ref -d refs/remotes/origin/<branch>`；
  *      没凭据记 `skipped-needs-credentials`（不算失败，也绝不裸 push）；
- *   4. 会话：P2b 不做，报告里写明原因。
+ *   4. 会话：该计划下 `cancelled / failed` 任务的会话三件套从 `<sessions>/` 根 `rename` 到
+ *      `<sessions>/archive/<YYYY-MM>/`（只 move、绝不删）；done / reported / running /
+ *      awaiting_accept 的一律不碰，archive 里已有同名对象就跳过（幂等）。
  *
  * 远端不能看本地 `refs/remotes/origin/<branch>`：那是缓存，远端删了它还在、也可能停在旧
  * commit，用它判「已合并」会误判 unmerged（P2c 修的就是这个）。
@@ -28,11 +30,14 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
 	applyCleanup,
+	archiveSessionObjects,
 	cleanupExitCode,
 	collectPlanResources,
+	collectSessionTargets,
 	deleteLocalBranch,
 	deleteRemoteBranch,
 	gatherFacts,
+	gatherSessionFacts,
 	mergeBaseIsAncestor,
 	planCleanup,
 	probeRemoteBranch,
@@ -57,6 +62,7 @@ function usage() {
 			'  --port <n>         API 端口，默认 $PI_PORT 或 44100',
 			'  --token-file <p>   访问令牌文件，默认 $PI_ACCESS_TOKEN_FILE 或 /runtime/access-token',
 			'  --runtime <dir>    运行目录，默认 $PI_RUNTIME_DIR 或仓库内 runtime/',
+			'  --sessions <dir>   会话目录，默认 $PI_SESSION_DIR 或 <runtime>/sessions',
 			'  --no-remote        不碰远端分支（离线时用）',
 			'',
 			'退出码：0 = 没有不可恢复的错误；2 = 该删但删不掉 / API 不可达 / 参数或运行目录有问题。',
@@ -75,6 +81,7 @@ function parseArgs(argv) {
 		port: Number(process.env.PI_PORT ?? DEFAULT_PORT),
 		tokenFile: process.env.PI_ACCESS_TOKEN_FILE ?? DEFAULT_TOKEN_FILE,
 		runtime: process.env.PI_RUNTIME_DIR ?? resolve(fileURLToPath(new URL('..', import.meta.url)), 'runtime'),
+		sessions: null,
 	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
@@ -106,6 +113,9 @@ function parseArgs(argv) {
 			case '--runtime':
 				options.runtime = resolve(value());
 				break;
+			case '--sessions':
+				options.sessions = resolve(value());
+				break;
 			case '--no-remote':
 				options.remote = false;
 				break;
@@ -119,6 +129,12 @@ function parseArgs(argv) {
 		}
 	}
 	if (!options.plan) throw new Error('缺少 --plan');
+	// 会话目录与 --runtime 解耦：`PI_SESSION_DIR` 优先（容器内是 /sessions），否则 <runtime>/sessions。
+	if (!options.sessions) {
+		options.sessions = process.env.PI_SESSION_DIR
+			? resolve(process.env.PI_SESSION_DIR)
+			: join(options.runtime, 'sessions');
+	}
 	if (!/^p-[a-z0-9-]{4,40}$/.test(options.plan)) throw new Error(`计划 id 不合法：${options.plan}`);
 	if (!Number.isInteger(options.port) || options.port <= 0) throw new Error('--port 必须是正整数');
 	return options;
@@ -168,9 +184,15 @@ async function main(argv) {
 		tasks,
 		worktrees: registry.worktrees ?? [],
 	});
+	// 会话事实单独查：只读两个目录，不发 git、不联网。
+	const sessions = await gatherSessionFacts({
+		targets: collectSessionTargets(resources),
+		root: options.sessions,
+	});
 	for (const note of resources.notes) process.stdout.write(`note: ${note}\n`);
 	process.stdout.write(
-		`[hub-clean] 计划 ${options.plan}：${resources.worktrees.length} 棵树、${resources.tasks.length} 个任务\n`,
+		`[hub-clean] 计划 ${options.plan}：${resources.worktrees.length} 棵树、${resources.tasks.length} 个任务、` +
+			`${collectSessionTargets(resources).length} 条待归档会话（${options.sessions}）\n`,
 	);
 	if (resources.worktrees.length === 0) {
 		process.stdout.write('[hub-clean] 这个计划名下没有登记的资源（已清干净，或从未开过树）\n');
@@ -187,7 +209,7 @@ async function main(argv) {
 	const facts = await gatherFacts({ root, branches, worktrees: resources.worktrees, remote: 'origin' });
 	if (options.workspace) facts.root = root;
 
-	const planned = planCleanup({ resources, facts, includeRemote: options.remote });
+	const planned = planCleanup({ resources, facts, includeRemote: options.remote, sessions });
 	printItems(planned.items);
 
 	if (options.dryRun) {
@@ -232,6 +254,8 @@ async function main(argv) {
 		removeViaApi: (id) => removeViaApi(id, { baseUrl, token }),
 		deleteLocalBranch: (branch) => deleteLocalBranch(root, branch),
 		deleteRemoteBranch: (branch) => deleteRemoteBranch(root, branch, 'origin'),
+		// 会话：同设备 rename 到 archive/<YYYY-MM>/，只 move、绝不删，同名不覆盖。
+		archiveSession: (item) => archiveSessionObjects({ root: options.sessions, item }),
 		// 删成功后清本地 tracking ref；失败由 applyCleanup 记成 warning，不影响结论。
 		pruneTrackingRef: (branch) => pruneTrackingRef(root, 'origin', branch),
 		confirmMerged: async (item) => {
