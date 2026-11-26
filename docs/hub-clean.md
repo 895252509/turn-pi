@@ -34,6 +34,8 @@ node scripts/check-hub-clean.mjs --selftest
 
 分支名取 worktree 记录的 `branch`。`--workspace` 用来过滤/定位工作区根目录
 （`runtime/workspaces.json` 的 `root`），后者是「是否已并入 base」的判定基准。
+会话目录不在注册表里：取 `--sessions` / `$PI_SESSION_DIR` / `<runtime>/sessions`，
+与 git 完全解耦（只读两个目录）。
 
 ### 释放顺序（每步先自证再动手）
 
@@ -42,7 +44,7 @@ node scripts/check-hub-clean.mjs --selftest
 | 1. worktree | `state !== 'removed'`、树里没有未提交改动、`git merge-base --is-ancestor refs/heads/<branch> <base HEAD>` 为真 | `POST /api/worktrees/remove`，body `{"id":"wt_x","force":true}` |
 | 2. 本地分支 | `refs/heads/<branch>` 还在，且动手前再复核一次已并入 base | `git branch -D` |
 | 3. 远端分支 | `git ls-remote --heads origin refs/heads/<branch>` 给出真实 tip，且该 tip 已并入 base | `git push origin --delete <branch>`，随后 `git update-ref -d refs/remotes/origin/<branch>` |
-| 4. 会话 | — | 本阶段不做（见下） |
+| 4. 会话 | 任务状态 ∈ `{cancelled, failed}`（只看这两种），会话三件套还在 `<sessions>/` 根 | `rename` 到 `<sessions>/archive/<YYYY-MM>/`（同设备 rename，**只 move、绝不删**） |
 
 **远端事实只认 `ls-remote`。** 本地 `refs/remotes/origin/<branch>` 是缓存：远端分支删掉后它
 还在，也可能停在旧 commit。拿它判断「远端已合并」会误判 `unmerged`、也不会发现
@@ -69,15 +71,30 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 未提交改动会拦住删树（`dirty-worktree`，计入退出码 2）：`force` 删会直接丢数据，
 宁可停下来让人看一眼。分支同理——树没删掉，分支和远端分支都留着力气。
 
-**会话清理不在 P2b**：删会话要先逐条判定归属（谁在这棵树上跑）、状态（还在跑 / 等验收），
-顺手删会打断进行中的班次。报告里以 `skip(deferred-phase)` 显式列出，不假装做过。
+**会话只归档 cancelled / failed**：`<sessions>/` 根下的会话三件套
+（`<ISO时间戳>_<sessionId>.jsonl`、`.jsonl.calls.ndjson`、`.jsonl.payloads/`）只在任务状态是
+`cancelled` / `failed` 时 move 到 `archive/<YYYY-MM>/`，月份取文件名里的会话起始时间
+（读不出来才退回任务 `endedAt` / 当前月）。
+
+- `done` / `reported` / `running` / `awaiting_accept` 任务的会话**一律不动**：它们可能还要回看；
+- 已在 `archive/` 里 → `skip(already-archived)`；从未存在（无 `sessionId` 或文件不在）→
+  `skip(no-session)` 并写明原因；
+- **绝不碰**主脑会话与 `<sessions>/.session-snapshots.json`（活文件，会自己重扫）：只按
+  `_<sessionId>.jsonl[.calls.ndjson|.payloads]` 这三个名字匹配，别的名字一个都不认；
+- 归档目录里已有同名对象就跳过（不覆盖），所以重跑不会搬第二遍。
+
+取舍：清理归 cleanup 管，**不让 `hub_cancel` 变重**——取消任务只是记账（快、不碰磁盘），
+把会话搬到 archive 这种带副作用、可能失败的活留给 `hub-clean` 一遍幂等扫描；否则取消路径要
+处理 IO 失败、跨设备 rename、并发重名，而且取消时刻可能还需要回看会话。
 
 ### 幂等
 
-第二遍必须全部 `skip(already-clean)`、`changed: []`：
+第二遍必须全部 `skip(already-clean)`（会话是 `skip(already-archived|no-session)`）、`changed: []`：
 
 - 树已是 `removed` → 不碰；
 - 本地分支已不存在（`rev-parse` exit 1）→ 不碰；
+- 会话已在 `archive/` → 不碰（`already-archived`）；任务没有 `sessionId` 或文件不存在 →
+  `no-session`（不算失败）；
 - 远端分支 `ls-remote` 为空 / 没配远端 → 不碰；
 - 本地 tracking ref 已在上一遍删掉 → 不碰。
 
@@ -94,6 +111,7 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 --port <n>         API 端口，默认 $PI_PORT 或 44100
 --token-file <p>   访问令牌文件，默认 $PI_ACCESS_TOKEN_FILE 或 /runtime/access-token
 --runtime <dir>    运行目录，默认 $PI_RUNTIME_DIR 或仓库内 runtime/
+--sessions <dir>   会话目录，默认 $PI_SESSION_DIR 或 <runtime>/sessions
 --no-remote        不碰远端分支
 ```
 
@@ -103,7 +121,8 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 {"planId":"p-xxxx","baseHead":"a7072d1","changed":[],"planned":[],"skipped":[...],"failed":[],"blocked":[]}
 ```
 
-`changed` 是这一遍真的动过的资源；`planned` 只在 `--dry-run`/未加 `--yes` 时出现；
+`changed` 是这一遍真的动过的资源（会话是 `archived`，`files` 列出搬走的名字）；
+`planned` 只在 `--dry-run`/未加 `--yes` 时出现；
 `blocked` 是「该删但不敢删」（目前只有 `dirty-worktree`）。
 
 ### 退出码
@@ -132,7 +151,13 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
    （不是本计划的账）→ 只进「说明」，不影响退出码；不带 `--plan`（工作区体检）才警告 / exit 3；
 7. 该计划下没有活任务（`queued/running/waiting/blocked/exhausted/closing`，以及
    等待验收的 `reported`）；`interrupted` 只警告。**cleanup 步骤自身的任务**（正在跑这次
-   收尾的那个）与 `--ignore-task` 点名的一律只进「说明」：否则 cleanup 的 verify 永远绿不了。
+   收尾的那个）与 `--ignore-task` 点名的一律只进「说明」：否则 cleanup 的 verify 永远绿不了；
+8. **会话归档**：该计划下 `cancelled` / `failed` 任务的会话三件套必须已进
+   `<sessions>/archive/<YYYY-MM>/`；根目录还留着 → 违反（报文给出 taskId + sessionId +
+   建议命令 `node scripts/hub-clean.mjs --workspace <id> --plan <p-xxxx> --yes`）。
+   `done` / `reported` / `running` 的会话**不在不变量里**（它们可能还要回看）。
+   带 `--plan` 时只管本计划的账；不带 `--plan` 的工作区体检里这些残留只算警告（exit 3）。
+   会话目录可以注入（`runCheck({ sessionsRoot })`），自始至终**只读**。
 
 | 码 | 含义 |
 | --- | --- |
@@ -140,17 +165,25 @@ success 也不是 error，`exit 0`），提示先 `cred_use` 拿租约，再以
 | 1 | 有违反项 |
 | 3 | 只有警告（工作区体检的归属漂移 / 远端 unknown / interrupted 任务） |
 
-`--selftest` 用 `mkdtemp` 造假 `runtime/`（tasks / worktrees.json / workspaces.json），
-覆盖「干净 / 有活树 / tracking ref 残留 / 注册表不一致 / 归属漂移」等判定（含
-「cleanup 任务自身 running 不算违反」「同 workspace 别人的漂移树 + `--plan` 只进说明」
-「不同 `workspaceId` 的漂移树完全不出现」三条回归），并用桩 + 
-注入依赖（`lsRemote` / `mergeBaseIsAncestor` / `fetchBranch` / `deleteRemoteBranch` /
-`pruneTrackingRef`）断言 `hub-clean` 的远端决策：
+`--selftest` 用 `mkdtemp` 造假 `runtime/`（tasks / worktrees.json / workspaces.json /
+`sessions/` 与会话文件），覆盖「干净 / 有活树 / tracking ref 残留 / 注册表不一致 / 归属漂移」
+等判定（含「cleanup 任务自身 running 不算违反」「同 workspace 别人的漂移树 + `--plan` 只进说明」
+「不同 `workspaceId` 的漂移树完全不出现」三条回归），会话归档三条：
+
+- `cancelled` 任务的会话还在根目录 → 违反、exit 1（点名 taskId + sessionId + 建议命令）；
+- 归档后 → 通过、exit 0；
+- `done` 任务的会话仍在根目录 → **不算违反**（证明没过度扩张）；
+- 工作区体检（不带 `--plan`）里别的计划还剩开会话 → 只警告、exit 3。
+
+并用桩 + 注入依赖（`lsRemote` / `mergeBaseIsAncestor` / `fetchBranch` / `deleteRemoteBranch` /
+`pruneTrackingRef` / 会话目录）断言 `hub-clean` 的决策：
 
 - 远端 tip 已合并 → `remove`（删远端 + 清 tracking ref）；
 - 远端 tip 真领先 base → `skip(unmerged)`；
 - **本地 tracking ref 陈旧、远端 tip 已合并 → 仍然删**（P2c 回归用例）；
-- 没凭据（决策时 / push 时）→ `skipped-needs-credentials`，不算 failed。
+- 没凭据（决策时 / push 时）→ `skipped-needs-credentials`，不算 failed；
+- 会话三态（根有 / 已归档 / 不存在）与「重名不重复移动」：`done` 任务的会话不进清单，
+  `archive/` 里已有同名对象时跳过且**不覆盖**，重跑 `moved` 为空。
 
 全程不碰真仓库、不联网、不真调 API、不真删树、不真 push。
 
