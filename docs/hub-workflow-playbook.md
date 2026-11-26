@@ -1,0 +1,186 @@
+# hub 工作流 playbook（下次主脑照抄用）
+
+本文只做一件事：把「派活 → 开发 → 验收 → 合并 → 清理」跑成能照抄的模板，并列出已经踩实的坑。
+设计语义不在这里重复：任务状态机见 `docs/hub.md`，三层状态见 `docs/hub-plan-status-model.md`，
+计划树见 `docs/hub-plan-tree.md`，清理命令见 `docs/hub-clean.md`，阶段划分见 `docs/hub-rollout-plan.md`。
+
+数字口径：`runtime/hub/metrics.jsonl` 每个班次终结时追加一行（`server/hub/metrics.ts`），
+本文所有 tokens / calls / wall 都从这 55 行里算，取数命令写在 §3。
+
+## 1. 五步流程与角色
+
+五步不是代码里的流水线，是计划模板里的数据：`PLAN_TEMPLATES.git`（`server/hub/plan-store.ts:263-299`）。
+`kind` 是这一步在干什么，`owner` 是谁动手，`criteria` 就是「什么算过」——派活时随提示词注入执行者。
+
+| 步 | kind | owner | 谁做 | 产出 | 什么算过 |
+| --- | --- | --- | --- | --- | --- |
+| 派活 | `dispatch` | `main` | 主脑 | 一个带 goal 的 develop 任务 | 工作区与隔离方式已确定；开发任务已启动 |
+| 开发 | `develop` | `worker` | 执行者班次（worktree 里） | commit + `hub_report` | 代码已提交、测试可核对；改动只在 worktree 分支 |
+| 验收 | `accept` | `main` | 主脑 | `hub_accept`，或 reject + 反馈 | 主脑核对证据并接受 |
+| 合并 | `merge` | `worker` | 合并班次（base 里） | 分支 push + PR + 合并 + base 同步 | 分支已 push、PR 已合并、base 已同步、合并后验证通过 |
+| 清理 | `cleanup` | `main` | 主脑跑 `hub-clean` | 第二遍 `changed:[]` + `check` exit 0 | 开发 worktree 已删、本地/远端分支已清、base 干净 |
+
+三条最容易写错的边界：
+
+- **develop 不 push、不开 PR。** develop 的判据只有「已提交 + 验证可核对」，push/PR 是 merge 步骤的判据
+  （同一段模板，`plan-store.ts:271-291`）。执行者在 worktree 里 commit 就交卷。
+- **merge 在 base 跑。** 隔离按 delivery + stage 定：只有 `delivery === 'git'` 且 `stage === 'develop'`
+  才开 worktree，其余一律 `shared`（`server/hub/spawn.ts:682-687`）。合并班次的 cwd 就是 base，
+  `hub_accept` 之后的 `closing` 流水线负责 ff 与删树（见 `docs/hub.md`）。
+- **cleanup 走 `hub-clean`，不手敲 git。** 删树必须 `POST /api/worktrees/remove`，裸
+  `git worktree remove` 只动磁盘、注册表留幽灵条目（`scripts/hub-clean.mjs:13-14`）。用法见 §3.3。
+
+没有 `planId` 的派活也不算「无主」：`resolvePlanBinding` 拿到空 planId 直接返回 undefined
+（`server/hub/spawn.ts:218-222`），spawn 接着建一个 adhoc 计划并把任务挂进去（`spawn.ts:706-714`）。
+adhoc 计划不能加步骤（`E_PLAN_ADHOC_LOCKED`，`plan-store.ts:1186`），所以它只是归属索引，不是任务书。
+
+## 2. 派活模板（照抄）
+
+**执行者看不到你的上下文。** 它是一条新会话，输入只有 `goal` 加上平台注入的两块内容
+（`server/hub/spawn.ts:437-450`）：该步骤的 `criteria`，以及 `handoff.ts` 的现场快照
+（base 分支与短 HEAD、脏文件、与 upstream 的左右计数、本任务 worktree、合并/清理还带开发树与领先 commit，
+`server/hub/handoff.ts:66-95`）。快照是 best-effort，git 读不到就不注入（`server/hub/handoff.ts:9-11`）。
+
+| 内容 | 谁给 |
+| --- | --- |
+| 该步骤的验收判据 `criteria` | 计划里有就注入（`spawn.ts:443-456`）；adhoc / 非 git 任务没有，必须手写 |
+| base 分支 / HEAD / 脏文件 / 上游左右计数 / worktree | 自动注入，别在手抄上浪费时间 |
+| 目标、纪律（不许动什么）、验证命令、退出码取法 | 只能手写 |
+
+goal 骨架：
+
+```text
+目标：<一句话：动完哪个文件/端点，行为变成什么样>
+现状：base <分支>@<短 sha>；本任务在 worktree <wt_id>（分支 <branch>）。<仅当快照缺失时补这一行>
+验收：<可机检的判据 1>；<判据 2>；<哪条命令 exit 0>
+纪律：只改 <路径列表>；不 push、不开 PR、不碰 base、不碰 runtime 数据；
+      工作区里的未提交改动不是你的，不 stash / checkout -- / reset --hard / clean
+验证：<命令>；退出码按下面的取法贴
+交卷：hub_report 写 commit hash、改动文件清单、验证命令与输出（≤10 行）
+```
+
+退出码必须这么取：
+
+```bash
+cmd > /tmp/o 2>&1; echo "exit=$?"; tail -5 /tmp/o
+```
+
+原因：`cmd | tail -5; echo $?` 拿的是 `tail` 的退出码；`echo "$$?"` 更糟——`$$` 展开成当前 shell 的 PID，
+打印出 `490980?` 这种废值（本机实测）。要一条命令里拿管道退出码就 `set -o pipefail`，或干脆按上面的写法
+先落文件再读。验证命令是判据的一部分：执行者贴不出 exit，就等于没验。
+
+并行判据用文件交集，不用感觉：
+
+```bash
+comm -12 <(git diff --name-only <A分支> | sort) <(git diff --name-only <B分支> | sort)
+```
+
+为空才并行；非空就串行或并成一件。`package.json`、`server/hub.ts`、同一份 `docs/*.md` 这类热点几乎总是非空。
+
+## 3. 三条经济性结论
+
+取数：
+
+```bash
+node -e 'const fs=require("fs");for(const l of fs.readFileSync("/runtime/hub/metrics.jsonl","utf8").trim().split("\n")){
+const m=JSON.parse(l); console.log(m.taskId,m.stage,m.tokens,m.calls,Math.round(m.tokens/m.calls/1000)+"k/call",Math.round(m.wallMs/1000)+"s");}'
+```
+
+### 3.1 tokens ≈ 调用次数 × 每轮上下文
+
+- `t-mwwzwuno-d5c6`（C：hub_spawn 强制依赖 + ad-hoc 计划）：7,067,825 tokens / 110 calls = **64.3k/轮**。
+- `t-mwwwehf3-ab4c`（P3 三层状态模型）：13,669,216 / 126 = 108.5k/轮。
+- 55 行里有 calls 的行整体：均值 42.2k/轮。
+
+按成本排序的推论：
+
+1. **轮数第一。** 64.3k/轮意味着少 10 轮就少 643k，比「少读一个文件」大两个数量级。催进度、反复 `hub_status`、
+   一轮里做完再补一轮，都是在按轮计费。
+2. **每轮上下文第二。** 同一班次里反复读同一份大文件、把整段日志粘进上下文，会被轮数乘一遍。
+3. **输出不占。** metrics 不分 in/out，所以这条只能看形状：64.3k/轮≈单轮上下文规模，说明总量基本是
+   「每轮重发一遍上下文」的累加。这是推论，不是实测拆分，别当数字引用。
+
+### 3.2 一个班次一件事：省的是墙钟，不是 token
+
+| 班次 | 项数 | tokens | calls | k/call | wall |
+| --- | --- | --- | --- | --- | --- |
+| P1.5 八项合一 `t-mwvtllf5-eed4` | 8 | 10,823,284 | 111 | 97.5 | 4881s |
+| A `t-mwwz4vta-98b4` | 1 | 3,904,255 | 63 | 62.0 | 582s |
+| B `t-mwwz56dl-9167` | 1 | 3,248,162 | 76 | 42.7 | 455s |
+| C `t-mwwzwuno-d5c6` | 1 | 7,067,825 | 110 | 64.3 | 647s |
+| D `t-mwx1hgme-4f8b` | 1 | 3,798,352 | 79 | 48.1 | 488s |
+| E `t-mwwzx4bz-6af1` | 1 | 3,129,338 | 53 | 59.0 | 386s |
+
+拆开之后 develop 合计 21,147,932 tokens / 381 calls，**比八项合一的 10,823,284 更高**：每拆一个班次都要重新
+建立上下文，同一批文件被重新读一遍。所以拆分的收益不在 token 账上：
+
+- 墙钟：A–E 并发跑，最长的 647s；P1.5 单班次 4881s。
+- 返工面：一件被 reject 只重跑那一件，不连坐其它七项。
+- 验收粒度：一件一个 `hub_accept`，不会因为别的项没做完而卡住判断。
+
+结论：**「一个班次一件事」是并行与验收的需要，不是省 token 的手段**——同一批工作合并成一个班次在 token 上
+更便宜。别拿「按项均摊更低」说服自己，实测是反的。真要并行，先按 §2 的 `comm -12` 算文件交集。
+
+### 3.3 cleanup 可以降到近零：一条命令，不是班次
+
+- hub-clean 合并（`a477083`，命令本体 `e28e0d6`）之前的 10 个 cleanup 班次
+  （`t-mwvgfoth-7f66` 到 `t-mwvy0a2l-7405`）平均 **221k tokens/任务**：最小 84,667（`t-mwvhsaxg-b0d1`），
+  最大 469,968（`t-mwvsqov3-15a7`）。口径变一下数字就变：全部 20 条 cleanup 班次均值 304k。
+- 之后 metrics 里的 9 条 cleanup 班次（187k~766k）没有一条是「只跑 hub-clean」的：它们同时做了迁移、
+  验收、体检、归档实测。**纯 hub-clean 不产生班次**——它在主脑自己的 turn 里跑一条命令，脚本不调模型
+  （`docs/hub-clean.md`），所以 metrics 里没有它的行。
+- 因此「近零」是结构性的：成本从「一个班次的上下文」变成「主脑 turn 里一次 tool call 的输出」，
+  不随任务数线性增长。真实数字无法从 metrics 量（metrics 只记班次），别把它写成实测值。
+
+每个计划固定三遍：
+
+```bash
+node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx            # 1. dry-run 看 planned
+node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx --yes      # 2. 真删
+node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx --yes      # 3. 幂等自证
+```
+
+第三遍的 `changed` 必须是空数组；非空就说明第 2 步没做完（或期间又长出资源），不能收工。之后再跑
+`node scripts/check-hub-clean.mjs --workspace turn-pi --plan p-xxxx` 取 exit 0（码表见 `docs/hub-clean.md`）。
+远端分支删除要凭据，见 §4 第 1 条。
+
+## 4. 已验证的坑
+
+| 坑 | 后果 | 正确做法 | 来源 |
+| --- | --- | --- | --- |
+| `hub-clean` 只透传 `process.env`，自己的 git 调用不读额外 config | 删远端分支失败：`could not read Username` | 外层注入 `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!node scripts/git-credential-pi.mjs'` | `scripts/hub-clean-core.mjs:674`；`t-mwx0dq84-7d64`、`t-mww0kfkg-317a` 的 report |
+| 裸 `git worktree remove` 删树 | 注册表留幽灵条目，Hub 面板与 `/api/health` 计数长期虚高 | 只走 `POST /api/worktrees/remove`（`hub-clean` 已封好，API 不通就 exit 2） | `scripts/hub-clean.mjs:13-14` |
+| 把路径拼在 cred proxy URL 后面 | 目标被当成别的路径，401/404 | 目标只走 `x-pi-target: <完整 URL>` 头，proxy URL 本身不带后缀 | `docs/credential-manager.md:327`、`:355-357` |
+| 以为 lease 会自动进环境 | `git-credential-pi` 直接 `exit 1`，git 报认证失败 | 显式加 `PI_CRED_LEASE=... PI_BASE_URL=...` 前缀 | `scripts/git-credential-pi.mjs:22-26` |
+| shell 里 `export PI_SESSION_DIR=/sessions` 再跑 check | 测试不走沙箱，直接对真实会话目录读（甚至写） | 跑 check 前 `unset PI_SESSION_DIR`，或 `--sessions /tmp/...` 指假目录 | `scripts/check-hub-clean.mjs:149-151` |
+| 班次已 `done/reported/cancelled` 还发 `hub_send` | `E_TERMINAL` 续不上；cancel 只记账，会话留在根目录 | 要接着干就新开任务；cancelled/failed 的会话靠 `hub-clean` 归档 | `server/hub/spawn.ts:796`、`docs/hub-clean.md:106` |
+| 忘记合并 `server/**` 会让服务重启 | `node --watch-path=./server` 重载，正在跑的合并班次被打断 | 用 `hub_send` 续跑，不要重新 push 或重开 PR | `package.json:27`；`t-mwx1yau-9fba`、`t-mwx1s3op-b728` 标题都标了「会重启」 |
+| 同一条 shell 里 `git push` 完立刻 `git fetch <新分支>` | 偶发 `couldn't find remote ref`（远端 ref 尚未进本地缓存），整条命令连退出码一起废 | 分开两条命令，或 `git fetch --prune origin <branch>` | 保险写法：本轮 `/tmp` 裸库最小复现（push 后立即 fetch）exit=0，没能复现——按分开跑做，别赌它一定失败 |
+
+## 5. 三层状态模型的使用纪律
+
+| 层 | 落在哪 | 谁写 | 回答什么 |
+| --- | --- | --- | --- |
+| 事实 | `task.history`（`runtime/hub/tasks/<id>.json`） | 只有系统（`transition()` 自动追加） | 这个任务发生过什么 |
+| 进度 | `step.progress`（读时投影） | 纯函数从事实算 | 这步干到哪了 |
+| 判断 | `step.acceptance`（`runtime/hub/plans/<id>.json`） | 主脑 / 人 | 这步过没过 |
+
+四条纪律（都不是建议，代码会拦）：
+
+1. **主脑的意见永不进 history。** 事实层记「发生了什么」，意见写 `acceptance`
+   （`docs/hub-plan-status-model.md:34`）。想在 history 里留一段说明 = 改错层。
+2. **`hub_plan update` 不接受手写 status。** 传 `status` 一律 `E_PLAN_DERIVED`
+   （`server/hub/plan-store.ts:1159`），状态由事实投影 + acceptance 算出来（`plan-store.ts:118`）。
+   要表达判断就写 `acceptance`，要补证据就写 `evidence` / `verify`。
+3. **close 是显式动作，关闭后只读。** 三个前置齐了才能关（判据全给定、名下没有 running/reported、
+   子计划全终态），关完再往里派任务是 `E_PLAN_CLOSED`（`server/hub/spawn.ts:228-233`）。
+4. **要接着干就新开计划，用 `supersedesPlanId` 指过去。** 计划不是可生长的树，没有「复活」
+   （`plan-store.ts:17`；挂子计划到已关闭父计划同样被拒，`plan-store.ts:843`）。
+
+## 已知限制（引用数字前先看）
+
+- `metrics.jsonl` 只记班次：主脑自己 turn 的开销不记，in/out 不拆分。所以「主脑 turn 省了多少」永远量不出来。
+- cleanup 均值随集合变：hub-clean 之前 10 条 = 221k，全部 20 条 = 304k。引用时写清集合与命令，
+  别只写一个「均值」。
+- §3.2 的对比里 P1.5 与 A–E 的项数、难度都不同，只能当量级参考，不能当严格 A/B。
+- 本文所有数字都来自 55 行 metrics（HEAD `38cb5ba` 时刻）；样本会随新班次增长。
