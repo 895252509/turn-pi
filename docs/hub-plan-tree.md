@@ -65,11 +65,13 @@ taskIds.map(id => id + ':' + status).sort().join(',')
 
 找不到的任务记成 `missing`；空步骤签名是空串。
 
-### 本阶段不改写入路径
+### 写入路径（P3 起）
 
-`hub_plan update` 仍能手写 `step.status`（记录值）；派生值只读、不写盘。
-`hub_plan read` / `update` 的输出里两者**并排显示**：`记录 awaiting_accept / 派生 running`，
-计划级别同理；不一致时在计划行标「记录值≠派生值」。这是 P2（强制依赖）的观察窗口。
+`step.status` 从 P3 起**不能手写**：它由事实投影（任务 history → progress）+ 判断
+（`step.acceptance`）算出来，`hub_plan update status` 直接报 `E_PLAN_DERIVED`，详见
+[`hub-plan-status-model.md`](./hub-plan-status-model.md)。写盘时用最新任务事实刷一遍记录值，
+读的时候再算一次派生值：`hub_plan read` 的输出里两者**并排显示**
+（`记录 awaiting_accept / 派生 running`），不一致时说明盘上投影已经过期（见 `reconcile.ts` 的对账）。
 
 ## 3. override（覆盖派生值）
 

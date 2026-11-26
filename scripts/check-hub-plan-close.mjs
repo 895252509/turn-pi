@@ -100,17 +100,28 @@ const toolOf = (sessionId, cardKind = 'orchestrator') =>
 const readText = async (planId, sessionId = 'web-main') =>
 	(await toolOf(sessionId).execute('x', { op: 'read', plan: planId })).content[0].text;
 
-/** 一个「活着的 5 步计划」：main 步骤有证据 + 显式 done，worker 步骤 done + 证据。 */
+/** 把每一步都判 accepted（P3：状态不能手写，判断必须逐步给）。 */
+async function acceptAll(planId, evidence = ['主脑逐条核对']) {
+	const plan = await planStore.getPlan(planId);
+	for (const step of plan.steps) {
+		await planStore.updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence });
+	}
+	return planStore.getPlan(planId);
+}
+
+/** 一个「活着的 5 步计划」：每步都有判断（accepted）+ 可核对的证据。 */
 async function liveGitPlan(goal, extra = {}) {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal, delivery: 'git', ...extra });
-	const writes = [
-		{ step: 'dispatch', status: 'done', evidence: ['派活记录：t-xxx'] },
-		{ step: 'accept', status: 'done', evidence: ['主脑逐条核对 diff'] },
-		{ step: 'develop', status: 'done', evidence: ['commit abc1234'] },
-		{ step: 'merge', status: 'done', evidence: ['PR #1 merged', 'merge commit 0123456789abcdef0123456789abcdef01234567'] },
-		{ step: 'cleanup', status: 'done', evidence: ['分支已删'] },
-	];
-	for (const input of writes) await planStore.updatePlan(plan.id, input);
+	const evidence = {
+		dispatch: ['派活记录：t-xxx'],
+		accept: ['主脑逐条核对 diff'],
+		develop: ['commit abc1234'],
+		merge: ['PR #1 merged', 'merge commit 0123456789abcdef0123456789abcdef01234567'],
+		cleanup: ['分支已删'],
+	};
+	for (const step of plan.steps) {
+		await planStore.updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: evidence[step.id] });
+	}
 	return planStore.getPlan(plan.id);
 }
 
@@ -146,7 +157,13 @@ await ok('close 成功：outcome/derivedAtClose 都留痕，closed=true，rev +1
 	assert.equal(closed.close.outcome, 'done');
 	assert.equal(closed.close.reason, 'PR 已合并，清理已完成');
 	assert.deepEqual(closed.close.evidence, ['PR #111', 'merge commit 0123456']);
-	assert.equal(closed.close.derivedAtClose, 'done', 'derivedAtClose 是关那一刻的派生值');
+	// derivedAtClose 是进度层快照（phase + counts），不是手写的状态字符串。
+	assert.equal(closed.close.derivedAtClose.phase, 'settled', '关那一刻的进度投影是 settled');
+	assert.deepEqual(
+		Object.keys(closed.close.derivedAtClose.counts).sort(),
+		['awaitingAccept', 'cancelledAfterReport', 'cancelledBare', 'done', 'failed', 'running'],
+		'快照带 counts 六项',
+	);
 	assert.equal(closed.close.by, 'main');
 	assert.equal(closed.close.at, 1700000000000);
 	assert.equal(closed.rev, before + 1, '写盘 rev +1');
@@ -157,7 +174,7 @@ await ok('close 成功：outcome/derivedAtClose 都留痕，closed=true，rev +1
 	const text = await readText(plan.id);
 	assert.match(text, /closed:done/, text);
 	assert.match(text, /关闭理由：PR 已合并，清理已完成/, text);
-	assert.match(text, /关闭时派生 done/, text);
+	assert.match(text, /关闭时进度 settled/, text);
 	assert.doesNotMatch(text, /\[待关闭\]/, '关了就不再提示待关闭');
 	// 重开也只读：再关一次是 E_PLAN_CLOSED。
 	await rejectionCode(
@@ -234,7 +251,8 @@ await ok('子计划没全终态时不许关父计划（E_PLAN_OPEN_CHILDREN）',
 		'E_PLAN_OPEN_CHILDREN',
 	);
 	assert.match(error.message, new RegExp(child.id), error.message);
-	// 子计划先关，父计划就能关。
+	// 子计划先关（先补判断），父计划就能关。
+	await acceptAll(child.id);
 	await planStore.closePlan(child.id, { outcome: 'done', reason: '子做完了', by: 'main', actorSessionId: 'web-main' });
 	const closedParent = await planStore.closePlan(parent.id, {
 		outcome: 'done',
@@ -274,6 +292,8 @@ await ok('worker 只能关自己的子计划：顶层 / 别人的 → E_PLAN_FOR
 		() => planStore.closePlan(other.id, { outcome: 'done', reason: 'x', by: 'worker', actorSessionId: 's-work-1' }),
 		'E_PLAN_FORBIDDEN',
 	);
+	// 关计划要求每一步都有判断：worker 关自己的子计划前也要有（它自己能写自己的计划）。
+	await acceptAll(own.id, ['worker 自查通过']);
 	const closed = await planStore.closePlan(own.id, {
 		outcome: 'cancelled',
 		reason: '子任务不需要了',
@@ -289,27 +309,30 @@ await ok('worker 只能关自己的子计划：顶层 / 别人的 → E_PLAN_FOR
 	);
 });
 
-await ok('owner=main 步骤派生：有证据 + 显式写过 → done；无证据 / 还是 pending → pending', () => {
+await ok('owner=main 步骤派生：只看判断（accepted → done，rejected → blocked，pending → pending）', () => {
 	const empty = new Map();
-	// 有证据 + 状态被显式写过（done）→ done（这就是 git 计划能派生 done 的关键）。
-	assert.equal(derive.deriveStepStatus({ taskIds: [], status: 'done', evidence: ['派活记录 t-abc'] }, empty), 'done');
-	assert.equal(derive.deriveStepStatus({ taskIds: [], status: 'running', evidence: ['开工了'] }, empty), 'done');
-	// 没证据：不能靠状态硬说 done。
-	assert.equal(derive.deriveStepStatus({ taskIds: [], status: 'done', evidence: [] }, empty), 'pending');
-	// 有证据但状态没写过（pending）：也不算完成。
-	assert.equal(derive.deriveStepStatus({ taskIds: [], status: 'pending', evidence: ['写了点东西'] }, empty), 'pending');
-	// 绑了任务的步骤只看任务状态，不被 evidence 带跑。
+	assert.equal(derive.deriveStepStatus({ taskIds: [], acceptance: { state: 'accepted' } }, empty), 'done');
+	assert.equal(derive.deriveStepStatus({ taskIds: [], acceptance: { state: 'rejected' } }, empty), 'blocked');
+	// 记录值不再参与派生：光写过 status=done 不算数（P3 起也不允许写）。
+	assert.equal(derive.deriveStepStatus({ taskIds: [], status: 'done', evidence: ['x'] }, empty), 'pending');
+	// 绑了任务的步骤：事实比判断强——任务还在跑，判 accepted 也不能变 done。
 	assert.equal(
-		derive.deriveStepStatus({ taskIds: ['t-a'], status: 'done', evidence: ['x'] }, new Map([['t-a', 'running']])),
+		derive.deriveStepStatus({ taskIds: ['t-a'], acceptance: { state: 'accepted' } }, new Map([['t-a', 'running']])),
 		'running',
 	);
-	// 计划级：5 步 git 模板，全部 done（main 步骤靠证据）→ done。
+	// 任务全 done 但还没下判断 → awaiting_accept；judged rejected → blocked。
+	assert.equal(derive.deriveStepStatus({ taskIds: ['t-a'] }, new Map([['t-a', 'done']])), 'awaiting_accept');
+	assert.equal(
+		derive.deriveStepStatus({ taskIds: ['t-a'], acceptance: { state: 'rejected' } }, new Map([['t-a', 'done']])),
+		'blocked',
+	);
+	// 计划级：5 步 git 模板，全部有判断 accepted、任务都 done → done。
 	const steps = [
-		{ taskIds: [], status: 'done', evidence: ['派活记录'] },
-		{ taskIds: ['t-dev'], status: 'done' },
-		{ taskIds: [], status: 'done', evidence: ['核对 diff'] },
-		{ taskIds: ['t-merge'], status: 'done' },
-		{ taskIds: [], status: 'done', evidence: ['分支已删'] },
+		{ taskIds: [], acceptance: { state: 'accepted' } },
+		{ taskIds: ['t-dev'], acceptance: { state: 'accepted' } },
+		{ taskIds: [], acceptance: { state: 'accepted' } },
+		{ taskIds: ['t-merge'], acceptance: { state: 'accepted' } },
+		{ taskIds: [], acceptance: { state: 'accepted' } },
 	];
 	const statuses = new Map([['t-dev', 'done'], ['t-merge', 'done']]);
 	assert.equal(

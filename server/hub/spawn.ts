@@ -329,7 +329,7 @@ function attachTaskLifecycle(task: Task, chat: HubChat): void {
 
 /**
  * 派活提示词的补充内容。两样东西主脑以前只能手抄进 goal：
- *  - 计划里这一步骤的验收判据（`step.acceptance`，worker 看不到计划）；
+ *  - 计划里这一步骤的验收判据（`step.criteria`：P3 起判断在 `step.acceptance`，判据在 `criteria`）；
  *  - 现场快照（`handoff.ts`，base / worktree / 上游的真实状态）。
  * 全部 best-effort：读不到就不注入，不能因为快照读不出来就派不出活。
  */
@@ -345,7 +345,7 @@ async function promptContext(task: Task): Promise<PromptContext> {
 async function acceptanceOf(task: Task): Promise<string[] | undefined> {
 	if (!task.planId || !task.stepId) return undefined;
 	const plan = await getPlan(task.planId).catch(() => undefined);
-	return plan?.steps.find((step) => step.id === task.stepId)?.acceptance;
+	return plan?.steps.find((step) => step.id === task.stepId)?.criteria;
 }
 
 /** 把任务真正跑起来：建会话（必要时 worktree）、转 running、挂钩子、发首条消息。 */
@@ -1218,6 +1218,8 @@ export async function reportTask(
 					usage,
 				},
 				now,
+				// 交卷是干活那班的动作：事实层记 by=worker（系统自己迁移才是 system）。
+				{ by: 'worker', ref: `report:${result.outcome}` },
 			),
 		// 提交后的通知：只记日志，不回滚（回滚会把已送达的报告再撤回）。
 		afterCommit: (committed) => {

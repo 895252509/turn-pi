@@ -78,14 +78,14 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `shared` | 派活 → 开发（共享目录串行）→ 验收 → 清理 |
 
 - **PR 是合并步骤里的事**，不是单独一步。
-- `hub_plan` 是计划唯一写入口。`hub_spawn` / `hub_report` / `hub_accept` / `hub_reject` / `hub_cancel` / closing **都不会自动改 step**；主脑必须在每个节点亲自 `hub_plan update`。
+- `hub_plan` 是计划唯一写入口。`hub_spawn` / `hub_report` / `hub_reject` / `hub_cancel` / closing **都不会自动改 step 状态**；`hub_accept` 只顺手写该任务所属 step 的判断（`acceptance`）。步骤状态是投影（任务事实 + 判断），不能手写。三层模型见 [`hub-plan-status-model.md`](./hub-plan-status-model.md)。
 - `stage=develop` 的 git 任务，`hub_accept` 只做冻结 / 验证 / 写记忆，**不自动合 worktree**；合并由 `stage=merge` 的独立任务执行。不保留旧任务「accept 即自动合并」的兼容分支。
-- **合并冲突回退**：合并任务发现 PR / base 同步冲突时立即 `hub_report(blocked)`，不动 base；主脑把 `develop` 重开为 `running`，用 `intoWorktree=<原开发树>` 派一个 `stage=develop` 的冲突任务，操作员在原 worktree 里合 base、解冲突、测试、commit；验收后把 `develop` 标 `done`，再把 `merge` 置 `running` 重试。
+- **合并冲突回退**：合并任务发现 PR / base 同步冲突时立即 `hub_report(blocked)`，不动 base；主脑用 `intoWorktree=<原开发树>` 派一个 `stage=develop` 的冲突任务，操作员在原 worktree 里合 base、解冲突、测试、commit；验收后把冲突任务绑到 `develop`（判断 `acceptance=accepted`），再派 `merge` 任务重试——步骤状态会跟着任务事实自己变，不用手写。
 - `hub_spawn` 绑 `planId + stepId` 只做校验和 task 追溯：step kind 必须等于 task stage，计划 delivery 必须一致；spawn 不写 `step.taskId`、不改 `step.status`。
-- **派活时会注入两样主脑以前只能手抄的东西**：`step.acceptance`（验收判据，worker 看不到计划）和**现场快照**（base 的 HEAD / 脏文件 / 与 upstream 的左右计数 / 开发树与分支，读不到就省掉那一行）。快照只陈述事实，不替执行者下结论——「能不能 ff」由执行者按实际状态判断。
-- `evidence` 是主脑手写的证据清单；`step.verify` 是可执行的验收判据（`closing.verifyStep` 优先用它）。`develop` / `merge` 步骤标 `done` 必须带 `evidence` 或 `note`，否则 `E_PLAN_EVIDENCE`。
+- **派活时会注入两样主脑以前只能手抄的东西**：`step.criteria`（验收判据，worker 看不到计划；旧计划里这个列表还叫 `acceptance`，读时自动搬过来）和**现场快照**（base 的 HEAD / 脏文件 / 与 upstream 的左右计数 / 开发树与分支，读不到就省掉那一行）。快照只陈述事实，不替执行者下结论——「能不能 ff」由执行者按实际状态判断。
+- `evidence` 是主脑手写的证据清单；`step.verify` 是可执行的验收判据（`closing.verifyStep` 优先用它）。`develop` / `merge` 步骤判 `acceptance=accepted` 必须带 `evidence` 或 `note`，否则 `E_PLAN_EVIDENCE`。
 - `hub_plan read` / `update` 的结果会附一段「计划与任务对不上」（`server/hub/reconcile.ts`）：step 说 `awaiting_accept` 但任务还在 `running` 这类偏差会被摆出来，以任务状态为准。工具仍然**不替你改计划**。
-- 全部 step 为 `done/skipped` 时，`hub_plan update` 会把 plan 推导为 `done`；有步骤在 `running/ready/awaiting_accept` 时保持 `active`；没有进行中的步骤且有 `blocked` 才推导为 `blocked`。取消/明确 `planStatus` 以显式值为准。
+- plan 状态由步骤投影推导：步骤全 `done/skipped` → `done`；有在跑 / 待验收的步骤 → `active`；没有进行中的步骤且有 `blocked` → `blocked`。取消/明确 `planStatus` 以显式值为准。关计划还要求每一步都有判断（`acceptance` 不为 pending）、名下没有 running/reported 任务（`E_PLAN_ACCEPTANCE` / `E_PLAN_OPEN_TASKS`）。
 - 任务字段：`delivery`（git/shared）、`stage`（develop/merge/cleanup）、`planId`、`stepId`。旧任务没有这些字段时，有 `worktreeId` 按 git，否则 shared；stage 默认 develop。
 - 工作流门禁：
   - git 开发任务必须 `delivery:git` + worktree；`worktree:false` 直接拒绝。

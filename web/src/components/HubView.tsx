@@ -48,7 +48,17 @@ interface HubPlanStep {
 	status: 'pending' | 'ready' | 'running' | 'awaiting_accept' | 'done' | 'blocked' | 'skipped';
 	taskId: string | null;
 	dependsOn: string[];
-	acceptance: string[];
+	/** 判据列表（怎么算过）。 */
+	criteria: string[];
+	/** 判断层：主脑/人下的判断（过没过）。 */
+	acceptance: {
+		state: 'pending' | 'accepted' | 'rejected';
+		by: 'main' | 'user' | 'migrated';
+		at: number;
+		basedOnT: number;
+		reason?: string;
+		evidence: string[];
+	};
 	evidence: string[];
 	note: string;
 }
@@ -576,9 +586,13 @@ export function HubView() {
 																	{PLAN_STEP_STATUS_LABELS[step.status] ?? step.status}
 																</span>
 															</div>
-															{step.acceptance.length ? (
-																<span className="hub-plan-step-meta">验收：{step.acceptance.join('；')}</span>
+															{step.criteria.length ? (
+																<span className="hub-plan-step-meta">验收判据：{step.criteria.join('；')}</span>
 															) : null}
+															<span className="hub-plan-step-meta">
+																判断：{step.acceptance.state}
+																{step.acceptance.reason ? `（${step.acceptance.reason}）` : ''}
+															</span>
 															{step.evidence.length ? (
 																<span className="hub-plan-step-meta">证据：{step.evidence.join('；')}</span>
 															) : null}

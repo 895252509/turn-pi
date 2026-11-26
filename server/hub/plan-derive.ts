@@ -1,24 +1,28 @@
 /**
  * 计划派生状态（纯函数，不碰 IO）。
  *
- * 「计划到哪了」以前只有一个来源：主脑手写的 `step.status`。P1 起多了一个**派生值**——
- * 直接看这一步绑定的任务状态算出来。两边并排显示，谁跟谁对不上必须看得见：
- *  - 记录值：`hub_plan update` 写进去的（本阶段仍是唯一写入口）；
- *  - 派生值：任务状态算出来的（不写盘、不覆盖记录值）。
+ * P3 起状态分三层：事实（task.history）→ 进度（`plan-progress.ts`）→ 判断
+ * （`step.acceptance`）。这里的派生值 = 进度 + 判断，**主脑不能再手写 `step.status`**
+ * （`hub_plan update status` 报 `E_PLAN_DERIVED`）。
  *
- * override 是「人/主脑明确要盖掉派生值」的唯一通道：必须带 `reason`（为什么盖）和
- * `basedOn`（盖的是哪一版输入）。输入签名一变，override 自动失效，但**记录不删**，
+ * override 是 P1 留下的「盖掉派生值」通道：P3 起**只读兼容**，不再接受新写入
+ * （新判断走 acceptance）。旧 override 的输入签名一变就失效，但**记录不删**，
  * 输出里标 `overrideStale: true`——删掉就没人知道曾经有人盖过。
  */
 import type { HubPlan, HubPlanStep, PlanStatus, PlanStepStatus } from './plan-store.ts';
 
-/** 派生只看这两件事：这一步绑了哪些任务、这些任务现在什么状态。 */
+/**
+ * 派生只看这两件事：这一步绑了哪些任务、这些任务现在什么状态；再加一个**判断**
+ * （`acceptance.state`，P3 起）。记录值 `status` 只是展示用的投影，不再参与派生。
+ */
 export interface DeriveStep {
 	taskIds?: string[];
 	/** 兼容旧数据：只有单个 taskId 时按一个元素读。 */
 	taskId?: string | null;
+	/** 记录值（= 上一次写入时的投影）；不参与派生，`effectiveStepStatus` 拿它做对照。 */
 	status?: PlanStepStatus;
-	/** `owner=main` 的步骤（dispatch / accept）没有任务，靠「证据 + 显式写过的状态」算完成。 */
+	/** 判断层：过没过。没给 = pending（谁都没下判断）。 */
+	acceptance?: { state: 'pending' | 'accepted' | 'rejected' };
 	evidence?: string[];
 	override?: HubPlanStep['override'];
 }
@@ -57,26 +61,31 @@ export function inputSignature(taskIds: readonly string[], statuses: TaskStatusL
 }
 
 /**
- * 步骤派生值。优先级按「最需要人动」排：
- * 全 done → done；有 reported → awaiting_accept；有在跑 → running；
- * 有停住 → blocked；有失败/取消 → blocked；没任务 → pending。
+ * 步骤派生值 = 事实（任务状态） + 判断（acceptance）。优先级按「最需要人动」排：
+ *  - 绑了任务：全 done → accepted 才是 done，rejected 是 blocked，没判断是 awaiting_accept；
+ *    有 reported → awaiting_accept；有在跑 → running；有停住 / 失败 / 取消 → blocked；
+ *  - 没任务（`owner=main` 的 dispatch / accept 这类）：只看判断，accepted → done、
+ *    rejected → blocked、pending → pending。
  *
- * 注意：**派生值永远不返回 `ready`**。ready 是主脑的判断（依赖满足了没有），
- * 任务状态推不出来，硬造一个 ready 只会让「可以开工」变成假信号。
+ * 注意：**派生值永远不返回 `ready`**。ready 是主脑对依赖的判断（依赖满足了没有），
+ * 任务事实推不出来，硬造一个 ready 只会让「可以开工」变成假信号。
  *
- * `taskIds` 为空的步骤（`owner=main` 的 dispatch / accept）以前恒为 pending，导致
- * git 计划永远派生不出 done。现在：**有证据 + 状态被显式写过**（不是 pending）才算 done；
- * 光把状态写成 done、不附任何可核对的东西，仍然派生 pending——派生值不替主脑站台。
+ * 事实比判断强：任务还在跑时，谁判 accepted 都不能把它变成 done——那是把没干完的活写进历史。
  */
 export function deriveStepStatus(step: DeriveStep, statuses: TaskStatusLookup): PlanStepStatus {
+	const judgment = step.acceptance?.state ?? 'pending';
 	const ids = idsOf(step);
 	if (!ids.length) {
-		const recorded = step.status ?? 'pending';
-		const hasEvidence = Array.isArray(step.evidence) && step.evidence.length > 0;
-		return hasEvidence && recorded !== 'pending' ? 'done' : 'pending';
+		if (judgment === 'accepted') return 'done';
+		if (judgment === 'rejected') return 'blocked';
+		return 'pending';
 	}
 	const states = ids.map((id) => statuses.get(id) ?? 'missing');
-	if (states.every((status) => status === 'done')) return 'done';
+	if (states.every((status) => status === 'done')) {
+		if (judgment === 'accepted') return 'done';
+		if (judgment === 'rejected') return 'blocked';
+		return 'awaiting_accept';
+	}
 	if (states.some((status) => status === 'reported')) return 'awaiting_accept';
 	if (states.some((status) => RUNNING.has(status))) return 'running';
 	if (states.some((status) => STOPPED.has(status))) return 'blocked';
