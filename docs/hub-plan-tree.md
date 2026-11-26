@@ -33,7 +33,25 @@ schema、派生规则、只读树 API、回填**；强制依赖（P2）和 `clos
 - `parentPlanId` 与 `parentStepId` 必须成对出现，父计划、父步骤都得存在；
 - `depth` = 父计划 `context.depth + 1`，超过父计划 `context.maxDepth`（缺省 `PI_HUB_PLAN_MAX_DEPTH=2`）→ `E_PLAN_DEPTH`；
 - 同一父计划的子计划数超过 `maxFanout`（缺省 `PI_HUB_PLAN_MAX_FANOUT=4`）→ `E_PLAN_FANOUT`；
-- 主脑收到的是**收件箱汇总**（`hub_say` / 收尾报告），不是一张决策卡：建子计划不是「等用户拍板」的事。
+- 建成功后父计划的主脑会话收到**一条收件箱汇总**（`kind: 'system'`），不是决策卡：建子计划不是「等用户拍板」的事。
+
+### 子计划的所有权与不可增长
+
+- **谁能建**：主脑 / 人（`createdBy.taskId` 为空）既能建顶层计划，也能给任意**未关闭**的父计划挂子计划；
+  班次（`createdBy.taskId` 有值，= 这是班次在开计划）只能在自己正在执行的步骤下建：
+  `input.parentPlanId` / `input.parentStepId` 必须与任务的 `planId` / `stepId` 完全一致，否则 `E_PLAN_FORBIDDEN`；
+  任务没有计划归属（少见：手工建的任务）也一律拒。工具层的 `hub_plan create` 目前只给主脑（`assertOrchestrator`），
+  所以这条主要是给 store / 将来的班次入口兜底。
+- **建在哪**：`parentPlanId` / `parentStepId` 成对、父计划存在且未关闭、深度与扇出不超限（见上面的拒码）。
+- **能不能加 step**：加步骤是**结构增长**，入口是 `plan-store.ts` 的 `updatePlan({ steps })`（`hub_plan` 工具还没暴露）；
+  `adhoc: true` 的计划一律 `E_PLAN_ADHOC_LOCKED`——它是服务自动补的归属，要长大请新建正式计划（可用 `supersedes` 指向它）。
+  非 adhoc 计划可以追加，新步骤 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
+  adhoc 计划仍可正常 `close`，仍可写 `acceptance` / `evidence` / `verify` / `note`：那些是判断与证据，不是结构。
+- **父计划关闭的前置**：`E_PLAN_ACCEPTANCE`（每步都下过判断）→ `E_PLAN_OPEN_TASKS`（没有 running / reported 的任务）
+  → `E_PLAN_OPEN_CHILDREN`（没有未终态子计划），顺序就是检查顺序。
+- **收件箱汇总**：`createPlan` 成功且 `parentPlanId` 存在时，给**父计划的主脑会话**（`parent.parentSessionId`）发一条
+  `system` 消息（id `msg-plan-child-<新计划 id>`）：谁建的、挂在哪个 step、goal 摘要、几步、父计划还有几个子计划。
+  只汇总不阻塞；发不出去只写 stderr 日志，不会让 `createPlan` 失败。
 
 ## 2. 派生状态
 
@@ -184,13 +202,15 @@ hub_plan close plan=p-... outcome=done|blocked|cancelled reason=... evidence=[..
 | --- | --- |
 | `E_PLAN_CLOSED` | 向已关闭计划 `update`、建子计划、`hub_spawn` 带该 `planId`/`stepId`、再关一次 |
 | `E_PLAN_OPEN_CHILDREN` | 子计划没全部终态时关父计划（报文列出还开着的子计划） |
-| `E_PLAN_FORBIDDEN` | worker 关顶层（父）计划 / 关别人的子计划 |
+| `E_PLAN_FORBIDDEN` | worker 关顶层（父）计划 / 关别人的子计划；班次在自己步骤之外建子计划 |
+| `E_PLAN_ADHOC_LOCKED` | 给 `adhoc: true` 的计划加 step（结构增长；关闭 / 判断 / 证据不受影响） |
 | `E_PLAN_CLOSE` | close 参数不合法（`outcome` 枚举、`reason` 必填） |
 | `E_PLAN_SUPERSEDES` | `supersedesPlanId` 指向不存在、或**还没关闭**的计划 |
 | `E_PLAN_STALE` | 带了 `rev` 但与磁盘不符（见 9.4） |
 
-「加 step」目前没有工具入口（`hub_plan update` 不能加步骤）；将来任何加步骤的入口必须先查 `closed`，
-冻结现在落在「建子计划 / 派任务 / 改历史」三条路径上。
+「加 step」目前没有 `hub_plan` 工具入口（程序入口是 `updatePlan({ steps })`，见 §1 子计划小节）；
+任何加步骤的入口都必须先查 `closed`（`E_PLAN_CLOSED`），再拒 `adhoc`（`E_PLAN_ADHOC_LOCKED`）。
+冻结现在落在「建子计划 / 派任务 / 改历史 / 加步骤」四条路径上。
 
 ### 9.3 supersedesPlanId
 

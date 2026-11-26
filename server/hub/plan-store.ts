@@ -383,6 +383,11 @@ export interface UpdatePlanInput {
 	/** 判据列表（旧名字也是这个；P3 起 `acceptance` 是判断，判据用 criteria 写）。 */
 	criteria?: string[];
 	verify?: string;
+	/**
+	 * 追加步骤（结构增长）：`adhoc` 计划一律拒 `E_PLAN_ADHOC_LOCKED`；
+	 * 非 adhoc 计划可以追加，新 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
+	 */
+	steps?: PlanStepInput[];
 	/** 已停用：override 只保留读取兼容，传了就报 `E_PLAN_OVERRIDE`。 */
 	override?: unknown;
 	/** 乐观锁：带了就与磁盘 rev 对比，不符报 E_PLAN_STALE；不带保持旧行为。 */
@@ -715,7 +720,16 @@ function allowedKinds(delivery: PlanDelivery): readonly PlanStepKind[] {
 	return delivery === 'git' ? STEP_KINDS : STEP_KINDS.filter((kind) => kind !== 'merge');
 }
 
-function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[], createdAt = Date.now()): HubPlanStep[] {
+/**
+ * 造步骤（新建 / 追加共用）。`existingIds` 是目标计划已有的步骤 id：
+ * 追加时既要避开 id 冲突，也允许新步骤 `dependsOn` 指向已有步骤。
+ */
+function buildSteps(
+	delivery: PlanDelivery,
+	provided?: PlanStepInput[],
+	createdAt = Date.now(),
+	existingIds: readonly string[] = [],
+): HubPlanStep[] {
 	const source = provided?.length
 		? provided
 		: PLAN_TEMPLATES[delivery].map((step) => ({
@@ -727,7 +741,7 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[], createdA
 				verify: step.verify,
 			}));
 	const allowed = allowedKinds(delivery);
-	const used = new Set<string>();
+	const used = new Set<string>(existingIds);
 	const steps = source.map((raw, index) => {
 		if (!isPlanStepKind(raw.kind)) throw hubError('E_PLAN_STEP', `第 ${index + 1} 步的 kind 不认识`);
 		if (!allowed.includes(raw.kind)) {
@@ -763,7 +777,7 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[], createdA
 			note: '',
 		};
 	});
-	const ids = new Set(steps.map((step) => step.id));
+	const ids = new Set<string>([...existingIds, ...steps.map((step) => step.id)]);
 	for (const step of steps) {
 		for (const dependency of step.dependsOn) {
 			if (!ids.has(dependency)) {
@@ -774,7 +788,11 @@ function buildSteps(delivery: PlanDelivery, provided?: PlanStepInput[], createdA
 	return steps;
 }
 
-/** 只有主脑会调用；这里不校验身份（工具层已经挡过一次）。 */
+/**
+ * 建计划。工具层还挡了一层身份（只有主脑能调 `hub_plan create`），这里只补**所有权**：
+ * 带 `createdBy.taskId` 的班次只能在自己正在执行的步骤下开子计划（`E_PLAN_FORBIDDEN`）；
+ * 主脑 / 人（`taskId` 为空）不受这条限制：既能建顶层，也能给任意未关闭的父计划挂子计划。
+ */
 export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	await ensurePlansLoaded();
 	const goal = String(input.goal ?? '').trim();
@@ -792,6 +810,30 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	if (parentPlanId && !parentStepId) throw hubError('E_PLAN_PARENT', '子计划要指明父步骤（parentStepId）');
 	if (parentStepId && !parentPlanId) throw hubError('E_PLAN_PARENT', 'parentStepId 需要同时给 parentPlanId');
 	if (parentPlanId && !isPlanId(parentPlanId)) throw hubError('E_PLAN_PARENT', `父计划 id 不合法：${parentPlanId}`);
+	const createdBy: PlanCreatedBy | null = input.createdBy
+		? normalizeCreatedBy(input.createdBy)
+		: { sessionId: parentSessionId, taskId: null, agent: null };
+	// 所有权：班次在开计划时 `createdBy.taskId` 有值（主脑 / 人没有），它只能在自己**正在执行的步骤**下开子计划。
+	// 先把授权判掉再看目标：否则「拿别的计划去建」会先撞深度 / 扇出，报文指错方向。
+	if (createdBy?.taskId) {
+		const ownTask = await getTask(createdBy.taskId);
+		const ownPlanId = ownTask?.planId ?? null;
+		const ownStepId = ownTask?.stepId ?? null;
+		if (!ownPlanId || !ownStepId) {
+			throw hubError(
+				'E_PLAN_FORBIDDEN',
+				`任务 ${createdBy.taskId} 没有计划归属（plan=${ownPlanId ?? '空'} step=${ownStepId ?? '空'}）：` +
+					'子计划必须挂在你正在执行的步骤下',
+			);
+		}
+		if (parentPlanId !== ownPlanId || parentStepId !== ownStepId) {
+			throw hubError(
+				'E_PLAN_FORBIDDEN',
+				`你只能在自己所在的步骤下开子计划（plan=${ownPlanId} step=${ownStepId}），` +
+					`收到的是 plan=${parentPlanId ?? '（空）'} step=${parentStepId ?? '（空）'}`,
+			);
+		}
+	}
 	const parent = parentPlanId ? index!.get(parentPlanId) : undefined;
 	if (parentPlanId && !parent) throw hubError('E_PLAN_PARENT', `父计划不存在：${parentPlanId}`);
 	// 关闭后一律只读：不许再挂子计划（计划不是可生长的树，要接着干请新开计划）。
@@ -829,9 +871,6 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 			throw hubError('E_PLAN_FANOUT', `父计划 ${parent.id} 的子计划已达上限（${maxFanout}）`);
 		}
 	}
-	const createdBy: PlanCreatedBy | null = input.createdBy
-		? normalizeCreatedBy(input.createdBy)
-		: { sessionId: parentSessionId, taskId: null, agent: null };
 	// ad-hoc 计划：结构化标记 + 理由，两者一起才看得出「这是自动补的归属」。
 	const adhoc = input.adhoc === true;
 	const adhocReason = clip(String(input.adhocReason ?? ''), 200).trim();
@@ -879,7 +918,41 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		adhoc,
 		adhocReason: adhoc ? adhocReason : null,
 	};
-	return savePlan(plan);
+	const saved = await savePlan(plan);
+	// 子计划建好后给父计划的主脑留一条汇总：**不是决策卡**，不阻塞、不需要回应。
+	if (parent) await announceChildPlan(saved, parent);
+	return saved;
+}
+
+/**
+ * 子计划建好后，给**父计划的主脑会话**发一条收件箱汇总（`kind: 'system'`）。
+ *
+ * 不建决策卡：建子计划是「告诉你名下多了一棵树」，不是「等用户拍板」。
+ * 发不出去只记日志——计划已经落盘，收件箱坏了不能把创建变成失败。
+ */
+async function announceChildPlan(plan: HubPlan, parent: HubPlan): Promise<void> {
+	const siblings = [...index!.values()].filter(
+		(item) => item.parentPlanId === parent.id && item.id !== plan.id,
+	).length;
+	const goal = clip(plan.goal.replace(/\s+/g, ' ').trim(), 120);
+	const who = plan.createdBy?.agent || plan.createdBy?.sessionId || '未知';
+	try {
+		await appendInbox(parent.parentSessionId, {
+			v: 2,
+			id: `msg-plan-child-${plan.id}`,
+			kind: 'system',
+			seq: 0,
+			at: plan.createdAt,
+			text:
+				`子计划 ${plan.id} 由 ${who} 在 ${plan.parentStepId ?? '（未标步骤）'} 下创建：${goal}` +
+				` · ${plan.steps.length} 步 · 父计划还有 ${siblings} 个子计划（${parent.id}）`,
+			...(plan.createdBy?.agent ? { agent: plan.createdBy.agent } : {}),
+		});
+	} catch (error) {
+		process.stderr.write(
+			`[hub] 子计划 ${plan.id} 的收件箱汇总没发出去：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+	}
 }
 
 export async function getPlan(id: string): Promise<HubPlan | undefined> {
@@ -1106,6 +1179,19 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 		})),
 	};
 
+	// 加 step 是**结构增长**：adhoc 计划是自动补的归属，不是主脑排的树，一律不长（关闭 / 判断 / 证据照旧）。
+	if (input.steps !== undefined) {
+		if (current.adhoc) {
+			throw hubError(
+				'E_PLAN_ADHOC_LOCKED',
+				`adhoc 计划 ${id} 是自动补的归属，不能加步骤：要长大请新建正式计划（可用 supersedes 指向它）`,
+			);
+		}
+		if (!Array.isArray(input.steps) || !input.steps.length) {
+			throw hubError('E_PLAN_STEP', '追加步骤不能为空');
+		}
+		plan.steps.push(...buildSteps(current.delivery, input.steps, now, current.steps.map((step) => step.id)));
+	}
 	if (input.planStatus !== undefined) {
 		if (!isPlanStatus(input.planStatus)) throw hubError('E_PLAN_STATUS', `未知计划状态：${input.planStatus}`);
 		plan.status = input.planStatus;

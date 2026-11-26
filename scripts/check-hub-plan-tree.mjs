@@ -204,20 +204,28 @@ await ok('新建计划：createdBy / context 快照 / 子计划 rootPlanId / 深
 	assert.equal(parent.context.baseCommit, null, 'baseCommit 是快照：没给就是 null，不许懒取 HEAD');
 	assert.deepEqual(parent.steps[0].taskIds, []);
 
+	// 所有权（D）：createdBy.taskId 有值时，任务必须真的在这个父计划的步骤下，否则 E_PLAN_FORBIDDEN。
+	const workerTask = await taskStore.createTask({
+		goal: '执行父计划的开发步',
+		agent: 'agent-dev',
+		parent: { sessionId: 'web-main' },
+		planId: parent.id,
+		stepId: 'develop',
+	});
 	const child = await planStore.createPlan({
 		parentSessionId: 'web-main',
 		goal: '子计划',
 		delivery: 'shared',
 		parentPlanId: parent.id,
 		parentStepId: 'develop',
-		createdBy: { sessionId: 's-worker', taskId: 't-abc-1234', agent: 'agent-dev' },
+		createdBy: { sessionId: 's-worker', taskId: workerTask.id, agent: 'agent-dev' },
 		context: { baseCommit: 'abc1234', baseRef: 'main' },
 	});
 	assert.equal(child.rootPlanId, parent.id, '子计划的 root 用父的 root，不递归查');
 	assert.equal(child.parentStepId, 'develop');
 	assert.equal(child.context.depth, 1);
 	assert.equal(child.context.baseCommit, 'abc1234', 'baseCommit 存的是给的快照');
-	assert.deepEqual(child.createdBy, { sessionId: 's-worker', taskId: 't-abc-1234', agent: 'agent-dev' });
+	assert.deepEqual(child.createdBy, { sessionId: 's-worker', taskId: workerTask.id, agent: 'agent-dev' });
 
 	// 扇出：maxFanout=2，父计划已有 1 个子计划；第二个可以，第三个拒绝。
 	const second = await planStore.createPlan({
