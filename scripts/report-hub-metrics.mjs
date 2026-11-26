@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 效率报表：读 `runtime/hub/metrics.jsonl`，按 CARD / stage / stepId / planId 四维打印。
+ * 效率报表：读 `runtime/hub/metrics.jsonl`，按 CARD / stage / stepId / planId / rootPlanId 五维打印。
  *
  *   node scripts/report-hub-metrics.mjs                 # 最近 30 天
  *   node scripts/report-hub-metrics.mjs --days 7
@@ -88,7 +88,7 @@ function fmtTokensPerMinute(value) {
 	return Number.isFinite(value) && value > 0 ? `${fmtK(value)}/m` : MISSING;
 }
 
-/** 一维一张表：列固定，别按数据变——四张表能竖着对比才有用。 */
+/** 一维一张表：列固定，别按数据变——五张表能竖着对比才有用。 */
 const TABLE_COLUMNS = [
 	{ title: '名称', get: (bucket) => bucket.key },
 	{ title: '任务', get: (bucket) => fmtInt(bucket.tasks), right: true },
@@ -204,4 +204,5 @@ printTable('按岗位（CARD）', summary.agent);
 printTable('按阶段（stage）', summary.stage);
 printTable('按步骤（stepId）', summary.stepId);
 printTable('按计划（planId）', summary.planId);
+printTable('按根计划（rootPlanId）', summary.rootPlanId);
 printRecent(filtered);

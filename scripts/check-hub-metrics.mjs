@@ -4,20 +4,22 @@
  *
  *   node scripts/check-hub-metrics.mjs
  *
- * 锁六件事：
+ * 锁七件事：
  *   1. 任务进终态才写、一个任务一行（内存里重复调用 + 换进程重启都不重复写）；
  *   2. 脏行跳过并计数，坏数据不拖垮报表；
  *   3. 四维聚合（agent / stage / stepId / planId）与手算一致，缺 tokens / activeMs=0 不进均值；
  *   4. 行字段对得上任务（tokens / calls / activeMs / wallMs / rejects / budgetFlags）；
  *   5. `report-hub-metrics.mjs --json` 输出可解析，人读模式不报错；
  *   6. 跑到一半 cancel：进终态前先结算 activeMs（不是 0），缺值显示 `—` 而不是 0.0m / NaN。
+ *   7. 根计划维度：`rootPlanIdFor` 沿父链解析（链长 3 / 环 / 父已关闭）、旧行兼容、
+ *      子计划的消耗归到根的桶里，报表多一张「按根计划」表。
  *
  * 退出码：断言失败 → 1。
  */
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +34,45 @@ mkdirSync(process.env.PI_RUNTIME_DIR, { recursive: true });
 
 const hubMetrics = await import(join(root, 'server/hub/metrics.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
+const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
+const plansDir = join(process.env.PI_HUB_DIR, 'plans');
+
+/** 直接写计划 json（绕过 createPlan：测试要造环、造已关闭的父计划）。 */
+function writePlan(id, extra = {}) {
+	mkdirSync(plansDir, { recursive: true });
+	writeFileSync(
+		join(plansDir, `${id}.json`),
+		`${JSON.stringify(
+			{
+				v: 1,
+				id,
+				parentSessionId: 'web-main',
+				goal: `测试计划 ${id}`,
+				delivery: 'git',
+				status: 'active',
+				steps: [{ id: 'step-1', kind: 'develop', status: 'pending' }],
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
+				close: null,
+				supersedesPlanId: null,
+				rev: 1,
+				nudgeAt: null,
+				parentPlanId: null,
+				parentStepId: null,
+				rootPlanId: id,
+				createdBy: null,
+				context: null,
+				template: 'git',
+				adhoc: false,
+				adhocReason: null,
+				...extra,
+			},
+			null,
+			2,
+		)}\n`,
+		'utf8',
+	);
+}
 
 const failures = [];
 let passed = 0;
@@ -237,6 +278,7 @@ await ok('report-hub-metrics.mjs：--json 可解析，人读模式不报错', as
 	assert.equal(parsed.skipped, 2);
 	assert.equal(parsed.agent.length, 2);
 	assert.equal(parsed.recent.length, 4, '明细最多 10 条，这里 4 条');
+	assert.ok(Array.isArray(parsed.rootPlanId), '--json 也要带根计划维度');
 
 	const filtered = JSON.parse(run(['--json', '--days', '7', '--agent', 'agent-a2', '--stage', 'merge']));
 	assert.equal(filtered.total, 1, '--agent / --stage 要真的过滤');
@@ -247,6 +289,7 @@ await ok('report-hub-metrics.mjs：--json 可解析，人读模式不报错', as
 	assert.match(human, /按阶段（stage）/);
 	assert.match(human, /按步骤（stepId）/);
 	assert.match(human, /按计划（planId）/);
+	assert.match(human, /按根计划（rootPlanId）/, '第五张表：子计划的消耗要能归到根');
 	assert.match(human, /最近 10 条明细/);
 	assert.match(human, /跳过 2 行脏数据/);
 	assert.doesNotMatch(human, /NaN|Infinity/, '算不出来就留白，不能拿 NaN / Infinity 冒充数字');
@@ -285,6 +328,128 @@ await ok('cancel 进终态：正在跑的那一轮结算进 activeMs，缺值不
 	const line = human.split('\n').find((text) => text.trim().startsWith('agent-untimed'));
 	assert.ok(line, 'agent-untimed 要有自己一行');
 	assert.ok((line.match(/—/g) ?? []).length >= 3, `tokens/任务、tokens/分钟、active 均值都该是占位符：${line}`);
+});
+
+/* ------------------------------ 根计划维度（E1） ------------------------------ */
+
+await ok('rootPlanIdFor：链长 3 解析到顶，父计划已关闭仍能解析', async () => {
+	writePlan('p-chain-root', { rootPlanId: 'p-chain-root' });
+	writePlan('p-chain-mid', {
+		parentPlanId: 'p-chain-root',
+		parentStepId: 'step-1',
+		rootPlanId: 'p-chain-root',
+		close: { outcome: 'done', reason: '做完关了', evidence: [], derivedAtClose: null, by: 'main', at: clock },
+	});
+	writePlan('p-chain-leaf', {
+		parentPlanId: 'p-chain-mid',
+		parentStepId: 'step-1',
+		rootPlanId: 'p-chain-root',
+	});
+	await hubPlans.loadPlans();
+	assert.equal(hubPlans.rootPlanIdFor('p-chain-leaf'), 'p-chain-root', 'hierarchical 三级要走到顶');
+	assert.equal(hubPlans.rootPlanIdFor('p-chain-mid'), 'p-chain-root');
+	assert.equal(hubPlans.rootPlanIdFor('p-chain-root'), 'p-chain-root', '顶层计划根 = 自己');
+	assert.equal(hubPlans.rootPlanIdFor('p-not-exist'), null, '不认识的计划：null，调用方退回自己');
+	// 关闭不改变父子关系：mid 已关闭（close.outcome 存在），leaf 仍能走到 root。
+	assert.ok((await hubPlans.getPlan('p-chain-mid')).close?.outcome === 'done', 'mid 确实是已关闭的父计划');
+});
+
+await ok('rootPlanIdFor：环（A→B→A / 自己指自己）不抛、不死循环、重复解析稳定', async () => {
+	writePlan('p-cycle-a', { parentPlanId: 'p-cycle-b', parentStepId: 'step-1' });
+	writePlan('p-cycle-b', { parentPlanId: 'p-cycle-a', parentStepId: 'step-1' });
+	writePlan('p-cycle-self', { parentPlanId: 'p-cycle-self', parentStepId: 'step-1' });
+	await hubPlans.loadPlans();
+	// 环里无论停在哪，返回值必须是环成员之一，且重复调用一致。
+	const fromA = hubPlans.rootPlanIdFor('p-cycle-a');
+	assert.ok(['p-cycle-a', 'p-cycle-b'].includes(fromA), `环里要停在环成员上：${fromA}`);
+	assert.equal(hubPlans.rootPlanIdFor('p-cycle-a'), fromA, '同一个起点重复解析结果稳定');
+	assert.equal(hubPlans.rootPlanIdFor('p-cycle-self'), 'p-cycle-self', '自己指自己：停在它自己');
+	assert.equal(hubPlans.rootPlanIdFor('p-cycle-b'), 'p-cycle-a', '反向起点也停住，不转圈');
+});
+
+await ok('旧行兼容：缺 rootPlanId 读作 planId（planId 也没就是 null）', async () => {
+	const base = {
+		v: 1,
+		agent: 'agent-old',
+		workspaceId: null,
+		delivery: 'shared',
+		stage: 'develop',
+		stepId: 'step-old',
+		title: '旧行',
+		status: 'done',
+		depth: 0,
+		tokens: 500,
+		calls: 1,
+		activeMs: 60_000,
+		wallMs: 60_000,
+		rejects: 0,
+		createdAt: clock - 1_000,
+		endedAt: clock,
+		budgetFlags: null,
+	};
+	appendFileSync(hubMetrics.METRICS_FILE, `${JSON.stringify({ ...base, taskId: 't-old-with-plan', planId: 'p-metrics-0001' })}\n`, 'utf8');
+	appendFileSync(hubMetrics.METRICS_FILE, `${JSON.stringify({ ...base, taskId: 't-old-no-plan', planId: null })}\n`, 'utf8');
+	const { rows } = await hubMetrics.readMetrics();
+	assert.equal(rows.find((row) => row.taskId === 't-old-with-plan').rootPlanId, 'p-metrics-0001');
+	assert.equal(rows.find((row) => row.taskId === 't-old-no-plan').rootPlanId, null);
+	// 历史行本身没被重写：盘上还是没这个字段。
+	const raw = readFileSync(hubMetrics.METRICS_FILE, 'utf8')
+		.trimEnd()
+		.split('\n')
+		.filter((text) => text.trim().startsWith('{')) // 前面故意留了两行脏数据
+		.map((text) => JSON.parse(text))
+		.find((row) => row.taskId === 't-old-with-plan');
+	assert.equal('rootPlanId' in raw, false, '不重写 metrics.jsonl 历史行');
+});
+
+await ok('根计划桶：子计划的 tokens 归到根（父子两行合并），planId 维度保持单列', async () => {
+	writePlan('p-root-tokens');
+	writePlan('p-child-tokens', {
+		parentPlanId: 'p-root-tokens',
+		parentStepId: 'step-1',
+		rootPlanId: 'p-root-tokens',
+	});
+	await hubPlans.loadPlans();
+	const rootTask = await terminalTask({
+		goal: '根计划一单',
+		agent: 'agent-root',
+		planId: 'p-root-tokens',
+		stepId: 'step-1',
+		tokens: 1_000,
+		calls: 1,
+		activeMs: 60_000,
+	});
+	const childTask = await terminalTask({
+		goal: '子计划一单',
+		agent: 'agent-child',
+		planId: 'p-child-tokens',
+		stepId: 'step-1',
+		tokens: 2_000,
+		calls: 1,
+		activeMs: 60_000,
+	});
+	const { rows } = await hubMetrics.readMetrics();
+	assert.equal(rows.find((row) => row.taskId === rootTask.id).rootPlanId, 'p-root-tokens');
+	assert.equal(rows.find((row) => row.taskId === childTask.id).rootPlanId, 'p-root-tokens', '子计划行要标到根');
+
+	const summary = hubMetrics.summarize(rows);
+	const rootBucket = summary.rootPlanId.find((bucket) => bucket.key === 'p-root-tokens');
+	assert.ok(rootBucket, '根计划要有自己的桶');
+	assert.equal(rootBucket.tasks, 2, '父子两行合并到一个根桶');
+	assert.equal(rootBucket.tokens, 3_000, '子计划的 tokens 归到根');
+	const childBucket = summary.planId.find((bucket) => bucket.key === 'p-child-tokens');
+	assert.equal(childBucket.tasks, 1, 'planId 维度不变：子计划仍单列');
+	assert.equal(childBucket.tokens, 2_000);
+
+	// 第五张表：父计划那行要出现，且不是一张空表。
+	const human = execFileSync(process.execPath, [join(root, 'scripts/report-hub-metrics.mjs'), '--days', '1'], {
+		cwd: root,
+		env: { ...process.env },
+		encoding: 'utf8',
+	});
+	const rootTable = human.slice(human.indexOf('按根计划（rootPlanId）'));
+	assert.ok(rootTable.length > 0, '要有按根计划这张表');
+	assert.match(rootTable, /p-root-tokens/);
 });
 
 rmSync(dir, { recursive: true, force: true });
