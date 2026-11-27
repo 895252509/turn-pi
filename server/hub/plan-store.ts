@@ -19,9 +19,9 @@
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PLANS_DIR } from '../paths.ts';
-import { deriveStepStatus, planDerivedStatus, planNeedsClose } from './plan-derive.ts';
-import type { TaskStatusLookup } from './plan-derive.ts';
-import { getTask } from './task-store.ts';
+import { deriveStepStatus, planDerivedStatus, planNeedsClose, stepTaskIds, taskSideIndex } from './plan-derive.ts';
+import type { StepTaskIndex, TaskStatusLookup } from './plan-derive.ts';
+import { getTask, listTasks } from './task-store.ts';
 import type { Task } from './task-store.ts';
 import { planProgress, latestFactT, stepProgress } from './plan-progress.ts';
 import type { PlanProgress, StepProgressCounts, StepProgress } from './plan-progress.ts';
@@ -1045,19 +1045,20 @@ function assertRev(plan: HubPlan, rev: number | undefined): void {
  * 所以每次写盘前都拿最新任务事实重算一遍，`recorded` 与 `derived` 不各说一套。
  */
 async function syncProjection(plan: HubPlan): Promise<HubPlan> {
-	const statuses = await planTaskStatuses(plan);
+	const facts = await planTaskFacts(plan);
 	for (const step of plan.steps) {
-		step.status = deriveStepStatus(step, statuses);
+		step.status = deriveStepStatus(step, facts.statuses, facts.stepIds);
 	}
 	plan.status = recomputeStatus(plan);
 	return plan;
 }
 
-/** 这一步名下任务的进度投影（纯函数，只读任务）。 */
-async function tasksOfStep(step: HubPlanStep): Promise<Task[]> {
+/** 这一步名下任务（读侧统一口径：显式 `taskIds` 优先，空则回落任务侧扫描）。 */
+async function tasksOfStep(plan: HubPlan, step: HubPlanStep): Promise<Task[]> {
+	const facts = await planTaskFacts(plan);
 	const tasks: Task[] = [];
-	for (const id of step.taskIds) {
-		const task = await getTask(id).catch(() => undefined);
+	for (const id of stepTaskIds(step, facts.stepIds)) {
+		const task = facts.tasks.get(id);
 		if (task) tasks.push(task);
 	}
 	return tasks;
@@ -1067,13 +1068,57 @@ async function tasksOfStep(step: HubPlanStep): Promise<Task[]> {
 export type TaskLookup = Map<string, Task>;
 
 /**
- * 把计划绑定的任务一次读成 map（读路径共用）。
+ * 计划的任务事实（**读路径唯一入口**）：任务表 + 每步任务集合 + 状态表。
+ *
+ * 为什么要三份一起给：步骤的任务集合是「显式 `taskIds` ∪ 任务侧扫描」，
+ * 派生（需要 id）、进度（需要任务）、树与对账（需要同一份 id）必须对齐，
+ * 各写一份迟早会出现「同一任务同时 running 和 pending」。
+ */
+export interface PlanTaskFacts {
+	/** `id` → 任务（显式 taskIds + 任务侧扫描到的）。 */
+	tasks: TaskLookup;
+	/** 每步的任务集合（`stepTaskIds` 的口径）。 */
+	stepIds: StepTaskIndex;
+	/** 上面所有任务的状态：派生的唯一输入。 */
+	statuses: TaskStatusLookup;
+}
+
+/** 从任务表建任务侧扫描索引（纯计算，不碰盘）。 */
+function factsOf(plan: HubPlan, tasks: TaskLookup): PlanTaskFacts {
+	const stepIds = taskSideIndex(plan, [...tasks.values()]);
+	const statuses: TaskStatusLookup = new Map();
+	for (const step of plan.steps) {
+		for (const id of stepTaskIds(step, stepIds)) {
+			const task = tasks.get(id);
+			if (task) statuses.set(task.id, task.status);
+		}
+	}
+	return { tasks, stepIds, statuses };
+}
+
+/** 读一个计划的任务事实（`planTaskLookup` 一次读好任务）。 */
+export async function planTaskFacts(plan: HubPlan): Promise<PlanTaskFacts> {
+	return factsOf(plan, await planTaskLookup([plan]));
+}
+
+/**
+ * 把计划依赖的任务一次读成 map（读路径共用）。
+ *
+ * 两笔来源缺一不可：
+ *  - 任务侧：`task.planId` + `task.stepId`（`hub_spawn` 带 planId/stepId 时只写这里，计划上没痕迹）；
+ *  - 计划侧：`step.taskIds`（主脑手绑的 / ad-hoc 计划写的）。
  *
  * 投影是纯函数，IO 只发生在这里：`/api/hub` 一次要吐几十个计划，
  * 让每个 step 各查一遍就是 N+1。缺的任务不放进来，投影按「没任务」降级。
+ * 任务侧扫描走内存索引一次读（1000 上限，与 plan-tree 同口径：树是给人看的，不是分页接口）。
  */
 export async function planTaskLookup(plans: readonly HubPlan[]): Promise<TaskLookup> {
 	const out: TaskLookup = new Map();
+	const planIds = new Set(plans.map((plan) => plan.id));
+	const all = await listTasks({ limit: 1000 }).catch(() => [] as Task[]);
+	for (const task of all) {
+		if (task.planId && task.stepId && planIds.has(task.planId)) out.set(task.id, task);
+	}
 	for (const plan of plans) {
 		for (const step of plan.steps) {
 			for (const id of step.taskIds) {
@@ -1086,11 +1131,11 @@ export async function planTaskLookup(plans: readonly HubPlan[]): Promise<TaskLoo
 	return out;
 }
 
-/** 一步的进度投影（纯函数 `stepProgress`）：老数据没 `taskIds` / 任务不在 → `idle`。 */
-function stepProgressOf(step: HubPlanStep, tasks: TaskLookup): StepProgress {
+/** 一步的进度投影（纯函数 `stepProgress`）：没有可用任务事实 → `idle`。 */
+function stepProgressOf(step: HubPlanStep, facts: PlanTaskFacts): StepProgress {
 	const rows: Task[] = [];
-	for (const id of step.taskIds) {
-		const task = tasks.get(id);
+	for (const id of stepTaskIds(step, facts.stepIds)) {
+		const task = facts.tasks.get(id);
 		if (task) rows.push(task);
 	}
 	return stepProgress(rows);
@@ -1098,10 +1143,10 @@ function stepProgressOf(step: HubPlanStep, tasks: TaskLookup): StepProgress {
 
 /** 计划级进度快照：`close.derivedAtClose` 的值必须来自它（不许手填）。 */
 async function progressOfPlan(plan: HubPlan): Promise<PlanProgress> {
-	const tasks = await planTaskLookup([plan]);
+	const facts = await planTaskFacts(plan);
 	const rows = plan.steps.map((step) => ({
 		id: step.id,
-		progress: stepProgressOf(step, tasks),
+		progress: stepProgressOf(step, facts),
 		acceptance: step.acceptance,
 	}));
 	return planProgress(rows);
@@ -1168,7 +1213,7 @@ export async function setStepAcceptance(
 	};
 	const step = plan.steps.find((item) => item.id === stepId);
 	if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${planId} 没有步骤：${stepId}`);
-	step.acceptance = buildAcceptance(input.state, step, input, now, await tasksOfStep(step));
+	step.acceptance = buildAcceptance(input.state, step, input, now, await tasksOfStep(plan, step));
 	plan.updatedAt = now;
 	return savePlan(await syncProjection(plan));
 }
@@ -1249,7 +1294,7 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 			if (state !== 'accepted' && state !== 'rejected') {
 				throw hubError('E_PLAN_ACCEPTANCE', `acceptance 只能是 accepted / rejected：收到 ${String(input.acceptance)}`);
 			}
-			step.acceptance = buildAcceptance(state, step, input, now, await tasksOfStep(step));
+			step.acceptance = buildAcceptance(state, step, input, now, await tasksOfStep(plan, step));
 		}
 	} else if (
 		input.taskId !== undefined ||
@@ -1270,28 +1315,21 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 
 /** 每步的进度投影（读路径用：`hub_plan read` 把 done / 跑 / 待验收计数摆出来）。 */
 export async function planStepProgress(plan: HubPlan): Promise<Map<string, StepProgress>> {
-	const tasks = await planTaskLookup([plan]);
+	const facts = await planTaskFacts(plan);
 	const out = new Map<string, StepProgress>();
-	for (const step of plan.steps) out.set(step.id, stepProgressOf(step, tasks));
+	for (const step of plan.steps) out.set(step.id, stepProgressOf(step, facts));
 	return out;
 }
 
 /** 计划绑定的任务状态：派生值的唯一输入（`read` 与 `close` 共用）。 */
 export async function planTaskStatuses(plan: HubPlan): Promise<TaskStatusLookup> {
-	const statuses: TaskStatusLookup = new Map();
-	for (const step of plan.steps) {
-		for (const id of step.taskIds) {
-			const task = await getTask(id).catch(() => undefined);
-			if (task) statuses.set(task.id, task.status);
-		}
-	}
-	return statuses;
+	return (await planTaskFacts(plan)).statuses;
 }
 
 /** 当前派生值（需要读任务）。关计划时把它当**事实**记下。 */
 export async function currentDerivedStatus(plan: HubPlan): Promise<PlanStatus> {
-	const statuses = await planTaskStatuses(plan);
-	return planDerivedStatus(plan, statuses).status;
+	const facts = await planTaskFacts(plan);
+	return planDerivedStatus(plan, facts.statuses, facts.stepIds).status;
 }
 
 /**
@@ -1398,8 +1436,8 @@ export async function nudgeClosablePlans(now = Date.now()): Promise<string[]> {
 	const nudged: string[] = [];
 	for (const plan of [...index!.values()]) {
 		if (isPlanClosed(plan) || plan.nudgeAt) continue;
-		const statuses = await planTaskStatuses(plan);
-		const derived = planDerivedStatus(plan, statuses);
+		const facts = await planTaskFacts(plan);
+		const derived = planDerivedStatus(plan, facts.statuses, facts.stepIds);
 		if (!planNeedsClose([...derived.steps.values()].map((item) => item.status))) continue;
 		await appendInbox(plan.parentSessionId, {
 			v: 2,
@@ -1424,10 +1462,12 @@ export async function nudgeClosablePlans(now = Date.now()): Promise<string[]> {
  * `/api/hub`、`hub_plan read`、tree API 必须用**同一套**投影，别在视图里另写一份算法。
  *
  * `tasks` 传一次读好的任务表（`planTaskLookup`）：不传就按「没有任务」降级成 `idle`——
- * 同步调用点（SSE 事件）不因此去查盘。
+ * 同步调用点（SSE 事件）不因此去查盘。传了的话，每步的任务集合仍走 `stepTaskIds`：
+ * 显式 `taskIds` 优先，空则用任务表里的 `planId`/`stepId` 扫描结果。
  */
 export function planView(plan: HubPlan, tasks: TaskLookup = new Map()): PlanView {
 	const done = plan.steps.filter((step) => step.status === 'done' || step.status === 'skipped').length;
+	const facts = factsOf(plan, tasks);
 	return {
 		...plan,
 		steps: plan.steps.map((step) => ({
@@ -1438,7 +1478,7 @@ export function planView(plan: HubPlan, tasks: TaskLookup = new Map()): PlanView
 			criteria: [...step.criteria],
 			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
 			evidence: [...step.evidence],
-			progress: stepProgressOf(step, tasks),
+			progress: stepProgressOf(step, facts),
 		})),
 		progress: { done, total: plan.steps.length },
 		closed: isPlanClosed(plan),

@@ -8,8 +8,15 @@
  * Hub 页上就会留着一张「4/5」的假进度。
  *
  * 这里不做自动修正（那会破坏「计划只有一个写者」），只把差异摆出来。
+ *
+ * 任务集合走**读侧统一口径**（`stepTaskIds`）：显式 `taskIds` 优先，空则回落
+ * 任务侧扫描（`task.planId` + `task.stepId`）。以前只读 `step.taskId`，于是
+ * spawn 只写任务、计划没写 `taskIds` 的步骤天天被报「标了 running 但没有绑定任务」。
  */
 import type { HubPlan, HubPlanStep } from './plan-store.ts';
+import { planTaskFacts } from './plan-store.ts';
+import { stepTaskIds } from './plan-derive.ts';
+import type { StepTaskIndex } from './plan-derive.ts';
 import { getTask, isTerminal } from './task-store.ts';
 import type { TaskStatus } from './task-store.ts';
 
@@ -24,29 +31,38 @@ const EXPECTED: Partial<Record<HubPlanStep['status'], (status: TaskStatus) => bo
 	skipped: () => true,
 };
 
-/** 一个步骤的出入描述；没错就返回空数组。 */
-async function stepDivergence(step: HubPlanStep): Promise<string[]> {
-	if (!step.taskId) {
+/** 一步的出入描述；没错就返回空数组。 */
+async function stepDivergence(step: HubPlanStep, ids: readonly string[]): Promise<string[]> {
+	if (!ids.length) {
 		return step.status === 'running' || step.status === 'awaiting_accept'
 			? [`${step.id}：标了 ${step.status} 但没有绑定任务`]
 			: [];
 	}
-	const task = await getTask(step.taskId).catch(() => undefined);
-	if (!task) return [`${step.id}：绑定的任务 ${step.taskId} 不存在`];
-	const expected = EXPECTED[step.status];
-	if (expected && !expected(task.status)) {
-		return [`${step.id}：计划说 ${step.status}，任务 ${task.id} 实际是 ${task.status}`];
+	const out: string[] = [];
+	for (const id of ids) {
+		const task = await getTask(id).catch(() => undefined);
+		if (!task) {
+			out.push(`${step.id}：绑定的任务 ${id} 不存在`);
+			continue;
+		}
+		const expected = EXPECTED[step.status];
+		if (expected && !expected(task.status)) {
+			out.push(`${step.id}：计划说 ${step.status}，任务 ${task.id} 实际是 ${task.status}`);
+		}
 	}
-	return [];
+	return out;
 }
 
 /**
  * 整个计划的出入。返回给模型看的短句，控制在 8 条以内（多了说明根本没在对账）。
+ *
+ * `stepIds` 不传时自己读一遍任务事实（与 read / 派生同一口径）。
  */
-export async function planDivergence(plan: HubPlan): Promise<string[]> {
+export async function planDivergence(plan: HubPlan, stepIds?: StepTaskIndex): Promise<string[]> {
+	const index = stepIds ?? (await planTaskFacts(plan)).stepIds;
 	const out: string[] = [];
 	for (const step of plan.steps) {
-		out.push(...(await stepDivergence(step)));
+		out.push(...(await stepDivergence(step, stepTaskIds(step, index))));
 		if (out.length >= 8) break;
 	}
 	if (plan.status === 'done' && plan.steps.some((step) => !isTerminalStep(step))) {

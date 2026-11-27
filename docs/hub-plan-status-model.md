@@ -79,6 +79,13 @@ phase：没任务 = `idle`；全 `settled` = `settled`；其余 = `active`。
 （不让每个 step 各查一遍）；老数据没有 `taskIds` / `history`、或任务已删时降级成 `idle`，
 缺 `acceptance` 时是 `pending`，接口不报错。
 
+**步骤的任务集合（读侧唯一口径，`plan-derive.ts` 的 `stepTaskIds`）**：`step.taskIds` 非空就以它为准
+（显式写了就是明确说「这一步就这些任务」，也能表达「故意不归这一步」）；为空则回落到**任务侧扫描**——
+所有 `task.planId === plan.id && task.stepId === step.id` 的任务。为什么要有回落：`hub_spawn` 带
+`planId` + `stepId` 时只把归属写在任务上（计划只由主脑和 ad-hoc 路径写），真计划里那一步的
+`taskIds` 经常是空的。派生 / 进度计数 / tree 的 `tasks` / 「计划与任务对不上」检查都走这一个函数，
+别在四处各写一遍（否则同一个任务会同时被说成 running 和 pending）。
+
 ## 3. 判断层：`step.acceptance`
 
 ```ts

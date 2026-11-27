@@ -17,15 +17,15 @@ import type { SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
-import { planDerivedStatus, planNeedsClose } from './hub/plan-derive.ts';
-import type { PlanDerivedStatus, TaskStatusLookup } from './hub/plan-derive.ts';
+import { planDerivedStatus, planNeedsClose, stepTaskIds } from './hub/plan-derive.ts';
+import type { PlanDerivedStatus, StepTaskIndex } from './hub/plan-derive.ts';
 import {
 	closePlan,
 	createPlan,
 	getPlan,
 	listPlans,
 	planStepProgress,
-	planTaskStatuses,
+	planTaskFacts,
 	planView,
 	updatePlan,
 } from './hub/plan-store.ts';
@@ -698,6 +698,7 @@ function renderPlan(
 	plan: PlanView,
 	derived: PlanDerivedStatus,
 	progress?: Map<string, { phase: string; counts: Record<string, number> }>,
+	stepIds?: StepTaskIndex,
 ): string {
 	const delivery = plan.delivery === 'git' ? 'git 五步' : 'shared 四步';
 	const planFlag = derived.status === derived.recorded ? '' : '（记录值≠派生值）';
@@ -733,10 +734,16 @@ function renderPlan(
 	}
 	for (const step of plan.steps) {
 		const effective = derived.steps.get(step.id);
+		// 记录值是「上一次写入时的投影」：跟派生值不一样时不是矛盾，是过期——标出来，
+		// 不然读的人会以为计划说 pending、任务在跑（同一个读里两套口径）。
+		const recordedStale = effective && effective.recorded !== effective.status && !effective.overrideStale;
 		const status = effective
-			? `记录 ${effective.recorded} / 派生 ${effective.status}${effective.overrideStale ? ' / override 已失效' : ''}`
+			? `记录 ${effective.recorded} / 派生 ${effective.status}` +
+				`${recordedStale ? '（记录值过期，以派生为准）' : ''}${effective.overrideStale ? ' / override 已失效' : ''}`
 			: `记录 ${step.status}`;
-		const task = step.taskIds.length ? ` · task=${step.taskIds.join(',')}` : '';
+		// 任务集合要按读侧统一口径显示（显式 taskIds + 任务侧扫描），不然后台在跑、这行却像没绑任务。
+		const bound = stepTaskIds(step, stepIds);
+		const task = bound.length ? ` · task=${bound.join(',')}` : '';
 		const deps = step.dependsOn.length ? ` · depends=${step.dependsOn.join(',')}` : '';
 		lines.push(`- [${status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
 		const judgment = step.acceptance;
@@ -762,10 +769,12 @@ function renderPlan(
 
 /** 计划 + 任务对账：进入工具结果的文本里，主脑不用手算两张表。 */
 async function renderPlanWithReality(plan: HubPlan): Promise<string> {
-	const statuses = await planTaskStatuses(plan);
+	// 任务事实只读一遍：派生（状态）/ 进度（计数）/ 展示（绑了哪些任务）都用这份。
+	const facts = await planTaskFacts(plan);
 	const progress = await planStepProgress(plan).catch(() => undefined);
-	const text = renderPlan(planView(plan), planDerivedStatus(plan, statuses), progress);
-	const diff = await planDivergence(plan).catch(() => []);
+	const derived = planDerivedStatus(plan, facts.statuses, facts.stepIds);
+	const text = renderPlan(planView(plan, facts.tasks), derived, progress, facts.stepIds);
+	const diff = await planDivergence(plan, facts.stepIds).catch(() => []);
 	return diff.length ? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}` : text;
 }
 
