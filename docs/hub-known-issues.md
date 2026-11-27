@@ -43,6 +43,7 @@
 | L2 | 历史 pending acceptance | 已关闭计划只读（`E_PLAN_CLOSED`），补判断等于改历史 | 想区分「历史未判断」与「待判断」要加 `legacy/unjudged` 状态，可选但不排期 | 本轮实测 26 条（27 个计划；其中 7 条落在 7 个已关闭计划里），命令见文末；早先记录 21 条，样本随新计划增长 |
 | L3 | metrics 里 `planId` / `stepId` 为 null 的历史行 | C 之前的派活没有归属，回填不了 | 读侧把旧行读成「根 = 自己」且不重写历史行，别把 null 当异常 | `/runtime/hub/metrics.jsonl` 本轮 67 行里 22 行 `planId` 为 null；`server/hub/metrics.ts:224` |
 | L4 | adhoc 计划与正式计划在列表里并列 | 用户已明确要求不隐藏（见 D2） | 看到 adhoc 不是 bug：它只是归属索引，不能加步骤 | `docs/hub-plan-tree.md:254-265`；树不按 adhoc 过滤（`server/hub/plan-tree.ts:196`） |
+| L5 | `hub_pause` 没有级联暂停（一次只冻结一个班次） | 用户 2026-11-27 决定不补：暂停的恢复侧天生需要"给每个班次一条指令"（`hub_send` 的 text 是必填，恢复消息 = 【恢复】摘要 + 你这句话），所以"父恢复要不要带着子一起恢复"是策略决定，没有默认答案；而暂停是可逆的实时操作，半成品级联（A 冻住、B 还在跑、C 是 queued 直接 `E_PAUSE_STATE`）没有任何状态机边能表达，比不做更糟 | 想"整条链停"只有两条路：① `hub_cancel` 根任务——会级联，且 `CANCELLABLE` 里含 `paused`，所以挂着的冻结子任务会一起被取消（不可逆）；② 逐层 `hub_pause`——只能由**该任务的父会话本人**调，别的主脑会得到 `E_FORBIDDEN 只能暂停自己派出的班次`。另注意暂停期间子任务的 report / 决策答复只进收件箱，不会把暂停的班次叫醒（`hubLocked` 直接 return；决策投递有 `status !== 'waiting'` 守卫） | `server/hub/spawn.ts:987-1035`（`pauseTask` 全文无 `cascadeCancel`，与 `cancelTask` 的 `spawn.ts:1047-1075` 对比，级联调用在 `1059`）；`server/hub/cascade.ts:24`（`CANCELLABLE` 含 `paused`）；`server/chat/bridge.ts:52`（`hubLocked` 不叫醒）；`server/hub/decisions-flow.ts:262`（`if (task.status !== 'waiting') return`）；恢复侧 `server/hub/spawn.ts:833-855`（恢复分支注入 `resumeBrief`，`hub_send` 的 text 必填见 `server/hub-tools.ts:436`） |
 
 ## 表 4 已决定不做（DECIDED-NO）
 
