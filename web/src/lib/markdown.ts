@@ -15,6 +15,20 @@ const unescape = (s: string) =>
 		.replace(/&quot;/g, '"')
 		.replace(/&#39;/g, "'");
 
+/**
+ * 代码块右上角的复制按钮：两个 lucide 图标（copy / check）都渲染出来，
+ * 由 `.code-copy` 上的 `data-state` 决定显隐（lib/codeCopy.ts 只改 dataset / aria，不碰 innerHTML，
+ * 重渲染整块 HTML 时结构不会被写坏）。path 照抄 lucide v0.468 的 copy / check：
+ * viewBox 24、stroke=currentColor、stroke-width 2、无 fill。
+ */
+const COPY_ICON =
+	'<svg class="code-copy-icon code-copy-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+	'<rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>' +
+	'<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg>';
+const CHECK_ICON =
+	'<svg class="code-copy-icon code-copy-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+	'<path d="M20 6 9 17l-5-5"></path></svg>';
+
 export interface MarkdownOptions {
 	/** 把图片相对路径解析成可访问 URL；返回 null 表示不渲染为图片 */
 	resolveImage?: (src: string) => string | null;
@@ -171,11 +185,14 @@ export function renderMarkdown(source: string, options?: MarkdownOptions): strin
 			const body = diff
 				? renderDiffLines(buffer)
 				: escape(buffer.join('\n'));
-			// 复制按钮是纯结构，事件走 lib/codeCopy.ts 的全局委托（正文 / 预览 / 技能文档共用一份）
+			// 复制按钮是纯结构（两个图标 + 无障碍名），事件走 lib/codeCopy.ts 的全局委托
+			// （正文 / 预览 / 技能文档共用一份）；成功 / 失败只切 data-state，图标由 CSS 换。
 			out.push(
 				`<div class="code-block${diff ? ' code-diff' : ''}"${lang ? ` data-lang="${escape(lang)}"` : ''}>` +
 					'<button type="button" class="code-copy" aria-label="复制代码" title="复制代码">' +
-					'<span class="code-copy-label">复制</span></button>' +
+					COPY_ICON +
+					CHECK_ICON +
+					'</button>' +
 					`<pre><code>${body}</code></pre></div>`,
 			);
 			continue;

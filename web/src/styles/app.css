@@ -481,18 +481,24 @@ body {
 	font: 10.5px/1.2 var(--mono);
 }
 .msg-time { font-variant-numeric: tabular-nums; opacity: 0.85; }
-/* 只有图标：无边框、无底色、hover 也不加背景，只把颜色提亮 */
-.msg-copy {
+/* 只有图标：无边框、无底色、hover 也不加背景，只把颜色提亮。
+   代码块右上角的 .code-copy（见文件末尾）共用这一套观感，两边别各写一份颜色。 */
+.msg-copy,
+.code-block .code-copy {
 	display: inline-grid; place-items: center;
 	width: 16px; height: 16px; padding: 0;
 	border: 0; background: transparent; color: var(--muted);
 	cursor: pointer; opacity: 0.7;
 	transition: color 0.15s, opacity 0.15s;
 }
-.msg-copy svg { width: 13px; height: 13px; }
-.msg-copy:hover { color: var(--text); opacity: 1; }
-.msg-copy.copied { color: var(--ok); opacity: 1; }
-.msg-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.msg-copy svg,
+.code-block .code-copy svg { width: 13px; height: 13px; }
+.msg-copy:hover,
+.code-block .code-copy:hover { color: var(--text); opacity: 1; }
+.msg-copy.copied,
+.code-block .code-copy[data-state="done"] { color: var(--ok); opacity: 1; }
+.msg-copy:focus-visible,
+.code-block .code-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .msg.assistant .body { color: var(--text); white-space: normal; }
 /* 一轮助手输出：文本块 / 工具块依次排，中间留一点空隙 */
 .msg.assistant .stream { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
@@ -536,13 +542,15 @@ body {
 	padding: 12px; overflow-x: auto; font: 12px/1.55 var(--mono); margin: 8px 0;
 }
 .msg .body pre code { border: 0; background: none; padding: 0; }
-/* 代码块外层只负责固定语言标签；真正的横向滚动在 pre 里，标签不会跟着滚走 */
+/* 代码块外层只负责固定右上角的图章；真正的横向滚动在 pre 里，图章不会跟着滚走。
+   上边距留出一条 24px 的头部条：复制图标（16px 盒）与语言标签都落在这一条里，
+   两者都不会压在代码第一行的字上（图标没有底色，压字会糊）。 */
 .msg .body .code-block { position: relative; margin: 8px 0; }
-.msg .body .code-block pre { margin: 0; }
+.msg .body .code-block pre { margin: 0; padding-top: 24px; }
 /* 右上角从右到左：复制按钮（.code-copy，见文件末尾的公共规则）→ 语言标签。
-   标签右移 52px 让出按钮的宽度，两者不会重叠，标签也不会消失。 */
+   按钮占右边 8~24px，标签让到 30px，两者留 6px 缝、互不遮挡。 */
 .msg .body .code-block[data-lang]::before {
-	content: attr(data-lang); position: absolute; top: 7px; right: 62px; z-index: 1;
+	content: attr(data-lang); position: absolute; top: 7px; right: 30px; z-index: 1;
 	padding: 1px 4px; border-radius: 4px; background: #0f1116;
 	font: 10px var(--mono); color: var(--muted); text-transform: lowercase; pointer-events: none;
 }
@@ -1270,32 +1278,25 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 .markdown-body pre { background: #0f1116; border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow-x: auto; font: 12px/1.55 var(--mono); margin: 8px 0; }
 .markdown-body pre code { border: 0; background: none; padding: 0; }
 .markdown-body .code-block { position: relative; margin: 8px 0; }
-.markdown-body .code-block pre { margin: 0; }
-/* 同 .msg .body：按钮占右边 8~56px，语言标签让到它左边 */
+.markdown-body .code-block pre { margin: 0; padding-top: 24px; }
+/* 同 .msg .body：按钮占右边 8~24px，语言标签让到它左边的 30px */
 .markdown-body .code-block[data-lang]::before {
-	content: attr(data-lang); position: absolute; top: 7px; right: 62px; z-index: 1;
+	content: attr(data-lang); position: absolute; top: 7px; right: 30px; z-index: 1;
 	padding: 1px 4px; border-radius: 4px; background: #0f1116;
 	font: 10px var(--mono); color: var(--muted); text-transform: lowercase; pointer-events: none;
 }
 
 /* 代码块右上角的复制按钮（结构由 lib/markdown.ts 渲染，事件在 lib/codeCopy.ts）。
-   两处落点（.msg .body / .markdown-body）共用这套规则；按钮不依赖具体主题：
-   底/边/字全走 --panel / --line / --muted，深色主题下比代码底(#0f1116)亮一档、
-   亮色主题下是白底淡边（--code-bg 是 #f3f5f8），两边都能看出是个按钮。 */
+   观感直接复用上面的 .msg-copy（裸图标、无边框无底色、--muted → hover --text、成功 --ok），
+   这里只补定位和两个图标的状态切换，颜色一律不重复写，深色 / 亮色两套主题自动跟随。 */
 .code-block { position: relative; }
-.code-block .code-copy {
-	position: absolute; top: 6px; right: 8px; z-index: 2;
-	display: inline-flex; align-items: center; justify-content: center;
-	width: 48px; height: 21px; padding: 0;
-	border: 1px solid var(--line); border-radius: 5px;
-	background: var(--panel); color: var(--muted);
-	font: 10px/1 var(--mono); letter-spacing: 0.02em; cursor: pointer;
-	transition: color 0.12s, border-color 0.12s, background 0.12s;
-}
-.code-block .code-copy:hover { color: var(--text); background: var(--panel-2); }
-.code-block .code-copy:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
-.code-block .code-copy[data-state="done"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
-.code-block .code-copy[data-state="failed"] { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, var(--line)); }
+.code-block .code-copy { position: absolute; top: 6px; right: 8px; z-index: 2; }
+/* 两个图标都在 DOM 里，靠 data-state 切显隐：默认 copy，成功 check（每次点击 reset 回 copy） */
+.code-block .code-copy .code-copy-check { display: none; }
+.code-block .code-copy[data-state="done"] .code-copy-copy { display: none; }
+.code-block .code-copy[data-state="done"] .code-copy-check { display: block; }
+/* 失败没换到图标，只把颜色变红（--err 在亮色主题里也有定义） */
+.code-block .code-copy[data-state="failed"] { color: var(--err); opacity: 1; }
 
 /* 图片 / PDF / 不支持 */
 .image-preview { flex: 1 1 auto; min-height: 0; overflow: auto; display: flex; justify-content: center; align-items: flex-start; padding: 12px; }
