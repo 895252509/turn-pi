@@ -553,9 +553,15 @@ function waitingWho(waiting: Task['waitingOn']): string {
 	return owner === 'user' ? '用户' : owner === 'main' ? '派活者' : 'hub';
 }
 
-/** `hub_status` 的文字视图：任务多的时候只回最近 20 条。 */
-export function renderStatus(tasks: readonly Task[]): string {
+/**
+ * `hub_status` 的文字视图：任务多的时候只回最近 20 条。
+ * `detail: true`（hub_status 查单个任务）= 连暂停的**原值**时间戳一起给，
+ * 没有就是 `null`：调用方要能直接判断「请求了没 / 冻了没」，不用拿 `pausedMs` 汇总去猜（K5）。
+ */
+export function renderStatus(tasks: readonly Task[], options: { detail?: boolean } = {}): string {
 	if (!tasks.length) return '还没有任务。';
+	// 默认行为照旧（列表）；单个任务查询才展开时间戳原值，20 行列表不被撑肿。
+	const detail = options.detail ?? tasks.length === 1;
 	return tasks
 		.slice(0, 20)
 		.map((task) => {
@@ -572,6 +578,15 @@ export function renderStatus(tasks: readonly Task[]): string {
 			if (task.activeMs) parts.push(`活动 ${Math.round(task.activeMs / 60000)}m`);
 			if (task.usage.tokens != null) parts.push(`${task.usage.tokens} tokens`);
 			if (task.rejects) parts.push(`打回 ${task.rejects} 次`);
+			// 暂停的两个时间戳：detail 模式一律给（null 就是 null），列表模式只在真有值时提示。
+			if (detail || task.pauseRequestedAt || task.pausedAt) {
+				if (detail) {
+					parts.push(`pauseRequestedAt=${task.pauseRequestedAt ?? 'null'}`, `pausedAt=${task.pausedAt ?? 'null'}`);
+				} else {
+					if (task.pauseRequestedAt) parts.push(`暂停请求 ${task.pauseRequestedAt}`);
+					if (task.pausedAt) parts.push(`冻结自 ${task.pausedAt}`);
+				}
+			}
 			if (task.closing) parts.push(`收尾在 ${task.closing.step}`);
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
 			const line = `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;

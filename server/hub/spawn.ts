@@ -869,13 +869,35 @@ export interface PauseInput {
 	reason?: string;
 }
 
+/**
+ * 回执状态（三态，**不是**状态机上的 `TaskStatus`）：只描述这一次 hub_pause 调用做了什么。
+ *  - `pause-requested`：当场在跑 → 只写了请求，等这一轮结束（或超时）再冻结；
+ *  - `paused`：当场没在跑 → 直接冻结（`ref=pause-request`）；
+ *  - `already`：之前已经暂停 / 已经请求过 → 幂等返回，不重复注入、不改时间戳。
+ */
+export type PauseStatus = 'pause-requested' | 'paused' | 'already';
+
+/**
+ * `hub_pause` 的回执（K5）：调用方按字段判断「请求了没 / 冻了没 / 注入了没」，不用解析中文。
+ * 两个时间戳一律取自任务 JSON 原值（`task-store.ts` 的 `pauseRequestedAt` / `pausedAt`），
+ * 没有就是 `null` —— 别用 0 冒充（0 会被读成「1970 年冻过」）。
+ */
 export interface PauseResult {
 	taskId: string;
-	status: TaskStatus;
+	/** 回执三态：这一次调用做成了哪一件事（见 `PauseStatus`）。 */
+	status: PauseStatus;
+	/** 状态机上的任务状态（running / paused）：回执状态不能替代它。 */
+	taskStatus: TaskStatus;
 	/** true = 之前已经暂停 / 已经请求过（幂等：没重复注入、没重置超时）。 */
 	already: boolean;
 	/** 是否真的注入了「停止」指令（会话没在跑时直接冻结，不注入）。 */
 	injected: boolean;
+	/** 待消化的暂停请求时间戳；null = 没有未消化的请求。 */
+	pauseRequestedAt: number | null;
+	/** 真正冻结的时间戳；null = 当前不在冻结。 */
+	pausedAt: number | null;
+	/** 主脑给的暂停原因（任务 JSON 里的 `pauseReason`）；没写就省略。 */
+	reason?: string;
 }
 
 /** 请求发出后这么久还没停稳 → abort（每次现读，测试能改）。 */
@@ -989,7 +1011,10 @@ export async function pauseTask(input: PauseInput, caller: { sessionId: string }
 	const task = await getTask(input.task);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
 	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能暂停自己派出的班次');
-	if (task.status === 'paused') return { taskId: task.id, status: 'paused', already: true, injected: false };
+	if (task.status === 'paused') {
+		// 已经冻着：幂等回执（status=already），时间戳原样带出，不重置、不重复注入。
+		return pauseIdempotent(task);
+	}
 	if (task.status === 'queued') {
 		throw hubError(
 			'E_PAUSE_STATE',
@@ -1004,7 +1029,7 @@ export async function pauseTask(input: PauseInput, caller: { sessionId: string }
 	}
 	if (task.pauseRequestedAt) {
 		// 已经请求过、还在等这一轮停稳：幂等，不重复注入（重复 steer 会污染当前轮）。
-		return { taskId: task.id, status: task.status, already: true, injected: false };
+		return pauseIdempotent(task);
 	}
 	const now = Date.now();
 	const reason = clip(String(input.reason ?? '').trim(), 200) || null;
@@ -1013,8 +1038,18 @@ export async function pauseTask(input: PauseInput, caller: { sessionId: string }
 	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
 	if (!chat?.busy) {
 		// 当前没在跑（两轮之间 / 会话不在内存）：不用等轮次边界，直接冻结。
-		await settlePause(task.id, { ref: 'pause-request', now });
-		return { taskId: task.id, status: 'paused', already: false, injected: false };
+		const frozen = await settlePause(task.id, { ref: 'pause-request', now });
+		return {
+			taskId: task.id,
+			status: 'paused',
+			taskStatus: frozen?.status ?? 'paused',
+			already: false,
+			injected: false,
+			// 冻结后的原值：settlePause 清掉了请求标记、写上了 pausedAt。
+			pauseRequestedAt: frozen?.pauseRequestedAt ?? null,
+			pausedAt: frozen?.pausedAt ?? now,
+			...(frozen?.pauseReason ? { reason: frozen.pauseReason } : {}),
+		};
 	}
 	const stop =
 		`主脑要求暂停（原因：${reason ?? '未说明'}）。立刻停止：不要再发起新的工具调用，` +
@@ -1031,7 +1066,32 @@ export async function pauseTask(input: PauseInput, caller: { sessionId: string }
 		);
 	}
 	schedulePauseTimeout(task.id);
-	return { taskId: task.id, status: 'running', already: false, injected };
+	// 时间戳读回写入后的任务 JSON：回执里的是原值，不是这里的内存变量。
+	const requested = await getTask(task.id);
+	return {
+		taskId: task.id,
+		status: 'pause-requested',
+		taskStatus: requested?.status ?? task.status,
+		already: false,
+		injected,
+		pauseRequestedAt: requested?.pauseRequestedAt ?? now,
+		pausedAt: requested?.pausedAt ?? null,
+		...(requested?.pauseReason ? { reason: requested.pauseReason } : {}),
+	};
+}
+
+/** 幂等回执（status=already）：时间戳全部取任务 JSON 原值，注入标记恒为 false（没有重复下发）。 */
+function pauseIdempotent(task: Task): PauseResult {
+	return {
+		taskId: task.id,
+		status: 'already',
+		taskStatus: task.status,
+		already: true,
+		injected: false,
+		pauseRequestedAt: task.pauseRequestedAt,
+		pausedAt: task.pausedAt,
+		...(task.pauseReason ? { reason: task.pauseReason } : {}),
+	};
 }
 
 /** `cancelTask` 的返回：任务本身 + 级联统计（P2d2，可选字段，UI / 工具层用来显示「顺带停了几个」）。 */
