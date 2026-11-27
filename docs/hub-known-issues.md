@@ -26,12 +26,13 @@
 | K2 | `blocked` 任务没有超预算加时通道 | 开着硬停时：`hub_send` 被 `E_BUDGET` 拦、`hub_budget` 只认 running/exhausted → 加不了时也推不动，只能人工改盘。默认 `PI_HUB_BUDGET_ENFORCE` 未开（只记账不硬停），所以多数现场暂时看不出来 | 让 `hub_budget` 接受 blocked，或给 blocked 一条「只够收尾」的 `wrap` 通道 | `server/hub/budget.ts:296-297`；`server/hub/spawn.ts:814`；默认只记账见 `server/hub/spawn.ts:1161` |
 | K3 | 主脑自身开销未入账 | 所有「省了多少 token」的结论只覆盖 worker 班次，缺主脑那一半 | 暂缓（用户 2026-11-26「先不管」）；在那之前引用经济性数字必须注明「只算班次」 | `recordMetric` 只在任务终态被调用（`server/hub/task-store.ts:829` 的 `isTerminal(next)`） |
 | K4 | PAUSE 反复恢复没有上限 —— `未验证` | 暂停 / 恢复可以无限循环，没有计数也没有熔断；是否真的会打转没实测，以下是设计推理 | 引擎侧记 `resumeCount`，超阈值拒绝恢复或转 blocked；先按表 2 的 V1 实测再定阈值 | 未验证：`grep -rn "resumeCount\|pauseCount" server/` 无命中；`pausedMs` 只累计时长（`server/hub/spawn.ts:837`） |
+| K5 | `hub_pause` 的回执没有结构化字段 | `injected` / `status` / `already` 只出现在中文句子里，要证明「注入了 steer」只能翻会话 jsonl 旁证 | 工具回执带结构化字段（或 `hub_status` 里给出 `pauseRequestedAt` / `pausedAt`），调用方不用解析中文 | `server/hub-tools.ts:1081-1100`；本轮实测回执只有一句中文（「已请求暂停 `t-mwyksj3s-0099`：这一轮结束……会冻结」） |
 
 ## 表 2 已实现但没实测（VERIFY）
 
 | 编号 | 事项 | 现状 | 下一步 | 证据 |
 | --- | --- | --- | --- | --- |
-| V1 | `hub_pause` 端到端没跑过 | 10 项测试是打桩（假 chat），没对真实班次暂停过一次 | 新会话里对一个 running 任务真跑「pause → `hub_send` 恢复」，核对 `pausedAt` / `pausedMs` 落盘与恢复摘要 | 10 项 = `grep -c '^await ok(' scripts/check-hub-pause.mjs`；工具清单在会话开始按 `isOrchestrator` 下发（`server/tools.ts:291`），旧会话调不到新工具，必须开新会话 |
+| V1 | `hub_pause` 端到端（安全点冻结） | 已端到端实测通过（2026-11-27）：真班次 pause → resume，`pausedMs` 与墙钟冻结偏差 0ms | 仍未覆盖的分支：`pause-request`（请求时不在跑、直接冻结）、`pause-timeout-abort`（120s 没停稳 → abort 后冻结）、`paused → cancelled / interrupted` 两条边 | 实测 `t-mwyksj3s-0099`：`pauseRequestedAt`=1795759467716 → paused 1795759474354（`ref=turn-boundary`，6638ms，远小于 `PI_HUB_PAUSE_TIMEOUT_MS`=120000）；steer 落在 step-01 的 bash（`durationMs=15010`）之后、下一轮之前，未打断进行中的调用；会话 jsonl 里 `pause-timeout-abort` 0 次；恢复冻结 47920ms = `pausedMs`（偏差 0ms），从 step-02 续跑、step-01 未重写。可核对：`runtime/hub/tasks/t-mwyksj3s-0099.json` 的 `"ref": "turn-boundary"`（第 47 行）、`runtime/hub/metrics.jsonl:71`（`pausedMs=47920`、`elapsedMs=238529`）；10 项打桩测试仍是 `scripts/check-hub-pause.mjs`（`grep -c '^await ok('` = 10） |
 | V2 | 取消级联在真实多计划场景没跑过 | 11 项也是夹具测试，没在「父任务 + 子计划 + 子任务」现场取消过 | 造一个三层真实现场 cancel 一次，核对回执里的级联统计与子计划 note | 11 项 = `grep -c '^await ok(' scripts/check-hub-cancel-cascade.mjs` |
 
 ## 表 3 已知限制（LIMIT，不打算修）
@@ -65,6 +66,7 @@
 | P7 | 派活给的行号锚点会漂移 | 写「以函数名为准」，核对用 `sed -n '<行>p'` | 本轮实例：任务书写 `server/hub/metrics.ts:147 recordMetric`，实际在 186 行 |
 | P8 | `/api/hub/tasks` 不存在 | 探活用 `/api/hub/tree` 或 `/api/hub/metrics` | 路由只有 `server/index.ts:1317`（tree）与 `:1325`（metrics） |
 | P9 | 报表里有那张表 ≠ 新字段生效 | 读侧会兼容旧行（缺字段补默认值），判断新字段要看磁盘新行有没有它 | `server/hub/metrics.ts:224-226`「旧行……不重写历史行」 |
+| P10 | `elapsedMs` 与 `wallMs` 起点不同（`elapsedMs = (endedAt − startedAt) − pausedMs`，`wallMs = endedAt − createdAt`），照「`elapsedMs ≈ wallMs − pausedMs`」验算会差出排队时长 | 扣冻结用 `elapsedMs`，扣排队再看 `startedAt` | `server/hub/metrics.ts:103-104`；本轮差 33378ms = `startedAt − createdAt`（271907 vs 238529） |
 
 ## 证据怎么复算
 
