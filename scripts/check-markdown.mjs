@@ -5,7 +5,8 @@
  *
  * 重点盯两件改过的事：
  *   1. 表格单元格里的 `\|`（GFM 的字面量竖线）不能被当成分隔符，否则整行比表头多一列；
- *   2. 代码块右上角的复制按钮结构存在，且复制取回的是源码原文（含 `|` `<` `>` `&`）。
+ *   2. 代码块右上角的复制按钮用图标（copy / check 两个 svg + data-state 切显隐），
+ *      且复制取回的是源码原文（含 `|` `<` `>` `&`）。
  *
  * 渲染器是纯函数，但「原文」这件事只有把 HTML 真的解析一遍才说得清（实体解码、diff 行拆分），
  * 所以用仓库里已有的 happy-dom 解析产物，不新引依赖。
@@ -75,7 +76,7 @@ check(
 	k4Row?.lastElementChild?.textContent,
 );
 
-// ---------- 2. 复制按钮：结构 + 原文逐字一致 ----------
+// ---------- 2. 复制按钮：图标结构 + 原文逐字一致 ----------
 const codeLines = [
 	'const re = /a|b/;',
 	'if (a < b && c > d) console.log("x&y", \'q\');',
@@ -89,7 +90,53 @@ check(block?.getAttribute('data-lang') === 'ts', '语言标签走 data-lang（CS
 const copyButton = block?.querySelector('button.code-copy');
 check(copyButton !== null, '代码块里有复制按钮结构', copyButton?.outerHTML);
 check(copyButton?.getAttribute('aria-label') === '复制代码', '复制按钮有无障碍名称', copyButton?.getAttribute('aria-label'));
-check(copyButton?.querySelector('.code-copy-label')?.textContent === '复制', '复制按钮带可见文字（反馈位）');
+check(copyButton?.getAttribute('title') === '复制代码', '复制按钮有 hover 提示（初始「复制代码」）', copyButton?.getAttribute('title'));
+// 按钮里是图标，不再是文字：两个 svg 同时渲染，靠 data-state 切显隐（见 lib/codeCopy.ts）
+check(copyButton?.textContent?.trim() === '', '按钮里没有可见文字（已改成纯图标）', copyButton?.textContent);
+const copyIcons = copyButton ? [...copyButton.querySelectorAll('svg')] : [];
+check(copyIcons.length === 2, '复制按钮里同时渲染 copy / check 两个图标', copyIcons.length);
+check(
+	copyButton?.querySelector('.code-copy-copy rect')?.getAttribute('width') === '14' &&
+		copyButton?.querySelector('.code-copy-copy path')?.getAttribute('d')?.startsWith('M4 16c') === true,
+	'默认图标是 lucide 的 copy（rect 14 + 偏移 path）',
+	copyButton?.querySelector('.code-copy-copy')?.outerHTML,
+);
+check(
+	copyButton?.querySelector('.code-copy-check path')?.getAttribute('d') === 'M20 6 9 17l-5-5',
+	'成功图标是 lucide 的 check',
+	copyButton?.querySelector('.code-copy-check')?.outerHTML,
+);
+check(
+	copyIcons.every(
+		(svg) =>
+			svg.getAttribute('viewBox') === '0 0 24 24' &&
+			svg.getAttribute('fill') === 'none' &&
+			svg.getAttribute('stroke') === 'currentColor' &&
+			svg.getAttribute('stroke-width') === '2' &&
+			svg.getAttribute('aria-hidden') === 'true',
+	),
+	'图标统一 viewBox 24 / fill none / stroke=currentColor / 2px / aria-hidden',
+	copyIcons.map((svg) => svg.outerHTML),
+);
+check(copyButton?.hasAttribute('data-state') === false, '初始不带 data-state（CSS 默认显 copy 图标）');
+
+// CSS 侧：靠 data-state 切图标，且亮色/深色都不另写颜色
+const appCss = readFileSync(join(repoDir, 'web/src/styles/app.css'), 'utf8');
+check(
+	appCss.includes('.code-block .code-copy .code-copy-check { display: none; }') &&
+		appCss.includes('.code-block .code-copy[data-state="done"] .code-copy-copy { display: none; }') &&
+		appCss.includes('.code-block .code-copy[data-state="done"] .code-copy-check { display: block; }'),
+	'CSS 用 data-state 切 copy / check 显隐',
+);
+check(
+	appCss.includes('.code-block .code-copy[data-state="done"] { color: var(--ok); opacity: 1; }'),
+	'成功态用 --ok（与 .msg-copy.copied 同一色）',
+);
+check(
+	appCss.includes('.msg-copy,\n.code-block .code-copy {') && appCss.includes('.msg-copy svg,\n.code-block .code-copy svg { width: 13px; height: 13px; }'),
+	'.code-copy 与 .msg-copy 共用同一套裸图标观感',
+);
+check(!appCss.includes('.code-copy-label'), '旧的 .code-copy-label 文字样式已删除');
 const copied = block ? codeBlockSource(block) : null;
 check(copied === codeLines.join('\n'), '复制取回源码原文（`|` `<` `>` `&` 与引号逐字一致）', copied);
 
