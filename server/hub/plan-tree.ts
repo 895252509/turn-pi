@@ -7,7 +7,7 @@
  *
  * 不写盘、不改任何状态：P1 阶段它只是观察窗口（P2 才讨论强制依赖）。
  */
-import { planDerivedStatus, planNeedsClose } from './plan-derive.ts';
+import { planDerivedStatus, planNeedsClose, stepTaskIds, taskSideIndex } from './plan-derive.ts';
 import type { PlanClose, PlanContext, HubPlan, HubPlanStep, PlanCreatedBy, PlanStatus, PlanStepStatus } from './plan-store.ts';
 import { listPlans } from './plan-store.ts';
 import { activeMsOf, listTasks } from './task-store.ts';
@@ -21,6 +21,9 @@ export interface PlanTreeTask {
 	tokens: number | null;
 	worktreeId: string | null;
 	activeMs: number;
+	/** 任务侧归属（`hub_spawn` 带 planId/stepId 时只写这里）：显式 taskIds 为空时靠它认领。 */
+	planId?: string | null;
+	stepId?: string | null;
 }
 
 export interface PlanTreeStep {
@@ -107,17 +110,30 @@ export function assemblePlanTree(
 		childrenOf.set(parent.id, list);
 	}
 
+	// 步骤的任务集合：显式 taskIds 优先，空则回落任务侧扫描（与 read / 派生同一口径）。
+	// 每个计划算一次就记下来：过滤（included）与组装（build）必须看同一份。
+	const indexByPlan = new Map<string, ReturnType<typeof taskSideIndex>>();
+	const stepIndexOf = (plan: HubPlan) => {
+		let index = indexByPlan.get(plan.id);
+		if (!index) {
+			index = taskSideIndex(plan, tasks);
+			indexByPlan.set(plan.id, index);
+		}
+		return index;
+	};
+
 	const included = (plan: HubPlan): boolean => {
 		if (options.includeDone) return true;
 		// 关了的计划是历史：默认不进树，显式 includeDone=1 才给。
 		if (plan.close) return false;
-		const derived = planDerivedStatus(plan, statuses);
+		const derived = planDerivedStatus(plan, statuses, stepIndexOf(plan));
 		return derived.status !== 'done';
 	};
 
 	const build = (plan: HubPlan, depth: number): PlanTreeNode | null => {
 		if (depth > MAX_TREE_DEPTH || !included(plan)) return null;
-		const derived = planDerivedStatus(plan, statuses);
+		const stepIds = stepIndexOf(plan);
+		const derived = planDerivedStatus(plan, statuses, stepIds);
 		const nested = childrenOf.get(plan.id) ?? [];
 		const children = nested.map((child) => build(child, depth + 1)).filter((node): node is PlanTreeNode => Boolean(node));
 		const byStep = new Map<string, PlanTreeNode[]>();
@@ -144,7 +160,7 @@ export function assemblePlanTree(
 				recordedStatus: step.status,
 				derivedStatus: effective?.derived ?? 'pending',
 				overrideStale: effective?.overrideStale ?? false,
-				tasks: step.taskIds.map((id) => {
+				tasks: stepTaskIds(step, stepIds).map((id) => {
 					const task = taskById.get(id);
 					if (!task) return { id, agent: '', status: 'missing', tokens: null, worktreeId: null, activeMs: 0 };
 					return task;
@@ -207,5 +223,7 @@ function taskOf(task: Task, now: number): PlanTreeTask {
 		tokens: task.usage?.tokens ?? null,
 		worktreeId: task.worktreeId,
 		activeMs: activeMsOf(task, now),
+		planId: task.planId,
+		stepId: task.stepId,
 	};
 }

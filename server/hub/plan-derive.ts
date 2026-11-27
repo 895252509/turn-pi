@@ -8,6 +8,10 @@
  * override 是 P1 留下的「盖掉派生值」通道：P3 起**只读兼容**，不再接受新写入
  * （新判断走 acceptance）。旧 override 的输入签名一变就失效，但**记录不删**，
  * 输出里标 `overrideStale: true`——删掉就没人知道曾经有人盖过。
+ *
+ * 这一步绑了哪些任务：读侧走 `stepTaskIds`（唯一口径）——`taskIds` 非空以它为准，
+ * 为空则回落任务侧扫描（`task.planId` + `task.stepId`，`hub_spawn` 只写任务不写计划）。
+ * 派生 / 进度 / tree / 对账四处共用这一份，别各写一遍。
  */
 import type { HubPlan, HubPlanStep, PlanStatus, PlanStepStatus } from './plan-store.ts';
 
@@ -16,6 +20,8 @@ import type { HubPlan, HubPlanStep, PlanStatus, PlanStepStatus } from './plan-st
  * （`acceptance.state`，P3 起）。记录值 `status` 只是展示用的投影，不再参与派生。
  */
 export interface DeriveStep {
+	/** 步骤 id：只有任务侧扫描（`step.taskIds` 为空）才用到。 */
+	id?: string;
 	taskIds?: string[];
 	/** 兼容旧数据：只有单个 taskId 时按一个元素读。 */
 	taskId?: string | null;
@@ -43,9 +49,59 @@ export function taskStatusMap(tasks: Iterable<{ id: string; status: string }>): 
 	return map;
 }
 
-function idsOf(step: DeriveStep): string[] {
-	if (Array.isArray(step.taskIds)) return step.taskIds;
-	return step.taskId ? [step.taskId] : [];
+/**
+ * 任务侧扫描索引：`stepId` → 任务 id。
+ *
+ * 只收**任务自己记着归属**的任务（`task.planId` + `task.stepId`）：`hub_spawn` 带
+ * `planId`/`stepId` 时只写任务，不写计划（计划只由主脑和 ad-hoc 路径写），
+ * 所以「真计划」的步骤经常 `taskIds` 为空而任务早就在跑。
+ */
+export type StepTaskIndex = Map<string, readonly string[]>;
+
+/** 建扫描索引的最小任务形状（`planId`/`stepId` 缺一个就不算归属）。 */
+export interface BoundTaskRef {
+	id: string;
+	planId?: string | null;
+	stepId?: string | null;
+}
+
+/**
+ * 任务侧扫描。**显式 `taskIds` 里的任务不算进来**：显式写了就以它为准，
+ * 同一件事不能两头都算（否则一个任务会在两个步骤里各计一次）。
+ */
+export function taskSideIndex(
+	plan: { id: string; steps: readonly DeriveStep[] },
+	tasks: Iterable<BoundTaskRef>,
+): StepTaskIndex {
+	const explicit = new Set<string>();
+	const stepIds = new Set<string>();
+	for (const step of plan.steps) {
+		if (step.id) stepIds.add(step.id);
+		for (const id of step.taskIds ?? []) explicit.add(id);
+	}
+	const index: StepTaskIndex = new Map();
+	for (const task of tasks) {
+		if (task.planId !== plan.id || !task.stepId || !stepIds.has(task.stepId)) continue;
+		if (explicit.has(task.id)) continue;
+		const list = index.get(task.stepId);
+		if (list) (list as string[]).push(task.id);
+		else index.set(task.stepId, [task.id]);
+	}
+	for (const list of index.values()) (list as string[]).sort();
+	return index;
+}
+
+/**
+ * 一步的任务集合（**读侧唯一口径**，派生 / 进度 / tree / 对账都走它）：
+ *  - `taskIds` 非空 → 以它为准（显式写了就是显式说了「这一步就这些任务」）；
+ *  - 空 → 回落任务侧扫描（`task.planId === plan.id && task.stepId === step.id`）；
+ *  - 旧数据只有单个 `taskId` → 按一个元素读。
+ */
+export function stepTaskIds(step: DeriveStep, index?: StepTaskIndex): string[] {
+	if (Array.isArray(step.taskIds) && step.taskIds.length) return step.taskIds;
+	if (step.taskId) return [step.taskId];
+	const scanned = step.id ? index?.get(step.id) : undefined;
+	return scanned ? [...scanned] : [];
 }
 
 /**
@@ -72,9 +128,13 @@ export function inputSignature(taskIds: readonly string[], statuses: TaskStatusL
  *
  * 事实比判断强：任务还在跑时，谁判 accepted 都不能把它变成 done——那是把没干完的活写进历史。
  */
-export function deriveStepStatus(step: DeriveStep, statuses: TaskStatusLookup): PlanStepStatus {
+export function deriveStepStatus(
+	step: DeriveStep,
+	statuses: TaskStatusLookup,
+	index?: StepTaskIndex,
+): PlanStepStatus {
 	const judgment = step.acceptance?.state ?? 'pending';
-	const ids = idsOf(step);
+	const ids = stepTaskIds(step, index);
 	if (!ids.length) {
 		if (judgment === 'accepted') return 'done';
 		if (judgment === 'rejected') return 'blocked';
@@ -129,9 +189,13 @@ export interface EffectiveStepStatus {
  * 生效状态。override 命中条件只有一个：`override.basedOn === 当前输入签名`。
  * 不命中就回落到派生值，并标 `overrideStale`——记录留着，方便问「谁什么时候盖过、为什么失效了」。
  */
-export function effectiveStepStatus(step: DeriveStep, statuses: TaskStatusLookup): EffectiveStepStatus {
-	const signature = inputSignature(idsOf(step), statuses);
-	const derived = deriveStepStatus(step, statuses);
+export function effectiveStepStatus(
+	step: DeriveStep,
+	statuses: TaskStatusLookup,
+	index?: StepTaskIndex,
+): EffectiveStepStatus {
+	const signature = inputSignature(stepTaskIds(step, index), statuses);
+	const derived = deriveStepStatus(step, statuses, index);
 	const recorded = step.status ?? 'pending';
 	const override = step.override;
 	if (!override) return { status: derived, recorded, derived, overrideStale: false, signature };
@@ -151,12 +215,21 @@ export interface PlanDerivedStatus {
 	steps: Map<string, EffectiveStepStatus>;
 }
 
-/** 一个计划的所有派生结果；`read` 的并排显示与 tree API 共用。 */
-export function planDerivedStatus(plan: HubPlan, statuses: TaskStatusLookup): PlanDerivedStatus {
+/**
+ * 一个计划的所有派生结果；`read` 的并排显示与 tree API 共用。
+ *
+ * `index` 是任务侧扫描结果（`taskSideIndex`）：不给就只看 `step.taskIds`——
+ * 读路径一定要给，否则 `taskIds` 为空的步骤会一直派生成 pending。
+ */
+export function planDerivedStatus(
+	plan: HubPlan,
+	statuses: TaskStatusLookup,
+	index?: StepTaskIndex,
+): PlanDerivedStatus {
 	const steps = new Map<string, EffectiveStepStatus>();
-	for (const step of plan.steps) steps.set(step.id, effectiveStepStatus(step, statuses));
+	for (const step of plan.steps) steps.set(step.id, effectiveStepStatus(step, statuses, index));
 	const effective = [...steps.values()].map((item) => item.status);
-	const derived = plan.steps.map((step) => deriveStepStatus(step, statuses));
+	const derived = plan.steps.map((step) => deriveStepStatus(step, statuses, index));
 	return {
 		status: derivePlanStatus(effective),
 		recorded: plan.status,
