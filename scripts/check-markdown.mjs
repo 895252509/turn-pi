@@ -1,0 +1,136 @@
+/**
+ * 回归检查：前端 markdown 渲染（web/src/lib/markdown.ts）。
+ *
+ *   node scripts/check-markdown.mjs
+ *
+ * 重点盯两件改过的事：
+ *   1. 表格单元格里的 `\|`（GFM 的字面量竖线）不能被当成分隔符，否则整行比表头多一列；
+ *   2. 代码块右上角的复制按钮结构存在，且复制取回的是源码原文（含 `|` `<` `>` `&`）。
+ *
+ * 渲染器是纯函数，但「原文」这件事只有把 HTML 真的解析一遍才说得清（实体解码、diff 行拆分），
+ * 所以用仓库里已有的 happy-dom 解析产物，不新引依赖。
+ */
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Window } from 'happy-dom';
+
+const repoDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const { renderMarkdown } = await import(join(repoDir, 'web/src/lib/markdown.ts'));
+const { codeBlockSource } = await import(join(repoDir, 'web/src/lib/codeBlock.ts'));
+
+const window = new Window();
+/** 渲染一段 markdown 并解析成 DOM（happy-dom 的实体解码与浏览器一致） */
+function render(source) {
+	const doc = window.document;
+	doc.body.innerHTML = renderMarkdown(source);
+	return doc.body;
+}
+
+let failed = 0;
+let total = 0;
+const check = (ok, message, extra) => {
+	total += 1;
+	if (ok) return;
+	failed += 1;
+	console.error(`FAIL: ${message}${extra === undefined ? '' : ` → ${JSON.stringify(extra)}`}`);
+};
+
+// ---------- 1. 表格里的 `\|`：5 列表格里不能多出一列 ----------
+const tableSource = [
+	'| 编号 | 事项 | 影响面 | 建议做法 | 证据 |',
+	'| --- | --- | --- | --- | --- |',
+	'| K4 | PAUSE 反复恢复没有上限 | 暂停/恢复可以无限循环 | 引擎侧记 `resumeCount` | 未验证：`grep -rn "resumeCount\\|pauseCount" server/` 无命中 |',
+].join('\n');
+const tableDoc = render(tableSource);
+const ths = tableDoc.querySelectorAll('th');
+const tds = tableDoc.querySelectorAll('td');
+const lastCell = tableDoc.querySelector('tbody tr')?.lastElementChild;
+check(ths.length === 5, '表头 5 列', { th: ths.length });
+check(tds.length === 5, '含 `\\|` 的行仍是 5 列（不多出一列）', { td: tds.length });
+check(
+	lastCell?.textContent?.includes('resumeCount|pauseCount') === true,
+	'`\\|` 渲染成字面量竖线（不是两个单元格）',
+	lastCell?.textContent,
+);
+check(lastCell?.textContent?.includes('\\|') !== true, '单元格里不残留反斜杠', lastCell?.textContent);
+check(lastCell?.querySelector('code')?.textContent === 'grep -rn "resumeCount|pauseCount" server/', '行内代码里的竖线也还原成字面量', lastCell?.querySelector('code')?.textContent);
+
+// 反引号里的裸 `|` 也不该把单元格切开（没有反斜杠时同样是一个单元格）
+const codeCellDoc = render(['| a | b |', '| --- | --- |', '| `x|y` | z |'].join('\n'));
+const codeCells = codeCellDoc.querySelectorAll('td');
+check(codeCells.length === 2, '行内代码里的裸 `|` 不切单元格', { td: codeCells.length });
+check(codeCells[0]?.querySelector('code')?.textContent === 'x|y', '裸 `|` 在代码段里原样保留', codeCells[0]?.textContent);
+
+// 真实文档：docs/hub-known-issues.md 的 K4 行必须和表头列数一致
+const knownIssues = readFileSync(join(repoDir, 'docs/hub-known-issues.md'), 'utf8');
+const k4Doc = render(knownIssues);
+const k4Row = [...k4Doc.querySelectorAll('tr')].find((row) => row.textContent?.includes('resumeCount|pauseCount'));
+check(k4Row !== undefined, 'docs/hub-known-issues.md 里找到 K4 行', { found: k4Row !== undefined });
+const k4Cells = k4Row?.querySelectorAll('td').length ?? 0;
+check(k4Cells === 5, 'K4 行渲染为 5 个 td（与表 1 表头一致）', { td: k4Cells });
+check(
+	k4Row?.lastElementChild?.textContent?.includes('resumeCount|pauseCount') === true,
+	'K4 行最后一个 td 里竖线是字面量',
+	k4Row?.lastElementChild?.textContent,
+);
+
+// ---------- 2. 复制按钮：结构 + 原文逐字一致 ----------
+const codeLines = [
+	'const re = /a|b/;',
+	'if (a < b && c > d) console.log("x&y", \'q\');',
+	'const s = `tpl ${a|b}`;',
+];
+const fenceSource = ['```ts', ...codeLines, '```'].join('\n');
+const fenceDoc = render(fenceSource);
+const block = fenceDoc.querySelector('.code-block');
+check(block !== null, '代码块输出 .code-block');
+check(block?.getAttribute('data-lang') === 'ts', '语言标签走 data-lang（CSS ::before 仍画得出）', block?.getAttribute('data-lang'));
+const copyButton = block?.querySelector('button.code-copy');
+check(copyButton !== null, '代码块里有复制按钮结构', copyButton?.outerHTML);
+check(copyButton?.getAttribute('aria-label') === '复制代码', '复制按钮有无障碍名称', copyButton?.getAttribute('aria-label'));
+check(copyButton?.querySelector('.code-copy-label')?.textContent === '复制', '复制按钮带可见文字（反馈位）');
+const copied = block ? codeBlockSource(block) : null;
+check(copied === codeLines.join('\n'), '复制取回源码原文（`|` `<` `>` `&` 与引号逐字一致）', copied);
+
+// 行尾换行：围栏正文最后一行就是最后一行，不额外补 `\n`
+const trailingDoc = render(['```', 'a', ''].join('\n'));
+check(codeBlockSource(trailingDoc.querySelector('.code-block')) === 'a\n', '围栏里的空行保留（行尾换行不多不少）', codeBlockSource(trailingDoc.querySelector('.code-block')));
+
+// diff 代码块：行被拆成 span，复制时要拼回 `\n`，空行还原成空串
+const diffLines = ['--- a/x', '+++ b/x', '@@ -1,2 +1,2 @@', '-a', '+b', ''];
+const diffDoc = render(['```diff', ...diffLines, '```'].join('\n'));
+const diffBlock = diffDoc.querySelector('.code-block');
+check(diffBlock?.querySelectorAll('.diff-line').length === 6, 'diff 代码块按行拆 span', diffBlock?.querySelectorAll('.diff-line').length);
+check(codeBlockSource(diffBlock) === diffLines.join('\n'), 'diff 代码块复制回原文（含空行）', codeBlockSource(diffBlock));
+
+// ---------- 3. 旧行为没变（表格 / 行内代码 / 链接 / 段落） ----------
+const plainTable = render(['| a | b |', '| --- | --- |', '| 1 | 2 |'].join('\n'));
+check(
+	plainTable.innerHTML ===
+		'<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>',
+	'普通 2 列表格输出不变',
+	plainTable.innerHTML,
+);
+const inlineDoc = render('用 `npm run build:web` 构建，**粗体** 和 ~~删除~~ 都在');
+check(
+	inlineDoc.innerHTML === '<p>用 <code>npm run build:web</code> 构建，<strong>粗体</strong> 和 <del>删除</del> 都在</p>',
+	'行内代码 / 粗体 / 删除线输出不变',
+	inlineDoc.innerHTML,
+);
+const linkDoc = render('看 [文档](https://example.com/a?b=1&c=2) 与 `a<b>`');
+check(
+	linkDoc.innerHTML ===
+		'<p>看 <a href="https://example.com/a?b=1&amp;c=2" target="_blank" rel="noreferrer">文档</a> 与 <code>a&lt;b&gt;</code></p>',
+	'链接与代码段转义不变',
+	linkDoc.innerHTML,
+);
+const escapedDoc = render('| a | b |\n| --- | --- |\n| x \\| y | z |');
+check(escapedDoc.querySelectorAll('td').length === 2, '反引号外的 `\\|` 也是一个单元格', escapedDoc.innerHTML);
+check(escapedDoc.querySelectorAll('td')[0]?.textContent === 'x | y', '反引号外的 `\\|` 还原成字面量', escapedDoc.querySelectorAll('td')[0]?.textContent);
+
+if (failed) {
+	console.error(`markdown check: ${failed} 项失败`);
+	process.exit(1);
+}
+console.log(`markdown check: ok (${total}/${total})`);

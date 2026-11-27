@@ -38,6 +38,7 @@
 		"check:search": "node scripts/check-search.mjs",
 		"check:git-panel": "node scripts/check-git-panel.mjs",
 		"check:diff": "node scripts/check-diff.mjs",
+		"check:markdown": "node scripts/check-markdown.mjs",
 		"check:agent-card": "node scripts/check-agent-card.mjs",
 		"check:agent-spec": "node scripts/check-agent-spec.mjs",
 		"check:shared-sections": "node scripts/check-shared-sections.mjs",

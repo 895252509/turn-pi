@@ -1,11 +1,15 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { installCodeCopy } from './lib/codeCopy';
 import { migrateLegacyStorageKeys } from './lib/legacyStorage';
 import { dismissSplash } from './lib/splash';
 
 // 改名前的老键（pi-webchat-*）迁到 turnpi-*，必须在任何读取本地设置的模块跑之前。
 migrateLegacyStorageKeys();
+
+// 代码块复制按钮：markdown 渲染产物里只有结构，事件在这里挂一次全局委托。
+installCodeCopy();
 
 // Tailwind/shadcn 在前；app.css 是旧站样式，保持原样（不加 layer，优先级最高）。
 import './styles/tailwind.css';
