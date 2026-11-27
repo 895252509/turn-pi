@@ -3369,7 +3369,15 @@ for (let i = 1; i <= 6; i++) {
 	longHistory.push({ role: 'assistant', text: `补充 ${i}`, durationMs: 1000, completedAt: now - (7 - i) * 24 * 60 * 60 * 1000 });
 }
 baseStats.history = longHistory;
+// 会话 tab 按会话记忆：sess-1 前面停在过「轨迹」，切回它就应该恢复到轨迹
+// （tab 状态现在按 sessionId 存 localStorage，不再是整个组件的单一 state）
 $('.session-row:not(.archived) .session-open')?.click();
+await waitFor('切回会话恢复它自己的 tab', () => $('#tab-trajectory')?.getAttribute('aria-selected') === 'true');
+assert($('#tab-trajectory')?.getAttribute('aria-selected') === 'true', '切回会话按它自己的缓存恢复 tab（轨迹）');
+assert($('#messages')?.hidden === true, '恢复轨迹 tab 时消息区隐藏');
+// 下面验的是消息区与轮次导航，先显式切回对话（这一步也会把 sess-1 的缓存写成对话）
+$('#tab-chat')?.click();
+await waitFor('切回对话 tab', () => $('#messages')?.hidden === false);
 await waitFor('长历史重绘', () => text('.messages').includes('历史问题 6'));
 assert($$('.turn-stats').length === 6, '每轮状态条从历史持久化');
 assert(text('.msg.assistant .turn-stats').includes('第 1 轮'), '历史状态条显示轮次');

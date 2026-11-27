@@ -733,6 +733,13 @@ export interface ChatStore {
 	/** 可选 AgentTemplate（CARD）列表；选中的那个会跟着新会话建会话 */
 	agents: AgentSummary[];
 	agentTemplateId: string | null;
+	/**
+	 * 当前**已打开会话**绑定的 AgentTemplate（来自 stats.templateId）。
+	 * 三态：`undefined` = 还没拿到完整 stats（别下结论）；`null` = 没绑卡（环境工具集）；
+	 * 字符串 = 卡 id。切换会话时故意不重置：宁可短暂显示上一张卡的名字，
+	 * 也不要先闪一下「环境工具集」再跳回真名字。
+	 */
+	sessionTemplateId: string | null | undefined;
 
 	busy: boolean;
 	connection: 'idle' | 'on' | 'off';
@@ -852,7 +859,13 @@ export interface ChatStore {
 	refreshConversation: () => Promise<void>;
 	loadOlderHistory: () => Promise<boolean>;
 	loadHistoryUntilTurn: (turnIndex: number) => Promise<boolean>;
-	applyStats: (stats: ChatStats) => void;
+	/**
+	 * 合并一份 stats。
+	 *
+	 * `partial: true` 表示这一帧不完整（SSE 流式帧只有计数；会话快照阶段也没有
+	 * 会话绑定的 templateId），这类帧不许覆盖「会话绑定的 agent 卡」。
+	 */
+	applyStats: (stats: ChatStats, options?: { partial?: boolean }) => void;
 	loadModels: () => Promise<void>;
 	loadWorkspaces: () => Promise<void>;
 	reloadWorkspaces: () => Promise<void>;
@@ -1035,6 +1048,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 	sessionCodemode: 'auto',
 	agents: [],
 	agentTemplateId: storage.get(AGENT_KEY) ?? null,
+	sessionTemplateId: undefined,
 
 	busy: false,
 	connection: 'idle',
@@ -1221,7 +1235,8 @@ export const useStore = create<ChatStore>((set, get) => ({
 		}
 		if (seq !== sessionSwitchSeq) return;
 		if (snapshot) {
-			get().applyStats(snapshot);
+			// 快照只给标题/轮次/上下文这些轻量字段，没有 templateId：按不完整帧合并
+			get().applyStats(snapshot, { partial: true });
 			set({ avgTps: snapshot.lastTps ?? null, busy: Boolean(snapshot.busy ?? summary?.busy) });
 		} else {
 			// 快照不可用时退回旧路径：一次把 stats + 历史都拿回来。
@@ -1540,7 +1555,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 		}
 	},
 
-	applyStats: (stats) => {
+	applyStats: (stats, options) => {
 		if (!stats?.model && !stats?.sessionId) return;
 		const usage = stats.usage ?? {};
 		const busy = get().busy;
@@ -1573,6 +1588,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 			thinking: stats.thinkingLevel ?? previous.thinking,
 			thinkingLevels: stats.thinkingLevels?.length ? stats.thinkingLevels : previous.thinkingLevels,
 			tools: stats.tools ?? [],
+			// 会话绑定的 agent 卡：templateId 只在完整 stats 里（流式帧只有计数，快照阶段还没有），
+			// 不完整的帧别拿它覆盖，否则名字会先掉回「环境工具集」再跳回来。
+			...(options?.partial ? {} : { sessionTemplateId: stats.templateId ?? null }),
 			// 服务端会话的策略：只读展示（会话内不允许改，否则掉缓存）
 			...(stats.codemode ? { sessionCodemode: stats.codemode } : {}),
 			...(stats.assemblyDrift !== undefined ? { assemblyDrift: stats.assemblyDrift } : {}),
@@ -2795,7 +2813,8 @@ export const useStore = create<ChatStore>((set, get) => ({
 			const payload = parseFrame((event as MessageEvent).data);
 			const stats = payload?.stats ?? payload;
 			if (!stats?.sessionId && !stats?.model) return;
-			get().applyStats(stats as ChatStats);
+			// 流式帧只带计数：标记 partial，别让它把会话绑定的卡（templateId）清掉
+			get().applyStats(stats as ChatStats, { partial: true });
 		});
 
 		es.addEventListener('credential_request', (event) => {

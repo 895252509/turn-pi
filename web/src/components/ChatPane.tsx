@@ -7,10 +7,48 @@ import { GitRepoView } from '@/components/GitRepoView';
 import { MessageList } from '@/components/MessageList';
 import { TrajectoryView } from '@/components/TrajectoryView';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { storage } from '@/lib/api';
 import { useStore } from '@/lib/store';
 import { tabRepos } from '@/lib/git-tabs';
 
 type ChatView = 'chat' | 'trajectory' | 'git' | 'git-add';
+
+/**
+ * 每个会话记住自己最后停的 tab。
+ *
+ * 键：`turnpi:chat-view:<sessionId>`；还没落库的新对话共用一个 `new` 槽位。
+ * 值：`{ view, gitKey }`——git tab 是“每个仓库一个”，只记 `git` 不记是哪个仓库
+ * 就恢复不回去。
+ */
+const CHAT_VIEW_PREFIX = 'turnpi:chat-view:';
+const NEW_CHAT_KEY = 'new';
+
+interface ChatViewMemory {
+	view: ChatView;
+	gitKey: string | null;
+}
+
+function chatViewKey(sessionId: string | null): string {
+	return `${CHAT_VIEW_PREFIX}${sessionId ?? NEW_CHAT_KEY}`;
+}
+
+/** 缓存坏了 / 换了版本 / 值不合法：一律当作没记过，回落对话。 */
+function readChatViewMemory(sessionId: string | null): ChatViewMemory | null {
+	try {
+		const raw = storage.get(chatViewKey(sessionId));
+		if (!raw) return null;
+		const parsed = JSON.parse(raw) as Partial<ChatViewMemory> | null;
+		const view = parsed?.view;
+		if (view !== 'chat' && view !== 'trajectory' && view !== 'git' && view !== 'git-add') return null;
+		return { view, gitKey: typeof parsed?.gitKey === 'string' ? parsed.gitKey : null };
+	} catch {
+		return null;
+	}
+}
+
+function saveChatViewMemory(sessionId: string | null, view: ChatView, gitKey: string | null): void {
+	storage.set(chatViewKey(sessionId), JSON.stringify({ view, gitKey } satisfies ChatViewMemory));
+}
 
 /** tab 的 DOM id 不能带 `/` `:` 这些字符。 */
 function gitTabId(key: string): string {
@@ -48,9 +86,9 @@ export function ChatPane() {
 
 	const [editing, setEditing] = useState(false);
 	const [draft, setDraft] = useState('');
-	const [view, setView] = useState<ChatView>('chat');
+	const [view, setViewState] = useState<ChatView>(() => readChatViewMemory(sessionId)?.view ?? 'chat');
 	/** 当前选中的 Git tab（每个仓库一个） */
-	const [gitKey, setGitKey] = useState<string | null>(null);
+	const [gitKey, setGitKey] = useState<string | null>(() => readChatViewMemory(sessionId)?.gitKey ?? null);
 	const cancelled = useRef(false);
 	// 只有 git 工作区才有 Git tab；切到别的工作区时自动退回对话
 	const gitAvailable = workspace?.kind === 'git';
@@ -63,8 +101,37 @@ export function ChatPane() {
 	// 会话跑在隔离工作树里时只留工作树那条分支 tab（见 lib/git-tabs.ts），「＋」也一起隐藏
 	const { repos: gitRepos, worktreeOnly } = tabRepos(panelRepos, worktreeId);
 	const activeRepo = gitRepos.find((repo) => repo.key === gitKey);
+	// 恢复出来的 tab 可能已经不存在了（换工作区 / 登记被移除 / 会话改绑工作树）：
+	// 这里就是“校验该 tab 还在”的唯一地点，不在了就渲染对话，绝不会有空白区。
 	const activeView: ChatView =
-		view === 'git' && !activeRepo ? 'chat' : view === 'git-add' && !gitAvailable ? 'chat' : view;
+		view === 'git' && !activeRepo
+			? 'chat'
+			: view === 'git-add' && (!gitAvailable || worktreeOnly)
+				? 'chat'
+				: view;
+
+	/**
+	 * 切 tab 就在**点击这一刻**写这个会话的缓存。
+	 *
+	 * 故意不用 effect 监听 view 去写：会话切换时 effect 会拿到“上一帧的 view”
+	 * 配上“新会话的 sessionId”，把 A 的 tab 记到 B 头上（典型 bug）。
+	 */
+	const setView = (next: ChatView, nextGitKey: string | null = gitKey) => {
+		setViewState(next);
+		setGitKey(nextGitKey);
+		saveChatViewMemory(sessionId, next, nextGitKey);
+	};
+
+	// 会话切换：按该会话**自己**的缓存恢复；没有缓存就是 chat。
+	const restoredFor = useRef<string | null>(null);
+	useEffect(() => {
+		const key = chatViewKey(sessionId);
+		if (restoredFor.current === key) return;
+		restoredFor.current = key;
+		const memory = readChatViewMemory(sessionId);
+		setViewState(memory?.view ?? 'chat');
+		setGitKey(memory?.gitKey ?? null);
+	}, [sessionId]);
 
 	useEffect(() => {
 		if (!gitAvailable) return;
@@ -72,8 +139,11 @@ export function ChatPane() {
 	}, [gitAvailable, workspaceId, worktreeId, loadGitPanel]);
 
 	// 新建会话会换 clientId：无论当前停在轨迹还是 Git tab，都回到对话起始页。
+	// 首屏那个 clientId 不算「新建」，否则刷新页面会把刚恢复的 tab 又打回对话。
+	const bootClientId = useRef(clientId);
 	useEffect(() => {
-		setView('chat');
+		if (clientId === bootClientId.current) return;
+		setView('chat', null);
 		setEditing(false);
 	}, [clientId]);
 
@@ -292,8 +362,7 @@ export function ChatPane() {
 									className={`chat-tab chat-tab-git${activeView === 'git' && activeRepo?.key === repo.key ? ' active' : ''}`}
 									title={`${repo.rel || repo.path}（${repo.branch ?? '未知分支'}）`}
 									onClick={() => {
-										setGitKey(repo.key);
-										setView('git');
+										setView('git', repo.key);
 									}}
 								>
 									<GitBranch aria-hidden="true" />
@@ -324,8 +393,7 @@ export function ChatPane() {
 			{activeView === 'git-add' ? (
 				<GitAddView
 					onAdded={(key) => {
-						setGitKey(key);
-						setView('git');
+						setView('git', key);
 					}}
 				/>
 			) : null}

@@ -39,8 +39,13 @@ function diffLineClass(line: string): string {
 }
 
 function renderDiffLines(lines: string[]): string {
+	// 空行留一个空格撑行高，但打上 data-empty，复制时才会还原成真正的空行（见 lib/codeCopy.ts）
 	return lines
-		.map((line) => `<span class="diff-line ${diffLineClass(line)}">${line ? escape(line) : ' '}</span>`)
+		.map((line) =>
+			line
+				? `<span class="diff-line ${diffLineClass(line)}">${escape(line)}</span>`
+				: `<span class="diff-line ${diffLineClass(line)}" data-empty="1"> </span>`,
+		)
 		.join('');
 }
 
@@ -89,13 +94,52 @@ const isHr = (line: string) => /^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line);
 const isTableRow = (line: string) => /^\s*\|.*\|\s*$/.test(line);
 const isTableSeparator = (line: string) => /^\s*\|?[\s:|-]+\|[\s:|-]*\s*$/.test(line) && line.includes('-');
 
+/**
+ * 按**未转义**的 `|` 切表格单元格。
+ *
+ * GFM 里 `\|` 是单元格内的字面量竖线（反引号代码段里的也一样）：拆分时它不能当分隔符，
+ * 拆完再还原成 `|`。之前直接 `split('|')`，`docs/hub-known-issues.md` 的 K4 行
+ * `grep -rn "resumeCount\|pauseCount" server/` 就被切成两半，整行比表头多出一列。
+ *
+ * 行首 / 行尾的裸 `|` 仍然只是表格边界，不是空单元格；`\\|`（转义的反斜杠 + 分隔符）照旧按分隔符处理。
+ */
 function splitCells(line: string): string[] {
-	return line
-		.trim()
-		.replace(/^\|/, '')
-		.replace(/\|$/, '')
-		.split('|')
-		.map((cell) => cell.trim());
+	const text = line.trim();
+	const cells: string[] = [];
+	let cell = '';
+	// 反引号内的 `|` 也不切：`` `a|b` `` 是一个单元格
+	let inCode = false;
+	let i = 0;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === '\\') {
+			let run = 1;
+			while (text[i + run] === '\\') run += 1;
+			if (text[i + run] === '|' && run % 2 === 1) {
+				// 奇数颗反斜杠：最后一颗转义竖线 → 字面量 `|`
+				cell += '\\'.repeat(run - 1) + '|';
+				i += run + 1;
+				continue;
+			}
+			cell += text.slice(i, i + run);
+			i += run;
+			continue;
+		}
+		if (ch === '`') inCode = !inCode;
+		if (ch === '|' && !inCode) {
+			cells.push(cell);
+			cell = '';
+			i += 1;
+			continue;
+		}
+		cell += ch;
+		i += 1;
+	}
+	cells.push(cell);
+	// 行首 / 行尾的裸 `|` 是边界（切出来正好是个空串单元格），不是真单元格
+	if (text.startsWith('|') && cells.length && cells[0].trim() === '') cells.shift();
+	if (text.endsWith('|') && cells.length && cells[cells.length - 1].trim() === '') cells.pop();
+	return cells.map((item) => item.trim());
 }
 
 export function renderMarkdown(source: string, options?: MarkdownOptions): string {
@@ -127,8 +171,12 @@ export function renderMarkdown(source: string, options?: MarkdownOptions): strin
 			const body = diff
 				? renderDiffLines(buffer)
 				: escape(buffer.join('\n'));
+			// 复制按钮是纯结构，事件走 lib/codeCopy.ts 的全局委托（正文 / 预览 / 技能文档共用一份）
 			out.push(
-				`<div class="code-block${diff ? ' code-diff' : ''}"${lang ? ` data-lang="${escape(lang)}"` : ''}><pre><code>${body}</code></pre></div>`,
+				`<div class="code-block${diff ? ' code-diff' : ''}"${lang ? ` data-lang="${escape(lang)}"` : ''}>` +
+					'<button type="button" class="code-copy" aria-label="复制代码" title="复制代码">' +
+					'<span class="code-copy-label">复制</span></button>' +
+					`<pre><code>${body}</code></pre></div>`,
 			);
 			continue;
 		}
