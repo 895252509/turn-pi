@@ -23,6 +23,12 @@
  *   9. recoverInterruptedTasks / reconcileTasks 都不动 paused；
  *  10. 状态机：paused → done 直接 E_TRANSITION。
  *
+ * K5（结构化回执）另锁三条（11–13），全部按字段判断，**不靠中文正则**：
+ *  11. 三个分支的回执 `status` 分别是 `pause-requested` / `paused` / `already`，
+ *      `pauseRequestedAt` / `pausedAt` 取自任务 JSON 原值（没有就是 null，不是 0）；
+ *  12. hub_pause 工具回执 = 中文句子 + 一行结构化 JSON（`{` 开头），两者都在；
+ *  13. hub_status 查单个任务能读到 `pauseRequestedAt=` / `pausedAt=` 两个字段。
+ *
  * 退出码：断言失败 → 1。
  */
 
@@ -48,6 +54,8 @@ const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubMetrics = await import(join(root, 'server/hub/metrics.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
+const hubTools = await import(join(root, 'server/hub-tools.ts'));
+const hubTaskView = await import(join(root, 'server/hub/task-view.ts'));
 
 const failures = [];
 let passed = 0;
@@ -82,6 +90,15 @@ async function waitFor(fn, timeout = 2000) {
 		if (Date.now() - start > timeout) throw new Error('等待超时');
 		await new Promise((done) => setTimeout(done, 10));
 	}
+}
+
+/** 工具回执里的结构化行：单独一行、以 `{` 开头（中文句子在同一条结果里，人读用）。 */
+function pauseReceiptLine(result) {
+	const body = result?.content?.[0]?.text;
+	assert.equal(typeof body, 'string', '工具结果里没有文本');
+	const line = body.split('\n').find((item) => item.startsWith('{'));
+	assert.ok(line, `回执里没有结构化 JSON 行：${body}`);
+	return JSON.parse(line);
 }
 
 /* ------------------------------ 假会话层 ------------------------------ */
@@ -173,10 +190,17 @@ await ok('hub_pause 在 running 上：不改 status、写 pauseRequestedAt、注
 	);
 	assert.equal(result.already, false);
 	assert.equal(result.injected, true, '会话在跑 → 应该注入停止指令');
-	assert.equal(result.status, 'running', '状态由系统写：这一步不该改 status');
+	assert.equal(result.taskStatus, 'running', '状态由系统写：这一步不该改 status');
+	// K5：回执三态与两个时间戳（全部取自任务 JSON 原值）。
+	assert.equal(result.status, 'pause-requested', '当场在跑 → 只登记请求');
+	assert.ok(result.pauseRequestedAt > 0, '回执要带 pauseRequestedAt');
+	assert.equal(result.pausedAt, null, '还没冻结：pausedAt 必须是 null，不许用 0 冒充');
+	assert.equal(result.reason, '检查点：等人力决定');
 	const after = await hubStore.getTask(spawned.taskId);
 	assert.equal(after.status, 'running');
 	assert.ok(after.pauseRequestedAt > 0, 'pauseRequestedAt 要有值');
+	assert.equal(result.pauseRequestedAt, after.pauseRequestedAt, '回执时间戳 = 任务 JSON 原值');
+	assert.equal(result.pausedAt, after.pausedAt);
 	assert.equal(after.pauseReason, '检查点：等人力决定');
 	assert.equal(after.pausedAt, null, '还没冻结，pausedAt 仍是 null');
 	assert.equal(spawnedChat.aborts, 0, '暂停不许 abort 正在进行的调用');
@@ -184,6 +208,19 @@ await ok('hub_pause 在 running 上：不改 status、写 pauseRequestedAt、注
 	assert.equal(steer.mode, 'steer', '停止指令走 steer，不打断当前轮');
 	assert.ok(steer.text.includes('主脑要求暂停') && steer.text.includes('检查点：等人力决定'), steer.text);
 	assert.equal(spawnedChat.prompts.length, initialPrompts + 1, '只注入一条停止指令');
+});
+
+await ok('已请求、还没停稳时再调：status=already、时间戳不变、不重复注入', async () => {
+	const before = spawnedChat.prompts.length;
+	const result = await hubSpawn.pauseTask({ task: spawned.taskId, reason: '再来一次' }, { sessionId: 'web-pause' });
+	assert.equal(result.already, true);
+	assert.equal(result.status, 'already', '幂等回执不区分「已暂停」与「已请求」的措辞，只看执行结果');
+	assert.equal(result.taskStatus, 'running', '请求还在等消化：任务仍是 running');
+	assert.equal(result.injected, false, '不重复注入');
+	assert.ok(result.pauseRequestedAt > 0, '保留原来的请求时间戳');
+	assert.equal(result.pausedAt, null, '仍未冻结');
+	assert.equal(result.reason, '检查点：等人力决定', '原因保留第一次的');
+	assert.equal(spawnedChat.prompts.length, before, '幂等调用不该再注入');
 });
 
 await ok('轮次结束回调 → paused（turn-boundary），pausedAt 有值、pauseRequestedAt 清空', async () => {
@@ -224,9 +261,103 @@ await ok('hub_pause 在 paused 上幂等：already、不重复注入、不 abort
 	const before = chats.get(pausedTask.sessionId).prompts.length;
 	const result = await hubSpawn.pauseTask({ task: pausedTask.id, reason: '再来一次' }, { sessionId: 'web-pause' });
 	assert.equal(result.already, true);
-	assert.equal(result.status, 'paused');
+	assert.equal(result.taskStatus, 'paused');
+	// K5：已冻结的回执 = already，两个时间戳取原值（请求标记已清空、冻结时间不被改写）。
+	assert.equal(result.status, 'already');
+	assert.equal(result.injected, false);
+	assert.equal(result.pauseRequestedAt, null, '消化后请求标记是 null');
+	assert.equal(result.pausedAt, pausedTask.pausedAt, '冻结时间戳不许被第二次调用改写');
+	assert.equal(result.reason, '检查点：等人力决定');
 	assert.equal(chats.get(pausedTask.sessionId).prompts.length, before, '幂等调用不该再注入');
 	assert.equal(chats.get(pausedTask.sessionId).aborts, 0);
+});
+
+await ok('当时没在跑 → 当场冻结（ref=pause-request）：status=paused、pausedAt>0、没注入', async () => {
+	const { task, chat } = await runningTask('两轮之间被暂停', 's-idle', { busy: false });
+	const result = await hubSpawn.pauseTask({ task: task.id, reason: '空档期冻结' }, { sessionId: 'web-pause' });
+	assert.equal(result.already, false);
+	assert.equal(result.status, 'paused', '没在跑 = 当场冻结，不是 pause-requested');
+	assert.equal(result.taskStatus, 'paused');
+	assert.equal(result.injected, false, '没在跑就不需要注入 steer');
+	assert.equal(result.pauseRequestedAt, null, '冻结后请求标记清掉');
+	assert.ok(result.pausedAt > 0, 'pausedAt 要有值');
+	assert.equal(result.reason, '空档期冻结');
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'paused');
+	assert.equal(after.pausedAt, result.pausedAt, '回执时间戳 = 任务 JSON 原值');
+	assert.equal(after.history.at(-1).ref, 'pause-request');
+	assert.equal(chat.aborts, 0);
+	assert.equal(chat.prompts.length, 0, '没在跑：不该注入 steer');
+});
+
+await ok('hub_pause 工具回执：中文句子 + 一行结构化 JSON（三个分支都能按字段判）', async () => {
+	const pauseTool = hubTools
+		.createHubTools({ sessionId: 'web-pause', cardKind: 'orchestrator', agentId: 'main' })
+		.find((tool) => tool.name === 'hub_pause');
+	assert.ok(pauseTool, '找不到 hub_pause 工具');
+
+	// ① 正在跑：pause-requested
+	const live = await runningTask('回执：正在跑', 's-receipt', { busy: true });
+	const fresh = await pauseTool.execute('call-1', { task: live.task.id, reason: '回执' });
+	const receipt = pauseReceiptLine(fresh);
+	assert.equal(receipt.taskId, live.task.id);
+	assert.equal(receipt.status, 'pause-requested');
+	assert.equal(receipt.injected, true);
+	assert.ok(receipt.pauseRequestedAt > 0);
+	assert.equal(receipt.pausedAt, null);
+	assert.equal(receipt.reason, '回执');
+	// 中文句子还在（人读），结构化行才是判断依据（按字段，不解析中文）。
+	const body = fresh.content[0].text;
+	assert.equal(body.split('\n').length, 2, '一条中文句子 + 一行 JSON');
+	assert.ok(!body.split('\n')[0].startsWith('{'), '中文句子在前');
+
+	// ① 再调一次：already，时间戳不变、不重复注入
+	const again = pauseReceiptLine(await pauseTool.execute('call-2', { task: live.task.id }));
+	assert.equal(again.status, 'already');
+	assert.equal(again.injected, false);
+	assert.equal(again.pauseRequestedAt, receipt.pauseRequestedAt, '幂等不改时间戳');
+	assert.equal(again.pausedAt, null);
+	assert.equal(live.chat.prompts.length, 1, '第二次不再注入 steer');
+
+	// ② 当时没在跑：paused
+	const idle = await runningTask('回执：空档期', 's-receipt-idle', { busy: false });
+	const frozen = pauseReceiptLine(await pauseTool.execute('call-3', { task: idle.task.id }));
+	assert.equal(frozen.status, 'paused');
+	assert.equal(frozen.injected, false);
+	assert.ok(frozen.pausedAt > 0);
+	assert.equal(frozen.pauseRequestedAt, null);
+
+	// ③ 已经暂停：already（时间戳取原值）
+	const sealed = pauseReceiptLine(await pauseTool.execute('call-4', { task: idle.task.id }));
+	assert.equal(sealed.status, 'already');
+	assert.equal(sealed.injected, false);
+	assert.equal(sealed.pausedAt, frozen.pausedAt, '冻结时间戳不许被改写');
+});
+
+await ok('hub_status 单任务：pauseRequestedAt / pausedAt 两个字段都在，null 就是 null', async () => {
+	const statusTool = hubTools
+		.createHubTools({ sessionId: 'web-pause', cardKind: 'orchestrator', agentId: 'main' })
+		.find((tool) => tool.name === 'hub_status');
+	assert.ok(statusTool, '找不到 hub_status 工具');
+
+	// 冻着的任务：从任务 JSON 原值读到 pausedAt，请求标记已经是 null。
+	const frozenBody = (await statusTool.execute('call-1', { task: pausedTask.id })).content[0].text;
+	assert.ok(frozenBody.includes('pauseRequestedAt=null'), frozenBody);
+	assert.ok(frozenBody.includes(`pausedAt=${pausedTask.pausedAt}`), frozenBody);
+
+	// 从没暂停过的新任务：两个都显示 null（不拿 0 冒充）。
+	const fresh = await hubStore.createTask({ goal: '没暂停过的任务', agent: 'agent-pause', parent });
+	const freshBody = (await statusTool.execute('call-2', { task: fresh.id })).content[0].text;
+	assert.ok(freshBody.includes('pauseRequestedAt=null'), freshBody);
+	assert.ok(freshBody.includes('pausedAt=null'), freshBody);
+
+	// taskView（SSE / UI 那条路）也要带原值，别只给 pausedMs 汇总。
+	const view = hubTaskView.taskView(await hubStore.getTask(pausedTask.id));
+	assert.equal(view.pausedAt, pausedTask.pausedAt);
+	assert.equal(view.pauseRequestedAt, null);
+	const freshView = hubTaskView.taskView(fresh);
+	assert.equal(freshView.pauseRequestedAt, null);
+	assert.equal(freshView.pausedAt, null);
 });
 
 await ok('hub_send 在 paused 上：回 running、pausedMs 累加、注入【恢复】断点摘要', async () => {
@@ -258,6 +389,10 @@ await ok('超时路径（PI_HUB_PAUSE_TIMEOUT_MS=1）：abort 之后落成 pause
 	try {
 		const result = await hubSpawn.pauseTask({ task: task.id, reason: '立刻停' }, { sessionId: 'web-pause' });
 		assert.equal(result.injected, true);
+		// 回执先报「请求已登记」，落到 paused 是超时升级之后的事。
+		assert.equal(result.status, 'pause-requested');
+		assert.equal(result.pausedAt, null);
+		assert.ok(result.pauseRequestedAt > 0);
 	} finally {
 		process.env.PI_HUB_PAUSE_TIMEOUT_MS = previous;
 	}

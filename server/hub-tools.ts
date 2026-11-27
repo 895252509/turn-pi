@@ -13,7 +13,7 @@ import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, pauseTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
-import type { SpawnResult } from './hub/spawn.ts';
+import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
@@ -686,6 +686,24 @@ function text(value: string) {
 	return { content: [{ type: 'text', text: value }], details: undefined };
 }
 
+/**
+ * `hub_pause` 的结构化回执（K5）：调用方按字段判断「请求了没 / 真的冻了没 / 注入了没」，
+ * 不用解析中文也不用手翻会话 jsonl。中文句子照旧放在前面给人读，这一行单独成行、以 `{` 开头，
+ * 取值全部来自 `pauseTask` 带出的任务 JSON 原值。
+ */
+function renderPauseReceipt(result: PauseResult): string {
+	return JSON.stringify({
+		taskId: result.taskId,
+		status: result.status,
+		taskStatus: result.taskStatus,
+		already: result.already,
+		injected: result.injected,
+		pauseRequestedAt: result.pauseRequestedAt,
+		pausedAt: result.pausedAt,
+		...(result.reason ? { reason: result.reason } : {}),
+	});
+}
+
 function emitPlan(type: 'created' | 'updated', plan: PlanView): void {
 	try {
 		deps().emit('hub_plan', { type, plan });
@@ -1100,15 +1118,21 @@ export function createHubTools(host: HubToolHost) {
 			);
 			if (result.already) {
 				return text(
-					result.status === 'paused'
-						? `任务 ${result.taskId} 已经暂停（幂等：没有重复注入）。`
-						: `任务 ${result.taskId} 已经请求过暂停，正在等这一轮停稳；到点没停会自动 abort。`,
+					[
+						result.taskStatus === 'paused'
+							? `任务 ${result.taskId} 已经暂停（幂等：没有重复注入）。`
+							: `任务 ${result.taskId} 已经请求过暂停，正在等这一轮停稳；到点没停会自动 abort。`,
+						renderPauseReceipt(result),
+					].join('\n'),
 				);
 			}
 			return text(
-				result.injected
-					? `已请求暂停 ${result.taskId}：这一轮结束（下一次模型调用前）会冻结；会话保留，恢复用 hub_send。到点没停会自动 abort。`
-					: `任务 ${result.taskId} 当时没有在跑，已直接冻结；会话保留，恢复用 hub_send。`,
+				[
+					result.injected
+						? `已请求暂停 ${result.taskId}：这一轮结束（下一次模型调用前）会冻结；会话保留，恢复用 hub_send。到点没停会自动 abort。`
+						: `任务 ${result.taskId} 当时没有在跑，已直接冻结；会话保留，恢复用 hub_send。`,
+					renderPauseReceipt(result),
+				].join('\n'),
 			);
 		},
 	};
@@ -1166,7 +1190,7 @@ export function createHubTools(host: HubToolHost) {
 			if (id) {
 				const task = await getTask(id);
 				if (!task) throw new Error(`任务不存在：${id}`);
-				return text(renderStatus([task]));
+				return text(renderStatus([task], { detail: true }));
 			}
 			return text(renderStatus(await listTasks({ limit: 20 })));
 		},
