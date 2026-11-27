@@ -34,6 +34,10 @@ export interface TaskView {
 	activeMs: number;
 	/** 累计冻结毫秒（P2d1）：UI 用它把暂停那段从墙钟里扣掉；旧后端没有这个字段。 */
 	pausedMs: number;
+	/** 待消化的暂停请求时间戳（K5）：null = 没什么在等消化；原值，不是时长。 */
+	pauseRequestedAt: number | null;
+	/** 真正冻结的墙钟（K5）：null = 当前不在冻结；恢复时用它累加 `pausedMs`。 */
+	pausedAt: number | null;
 	budget: { maxMs: number; maxTokens: number };
 	/** 被打回重做的次数（P4-2）。 */
 	rejects: number;
@@ -66,6 +70,8 @@ export function taskView(task: Task): TaskView {
 		error: task.error,
 		activeMs: task.activeMs ?? 0,
 		pausedMs: task.pausedMs ?? 0,
+		pauseRequestedAt: task.pauseRequestedAt ?? null,
+		pausedAt: task.pausedAt ?? null,
 		budget: { ...task.budget },
 		rejects: task.rejects ?? 0,
 		closing: task.closing ? { step: task.closing.step, retries: task.closing.retries } : null,
