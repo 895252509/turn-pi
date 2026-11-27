@@ -48,6 +48,7 @@
 		"check:hub-plan": "node scripts/check-hub-plan.mjs",
 		"check:hub-plan-status": "node scripts/check-hub-plan-status.mjs",
 		"check:hub-plan-tree": "node scripts/check-hub-plan-tree.mjs",
+		"check:hub-plan-projection": "node scripts/check-hub-plan-projection.mjs",
 		"check:hub-plan-close": "node scripts/check-hub-plan-close.mjs",
 		"check:hub-plan-ownership": "node scripts/check-hub-plan-ownership.mjs",
 		"check:hub-auto-sync": "node scripts/check-hub-auto-sync.mjs",
