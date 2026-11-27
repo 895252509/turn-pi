@@ -252,6 +252,14 @@ const TERMINAL: readonly TaskStatus[] = ['done', 'failed', 'cancelled'];
 /** 活班次（还会被推进）：interrupted 不算 —— 进程已经没了。paused 算：班次还在，只是冻着。 */
 const ACTIVE: readonly TaskStatus[] = ['queued', 'running', 'paused', 'waiting', 'blocked', 'exhausted', 'closing'];
 
+/**
+ * 进这些状态时清掉暂停请求（5.1）：它们的共同点是「不在跑」——那一轮的边界永远不会来了，
+ * 留着 `pauseRequestedAt` 就是一个永远消化不掉的请求（实测 `t-mwysx24m-e156` 的 `done` 任务）。
+ * 比 `TERMINAL` 宽：`reported` / `exhausted` / `interrupted` 虽然还能被推回 running，
+ * 但请求登记的是「停在那一次 running 的边界」，跨过这个边界就该作废。
+ */
+const PAUSE_SEALED: readonly TaskStatus[] = ['reported', 'done', 'cancelled', 'failed', 'exhausted', 'interrupted'];
+
 /** 只允许这些边；其余一律 E_TRANSITION（状态机写死，避免「顺手」跳状态）。 */
 const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	// queued → failed 必须留着：建任务之后、起会话之前失败（worktree 建不出来、岗位卡读不到、
@@ -812,6 +820,18 @@ async function transitionNow(
 	// 进终态时先把正在跑的这一轮结算掉：cancel / abort 走不到 turn-settled，漏了这里
 	// activeMs 就停在 0，tokens/分钟 跟着失真。非终态迁移不动它（那一轮还在跑）。
 	const settle = isTerminal(next) && current.turnStartedAt ? settleTurn(current, now) : null;
+	// 离开 paused 却没回 running（取消 / 判死 / 重启打断）：把冻结段并进 pausedMs（5.2）。
+	// 恢复（paused → running）由 `sendToTask` 自己算好随迁移传入，这里不重复累加，
+	// 否则 `pausedMs` 会翻倍、`elapsedMs` 反而被扣穿。
+	const thawed =
+		current.status === 'paused' && next !== 'running' && current.pausedAt
+			? {
+					pausedMs: Math.max(0, (current.pausedMs ?? 0) + Math.max(0, now - current.pausedAt)),
+					pausedAt: null,
+				}
+			: null;
+	// 进收尾态顺手清掉暂停请求与原因（5.1）：不留「永远消化不了的暂停请求」。
+	const sealed = PAUSE_SEALED.includes(next) ? { pauseRequestedAt: null, pauseReason: null } : null;
 	const task: Task = {
 		...current,
 		...patch,
@@ -823,6 +843,8 @@ async function transitionNow(
 		startedAt: next === 'running' && !current.startedAt ? now : current.startedAt,
 		endedAt: isTerminal(next) ? now : null,
 		...(settle ?? {}),
+		...(thawed ?? {}),
+		...(sealed ?? {}),
 	};
 	const saved = await saveTask(task);
 	// 终态写一行效率统计（`metrics.ts` 按 taskId 幂等）；统计写不进去不能挡住状态机。

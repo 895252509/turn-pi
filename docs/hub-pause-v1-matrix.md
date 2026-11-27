@@ -141,11 +141,12 @@ grep -n 't-mwyt1ty5-b43f' runtime/hub/metrics.jsonl | tail -1   # pausedMs":0,"e
 | 依据 | `reconcileTasks` 只处理 `closing` / `running` / `queued`（`server/hub/task-store.ts:886-902`，跳过的判据在 `:893`），`paused` 不在其中；`recoverInterruptedTasks` 只看 `status==='interrupted'`（`:937+`）。`scripts/check-hub-pause.mjs:311` 把「两个恢复函数都不动 paused」钉成了断言 |
 | `pausedMs` 重启后怎么算 | 恢复走 `sendToTask` 的 paused 分支：`pausedMs = 旧值 + (恢复时刻 − pausedAt)`（`server/hub/spawn.ts:833-848`）。所以**停机时长会被算进暂停**：若重启窗口内（不恢复），`pausedMs` 不变；一旦 `hub_send` 在重启后于 `S` 恢复，`pausedMs = S − 1795773574837`。这个公式在 §1 已被真数据验证（176963 = `1795772779856 − 1795772602893`） |
 | `hub_send` 还能不能续 | 按代码：能。`sendToTask` 在 `paused` 时 `registry.open` 同一 sessionId（`spawn.ts:819-830`），会话文件在磁盘上，恢复消息带【恢复】断点摘要。**这条是代码路径预期，未在主实例上真重启验证**（按任务书不自己重启主实例） |
-| 结论 | **有问题（文档/预期层面）**：任务书假设重启会给 paused 补 `interrupted(process-restart)`，实现是「paused 跨越重启保持冻结」。需要主脑决定是改预期还是改实现 |
+| 结论 | **有问题（文档/预期层面）**：任务书假设重启会给 paused 补 `interrupted(process-restart)`，实现是「paused 跨越重启保持冻结」。已定：**保持冻结 = 设计**（不是遗漏），见 `docs/hub-known-issues.md` 的 V1 行 |
 
-注意（留给主脑的现场代价）：`paused` 仍算 `isLive`（`server/hub/task-store.ts:305-308`），
-所以它**占着 `workspace`（`/workspace`）的 shared 串行写权**（`serialWriter` 用 `isLive` 过滤，`spawn.ts:300-308`）。
-核对完请 `hub_cancel`（或 `hub_send` 让它收尾）释放；`workspace` 这个工作区目前没有别人的任务在用。
+注意（实测当时的现场代价，现在已修）：`paused` 仍算 `isLive`（`server/hub/task-store.ts:305-308`），
+当时它**占着 `workspace`（`/workspace`）的 shared 串行写权**（`serialWriter` 曾用 `isLive` 过滤）。
+现在串行写槽改认 `holdsSerialSlot`（`running` / `waiting` / `blocked`），`paused` 不再占槽（K7，见 `docs/hub-known-issues.md`）；
+代价是冻结期间同工作区可能有别人在写，恢复时冲突会报 `E_WORKSPACE_BUSY`。
 
 第二实例验证（不重启主实例，不碰主实例 runtime）：
 
@@ -172,7 +173,10 @@ grep -n 't-mwyt1ty5-b43f' runtime/hub/metrics.jsonl | tail -1   # pausedMs":0,"e
 
 ---
 
-## 5. 额外发现（只记录，未改 `server/**`）
+## 5. 额外发现（实测当时只记录；现已修）
+
+> 下面三条（5.1 / 5.2 / 以及 K7 的串行槽）已在本轮修掉：分支 `pi/turn-pi/ffd3847c`，commit `54a4044`，
+> 条目与回归断言见 `docs/hub-known-issues.md` 的 K7 / K8 / K9。本节保留当时的现场数字，别当成现状。
 
 ### 5.1 pause 请求与「这一轮先交卷」竞态：请求被吞、`pauseRequestedAt` 留在终态任务上
 
@@ -185,13 +189,15 @@ grep -n 't-mwyt1ty5-b43f' runtime/hub/metrics.jsonl | tail -1   # pausedMs":0,"e
 - 影响面：状态机不受影响（`pauseTask` 对终态返回 `E_PAUSE_STATE`），但任务 JSON / UI 会显示一个
   永远消化不掉的暂停请求。最小复现：对一个正在跑最后一步的班次发 `hub_pause`，让 worker 在被 pause 后
   仍然调用 `hub_report`。
-- 这不是本次四条边的结论，只是实测中撞到的边；按任务书只记录，不改码。
+- 这不是本次四条边的结论，只是实测中撞到的边（现在已修：`done` 任务上的 `pauseRequestedAt` / `pauseReason` 会被清成 `null`，见 `docs/hub-known-issues.md` K8）。
 
 ### 5.2 metrics `elapsedMs` 会把「冻结到取消」的那段算成 elapsed
 
 - `t-mwyt1ty5-b43f` 冻结 21679ms（`1795773359451` → `1795773381130`）后直接取消：`pausedMs=0`、`elapsedMs=91928`（= `endedAt−startedAt`）。
-- 口径上 `pausedMs` 只在恢复时累加（`spawn.ts:837`），取消路径不补；所以「冻结后取消」的冻结时长
-  落在 `elapsedMs` 里。是否要补，属于口径决定（与 P10 的 elapsed/wall 起点问题相邻，但不相同）。
+- 口径上 `pausedMs` 当时只在恢复时累加，取消路径不补；所以「冻结后取消」的冻结时长落在 `elapsedMs` 里。
+  口径已经定死并修掉：离开 `paused` 又不回 `running` 时把 `(now − pausedAt)` 并进 `pausedMs`，
+  `elapsedMs = endedAt − startedAt − pausedMs` 不含冻结段（见 `docs/hub-known-issues.md` K9）。取 `elapsedMs`
+  扣冻结、扣排队再看 `startedAt`（P10 的 elapsed/wall 起点问题照旧，两者不相干）。
 
 ---
 

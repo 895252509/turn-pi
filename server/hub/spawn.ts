@@ -11,7 +11,6 @@ import {
 	endTurn,
 	getTask,
 	isActive,
-	isLive,
 	isTerminal,
 	listTasks,
 	markReportNudged,
@@ -298,14 +297,29 @@ async function createAdhocPlan(
 	});
 }
 
-/** 同工作区里正在跑的写任务：有它，就不能再并一个写任务进来。 */
-async function serialWriter(workspaceId: string | null): Promise<Task | undefined> {
+/**
+ * 谁真占着工作区的串行写槽（K7）：只有「随时会接着写」的那几个状态。
+ *
+ *  - `running`：正在写；`waiting` / `blocked`：班次还在，一句 `hub_send` 就回 running；
+ *  - **`paused` 不占槽**：冻结就是「这一轮停在这里等人」，再算它占着槽，槽就被永久钉死了
+ *    —— 孙任务被冻时，主脑既不是派活者（`hub_send` / `hub_cancel` 都是 E_FORBIDDEN），
+ *    谁也放不掉槽（实测 `t-mwyt6gmc-3c2a` 占着 `/workspace`）。
+ *
+ * 故意不直接用 `isLive`：那个判定回答的是「班次还在不在」（防重复派活，paused 必须是 true），
+ * 跟「占不占写权」是两件事，合在一起写就必然出 K7。
+ */
+function holdsSerialSlot(status: TaskStatus): boolean {
+	return status === 'running' || status === 'waiting' || status === 'blocked';
+}
+
+async function serialWriter(workspaceId: string | null, exceptId?: string): Promise<Task | undefined> {
 	return (await listTasks({ limit: 1000 }))
+		.filter((task) => task.id !== exceptId)
 		.filter(
 			(task) =>
 				(task.workspaceId ?? null) === workspaceId && task.isolation.write && task.isolation.mode === 'shared',
 		)
-		.filter((task) => isLive(task.status) || task.status === 'waiting')
+		.filter((task) => holdsSerialSlot(task.status))
 		.sort((a, b) => a.createdAt - b.createdAt)[0];
 }
 
@@ -352,7 +366,7 @@ async function serialHolder(workspaceId: string | null): Promise<Task | undefine
 				(task.workspaceId ?? null) === workspaceId && task.isolation.write && task.isolation.mode === 'shared',
 		)
 		.sort((a, b) => a.createdAt - b.createdAt);
-	return scoped.find((task) => isLive(task.status)) ?? scoped.find((task) => task.status === 'queued');
+	return scoped.find((task) => holdsSerialSlot(task.status)) ?? scoped.find((task) => task.status === 'queued');
 }
 
 async function pumpOne(workspaceId: string | null): Promise<string | null> {
@@ -833,6 +847,18 @@ export async function sendToTask(
 	if (task.status === 'paused') {
 		// 恢复：累加冻结时长，回到 running（会话不重开，模型上下文还在）。
 		// 断点摘要由系统注入——主脑会漏、会写错，恢复后的第一句必须自己带上现场。
+		// K7 的代价：paused 不占串行写槽，冻结期间同一工作区可能已经有别的写任务在跑。
+		// 恢复前现查一次：真有人写着就报冲突、任务继续冻着（不改状态、不抢写），
+		// 否则两个写任务会在同一个共享目录里同时改文件。
+		if (task.isolation.write && task.isolation.mode === 'shared') {
+			const holder = await serialWriter(task.workspaceId ?? null, task.id);
+			if (holder) {
+				throw hubError(
+					'E_WORKSPACE_BUSY',
+					`工作区 ${task.workspaceId ?? '（无）'} 上还有写任务 ${holder.id}（${holder.status}）在推进，先不恢复 ${task.id}：等它结束再 hub_send；要抢写就用 hub_cancel 它。`,
+				);
+			}
+		}
 		const now = Date.now();
 		const pausedMs = Math.max(0, (task.pausedMs ?? 0) + (task.pausedAt ? now - task.pausedAt : 0));
 		const reason = task.pauseReason?.trim() || '未说明';
@@ -955,7 +981,15 @@ export async function settlePause(taskId: string, meta: { ref: string; now?: num
 	const now = meta.now ?? Date.now();
 	clearPauseTimer(taskId);
 	const task = await getTask(taskId);
-	if (!task || task.status !== 'running' || !task.pauseRequestedAt) return null;
+	if (!task) return null;
+	if (task.status !== 'running' || !task.pauseRequestedAt) {
+		// 5.1：请求还没消化任务就走了（worker 收到「停止」先 hub_report）。那一轮的边界不会再来，
+		// 顺手清干净；不然 `done` 任务上永久挂着一个消化不掉的暂停请求。
+		if (task.pauseRequestedAt) {
+			await patchTask(taskId, { pauseRequestedAt: null, pauseReason: null }).catch(() => undefined);
+		}
+		return null;
+	}
 	const paused = await transition(
 		taskId,
 		'paused',

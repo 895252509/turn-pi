@@ -29,6 +29,14 @@
  *  12. hub_pause 工具回执 = 中文句子 + 一行结构化 JSON（`{` 开头），两者都在；
  *  13. hub_status 查单个任务能读到 `pauseRequestedAt=` / `pausedAt=` 两个字段。
  *
+ * 收尾遗漏另锁三条（14–16，V1 实测挖出来的）：
+ *  14. 5.1：请求登记后 worker 先交卷 → 进终态（reported / done / …）时清掉
+ *      `pauseRequestedAt` / `pauseReason`；`settlePause` 遇到非 running 也顺手清；
+ *  15. 5.2：冻结后直接取消 → `pausedMs` 补上冻结段、`pausedAt` 清空，
+ *      `elapsedMs = endedAt − startedAt − pausedMs` 不含冻结段（数字断言）；
+ *  16. K7：`paused` 不占 shared 串行写槽（同工作区能起第二个写任务、队列能提上来），
+ *      但仍是 live；写槽被别人占着时恢复报 `E_WORKSPACE_BUSY`、任务继续冻着。
+ *
  * 退出码：断言失败 → 1。
  */
 
@@ -464,6 +472,183 @@ await ok('状态机：paused → done 直接 E_TRANSITION', async () => {
 	await rejectionCode(() => hubStore.transition(task.id, 'done'), 'E_TRANSITION');
 	const after = await hubStore.getTask(task.id);
 	assert.equal(after.status, 'paused', '失败的迁移不该改状态');
+});
+
+await ok('5.1 请求后先交卷：进终态清掉 pauseRequestedAt / pauseReason（不留消化不掉的请求）', async () => {
+	const { task, chat } = await runningTask('最后一步被叫停但先交卷', 's-report-race', { busy: true });
+	const requested = await hubSpawn.pauseTask({ task: task.id, reason: '检查点' }, { sessionId: 'web-pause' });
+	assert.equal(requested.status, 'pause-requested');
+	assert.ok((await hubStore.getTask(task.id)).pauseRequestedAt > 0);
+
+	// worker 把「停止」当成「先收尾」：直接 hub_report → reported（V1 实测 t-mwysx24m-e156 的现场）。
+	chat.busy = false;
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '做完了', how: 'h', pitfalls: [], tools: [] },
+		{ sessionId: 's-report-race', taskId: task.id },
+	);
+	const reported = await hubStore.getTask(task.id);
+	assert.equal(reported.status, 'reported');
+	assert.equal(reported.pauseRequestedAt, null, '终态不许留暂停请求');
+	assert.equal(reported.pauseReason, null, '原因也一起清掉');
+	assert.equal(reported.pausedAt, null, '暂停没有发生：pausedAt 必须是 null');
+
+	// 轮次边界的 settlePause 再来一次：状态不是 running，不能把它写回去，也不能冻结。
+	assert.equal(await hubSpawn.settlePause(task.id, { ref: 'turn-boundary' }), null);
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'reported', '非 running 不会被 settlePause 冻成 paused');
+	assert.equal(after.pauseRequestedAt, null);
+
+	// 验收路径（reported → closing → done）也不该把请求带回来。
+	await hubStore.transition(task.id, 'closing', {});
+	const done = await hubStore.transition(task.id, 'done', {});
+	assert.equal(done.pauseRequestedAt, null);
+	assert.equal(done.pauseReason, null);
+});
+
+await ok('5.1 收尾态矩阵：exhausted / interrupted / failed / cancelled 都不留请求；blocked 靠 settlePause 清', async () => {
+	for (const next of ['exhausted', 'interrupted', 'failed', 'cancelled']) {
+		const { task } = await runningTask(`收尾态 ${next}`, `s-seal-${next}`, { busy: true });
+		await hubStore.patchTask(task.id, { pauseRequestedAt: Date.now(), pauseReason: '检查点' });
+		const sealed = await hubStore.transition(task.id, next, {});
+		assert.equal(sealed.pauseRequestedAt, null, `${next} 要清掉 pauseRequestedAt`);
+		assert.equal(sealed.pauseReason, null, `${next} 要清掉 pauseReason`);
+	}
+
+	// blocked 不在「进状态就清」的名单里（主脑还能 hub_send 推回 running），
+	// 但收尾时轮次边界的 settlePause 会顺手清：非 running 的请求永远等不到边界。
+	const { task } = await runningTask('交卷认输', 's-report-blocked', { busy: true });
+	await hubSpawn.pauseTask({ task: task.id, reason: '检查点' }, { sessionId: 'web-pause' });
+	await hubSpawn.reportTask(
+		{ outcome: 'blocked', did: '卡住了', how: 'h', pitfalls: [], tools: [] },
+		{ sessionId: 's-report-blocked', taskId: task.id },
+	);
+	assert.equal((await hubStore.getTask(task.id)).status, 'blocked');
+	assert.equal(await hubSpawn.settlePause(task.id, { ref: 'turn-boundary' }), null);
+	const cleaned = await hubStore.getTask(task.id);
+	assert.equal(cleaned.pauseRequestedAt, null, 'settlePause 遇到非 running 也顺手清');
+	assert.equal(cleaned.pauseReason, null);
+	assert.equal(cleaned.pausedAt, null);
+});
+
+await ok('5.2 冻结后直接取消：冻结段并进 pausedMs，elapsedMs 不含冻结（数字对得上）', async () => {
+	const { task } = await runningTask('冻着被取消', 's-freeze-cancel', { busy: false });
+	// 与 V1 实测 t-mwyt1ty5-b43f 同量级：冻了 21679ms 后被取消。
+	const pausedAt = Date.now() - 21_679;
+	await hubStore.patchTask(task.id, { startedAt: pausedAt - 60_000, activeMs: 60_000 });
+	await hubStore.transition(task.id, 'paused', { pausedAt });
+	const cancelled = await hubSpawn.cancelTask(task.id, { sessionId: 'web-pause' });
+	assert.equal(cancelled.status, 'cancelled');
+	assert.equal(cancelled.pausedAt, null, '取消后不该还写着冻结时间戳');
+	assert.equal(cancelled.pausedMs, cancelled.endedAt - pausedAt, 'pausedMs = 取消时刻 − pausedAt');
+	assert.ok(cancelled.pausedMs >= 21_679, `冻结段要补上，实际 ${cancelled.pausedMs}`);
+
+	// metrics 同一口径：elapsedMs = endedAt − startedAt − pausedMs，两段相加等于墙钟。
+	const row = hubMetrics.rowFromTask(cancelled, cancelled.endedAt);
+	assert.equal(row.pausedMs, cancelled.pausedMs);
+	assert.equal(
+		row.elapsedMs,
+		cancelled.endedAt - cancelled.startedAt - cancelled.pausedMs,
+		'elapsedMs 不能再把冻结段算进来',
+	);
+	assert.equal(row.elapsedMs, 60_000, '墙钟 81679ms 扣掉冻结 21679ms 正好 60000ms');
+	assert.equal(row.elapsedMs + row.pausedMs, cancelled.endedAt - cancelled.startedAt, '两段相加 = 墙钟');
+
+	// 落进 metrics.jsonl 的那一行也是结算后的值（修前是 pausedMs=0）。
+	const { rows } = await hubMetrics.readMetrics();
+	const written = rows.find((item) => item.taskId === task.id);
+	assert.ok(written, '进终态要记一行');
+	assert.equal(written.pausedMs, cancelled.pausedMs);
+	assert.equal(written.elapsedMs, cancelled.endedAt - cancelled.startedAt - cancelled.pausedMs);
+});
+
+/* ------------------------------ K7：paused 不占串行写槽 ------------------------------ */
+
+/** K7 用例的假中枢：写岗位（tools 含 bash）+ 非 git 工作区，串行语义走 shared。 */
+function serialHub(state = { git: false }) {
+	const registry = {
+		starts: [],
+		async start(options) {
+			const chat = fakeChat(`s-serial-${registry.starts.length + 1}`, { busy: false });
+			registry.starts.push({ options, chat });
+			return chat;
+		},
+		async open(options) {
+			return chats.get(options?.sessionId) ?? fakeChat(options?.sessionId ?? 's-open');
+		},
+		find(key) {
+			return chats.get(key);
+		},
+	};
+	hubContracts.initHub({
+		registry,
+		wire() {},
+		readCard: async () => ({ id: 'agent-pause-w', kind: 'domain', domain: 'ci', maxActive: 4, tools: ['read', 'bash'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: (id) => (id && !id.startsWith('ws') ? undefined : { id: id ?? 'ws', kind: 'dir', readonly: false }),
+		isGitWorkspace: async () => state.git,
+		isWriteTool: (name) => ['bash', 'edit', 'write'].includes(name),
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	return { registry, state };
+}
+
+await ok('K7 paused 不占串行写槽，但仍是 live；写槽被占时恢复报 E_WORKSPACE_BUSY', async () => {
+	const { registry } = serialHub({ git: false });
+	const caller = { sessionId: 'web-serial', taskId: null, workspaceId: 'ws-k7' };
+
+	const first = await hubSpawn.spawnTask({ goal: '写 A', agent: 'agent-pause-w' }, caller);
+	assert.equal(first.isolation.mode, 'shared');
+	assert.equal(first.isolation.write, true, '夹具要真的是共享目录写任务');
+	// fake chat 当时没在跑 → hub_pause 当场冻结（ref=pause-request）。
+	const pausedResult = await hubSpawn.pauseTask({ task: first.taskId, reason: 'K7' }, { sessionId: 'web-serial' });
+	assert.equal(pausedResult.status, 'paused');
+	const frozen = await hubStore.getTask(first.taskId);
+	assert.equal(frozen.status, 'paused');
+	// 两条判定必须同时成立：不占槽，但仍是 live（不许重复派活）。
+	assert.equal(hubStore.isLive(frozen.status), true, 'paused 仍是 live：同一个活不许再派一次');
+	assert.equal(hubStore.isActive(frozen.status), true, 'paused 仍算活班次，计入每会话子数');
+
+	// 修前：serialHolder 用 isLive 过滤 → 第二个写任务排队（queued=true），槽被永久钉死。
+	const second = await hubSpawn.spawnTask({ goal: '写 B', agent: 'agent-pause-w' }, caller);
+	assert.equal(second.queued, false, 'paused 不该占串行写槽');
+	assert.equal(second.status, 'running');
+	assert.equal(second.isolation.blockedBy, null);
+
+	// paused 期间别人写着：恢复要报冲突，任务继续冻着（不抢写）。
+	const busy = await rejectionCode(
+		() => hubSpawn.sendToTask({ task: first.taskId, text: '继续' }, { sessionId: 'web-serial' }),
+		'E_WORKSPACE_BUSY',
+	);
+	assert.match(busy.message, new RegExp(second.taskId), '报错要说清是谁占着写槽');
+	const stillFrozen = await hubStore.getTask(first.taskId);
+	assert.equal(stillFrozen.status, 'paused', '冲突时任务继续冻着');
+	assert.equal(stillFrozen.pausedAt, frozen.pausedAt, '冻结时间戳不被冲突改写');
+
+	// 写槽空了 → 恢复照常。
+	await hubSpawn.cancelTask(second.taskId, { sessionId: 'web-serial' });
+
+	// 串行队列那条路：blockedBy 指着一个 paused 任务的排队写任务，pump 要能把它提上来。
+	const queued = await hubStore.createTask({
+		goal: '排在暂停任务后面',
+		agent: 'agent-pause-w',
+		parent: { sessionId: 'web-serial', taskId: null },
+		workspaceId: 'ws-k7',
+		isolation: { mode: 'shared', reason: 'K7 用例', write: true, blockedBy: first.taskId },
+	});
+	const startsBefore = registry.starts.length;
+	assert.equal(await hubSpawn.pumpSerialWorkspace('ws-k7'), queued.id, 'paused 不该挡住队列');
+	assert.equal(registry.starts.length, startsBefore + 1);
+	await hubSpawn.cancelTask(queued.id, { sessionId: 'web-serial' });
+
+	const resumed = await hubSpawn.sendToTask({ task: first.taskId, text: '继续把 A 写完' }, { sessionId: 'web-serial' });
+	assert.equal(resumed.status, 'running');
+	const afterResume = await hubStore.getTask(first.taskId);
+	assert.ok(afterResume.pausedMs >= 0);
+	assert.equal(afterResume.pausedAt, null);
+	await hubSpawn.cancelTask(first.taskId, { sessionId: 'web-serial' });
 });
 
 rmSync(dir, { recursive: true, force: true });
