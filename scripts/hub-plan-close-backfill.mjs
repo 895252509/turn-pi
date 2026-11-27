@@ -58,7 +58,7 @@ const TARGETS = [
 ];
 
 /** 派生算法只有一个来源：直接用 server 的纯函数（不重写一份，免得两边漂移）。 */
-const { derivePlanStatus, effectiveStepStatus } = await import(join(root, 'server/hub/plan-derive.ts'));
+const { derivePlanStatus, effectiveStepStatus, taskSideIndex } = await import(join(root, 'server/hub/plan-derive.ts'));
 
 function stamp() {
 	return new Date().toISOString().replace(/[:.]/g, '-');
@@ -109,10 +109,14 @@ function taskIdsOf(step) {
 /**
  * 当下派生值。跟 `plan-store.closePlan()` 用同一套函数：
  * 每步生效值（override 命中用 override，否则派生），再 `derivePlanStatus`。
+ *
+ * 任务集合也走读侧统一口径：`step.taskIds` 非空以它为准，空则回落任务侧扫描
+ * （`task.planId` + `task.stepId`）——否则 spawn 只写任务侧归属的计划会算成 pending。
  */
-function derivedOf(plan, statuses) {
+function derivedOf(plan, statuses, tasks) {
+	const index = taskSideIndex(plan, tasks);
 	const steps = (Array.isArray(plan.steps) ? plan.steps : []).map((step) =>
-		effectiveStepStatus({ ...step, taskIds: taskIdsOf(step) }, statuses).status,
+		effectiveStepStatus({ ...step, taskIds: taskIdsOf(step) }, statuses, index).status,
 	);
 	return derivePlanStatus(steps);
 }
@@ -149,7 +153,8 @@ async function main() {
 		const id = typeof entry.raw?.id === 'string' ? entry.raw.id : entry.name.slice(0, -'.json'.length);
 		byId.set(id, { ...entry, id });
 	}
-	const statuses = statusesOf((await readJsonFiles(tasksDir)).map((entry) => entry.raw));
+	const tasks = (await readJsonFiles(tasksDir)).map((entry) => entry.raw);
+	const statuses = statusesOf(tasks);
 
 	const changes = [];
 	for (const target of TARGETS) {
@@ -162,7 +167,7 @@ async function main() {
 			console.log(`[skip] ${target.id}：已经有 close（${entry.raw.close.outcome}）`);
 			continue;
 		}
-		const derivedAtClose = derivedOf(entry.raw, statuses);
+		const derivedAtClose = derivedOf(entry.raw, statuses, tasks);
 		const close = {
 			outcome: 'done',
 			reason: reasonOf(target.pr),
