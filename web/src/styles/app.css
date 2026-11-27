@@ -733,6 +733,13 @@ body {
 	display: flex; align-items: flex-end; justify-content: flex-end; gap: 7px;
 	min-width: 0;
 }
+/* 当前 agent 卡（只读）：+ 按钮右边的空档。margin-right:auto 把它顶到最左，
+   思考/模型两个胶囊仍然靠右；名字太长就省略号，不撑破输入框。 */
+.composer-card-name {
+	flex: 0 1 auto; min-width: 0; max-width: 36%; margin-right: auto;
+	overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	line-height: 28px; color: var(--muted); font-size: 10.5px;
+}
 .composer-model-switch,
 .composer-thinking-switch {
 	display: flex; align-items: center; gap: 4px;
@@ -2750,6 +2757,7 @@ body.drawer-open { overflow: hidden; }
 	.composer-add { left: 8px; }
 	.composer-switches { left: 54px; right: 54px; bottom: 8px; gap: 6px; }
 	.composer-model-switch, .composer-thinking-switch { height: 32px; padding: 0 8px; font-size: 11.5px; }
+	.composer-card-name { line-height: 32px; font-size: 11.5px; max-width: 30%; }
 	.composer-model-switch { --model-pill-h: 32px; max-width: 42vw; }
 	.composer-model-menu { right: 8px; bottom: 48px; width: min(320px, calc(100vw - 16px)); max-height: min(48vh, 360px); }
 	.composer-thinking-menu { right: 8px; bottom: 48px; width: min(220px, calc(100vw - 16px)); max-height: min(48vh, 360px); }

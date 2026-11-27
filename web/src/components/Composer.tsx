@@ -92,6 +92,9 @@ export function Composer() {
 	const models = useStore((s) => s.models);
 	const model = useStore((s) => s.model);
 	const modelName = useStore((s) => s.modelName);
+	// 输入框下方只读的 agent 卡名字：会话绑定的卡（stats.templateId）+ 下一条新对话选中的卡
+	const sessionTemplateId = useStore((s) => s.sessionTemplateId);
+	const agentTemplateId = useStore((s) => s.agentTemplateId);
 	const setModel = useStore((s) => s.setModel);
 	const thinking = useStore((s) => s.thinking);
 	const thinkingLevels = useStore((s) => s.thinkingLevels);
@@ -418,6 +421,20 @@ export function Composer() {
 	const supportsImages = models.find((item) => item.key === model)?.supportsImages !== false;
 	const canSend = draft.trim().length > 0 || images.length > 0;
 	const stopButton = busy && !canSend;
+	// 卡名：会话已打开就看它自己绑定的卡；还没建会话就看「下一条新对话」会用的卡。
+	// sessionTemplateId === undefined 表示完整 stats 还没到（live 帧不带这个字段）：
+	// 宁可不画这一格，也不要先闪一下「环境工具集」再跳成真卡名。
+	const cardId = sessionId ? sessionTemplateId : agentTemplateId;
+	const cardLabel = sessionId && sessionTemplateId === undefined ? null : cardId || '环境工具集';
+	const cardTitle = sessionId
+		? sessionTemplateId === undefined
+			? '正在读取会话的 agent 卡…'
+			: cardId
+				? `当前会话的 agent 卡：${cardId}（会话内不可改；换卡请新开对话）`
+				: '当前会话没有绑定 agent 卡：按环境工具集装载'
+		: cardId
+			? `下一条新对话使用：${cardId}`
+			: '下一条新对话使用环境工具集';
 	const sendTitle = lockedReason
 		? lockedReason
 		: compacting
@@ -564,6 +581,12 @@ export function Composer() {
 						<Plus aria-hidden="true" />
 					</button>
 					<div className="composer-switches">
+						{/* 只读回显：换卡要新开对话（会话内换工具集/提示词会掉缓存） */}
+						{cardLabel ? (
+							<span className="composer-card-name" title={cardTitle}>
+								{cardLabel}
+							</span>
+						) : null}
 						<button
 							ref={thinkingButtonRef}
 							id="thinking-switch"
