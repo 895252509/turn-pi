@@ -12,7 +12,9 @@
  *   5. `report-hub-metrics.mjs --json` 输出可解析，人读模式不报错；
  *   6. 跑到一半 cancel：进终态前先结算 activeMs（不是 0），缺值显示 `—` 而不是 0.0m / NaN。
  *   7. 根计划维度：`rootPlanIdFor` 沿父链解析（链长 3 / 环 / 父已关闭）、旧行兼容、
- *      子计划的消耗归到根的桶里，报表多一张「按根计划」表。
+ *      子计划的消耗归到根的桶里，报表多一张「按根计划」表；
+ *   8. 5.2：冻结后直接取消 → `pausedMs` 补上冻结段，`elapsedMs = endedAt − startedAt − pausedMs`
+ *      不含冻结段（写进 metrics.jsonl 的那一行也要是结算后的值）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -328,6 +330,26 @@ await ok('cancel 进终态：正在跑的那一轮结算进 activeMs，缺值不
 	const line = human.split('\n').find((text) => text.trim().startsWith('agent-untimed'));
 	assert.ok(line, 'agent-untimed 要有自己一行');
 	assert.ok((line.match(/—/g) ?? []).length >= 3, `tokens/任务、tokens/分钟、active 均值都该是占位符：${line}`);
+});
+
+await ok('5.2 冻结→取消：pausedMs 补上冻结段，elapsedMs 扣掉冻结（数字相加 = 墙钟）', async () => {
+	// 夹具：跑了 90s 的墙钟里，最后 21679ms 是冻结（同 V1 实测 t-mwyt1ty5-b43f），然后被取消。
+	const task = await hubStore.createTask({ goal: '冻着取消', agent: 'agent-freeze', parent, now: nextNow() });
+	await hubStore.transition(task.id, 'running', {}, nextNow());
+	const pausedAt = nextNow();
+	await hubStore.patchTask(task.id, { startedAt: pausedAt - 90_000, activeMs: 90_000 });
+	await hubStore.transition(task.id, 'paused', { pausedAt }, pausedAt);
+	const cancelledAt = pausedAt + 21_679;
+	const cancelled = await hubStore.transition(task.id, 'cancelled', {}, cancelledAt);
+	assert.equal(cancelled.pausedAt, null, '取消后不该还写着冻结时间戳');
+	assert.equal(cancelled.pausedMs, 21_679, '冻结段要并进 pausedMs（修前是 0）');
+
+	const row = JSON.parse(readLines().at(-1));
+	assert.equal(row.taskId, task.id);
+	assert.equal(row.status, 'cancelled');
+	assert.equal(row.pausedMs, 21_679);
+	assert.equal(row.elapsedMs, 90_000, 'elapsedMs = endedAt − startedAt − pausedMs');
+	assert.equal(row.pausedMs + row.elapsedMs, cancelled.endedAt - cancelled.startedAt, '两段相加 = 墙钟');
 });
 
 /* ------------------------------ 根计划维度（E1） ------------------------------ */
