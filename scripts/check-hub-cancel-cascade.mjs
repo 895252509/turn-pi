@@ -29,6 +29,7 @@
  *  14. K11 ③：真实形态 —— B 是 `paused`、父已终态 → 能 cancel，`pausedMs` 按 K9 口径结算；
  *  15. K11 ④：`parent.taskId === null`（顶层会话直派）不算孤儿；
  *  16. K11 ⑤：父任务已不存在也算孤儿；`hub_status` 单任务多渲染一行孤儿提示（只展示，不改状态）。
+ *  17. K11 ⑥：父任务 `interrupted`（进程重启打断）也算孤儿、能收尸；`exhausted` 有意不算（能加时回 running）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -669,6 +670,41 @@ await ok('K11 ⑤父任务已不存在 → 算孤儿；hub_status 单任务多�
 	// 非孤儿不渲染这一行（父任务 reported = 还没结束）。
 	const normalOut = await render(childB2.id);
 	assert.ok(!normalOut.includes('孤儿：'), `父任务没结束就不该说孤儿：${normalOut}`);
+});
+
+await ok('K11 ⑥父任务被进程重启打断（interrupted）→ 仍算孤儿、能收尸；exhausted 有意不算', async () => {
+	// A 崩了（interrupted）：会话跟着没了，B 没人管——这是除 done 之外最典型的孤儿现场。
+	const crashed = await makeTask({ goal: 'A（被重启打断）', workspaceId: 'ws-1', sessionId: 's-parent-crashed' });
+	const childOfCrashed = await makeTask({
+		goal: 'B（A 崩了之后的孙任务）',
+		parentSessionId: 's-parent-crashed',
+		parentTaskId: crashed.id,
+		workspaceId: 'ws-1',
+		sessionId: 's-child-crashed',
+	});
+	await hubStore.transition(crashed.id, 'interrupted');
+	assert.equal((await hubStore.getTask(crashed.id)).status, 'interrupted');
+	assert.equal(hubStore.isTerminal('interrupted'), false, 'interrupted 不在 isTerminal 里，判据不能只认它');
+	assert.equal((await hubSpawn.orphanOf(childOfCrashed))?.parentStatus, 'interrupted', 'interrupted 的父任务「不会再被推进」= 孤儿');
+	assert.equal((await hubSpawn.cancelTask(childOfCrashed.id, caller)).status, 'cancelled');
+
+	// exhausted 有意**不算**孤儿：hub_budget 还能把它加时推回 running，责任链没断。
+	const budget = await makeTask({ goal: 'A（等用户定预算）', workspaceId: 'ws-1', sessionId: 's-parent-budget' });
+	const childOfBudget = await makeTask({
+		goal: 'B（父任务只是等预算）',
+		parentSessionId: 's-parent-budget',
+		parentTaskId: budget.id,
+		workspaceId: 'ws-1',
+		sessionId: 's-child-budget',
+	});
+	await hubStore.transition(budget.id, 'exhausted');
+	assert.equal(await hubSpawn.orphanOf(childOfBudget), null, 'exhausted 不算孤儿（能加时回 running）');
+	await assert.rejects(
+		() => hubSpawn.cancelTask(childOfBudget.id, caller),
+		(error) => error?.code === 'E_FORBIDDEN',
+		'父任务只是等预算，不归主脑取消',
+	);
+	assert.equal((await hubStore.getTask(childOfBudget.id)).status, 'running');
 });
 
 process.stderr.write = originalStderrWrite;
