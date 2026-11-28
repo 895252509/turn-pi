@@ -9,7 +9,13 @@
  *   - 空的 workspace 父目录顺手收掉（非空/失败忽略）；
  *   - 目录真实存在 → 不会被误标 removed（历史 missing 条目回到 ready）。
  *
- * 不连服务、不碰真实工作区：临时 PI_RUNTIME_DIR + 手写 worktrees.json。
+ * 同时锁住 workspace 注册表的回收（K13，见 docs/hub-known-issues.md）：
+ *   - config + root 在 WORKTREE_ROOT 下 + 目录没了 → 行被清；
+ *   - config + root 在其他地方（用户自己的目录）→ 目录没了也**保留**；
+ *   - discovered 的旧口径不回归；
+ *   - removeWorktree 对缺失目录调用后，对应 workspace 行当场消失（不等重启）。
+ *
+ * 不连服务、不碰真实工作区：临时 PI_RUNTIME_DIR + 手写 worktrees.json / workspaces.json。
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,10 +29,10 @@ const worktreeRoot = join(runtimeDir, 'worktrees');
 const registryFile = join(runtimeDir, 'worktrees.json');
 
 process.env.PI_RUNTIME_DIR = runtimeDir;
+process.env.PI_WORKTREE_ROOT = worktreeRoot;
 process.env.PI_WORKTREES_FILE = registryFile;
 process.env.PI_WORKSPACE_DISCOVER = 'none';
 process.env.PI_WORKSPACES_FILE = join(root, 'workspaces.json');
-writeFileSync(process.env.PI_WORKSPACES_FILE, JSON.stringify({ version: 1, workspaces: [] }), 'utf8');
 
 /** 目录会被删掉的那棵：父目录 <root>/<workspace> 是空的，应该被收掉。 */
 const goneParent = join(worktreeRoot, 'ws-gone');
@@ -46,6 +52,48 @@ mkdirSync(join(busyParent, 'wt_busy0002'), { recursive: true });
 /** 历史的 missing 条目但目录回来了：对账后应该回到 ready。 */
 const backPath = join(worktreeRoot, 'ws-back', 'wt_back0001');
 mkdirSync(backPath, { recursive: true });
+
+/**
+ * removeWorktree 的即时回收（K13 ④）：先让目录存在（躲过 initWorktrees 的启动对账），
+ * 对账之后再把目录删掉，模拟「目录被手工 rm 掉、注册表还停在 ready」。
+ */
+const vanishPath = join(worktreeRoot, 'ws-vanish', 'wt_vanish01');
+mkdirSync(vanishPath, { recursive: true });
+
+/** 用户自己登记、但目录暂时不在的目录（模拟挂载盘 / 外置盘没挂上）：不能被自动删。 */
+const userGoneRoot = join(root, 'user-mount');
+
+/** 自动发现的目录消失：既有行为（pruneMissingDiscovered），不能回归。 */
+const discoveredGoneRoot = join(root, 'discovered-gone');
+
+/**
+ * workspace 注册表夹具（K13）：worktree 被删 / 会话归档之后，workspaces.json 里
+ * 「那个目录自己」那条 config 行以前谁都清不掉。清理判据必须收窄成：
+ * `source === 'config'` + root 在 WORKTREE_ROOT 下 + 目录没了。
+ */
+writeFileSync(
+	process.env.PI_WORKSPACES_FILE,
+	JSON.stringify(
+		{
+			version: 1,
+			workspaces: [
+				// ① 幽灵行：hub 自己开的 worktree 目录没了（现场：wt_3c6a9bed / wt_30902d7c）。
+				{ id: 'wt_gone0001', label: 'wt_gone0001', root: gonePath, kind: 'git', source: 'config' },
+				// ② 同样 config、但 root 是用户自己的目录且不在 WORKTREE_ROOT 下：必须保留。
+				{ id: 'user-mount', label: '用户挂载盘', root: userGoneRoot, kind: 'git', source: 'config' },
+				// ③ 目录还在的 worktree 行：不能被误删。
+				{ id: 'wt_live0001', label: 'wt_live0001', root: livePath, kind: 'git', source: 'config' },
+				// ④ discovered 口径不回归。
+				{ id: 'discovered-gone', label: 'discovered gone', root: discoveredGoneRoot, kind: 'dir', source: 'discovered' },
+				// ⑤ removeWorktree 当场回收用：此刻目录还在。
+				{ id: 'wt_vanish01', label: 'wt_vanish01', root: vanishPath, kind: 'git', source: 'config' },
+			],
+		},
+		null,
+		2,
+	),
+	'utf8',
+);
 
 const entry = (id, workspaceId, path, state, extra = {}) => ({
 	id,
@@ -78,6 +126,8 @@ writeFileSync(
 				entry('wt_done0001', 'ws-gone', join(worktreeRoot, 'ws-gone', 'wt_done0001'), 'removed', {
 					removedAt: '2026-02-02T00:00:00.000Z',
 				}),
+				// 目录还在（对账时），之后才被删：给 removeWorktree 的即时回收用。
+				entry('wt_vanish01', 'ws-vanish', vanishPath, 'ready'),
 			],
 		},
 		null,
@@ -89,8 +139,13 @@ writeFileSync(
 const worktrees = await import(join(serverDir, 'worktrees.ts'));
 await worktrees.initWorktrees();
 
+const workspaces = await import(join(serverDir, 'workspaces.ts'));
+await workspaces.initWorkspaces();
+
 let failed = 0;
+let total = 0;
 const check = (ok, message) => {
+	total += 1;
 	if (ok) return;
 	failed += 1;
 	console.error(`FAIL: ${message}`);
@@ -141,9 +196,47 @@ for (const item of worktrees.listWorktrees()) {
 	check(existsSync(item.path), `${item.id} 目录不存在却还挂在列表里`);
 }
 
+const workspaceRows = () =>
+	JSON.parse(readFileSync(process.env.PI_WORKSPACES_FILE, 'utf8')).workspaces;
+
+// 10. K13 ① config + root 在 WORKTREE_ROOT 下 + 目录没了 → 注册表行被回收
+check(
+	!workspaceRows().some((item) => item.id === 'wt_gone0001'),
+	`目录消失的 worktree 工作区行应被回收，实际 ${JSON.stringify(workspaceRows().map((item) => item.id))}`,
+);
+check(!workspaceRows().some((item) => item.root === gonePath), '幽灵行应按 root 也不在文件里');
+
+// 11. K13 ② config + root 不在 WORKTREE_ROOT 下（用户自己的 /tmp 目录）+ 目录没了 → 保留
+check(
+	workspaceRows().some((item) => item.id === 'user-mount'),
+	'用户自己登记的目录即使暂时不存在也不能被自动删',
+);
+
+// 12. 目录还在的 worktree 行不受影响
+check(workspaceRows().some((item) => item.id === 'wt_live0001'), '目录还在的 worktree 工作区行不能被误删');
+
+// 13. discovered 口径不回归：目录消失仍从注册表移除
+check(
+	!workspaceRows().some((item) => item.id === 'discovered-gone'),
+	'discovered 目录消失后仍应从注册表移除',
+);
+
+// 14. K13 ④ removeWorktree 对缺失目录调用后，workspace 行当场消失（不等下次重启）
+check(workspaceRows().some((item) => item.id === 'wt_vanish01'), '前置：wt_vanish01 的 workspace 行应还在');
+rmSync(vanishPath, { recursive: true, force: true });
+await worktrees.removeWorktree('wt_vanish01');
+check(
+	!workspaceRows().some((item) => item.id === 'wt_vanish01'),
+	'removeWorktree 回收缺失目录后，workspaces.json 里对应行应立刻消失',
+);
+check(
+	!workspaces.listWorkspaces().some((item) => item.id === 'wt_vanish01'),
+	'removeWorktree 回收后，内存里的注册表也要同步',
+);
+
 rmSync(root, { recursive: true, force: true });
 if (failed) {
 	console.error(`worktree-reconcile check: ${failed} 项失败`);
 	process.exit(1);
 }
-console.log('worktree-reconcile check: ok (9/9)');
+console.log(`worktree-reconcile check: ok (${total}/${total})`);
