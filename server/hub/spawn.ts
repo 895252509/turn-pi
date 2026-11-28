@@ -1131,11 +1131,31 @@ function pauseIdempotent(task: Task): PauseResult {
 /** `cancelTask` 的返回：任务本身 + 级联统计（P2d2，可选字段，UI / 工具层用来显示「顺带停了几个」）。 */
 export type CancelledTask = Task & { cascade?: CascadeResult };
 
-/** 孤儿事实：派这个班次的**父任务** id + 它的状态（`null` = 那个任务已经不在盘上了）。 */
-export interface OrphanFacts {
-	parentTaskId: string;
-	parentStatus: TaskStatus | null;
-}
+/** 孤儿事实：两种成因分开记，文案各说各的（不给人留「父任务 id 是 null 但说父任务」的歧义）。 */
+export type OrphanFacts =
+	| {
+			/** 派它的**任务**不会再被推进了。 */
+			cause: 'parent-stopped';
+			parentTaskId: string;
+			parentStatus: TaskStatus | null;
+	  }
+	| {
+			/** 派它的**会话**是同角色的另一个（`parent.taskId === null`）：没有父任务，会话自己没了。 */
+			cause: 'session-only';
+			parentTaskId: null;
+			parentStatus: null;
+			parentSessionId: string;
+			parentAgent: string;
+			taskId: string;
+			taskStatus: TaskStatus;
+	  };
+
+/**
+ * 主脑卡的 id：`server/agent-cards.ts` 固定用 `'main'` 解析 `runtime/mainAgent/CARD.md`。
+ * 只有这个角色的会话之间可以互相收尸——执行岗位（`agent-docs` / `agent-turn-pi-core` …）
+ * 各有自己的上级链路，跨会话派活仍按原规则（`E_FORBIDDEN`）。
+ */
+const ORCHESTRATOR_AGENT = 'main';
 
 /**
  * 父任务「**不会再被推进**」的状态（K11 的孤儿判据）。
@@ -1152,29 +1172,57 @@ export interface OrphanFacts {
 const PARENT_STOPPED: readonly TaskStatus[] = ['done', 'failed', 'cancelled', 'interrupted'];
 
 /**
- * 孤儿（K11）：派它的任务已经不会再被推进，派活者会话跟着一起没了，可班次还活着。
+ * 孤儿（K11）：派它的任务（或派它的那个**会话**）已经没了，可班次还活着。
  *
- * 现场：主脑派 A，A 派 B；A `done` 收尾后 A 的会话结束，B 谁的话都不听——
+ * 现场一：主脑派 A，A 派 B；A `done` 收尾后 A 的会话结束，B 谁的话都不听——
  * `cancelTask` / `sendToTask` 都只认 `task.parent.sessionId`，主脑（不是 B 的派活者）
  * 对 B 只能吃 `E_FORBIDDEN`（实测 `t-mwyt6gmc-3c2a`）。
  *
+ * 现场二（第三种形态）：**同一编排角色、不同会话**。`parent = { sessionId: '01a21c5e-…',
+ * taskId: null, agent: 'main' }` —— 它不是孙任务，是另一个 `main` 会话（V1 实测时用
+ * `POST /api/chat {agentId:'main'}` 造的驱动会话）派的活。那个会话结束后，任务同样谁也不管。
+ *
  * 判据（只用盘上的事实，不猜）：
  *  - `parent.taskId` 非 `null`：这个班次是被某个**任务**派出去的，才会出现「爹先走了」；
- *  - 那个任务要么已经查不到（被清理 / 换过 runtime 目录），要么 `status` 在 `PARENT_STOPPED`
+ *    那个任务要么已经查不到（被清理 / 换过 runtime 目录），要么 `status` 在 `PARENT_STOPPED`
  *    里（`done` / `failed` / `cancelled` / `interrupted`）——父班次不会再动了，替它收尸的人也就没了；
- *  - `parent.taskId === null`（顶层会话直派：主脑 / 人在 Hub 页直接开的班次）**不算孤儿**：
- *    那种情况派活者本来就是 caller 自己，没有「爹先走了」这回事，守卫照旧。
+ *  - `parent.taskId === null` 且 `parent.agent` 是**编排角色**（`main`）且 `parent.sessionId` 不是
+ *    调用者：同角色的会话边界不跨人（`hub_cancel` 本来就只有编排卡能调），所以这种「会话直派、
+ *    但派活会话不是本会话」的班次也算孤儿（成因 `session-only`）；
+ *  - 其余 `parent.taskId === null`（本会话直派、或执行岗位自己的会话直派）**不算孤儿**：
+ *    没有「派活者先走了」这条事实依据，守卫照旧（执行岗位的跨会话仍然 `E_FORBIDDEN`）。
  */
-export async function orphanOf(task: Task): Promise<OrphanFacts | null> {
+export async function orphanOf(task: Task, caller: { sessionId: string }): Promise<OrphanFacts | null> {
 	const parentTaskId = task.parent.taskId;
-	if (!parentTaskId) return null;
+	if (!parentTaskId) {
+		// 第三种形态：没有父任务可查，只能从「谁派的」这条事实判——同一编排角色、不同会话。
+		const parentAgent = task.parent.agent;
+		const parentSessionId = task.parent.sessionId;
+		if (parentAgent !== ORCHESTRATOR_AGENT) return null;
+		if (!parentSessionId || parentSessionId === caller.sessionId) return null;
+		return {
+			cause: 'session-only',
+			parentTaskId: null,
+			parentStatus: null,
+			parentSessionId,
+			parentAgent,
+			taskId: task.id,
+			taskStatus: task.status,
+		};
+	}
 	const parent = await getTask(parentTaskId).catch(() => undefined);
 	if (parent && !PARENT_STOPPED.includes(parent.status)) return null;
-	return { parentTaskId, parentStatus: parent?.status ?? null };
+	return { cause: 'parent-stopped', parentTaskId, parentStatus: parent?.status ?? null };
 }
 
 /** 孤儿的一句话提示（`hub_status` 单任务渲染用）：只说事实 + 给处置手段，不改任何状态。 */
 export function orphanNote(orphan: OrphanFacts): string {
+	if (orphan.cause === 'session-only') {
+		// 这个形态**没有父任务**：说清了是「派活会话」，别让人去找一个不存在的 t-xxx。
+		const sid = orphan.parentSessionId;
+		const short = sid.length > 8 ? `${sid.slice(0, 8)}…` : sid;
+		return `孤儿：派活会话 ${short} 不是本会话（同角色 ${orphan.parentAgent} 的另一个会话，任务 ${orphan.taskId} 已 ${orphan.taskStatus}），可以 hub_cancel 收尸`;
+	}
 	const parent = orphan.parentStatus ? `已 ${orphan.parentStatus}` : '已不存在';
 	return `孤儿：父任务 ${orphan.parentTaskId} ${parent}（不归你管，但可以 hub_cancel 收尸）`;
 }
@@ -1183,7 +1231,8 @@ export function orphanNote(orphan: OrphanFacts): string {
  * 取消：先 abort 再落状态；终态幂等返回，不重复写。
  *
  * 谁能取消：**自己派出的班次**，以及**孤儿**（K11，`orphanOf`）——派它的父任务不会再被推进
- * （`done` / `failed` / `cancelled` / `interrupted`，或已不在盘上），派活者会话跟着结束了，
+ * （`done` / `failed` / `cancelled` / `interrupted`，或已不在盘上），或者派它的会话是同角色的
+ * 另一个 `main` 会话（`parent.taskId === null`，`session-only`），派活者会话跟着结束了，
  * 不收尸就没人能收。只放开取消：
  * `sendToTask` 仍然只认派活者（能收尸 ≠ 能接手指挥）。
  *
@@ -1195,7 +1244,7 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	const { registry } = deps();
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	if (task.parent.sessionId !== caller.sessionId && !(await orphanOf(task))) {
+	if (task.parent.sessionId !== caller.sessionId && !(await orphanOf(task, caller))) {
 		throw hubError(
 			'E_FORBIDDEN',
 			'只能取消自己派出的班次：这个班次不是本会话派出的，它的父任务还没结束，不归你管',

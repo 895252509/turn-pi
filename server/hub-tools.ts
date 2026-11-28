@@ -1190,9 +1190,10 @@ export function createHubTools(host: HubToolHost) {
 			if (id) {
 				const task = await getTask(id);
 				if (!task) throw new Error(`任务不存在：${id}`);
-				// 孤儿（K11）：父任务已终态 / 已不在盘上——多渲染一行，说清「不归你管但能收尸」。
+				// 孤儿（K11）：父任务已终态 / 已不在盘上，或派活的是同角色（main）的另一个会话
+				// （parent.taskId === null）——多渲染一行，说清「不归你管但能收尸」。
 				// 纯展示：不据此改状态，也不动守卫（能取消不能发话）。
-				const orphan = await orphanOf(task);
+				const orphan = await orphanOf(task, { sessionId: host.sessionId });
 				const notes = orphan ? new Map([[task.id, orphanNote(orphan)]]) : undefined;
 				return text(renderStatus([task], { detail: true, ...(notes ? { notes } : {}) }));
 			}
