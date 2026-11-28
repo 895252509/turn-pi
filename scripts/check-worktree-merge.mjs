@@ -49,6 +49,7 @@ const hubSpawn = await import(join(serverDir, 'hub/spawn.ts'));
 const hubStore = await import(join(serverDir, 'hub/task-store.ts'));
 const hubClosing = await import(join(serverDir, 'hub/closing.ts'));
 const hubPlans = await import(join(serverDir, 'hub/plan-store.ts'));
+const planDerive = await import(join(serverDir, 'hub/plan-derive.ts'));
 const { renderStatus } = await import(join(serverDir, 'hub/decisions-flow.ts'));
 const workspaces = await import(join(serverDir, 'workspaces.ts'));
 await workspaces.initWorkspaces();
@@ -515,17 +516,19 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 	}
 });
 
-await ok('合并冲突回退：计划重开 develop，并在原 worktree 派冲突任务', async () => {
+await ok('合并冲突回退：冲突任务挂回 develop 步（不改状态），步骤进度由投影决定', async () => {
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-parent', goal: '冲突回退', delivery: 'git' });
-	await hubPlans.updatePlan(plan.id, { step: 'dispatch', status: 'done' });
-	// develop 标 done 要带证据（E_PLAN_EVIDENCE）：这条用例验的是回退，不是证据。
-	await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'done', evidence: ['commit abc1234'] });
-	await hubPlans.updatePlan(plan.id, { step: 'accept', status: 'done' });
-	await hubPlans.updatePlan(plan.id, { step: 'cleanup', status: 'done' });
-	const blocked = await hubPlans.updatePlan(plan.id, { step: 'merge', status: 'blocked', note: 'PR 冲突' });
-	assert.equal(blocked.status, 'blocked');
-	const reopened = await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'running', note: '回退解冲突' });
-	assert.equal(reopened.status, 'active', 'develop 重开 running 后计划要回到 active');
+	// P3 起步骤状态是**投影**（任务事实 + 判断），手写一律 E_PLAN_DERIVED。
+	let denied = null;
+	try {
+		await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'running', note: '回退解冲突' });
+	} catch (error) {
+		denied = error;
+	}
+	assert.equal(denied?.code, 'E_PLAN_DERIVED', '「重开一步」不是改状态：手写必须被拒');
+	assert.match(denied.message, /acceptance=accepted\|rejected/, denied.message);
+	// dispatch 是 main 的步骤：判 accepted 即 done（用判断表达，不写 status）。
+	await hubPlans.updatePlan(plan.id, { step: 'dispatch', acceptance: 'accepted' });
 
 	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
 	// 这个用例需要 registry 把 intoWorktree 原样回显；上面的闭环用例为了模拟
@@ -577,10 +580,27 @@ await ok('合并冲突回退：计划重开 develop，并在原 worktree 派冲�
 	const task = await hubStore.getTask(result.taskId);
 	assert.equal(task.worktreeId, worktree.id, '冲突任务要落在原开发树');
 	assert.equal(task.stage, 'develop');
+	assert.equal(task.planId, plan.id);
+	assert.equal(task.stepId, 'develop', '挂回 develop 步：这就是「重开」的落地方式（改任务归属，不改状态）');
 	assert.match(renderStatus([task]), new RegExp(`worktree=${worktree.id}`));
-	const step = (await hubPlans.getPlan(plan.id)).steps.find((item) => item.id === 'develop');
-	assert.equal(step.status, 'running', 'spawn 不改计划');
+	// spawn 只写任务，不写计划（计划只有一个写者）：盘上还是上次写入时的投影。
+	const reloaded = await hubPlans.getPlan(plan.id);
+	const step = reloaded.steps.find((item) => item.id === 'develop');
+	assert.equal(step.status, 'pending', 'spawn 不改计划');
 	assert.equal(step.taskId, null, 'spawn 不替主脑绑定 taskId');
+	// 读路径按任务事实重投影：这一步在跑 → running（不是手写出来的）。
+	const facts = await hubPlans.planTaskFacts(reloaded);
+	const effective = planDerive.planDerivedStatus(reloaded, facts.statuses, facts.stepIds);
+	assert.equal(effective.steps.get('develop').status, 'running', '任务在跑 → 这一步投影成 running');
+	assert.equal(effective.status, 'active', '有步骤在跑，计划是 active');
+	// merge 冲突只影响 merge 步：develop 在跑时计划不被一起冻住（recomputeStatus 的既有口径）。
+	const conflicted = await hubPlans.updatePlan(plan.id, { step: 'merge', acceptance: 'rejected', reason: 'PR 冲突' });
+	assert.equal(conflicted.steps.find((item) => item.id === 'merge').status, 'blocked');
+	assert.equal(conflicted.status, 'active', '有步骤在跑时 merge blocked 不把计划一起冻住');
+	// 事实比判断强：develop 的任务还在跑，判 rejected 也不能把这一步写成 blocked。
+	const judged = await hubPlans.updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '回退解冲突' });
+	assert.equal(judged.steps.find((item) => item.id === 'develop').status, 'running', '任务在跑时判断不能把步骤改成 blocked');
+	assert.equal(judged.status, 'active');
 	await hubSpawn.cancelTask(result.taskId, { sessionId: 'web-parent' });
 });
 

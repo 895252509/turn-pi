@@ -277,6 +277,12 @@ async function resolvePlanBinding(
  * 固定的两步：`adhoc: true` + `adhocReason`（结构化标记，后来人一眼看得出是自动建的）。
  * 计划只有一步：id 固定 `task`、kind 跟任务 stage 对齐（否则 spawn 自己的 kind/stage 校验会不成立）。
  * `close` 走既有前置：判断已下 + 无 running 任务；不做任何特殊通道。
+ *
+ * **`createdBy.taskId` 故意留空（K14）**：计划不是班次主动排的，是框架替「没填 planId 的琐碎任务」
+ * 补的归属，建计划的是框架、由会话触发。`plan-store.ts` 的所有权守卫拿 `createdBy.taskId` 判
+ * 「班次在不在自己步骤下建计划」——在这里填 任务 id 就是把两种语义塞进一个字段：adhoc 计划
+ * 根本不带 `parentPlanId/parentStepId`，班次派子任务（`caller.taskId` 有值）必然被判越权。
+ * 触发它的任务不丢：`adhocReason` 记着原因，`step.taskIds` 记着这次派出来的任务。
  */
 async function createAdhocPlan(
 	input: SpawnInput,
@@ -291,7 +297,7 @@ async function createAdhocPlan(
 		goal,
 		delivery: facts.delivery,
 		steps: [{ id: ADHOC_STEP_ID, title: `${titles[facts.stage]}（ad-hoc 派活）`, kind: facts.stage, owner: 'worker' }],
-		createdBy: { sessionId: caller.sessionId, taskId: caller.taskId ?? null, agent: caller.agent?.trim() || null },
+		createdBy: { sessionId: caller.sessionId, taskId: null, agent: caller.agent?.trim() || null },
 		context: { workspaceId: facts.workspaceId, isolation: facts.isolation },
 		template: 'adhoc',
 		adhoc: true,

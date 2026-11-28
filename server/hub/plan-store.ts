@@ -827,6 +827,10 @@ function buildSteps(
  * 建计划。工具层还挡了一层身份（只有主脑能调 `hub_plan create`），这里只补**所有权**：
  * 带 `createdBy.taskId` 的班次只能在自己正在执行的步骤下开子计划（`E_PLAN_FORBIDDEN`）；
  * 主脑 / 人（`taskId` 为空）不受这条限制：既能建顶层，也能给任意未关闭的父计划挂子计划。
+ *
+ * **框架自动建的计划不走这条守卫**（K14）：`spawn.ts` 的 `createAdhocPlan` 不记 `createdBy.taskId`
+ * （记成「这个会话建的」）。拿 `taskId` 同时表达「班次主动排计划」和「框架给琐碎任务补归属」，
+ * 会让 adhoc 计划（不带 `parentPlanId/parentStepId`）必撞下面的守卫——两种语义必须分开判。
  */
 export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	await ensurePlansLoaded();
@@ -849,6 +853,7 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		? normalizeCreatedBy(input.createdBy)
 		: { sessionId: parentSessionId, taskId: null, agent: null };
 	// 所有权：班次在开计划时 `createdBy.taskId` 有值（主脑 / 人没有），它只能在自己**正在执行的步骤**下开子计划。
+	// 框架补的 adhoc 计划不带 `createdBy.taskId`（`createAdhocPlan` 记 `null`），所以不在这里被拦。
 	// 先把授权判掉再看目标：否则「拿别的计划去建」会先撞深度 / 扇出，报文指错方向。
 	if (createdBy?.taskId) {
 		const ownTask = await getTask(createdBy.taskId);
