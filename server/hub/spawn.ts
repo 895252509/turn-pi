@@ -17,6 +17,8 @@ import {
 	occupiesSlot,
 	patchTask,
 	recordUsage,
+	// 启动自动续跑（K12）：槽满没拉起来的，在这里补一次（收尾 / 取消 / 暂停都会腾出额度）。
+	retryDeferredResumes,
 	saveTask,
 	settleTurn,
 	startTurn,
@@ -355,6 +357,8 @@ function withWorkspaceGate<T>(workspaceId: string | null, fn: () => Promise<T>):
  * 所以「同一个排队任务起两个会话」和「新任务插队」都不会发生。
  */
 export function pumpSerialWorkspace(workspaceId: string | null): Promise<string | null> {
+	// 顺带补一次「槽满没拉起来的」重启续跑（K12）：这里就是任务收尾腾槽的公共路径。
+	void retryDeferredResumes().catch(() => undefined);
 	return withWorkspaceGate(workspaceId, () => pumpOne(workspaceId)).catch(() => null);
 }
 
@@ -399,8 +403,11 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
 	}
 }
 
-/** 用量与收尾兜底：spawn 和串行队列提上来的任务共用。 */
-function attachTaskLifecycle(task: Task, chat: HubChat): void {
+/**
+ * 用量与收尾兜底：spawn、串行队列提上来的任务、以及启动自动续跑（K12）重开的会话共用。
+ * 导出是为了让组合根把它注入成 `HubDeps.attachTaskSession`（中枢不能 import 这里）。
+ */
+export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	const syncUsage = () => {
 		const stats = chat.stats?.();
 		if (!stats) return;

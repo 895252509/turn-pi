@@ -78,9 +78,9 @@ import { readPlanTree } from './hub/plan-tree.ts';
 import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
-import { ageTasks, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
+import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import { runClosing } from './hub/closing.ts';
-import { HUB_LIMITS, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim } from './hub/task-store.ts';
+import { HUB_LIMITS, autoResumeInterrupted, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim } from './hub/task-store.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
@@ -1691,6 +1691,8 @@ initHub({
 	},
 	isGitWorkspace: (id) => workspaceIsGit(id),
 	isWriteTool: (name) => writeTools.has(name),
+	// 班次会话的轮次钩子：正常派活由 spawn 自己挂，启动自动续跑（K12）重开的会话从这里挂回来。
+	attachTaskSession: (task, chat) => attachTaskLifecycle(task, chat),
 	archiveSession: async (sessionId) => setSessionArchived(sessionId, true),
 	isApprovalPending: (sessionId) => pendingApprovalSessionIds().includes(sessionId),
 	emit: (event, payload) => broadcast('hub', event, payload),
@@ -1704,19 +1706,19 @@ for (const taskId of reconciled.closing) {
 	});
 }
 if (reconciled.interrupted.length) {
-	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断，等待续跑\n`);
+	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断（auto-resume 会拉没交卷的）\n`);
 }
-// 启动归一（只记账、绝不唤醒会话）：已经交过卷的被重启打断 → 补回 reported，
-// 没交卷的一律不碰，续跑由主脑验收时决定。阈值/上限每次启动现读。
+// 启动归一（只记账、绝不唤醒会话）：已经交过卷的被重启打断 → 补回 reported；
+// 阈值/上限每次启动现读。
 const recovered = await recoverInterruptedTasks();
 process.stdout.write(
 	`[hub] 启动归一：reported=${recovered.reported.length} stale=${recovered.stale.length} skipped=${recovered.skipped.length}` +
 		`${recovered.deferred.length ? ` deferred=${recovered.deferred.length}` : ''}` +
 		`${recovered.disabled ? '（PI_HUB_STARTUP_RECOVER=off）' : ''}\n`,
 );
-// 这些被打断、又没有交卷内容的，只列出来：不 hub_send、不 spawn，主脑自己决定续跑还是取消。
+// 这些被打断、又没有交卷内容的，稍后由 autoResumeInterrupted 拉起来接着跑（K12）。
 if (recovered.skipped.length) {
-	process.stdout.write(`[hub] 重启打断且没交卷（不自动处理）：${recovered.skipped.join('、')}\n`);
+	process.stdout.write(`[hub] 重启打断且没交卷（待自动续跑）：${recovered.skipped.join('、')}\n`);
 }
 if (recovered.deferred.length) {
 	process.stdout.write(`[hub] 超出单次启动归一上限、这轮没处理：${recovered.deferred.join('、')}\n`);
@@ -1772,6 +1774,19 @@ try {
 	await initCustomProviders();
 } catch (error) {
 	process.stderr.write(`[providers] 初始化失败：${error instanceof Error ? error.message : String(error)}\n`);
+}
+// 启动自动续跑（K12）：把「干到一半被重启打断」的重开会话 + 一句「续跑」拉起来。
+// 放在凭据 / 自定义 provider 就绪**之后**：续跑会立刻起一轮，模型得能解析出来；
+// 放在 reconcile + recoverInterruptedTasks 之后：有交卷正文的已经被补成 reported，这里只碰没交卷的。
+// 没有配额上限，但尊重 PI_HUB_MAX_LIVE：槽满的等 pump 腾槽后补拉（`retryDeferredResumes`）。
+const autoResumed = await autoResumeInterrupted();
+process.stdout.write(
+	`[hub] 自动续跑：resumed=${autoResumed.resumed.length} deferred=${autoResumed.deferred.length} failed=${autoResumed.failed.length}` +
+		`${autoResumed.notified.length ? ` 主脑核对=${autoResumed.notified.length}` : ''}` +
+		`${autoResumed.disabled ? '（PI_HUB_AUTO_RESUME=off）' : ''}\n`,
+);
+if (autoResumed.interrupted.length) {
+	process.stdout.write(`[hub] 重启打断（auto-resume）：${autoResumed.interrupted.join('、')}\n`);
 }
 // 启动后台刷新工具发现：不阻塞 listen；失败会退回磁盘缓存 / 静态段。
 // 这样"能不能看见扩展工具"不再取决于有没有人打开过 Agent 页。

@@ -6,6 +6,7 @@
  */
 import { hubError } from './util.ts';
 import { initInbox } from './inbox.ts';
+import type { Task } from './task-store.ts';
 
 /* ------------------------------ 运行时（S2） ------------------------------ */
 
@@ -61,6 +62,15 @@ export interface HubDeps {
 	isGitWorkspace?(id?: string): Promise<boolean>;
 	isWriteTool(name: string): boolean;
 	isApprovalPending(sessionId: string): boolean;
+	/**
+	 * 给班次会话挂轮次钩子（`spawn.ts` 的 `attachTaskLifecycle`）：turn / settled 记账、暂停消化、
+	 * 没交卷提醒、用量回收都在那里面。**启动自动续跑（K12）重开的会话也必须挂回同一套**，
+	 * 否则续跑出来的任务不记 activeMs、不催收尾，和正常派活的班次行为不一致。
+	 *
+	 * 放在注入点而不是直接 import：中枢不允许 import `spawn.ts`（会成环）。可选：
+	 * 离线检查的假 deps 不给也能跑（空的不是错误，只是没钩子）。
+	 */
+	attachTaskSession?(task: Task, chat: HubChat): void;
 	/** 收尾归档：写会话侧的 UI 元数据（hub 不认识 catalog）。 */
 	archiveSession?(sessionId: string): Promise<unknown>;
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision' | 'hub_plan', payload: unknown): void;
