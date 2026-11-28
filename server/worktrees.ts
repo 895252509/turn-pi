@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, lstat, readFile, readlink, realpath, rename, rm, rmdir, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
-import { getWorkspace, type Workspace } from './workspaces.ts';
+import { forgetWorktreeWorkspace, getWorkspace, type Workspace } from './workspaces.ts';
 import { formatGitError } from './git-preflight.ts';
 
 export type WorktreeState = 'creating' | 'ready' | 'missing' | 'removing' | 'removed';
@@ -723,6 +723,14 @@ export async function removeWorktree(
 			worktree.state = 'removed';
 			worktree.removedAt = new Date().toISOString();
 			await save();
+			// 注册表里「这个目录自己」那条 workspace 行也当场清掉：以前只标 worktree
+			// removed，workspace 行要等下次重启对账才可能被清（旧版根本不清），于是
+			// workspaces.json 永远挂着已经不存在的树（K13）。清理失败不影响回收本身。
+			await forgetWorktreeWorkspace(worktree.path).catch((error: unknown) => {
+				process.stderr.write(
+					`[worktrees] 清理 ${worktree.path} 的 workspace 行失败：${error instanceof Error ? error.message : String(error)}\n`,
+				);
+			});
 			process.stdout.write(`[worktrees] 回收缺失目录 ${id} ${worktree.branch}\n`);
 			return snapshot(worktree);
 		}
