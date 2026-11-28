@@ -44,6 +44,12 @@ interface WorkspaceFile {
 const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? 'runtime');
 const DEFAULT_ROOT = resolve(process.env.PI_WORKSPACE ?? '/workspace');
 const WORKSPACES_FILE = resolve(process.env.PI_WORKSPACES_FILE ?? join(RUNTIME_DIR, 'workspaces.json'));
+/**
+ * hub 自己开的 worktree 的根目录。与 server/worktrees.ts 的 WORKTREE_ROOT 同一条公式
+ * （:63 `resolve(process.env.PI_WORKTREE_ROOT ?? join(RUNTIME_DIR, 'worktrees'))`），
+ * 两个模块各算一次，靠同一个环境变量保持一致。
+ */
+const WORKTREE_ROOT = resolve(process.env.PI_WORKTREE_ROOT ?? join(RUNTIME_DIR, 'worktrees'));
 const DISCOVER = (process.env.PI_WORKSPACE_DISCOVER ?? 'git').trim().toLowerCase();
 
 let workspaces: Workspace[] = [];
@@ -257,6 +263,34 @@ async function pruneMissingDiscovered(): Promise<boolean> {
 	return changed;
 }
 
+/**
+ * 回收「hub 自己开的 worktree」留在注册表里的孤儿行（见 docs/hub-known-issues.md K13）。
+ *
+ * 判据收窄到三条：`source === 'config'`、root 在 WORKTREE_ROOT 下、目录已经不在了。
+ * 这类行是 worktree 被删 / 会话归档之后没人删的残留（`pruneMissingDiscovered` 只管
+ * discovered，/api/workspaces 也没有删除入口），不清就会永远挂在注册表里。
+ *
+ * **`source === 'config'` 但 root 不在 WORKTREE_ROOT 下的一律保留**：那是用户自己登记的
+ * 目录（挂载盘、外置目录、临时改名的目录），目录暂时不存在不等于不要了——一次挂载缺失
+ * 就丢掉用户配置是不可接受的。和上面 pruneMissingDiscovered「手工/默认 workspace 不自动删」
+ * 是同一个立场：注册表不是磁盘的影子。
+ */
+async function pruneMissingWorktreeWorkspaces(): Promise<boolean> {
+	const kept: Workspace[] = [];
+	let changed = false;
+	for (const workspace of workspaces) {
+		const ours = workspace.source === 'config' && isWithin(resolve(workspace.root), WORKTREE_ROOT);
+		if (ours && !(await directoryExists(workspace.root))) {
+			process.stdout.write(`[workspaces] 回收已消失的 worktree 工作区 ${workspace.id} ${workspace.root}\n`);
+			changed = true;
+			continue;
+		}
+		kept.push(workspace);
+	}
+	workspaces = kept;
+	return changed;
+}
+
 /** 合并自动发现结果：新仓库加入，已存在（按 realpath）的跳过。 */
 async function mergeDiscoveredWorkspaces(discovered: Workspace[]): Promise<boolean> {
 	let changed = false;
@@ -309,6 +343,7 @@ async function refreshWorkspaces(): Promise<Workspace[]> {
 		let changed = false;
 
 		if (await pruneMissingDiscovered()) changed = true;
+		if (await pruneMissingWorktreeWorkspaces()) changed = true;
 		if (DISCOVER !== 'none') {
 			if (await mergeDiscoveredWorkspaces(await discoverWorkspaces())) changed = true;
 		}
@@ -417,6 +452,46 @@ export async function addWorkspace(input: {
 		throw error;
 	}
 	return workspace;
+}
+
+/**
+ * 按 id 从注册表移除一行并落盘；返回被移除的条目（不存在就 undefined，且不写盘）。
+ * 这是注册表唯一的删除入口，只给 worktree 回收路径用（`forgetWorktreeWorkspace`），
+ * 不要拿它做通用「删工作区」——判据必须留在调用处。
+ */
+export async function forgetWorkspace(id: string): Promise<Workspace | undefined> {
+	const key = String(id ?? '').trim();
+	if (!key) return undefined;
+	const index = workspaces.findIndex((workspace) => workspace.id === key);
+	if (index < 0) return undefined;
+	const [removed] = workspaces.splice(index, 1);
+	rebuildIndex();
+	try {
+		await save();
+	} catch (error) {
+		workspaces.splice(index, 0, removed);
+		rebuildIndex();
+		throw error;
+	}
+	return removed;
+}
+
+/**
+ * worktree 目录被回收时，顺手清掉「这个目录自己」那条 workspace 行（K13 第二半：
+ * `removeWorktree` 以前只标自己 removed，注册表里那行要等到下次重启才可能被清）。
+ *
+ * 只认 root **恰好等于**该目录（不用 `workspaceForCwd` 的前缀匹配，否则可能删掉用户登记的
+ * 父目录），并且仍是那三条判据：config + 在 WORKTREE_ROOT 下 + 目录不存在。
+ * 注册表没初始化过（`workspaces` 为空）时自然什么都不做：不会为了清一行去 init 并顺带落盘。
+ */
+export async function forgetWorktreeWorkspace(path: string): Promise<Workspace | undefined> {
+	const target = resolve(String(path ?? ''));
+	if (!target || target === '/' || !isWithin(target, WORKTREE_ROOT)) return undefined;
+	const found = workspaces.find(
+		(workspace) => workspace.source === 'config' && resolve(workspace.root) === target,
+	);
+	if (!found || (await directoryExists(found.root))) return undefined;
+	return forgetWorkspace(found.id);
 }
 
 /** 打开历史会话时，如果 cwd 还不在注册表里，自动登记为 workspace。 */
