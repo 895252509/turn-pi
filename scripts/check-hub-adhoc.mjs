@@ -10,7 +10,11 @@
  *  - ad-hoc 计划落盘后重新加载仍是 adhoc（不是只在 goal 文案里写一句）；
  *  - 带已关闭计划派活 → `E_PLAN_CLOSED`（沿用既有语义）；
  *  - 带 planId 缺 stepId → 绑第一个「同 stage + 判断未决定」的步骤；没有就报 `E_PLAN_STEP` 并列出候选；
- *  - ad-hoc 计划走既有 close 前置（判断已下 + 无 running）、能正常关闭。
+ *  - ad-hoc 计划走既有 close 前置（判断已下 + 无 running）、能正常关闭；
+ *  - **框架建计划 ≠ 班次建计划**（K14）：`createAdhocPlan` 是框架替「没填 planId 的琐碎任务」
+ *    补归属，不记 `createdBy.taskId`；所以班次（`caller.taskId` 有值）派活不给 planId 也不能
+ *    撞上「班次不能背着主脑排计划」的所有权守卫。守卫本身不动：班次建**非 adhoc** 计划，
+ *    不在自己正在执行的步骤下，照样 `E_PLAN_FORBIDDEN`，报文也不变。
  *
  * 不建模型、不碰真实 git / worktree：registry / workspace 都是假的。
  */
@@ -243,6 +247,116 @@ await ok('带 planId 缺 stepId 且没有可绑步骤：E_PLAN_STEP 并列出候
 	);
 	state.git = false;
 	state.kind = 'dir';
+});
+
+// ---- 框架建计划（adhoc）vs 班次建计划（所有权守卫）：一个字段两种语义的现场 ----
+//
+// `hub_spawn` 不给 planId 时，计划是**框架**补的归属，不是班次主动排计划；班次建计划
+// 才受 `plan-store.ts` 的所有权守卫约束。两个方向都要锁：adhoc 建得出来，非 adhoc 拦得住。
+const sessionPlan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '班次自己的归属', delivery: 'shared' });
+const sessionTask = await taskStore.createTask({
+	goal: '带计划归属的班次',
+	agent: 'agent-dev',
+	parent: { sessionId: 'web-main' },
+	workspaceId: 'ws-shared',
+	planId: sessionPlan.id,
+	stepId: 'develop',
+});
+const looseTask = await taskStore.createTask({
+	goal: '没有计划归属的班次',
+	agent: 'agent-dev',
+	parent: { sessionId: 'web-main' },
+	workspaceId: 'ws-shared',
+});
+const sessionCaller = { sessionId: 's-session-owner', taskId: sessionTask.id, workspaceId: 'ws-shared' };
+
+await ok('班次派活不给 planId（自己有计划归属）：照样建 adhoc 计划，记在会话名下', async () => {
+	const result = await hubSpawn.spawnTask(
+		{ goal: '班次顺手派的琐碎活', agent: 'agent-read', workspaceId: 'ws-shared', delivery: 'shared', stage: 'develop' },
+		sessionCaller,
+	);
+	assert.equal(result.adhoc, true, '任务必须有归属：框架补 adhoc 计划');
+	const plan = await planStore.getPlan(result.planId);
+	assert.equal(plan.adhoc, true);
+	assert.equal(plan.createdBy.sessionId, 's-session-owner', '记「这个会话建的」');
+	assert.equal(plan.createdBy.taskId, null, '框架建的计划不冒充班次主动排的计划');
+	assert.equal(plan.parentPlanId, null, 'adhoc 计划不挂在任何步骤下');
+	await hubSpawn.cancelTask(result.taskId, { sessionId: 's-session-owner' });
+});
+
+await ok('班次派活不给 planId（自己没有计划归属）：同样建得出来', async () => {
+	const result = await hubSpawn.spawnTask(
+		{ goal: '没有归属的班次也顺手派活', agent: 'agent-read', workspaceId: 'ws-shared', delivery: 'shared', stage: 'develop' },
+		{ sessionId: 's-loose-owner', taskId: looseTask.id, workspaceId: 'ws-shared' },
+	);
+	assert.equal(result.adhoc, true);
+	const plan = await planStore.getPlan(result.planId);
+	assert.equal(plan.createdBy.taskId, null);
+	await hubSpawn.cancelTask(result.taskId, { sessionId: 's-loose-owner' });
+});
+
+await ok('反向：班次建非 adhoc 计划、不在自己步骤下 → 仍 E_PLAN_FORBIDDEN', async () => {
+	// 不在自己步骤下（顶层）——报文与守卫原样：两个字段都要对上。
+	const topLevel = await rejectionCode(
+		() =>
+			planStore.createPlan({
+				parentSessionId: 'web-main',
+				goal: '班次想自己排计划',
+				delivery: 'shared',
+				createdBy: { sessionId: 's-session-owner', taskId: sessionTask.id, agent: 'agent-dev' },
+			}),
+		'E_PLAN_FORBIDDEN',
+	);
+	assert.equal(
+		topLevel.message,
+		`你只能在自己所在的步骤下开子计划（plan=${sessionPlan.id} step=develop），收到的是 plan=（空） step=（空）`,
+	);
+	// 指到别人的步骤同样不行（不是「有 parent 就放行」）。
+	const other = await planStore.createPlan({ parentSessionId: 'web-main', goal: '别人的计划', delivery: 'shared' });
+	const foreignStep = await rejectionCode(
+		() =>
+			planStore.createPlan({
+				parentSessionId: 'web-main',
+				goal: '挂到别人的步骤',
+				delivery: 'shared',
+				parentPlanId: other.id,
+				parentStepId: 'develop',
+				createdBy: { sessionId: 's-session-owner', taskId: sessionTask.id, agent: 'agent-dev' },
+			}),
+		'E_PLAN_FORBIDDEN',
+	);
+	assert.equal(
+		foreignStep.message,
+		`你只能在自己所在的步骤下开子计划（plan=${sessionPlan.id} step=develop），收到的是 plan=${other.id} step=develop`,
+	);
+	// 正向对照：在自己正在执行的步骤下开子计划仍然允许 —— 守卫没被拆掉。
+	const child = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: '自己步骤下的子计划',
+		delivery: 'shared',
+		parentPlanId: sessionPlan.id,
+		parentStepId: 'develop',
+		createdBy: { sessionId: 's-session-owner', taskId: sessionTask.id, agent: 'agent-dev' },
+	});
+	assert.equal(child.parentPlanId, sessionPlan.id);
+	assert.equal(child.parentStepId, 'develop');
+});
+
+await ok('反向：班次没有计划归属建非 adhoc 计划 → 仍 E_PLAN_FORBIDDEN（报文不变）', async () => {
+	const error = await rejectionCode(
+		() =>
+			planStore.createPlan({
+				parentSessionId: 'web-main',
+				goal: '没归属还想排计划',
+				delivery: 'shared',
+				createdBy: { sessionId: 's-loose-owner', taskId: looseTask.id, agent: 'agent-dev' },
+			}),
+		'E_PLAN_FORBIDDEN',
+	);
+	assert.equal(
+		error.message,
+		`任务 ${looseTask.id} 没有计划归属（plan=空 step=空）：子计划必须挂在你正在执行的步骤下`,
+	);
 });
 
 rmSync(sandbox, { recursive: true, force: true });
