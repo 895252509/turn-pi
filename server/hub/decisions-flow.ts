@@ -557,8 +557,13 @@ function waitingWho(waiting: Task['waitingOn']): string {
  * `hub_status` 的文字视图：任务多的时候只回最近 20 条。
  * `detail: true`（hub_status 查单个任务）= 连暂停的**原值**时间戳一起给，
  * 没有就是 `null`：调用方要能直接判断「请求了没 / 冻了没」，不用拿 `pausedMs` 汇总去猜（K5）。
+ * `notes`（按任务 id）= 额外多渲染一行，目前只有孤儿提示（K11）：**只是展示**，
+ * 不据此改状态、也不加字段。
  */
-export function renderStatus(tasks: readonly Task[], options: { detail?: boolean } = {}): string {
+export function renderStatus(
+	tasks: readonly Task[],
+	options: { detail?: boolean; notes?: ReadonlyMap<string, string> } = {},
+): string {
 	if (!tasks.length) return '还没有任务。';
 	// 默认行为照旧（列表）；单个任务查询才展开时间戳原值，20 行列表不被撑肿。
 	const detail = options.detail ?? tasks.length === 1;
@@ -590,10 +595,13 @@ export function renderStatus(tasks: readonly Task[], options: { detail?: boolean
 			if (task.closing) parts.push(`收尾在 ${task.closing.step}`);
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
 			const line = `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;
-			if (!task.result) return line;
+			// 额外提示（目前只有孤儿，K11）：一行，跟在任务行后面，不参与状态判断。
+			const extra = options.notes?.get(task.id);
+			const note = extra ? `\n  ${extra}` : '';
+			if (!task.result) return `${line}${note}`;
 			// warning 是平台加的提醒（机检有出入但没拦收尾），别埋在结果里没人看。
 			const warning = task.result.warning ? `\n  警告：${clip(task.result.warning, 160)}` : '';
-			return `${line}\n  结论：${clip(task.result.did, 120)}${warning}`;
+			return `${line}${note}\n  结论：${clip(task.result.did, 120)}${warning}`;
 		})
 		.join('\n');
 }

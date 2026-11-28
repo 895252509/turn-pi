@@ -12,7 +12,7 @@
 import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
-import { cancelTask, pauseTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
+import { cancelTask, orphanNote, orphanOf, pauseTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
 import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
@@ -1190,7 +1190,11 @@ export function createHubTools(host: HubToolHost) {
 			if (id) {
 				const task = await getTask(id);
 				if (!task) throw new Error(`任务不存在：${id}`);
-				return text(renderStatus([task], { detail: true }));
+				// 孤儿（K11）：父任务已终态 / 已不在盘上——多渲染一行，说清「不归你管但能收尸」。
+				// 纯展示：不据此改状态，也不动守卫（能取消不能发话）。
+				const orphan = await orphanOf(task);
+				const notes = orphan ? new Map([[task.id, orphanNote(orphan)]]) : undefined;
+				return text(renderStatus([task], { detail: true, ...(notes ? { notes } : {}) }));
 			}
 			return text(renderStatus(await listTasks({ limit: 20 })));
 		},

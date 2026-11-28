@@ -1131,8 +1131,46 @@ function pauseIdempotent(task: Task): PauseResult {
 /** `cancelTask` 的返回：任务本身 + 级联统计（P2d2，可选字段，UI / 工具层用来显示「顺带停了几个」）。 */
 export type CancelledTask = Task & { cascade?: CascadeResult };
 
+/** 孤儿事实：派这个班次的**父任务** id + 它的状态（`null` = 那个任务已经不在盘上了）。 */
+export interface OrphanFacts {
+	parentTaskId: string;
+	parentStatus: TaskStatus | null;
+}
+
+/**
+ * 孤儿（K11）：派它的任务已经结束，派活者会话跟着一起没了，可班次还活着。
+ *
+ * 现场：主脑派 A，A 派 B；A `done` 收尾后 A 的会话结束，B 谁的话都不听——
+ * `cancelTask` / `sendToTask` 都只认 `task.parent.sessionId`，主脑（不是 B 的派活者）
+ * 对 B 只能吃 `E_FORBIDDEN`（实测 `t-mwyt6gmc-3c2a`）。
+ *
+ * 判据（只用盘上的事实，不猜）：
+ *  - `parent.taskId` 非 `null`：这个班次是被某个**任务**派出去的，才会出现「爹先走了」；
+ *  - 那个任务要么已经查不到（被清理 / 换过 runtime 目录），要么 `status` 已入终态
+ *    （`isTerminal` = done / failed / cancelled）——父班次没了，替它收尸的人也就没了；
+ *  - `parent.taskId === null`（顶层会话直派：主脑 / 人在 Hub 页直接开的班次）**不算孤儿**：
+ *    那种情况派活者本来就是 caller 自己，没有「爹先走了」这回事，守卫照旧。
+ */
+export async function orphanOf(task: Task): Promise<OrphanFacts | null> {
+	const parentTaskId = task.parent.taskId;
+	if (!parentTaskId) return null;
+	const parent = await getTask(parentTaskId).catch(() => undefined);
+	if (parent && !isTerminal(parent.status)) return null;
+	return { parentTaskId, parentStatus: parent?.status ?? null };
+}
+
+/** 孤儿的一句话提示（`hub_status` 单任务渲染用）：只说事实 + 给处置手段，不改任何状态。 */
+export function orphanNote(orphan: OrphanFacts): string {
+	const parent = orphan.parentStatus ? `已 ${orphan.parentStatus}` : '已不存在';
+	return `孤儿：父任务 ${orphan.parentTaskId} ${parent}（不归你管，但可以 hub_cancel 收尸）`;
+}
+
 /**
  * 取消：先 abort 再落状态；终态幂等返回，不重复写。
+ *
+ * 谁能取消：**自己派出的班次**，以及**孤儿**（K11，`orphanOf`）——派它的父任务已终态
+ * （或已不在盘上），派活者会话跟着结束了，不收尸就没人能收。只放开取消：
+ * `sendToTask` 仍然只认派活者（能收尸 ≠ 能接手指挥）。
  *
  * 落状态之后、pump 之前**级联取消**它派生出来的活（`cascade.ts`）：根任务被放弃时，
  * 它开出来的子计划里的班次不能变成孤儿继续烧钱。级联失败不回滚取消——根任务已经是
@@ -1142,7 +1180,12 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	const { registry } = deps();
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能取消自己派出的班次');
+	if (task.parent.sessionId !== caller.sessionId && !(await orphanOf(task))) {
+		throw hubError(
+			'E_FORBIDDEN',
+			'只能取消自己派出的班次：这个班次不是本会话派出的，它的父任务还没结束，不归你管',
+		);
+	}
 	if (isTerminal(task.status)) return task;
 	// 取消会吞掉未结算的暂停：先把定时器收掉，别让超时升级再对一个已取消的任务动手。
 	clearPauseTimer(task.id);
