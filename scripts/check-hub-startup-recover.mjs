@@ -21,8 +21,13 @@
  *   7. ② 有正文的仍走 reported（不回归旧行为）；
  *   8. ③ `PI_HUB_AUTO_RESUME=off` → 零动作（状态保持 interrupted）；
  *   9. ④ 槽满 → 留 interrupted + deferred，腾槽后由 pump 路径补拉；
- *  10. ⑤ 没有被打断任务 → 不开主脑轮（假注册表：open / prompt 次数均为 0）；
- *  11. ⑥ 真有被打断任务 → 给 main 会话开**一轮**极短提示（不列任务）。
+ *  10. ⑤ 没有被打断任务 → 不开核对轮（假注册表：open / prompt 次数均为 0）；
+ *  11. ⑥ 真有被打断任务 → 给派活会话开**一轮**极短提示（不列任务）；同一进程只开一轮；
+ *  12. ⑦ 派活者的 `parent.agent` 是**客户端 id**（`web-d17d19a6` 这类，不是角色名）→ 提示仍要发到
+ *      `parent.sessionId`（P14：拿 agent 名当角色判据会把主脑自己派的任务全滤掉）；同一会话派的多个
+ *      任务只发**一条**；
+ *  13. ⑧ 两个不同的派活会话 → 各发各的（没记 domain 的回落 general）；
+ *  14. ⑨ `parent.sessionId` 就是任务自己的 `sessionId`（不该发生）→ 跳过，不发提示。
  *
  * 退出码：断言失败 → 1。
  */
@@ -371,9 +376,12 @@ await ok('⑤ 没有被打断任务 → 不开主脑轮（open / prompt 次数�
 	assert.equal(prompted.length, 0, '没有被打断任务时不该发任何提示');
 });
 
-await ok('⑥ 有被打断任务 → 给 main 会话开一轮极短提示（只一轮）', async () => {
+await ok('⑥ 有被打断任务 → 给派活会话开一轮极短提示（只一轮）', async () => {
 	await settleLeftovers();
 	resetCalls();
+	// 前面几条用例的启动也真发了提示（修好后「谁派的活谁被告知」对所有被打断任务都成立），
+	// 所以这里把「本次启动已告知」标记清回来，否则这一条测不到东西。
+	hubStore.resetResumeNotice?.();
 	const id = await interruptedTask('主脑派的活被重启打断', {
 		parent: { sessionId: 's-main', agent: 'main', domain: 'ops' },
 	});
@@ -394,6 +402,73 @@ await ok('⑥ 有被打断任务 → 给 main 会话开一轮极短提示（只�
 	const again = await hubStore.autoResumeInterrupted();
 	assert.deepEqual(again.notified, []);
 	assert.equal(prompted.filter((item) => item.sessionId === 's-main').length, 1);
+});
+
+await ok('⑦ 派活者 agent 是客户端 id（web-xxxx）→ 提示仍发到它的会话；同会话多条只发一条', async () => {
+	await settleLeftovers();
+	resetCalls();
+	// 反例现场（P14）：主脑从 Hub 页开的会话，`parent.agent` 记的是 `web-<clientId>`，不是 `main`。
+	// 修前 notifyOrchestrators 用 `parent.agent === 'main'` 白名单，一条提示都发不出去。
+	hubStore.resetResumeNotice?.();
+	const MAIN = 's-main-web';
+	const a = await interruptedTask('主脑派的活 A（agent 记成 web 客户端 id）', {
+		parent: { sessionId: MAIN, agent: 'web-d17d19a6', domain: 'ops' },
+	});
+	const b = await interruptedTask('主脑派的活 B（同一个会话，agent 又记成另一个 web id）', {
+		parent: { sessionId: MAIN, agent: 'web-f792612a' },
+	});
+	const out = await hubStore.autoResumeInterrupted();
+	assert.deepEqual(out.resumed, [a, b], '续跑本身不能连带退化');
+	assert.deepEqual(out.notified, [MAIN], `按派活会话去重后通知，实际：${JSON.stringify(out)}`);
+
+	// 「发给谁」看 sessionId：派活会话一条，班次自己的会话只有续跑那一句。
+	const notices = prompted.filter((item) => item.sessionId === MAIN);
+	assert.equal(notices.length, 1, `同一会话派的两个任务只发一条，实际：${JSON.stringify(prompted)}`);
+	for (const id of [a, b]) {
+		const toWorker = prompted.filter((item) => item.sessionId === `s-${id}`);
+		assert.equal(toWorker.length, 1, `班次会话只该收到续跑那一句：${id}`);
+		assert.equal(toWorker[0].text, hubStore.AUTO_RESUME_PROMPT);
+	}
+	const noticeOpen = opened.filter((call) => call.clientId.startsWith('hub:resume-notice'));
+	assert.deepEqual(noticeOpen.map((call) => call.sessionId), [MAIN], '核对轮只开给派活会话');
+	assert.equal(noticeOpen[0].agentId, 'main', '按主脑身份打开派活会话');
+	assert.equal(noticeOpen[0].domain, 'ops', '沿用派活时记的 domain（A 记了 ops）');
+
+	// 文案还是那一句：数量按被打断 / 已续跑 / 等空位算，不列任务、不拼会话语。
+	const text = notices[0].text;
+	assert.equal(text, '服务刚重启：2 个任务被打断，已自动续跑 2 个，0 个等空位');
+	assert.ok(!text.includes(a) && !text.includes(MAIN), '提示里不拼任务 id / 会话 id');
+});
+
+await ok('⑧ 两个不同的派活会话 → 各发各的（没记 domain 的回落 general）', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const one = await interruptedTask('会话一派的活', { parent: { sessionId: 's-main-a', agent: 'web-d17d19a6' } });
+	const two = await interruptedTask('会话二派的活', { parent: { sessionId: 's-main-b', agent: 'web-8af7109f' } });
+	const out = await hubStore.autoResumeInterrupted();
+	assert.deepEqual(out.resumed, [one, two]);
+	assert.deepEqual(out.notified, ['s-main-a', 's-main-b'], `两个派活会话各一条，实际：${JSON.stringify(out)}`);
+	assert.equal(prompted.filter((item) => item.sessionId === 's-main-a').length, 1);
+	assert.equal(prompted.filter((item) => item.sessionId === 's-main-b').length, 1);
+	const noticeOpen = opened.filter((call) => call.clientId.startsWith('hub:resume-notice'));
+	assert.equal(noticeOpen.length, 2);
+	for (const call of noticeOpen) assert.equal(call.domain, 'general', '没记 domain 就用 general');
+});
+
+await ok('⑨ parent.sessionId 就是任务自己的 sessionId → 跳过，不发核对提示', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const id = await interruptedTask('派活会话记成了自己（脏数据）');
+	// 把派活会话改成它自己的会话：没有「谁该被通知」这回事，跳过。
+	await hubStore.patchTask(id, { parent: { sessionId: `s-${id}`, taskId: null, agent: 'web-d17d19a6', domain: null } });
+	const out = await hubStore.autoResumeInterrupted();
+	assert.deepEqual(out.resumed, [id], '续跑照旧（只跳通知，不影响拉起）');
+	assert.deepEqual(out.notified, [], `派活会话就是自己时不该通知任何人，实际：${JSON.stringify(out)}`);
+	assert.equal(opened.filter((call) => call.clientId.startsWith('hub:resume-notice')).length, 0);
+	assert.equal(prompted.length, 1, '只该有续跑那一句');
+	assert.equal(prompted[0].text, hubStore.AUTO_RESUME_PROMPT);
 });
 
 await ok('启动日志带可核对的计数行', async () => {
