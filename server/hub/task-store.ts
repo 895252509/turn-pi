@@ -8,6 +8,10 @@ import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { TASKS_DIR } from '../paths.ts';
 import { recordMetric } from './metrics.ts';
+// 自动续跑要重开会话，那是会话层的能力：走 `contracts.ts` 的注入点，不直接 import chat/agents
+// （那会成环）；`task-view.ts` 只做纯派生，不反向 import 这里运行期符号，所以也不成环。
+import { deps } from './contracts.ts';
+import { emitTask } from './task-view.ts';
 import { clip, hubError, isTaskId, newTaskId, positiveInt } from './util.ts';
 
 export type TaskStatus =
@@ -285,8 +289,10 @@ const TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
 	// waiting = 交棒中（有未结决策）：答案回来回 running，也能被取消/中断。
 	waiting: ['running', 'cancelled', 'interrupted', 'failed'],
 	blocked: ['running', 'closing', 'cancelled', 'failed'],
-	// interrupted → reported：被重启打断、但已经交过卷的只需补记账（`recoverInterruptedTasks`）。
-	// 它不唤醒会话，也不自动续跑；没 report 正文的仍然卡在 interrupted 等主脑决定。
+	// interrupted → reported：被重启打断、但已经交过卷的只需补记账（`recoverInterruptedTasks`，
+	// 它只改状态、不唤醒会话）。
+	// interrupted → running：**启动自动续跑**（`autoResumeInterrupted`，K12）——没交卷、末条
+	// `ref=process-restart` 的，启动时重开会话注入一句「服务重启了，继续执行。」接着干。
 	interrupted: ['running', 'cancelled', 'reported'],
 	done: [],
 	failed: [],
@@ -932,7 +938,7 @@ export interface StartupRecovery {
 	reported: string[];
 	/** 过了时效：只打 `staleAt`，状态不动。 */
 	stale: string[];
-	/** 没有 report 正文（干到一半被打断）：一律不动，留给主脑决定。 */
+	/** 没有 report 正文（干到一半被打断）：这里不动，交给 `autoResumeInterrupted`。 */
 	skipped: string[];
 	/** 超过单次上限、这轮没处理的。 */
 	deferred: string[];
@@ -944,9 +950,9 @@ export interface StartupRecovery {
  * 启动归一：被重启打断、但其实已经交过卷的任务只补记账（interrupted → reported）。
  *
  * 为什么只做这一步：改 `server/**` 触发 node --watch 重启，正在跑的班次当场死掉，任务停在
- * `interrupted`。以前只能靠主脑 `hub_send` 续跑或 `hub_cancel`（后者把会话永久钉在 interrupted）。
+ * `interrupted`。
  * 这里**绝不唤醒会话**：不起 turn、不 hub_send、不发消息，只改状态；所以只把「只差记账」的
- * 置成 `reported`，续不续跑仍由主脑验收时决定。
+ * 置成 `reported`。
  *
  * 三条门槛（都在调用时现读，不缓存成模块级常量）：
  *   - `PI_HUB_STARTUP_RECOVER`：`off` 关掉；缺省开（它只改盘上的状态，代价最小）；
@@ -954,7 +960,8 @@ export interface StartupRecovery {
  *     （旧的打断是噪音，不该在重启时复活）；
  *   - `PI_HUB_STARTUP_RECOVER_MAX`：单次最多处理几条，剩下的只记日志。
  *
- * 没有 report 正文的（`result.did` 为空）一律不动：那是「干到一半被打断」，自动处理会越权。
+ * 没有 report 正文的（`result.did` 为空）不归这里：那是「干到一半被打断」，由启动序列里紧跟着的
+ * `autoResumeInterrupted` 重开会话接着跑（K12，用户 2026-11-28 明确要求自动续跑）。
  */
 export async function recoverInterruptedTasks(now = Date.now()): Promise<StartupRecovery> {
 	await ensureLoaded();
@@ -989,6 +996,242 @@ export async function recoverInterruptedTasks(now = Date.now()): Promise<Startup
 		outcome.reported.push(task.id);
 	}
 	return outcome;
+}
+
+/* ------------------------- 启动自动续跑（K12） ------------------------- */
+
+/**
+ * 续跑时注入的那一句（**只有一句**）。
+ *
+ * 为什么不拼任务摘要、不重述目标与判据：目标、判据、已经走到哪一步本来就在同一个会话文件里
+ * （`registry.open` 打开的就是它）。重述等于把已有上下文再说一遍，模型还得花一轮对齐「哪份是
+ * 新的」。这里只告诉它「你不是被放弃了」，接着干就行。
+ */
+export const AUTO_RESUME_PROMPT = '服务重启了，继续执行。';
+
+/** `autoResumeInterrupted` 的结果：全是 id 列表，启动日志直接写出来。 */
+export interface AutoResumeOutcome {
+	/** 本次判出的「被打断且没交卷」的任务（口径见 `autoResumable`）。 */
+	interrupted: string[];
+	/** 已经重开会话、注入那一句的。 */
+	resumed: string[];
+	/** 并发槽满：留在 `interrupted`，等 pump 腾槽后补拉。 */
+	deferred: string[];
+	/** 选了但拉不起来（会话文件没了 / 打不开）：留在 `interrupted`。 */
+	failed: string[];
+	/** `PI_HUB_AUTO_RESUME=off`：这轮什么都没做。 */
+	disabled: boolean;
+	/** 收到重启核对提示（一轮）的主脑会话。 */
+	notified: string[];
+}
+
+/** 并发槽满、等腾槽再拉的（内存态：下次启动会重新判一遍，不需要写盘）。 */
+const deferredResumes = new Set<string>();
+
+/** 正在拉起的：pump 路径可能同时被多处推到，别对同一条重复发话（会拿到同一个 chat）。 */
+const resuming = new Set<string>();
+
+/** 主脑核对轮只开一次：同一次启动已经告知过，就不再打扰。 */
+let resumeNoticeSent = false;
+
+/** 开关：`off` 时完全回到旧行为（只判不拉）。每次调用现读，不缓存成模块级常量。 */
+function autoResumeEnabled(): boolean {
+	return String(process.env.PI_HUB_AUTO_RESUME ?? '')
+		.trim()
+		.toLowerCase() !== 'off';
+}
+
+/**
+ * 被重启打断、且没交过卷：只看三个事实，不猜别的。
+ *
+ * `末条 history.ref === 'process-restart'` 是必需的：`reconcileTasks` 写的就是这个 ref，
+ * 而 `hub_cancel` / 手动迁移出来的 `interrupted` 不是「被打断」，不能自作主张拉起来。
+ * 已交卷（`result.did` 有正文）的归 `recoverInterruptedTasks`（补成 `reported`），这里不碰。
+ */
+function autoResumable(task: Task): boolean {
+	if (task.status !== 'interrupted') return false;
+	if (task.history.at(-1)?.ref !== 'process-restart') return false;
+	return !task.result?.did?.trim();
+}
+
+/** 还剩几个并发槽：与派活同一把尺子（`occupiesSlot` + `PI_HUB_MAX_LIVE`）。 */
+function freeSlots(): number {
+	const live = [...index!.values()].filter((task) => occupiesSlot(task.status)).length;
+	return Math.max(0, HUB_LIMITS.maxLive - live);
+}
+
+/**
+ * 拉起来一条：按 `sessionId` 重开会话 → 注入那一句 → `interrupted → running`（`ref=auto-resume`）。
+ *
+ * `prompt` **不 await**：它要挂到这一轮跑完（可能几分钟），启动序列不能被它拖住。
+ */
+async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
+	// pump 路径可能同时被多处推到：同一条正在拉就不再发一次话（否则同一个会话收到两遍）。
+	if (resuming.has(task.id)) return false;
+	resuming.add(task.id);
+	try {
+		const { registry, wire, readCard } = deps();
+		const sessionId = task.sessionId;
+		if (!sessionId) throw new Error('任务没有会话（从没起过，没法续跑）');
+		// domain 只是会话的默认上下文：读不到卡就用 general，不能因为读卡失败就续不了。
+		const card = await readCard(task.agent).catch(() => undefined);
+		const chat = await registry.open({
+			clientId: `hub:auto-resume:${task.id}`,
+			agentId: task.agent,
+			domain: card?.domain?.trim() || 'general',
+			sessionId,
+		});
+		wire(chat);
+		// 钩子必须挂在发话**之前**：`prompt` 同步就 emit `turn`，晚挂会漏掉这一轮的起跑时间。
+		// 它和正常派活的班次是同一套（activeMs / 用量 / 暂停消化 / 没交卷提醒），不然续跑出来的
+		// 任务会变成「在跑但没人记账」。
+		deps().attachTaskSession?.(task, chat);
+		chat.prompt(AUTO_RESUME_PROMPT, 'prompt').catch((error) => {
+			process.stderr.write(
+				`[hub] 自动续跑发话失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		});
+		// 先发话再迁移：会话都打不开的时候，任务必须留在 `interrupted`（不能说它又在跑了）。
+		const running = await transition(task.id, 'running', { error: null }, now, { by: 'system', ref: 'auto-resume' });
+		emitTask(running, 'resumed');
+		return true;
+	} finally {
+		resuming.delete(task.id);
+	}
+}
+
+/**
+ * 主脑核对轮：只告诉派活的 main 会话「刚重启、拉起来了几个」，一句话、不列任务。
+ *
+ * 只在本次启动真判出被打断任务（且有 main 派活者）时才开；同一进程只开一次。
+ * 会话打不开就算了（启动路径不能因为提示发不出去而失败）。
+ */
+async function notifyOrchestrators(
+	candidates: readonly Task[],
+	resumed: number,
+	deferred: number,
+): Promise<string[]> {
+	if (resumeNoticeSent) return [];
+	const parents = new Map<string, string | null>();
+	for (const task of candidates) {
+		// 只有编排角色（`main`，与 `spawn.ts` 的 `ORCHESTRATOR_AGENT` 同一个 id）的会话才需要：
+		// 任务是它派的，它得知道谁被拉起来了；执行岗位自己的会话不打扰。
+		if (task.parent.agent !== 'main' || !task.parent.sessionId) continue;
+		if (!parents.has(task.parent.sessionId)) parents.set(task.parent.sessionId, task.parent.domain);
+	}
+	if (!parents.size) return [];
+	resumeNoticeSent = true;
+	const { registry, wire } = deps();
+	const text = `服务刚重启：${candidates.length} 个任务被打断，已自动续跑 ${resumed} 个，${deferred} 个等空位`;
+	const notified: string[] = [];
+	for (const [sessionId, domain] of parents) {
+		try {
+			const chat = await registry.open({
+				clientId: `hub:resume-notice:${sessionId}`,
+				agentId: 'main',
+				domain: domain?.trim() || 'general',
+				sessionId,
+			});
+			wire(chat);
+			// 同样不 await：这是一轮完整对话的开头，不能阻塞启动。
+			chat.prompt(text, 'prompt').catch((error) => {
+				process.stderr.write(
+					`[hub] 重启核对提示发送失败 ${sessionId}：${error instanceof Error ? error.message : String(error)}\n`,
+				);
+			});
+			notified.push(sessionId);
+		} catch (error) {
+			process.stderr.write(
+				`[hub] 重启核对提示打不开主脑会话 ${sessionId}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		}
+	}
+	return notified;
+}
+
+/**
+ * 启动自动续跑：把「干到一半被重启打断」的任务拉起来接着跑（K12）。
+ *
+ * 为什么改掉旧决定（`recoverInterruptedTasks` 只补记账、绝不唤醒）：用户 2026-11-28 明确要求
+ * 「干到一半被打断的，启动时自动拉起来接着跑」。上下文本来就在会话里，续跑只是重开那个会话 +
+ * 一句「继续」，不涉及「替主脑判断目标」的越权问题。
+ *
+ * 三条规则：
+ *   - 只认「`interrupted` + 末条 `ref=process-restart` + 没交卷」（`autoResumable`）；
+ *   - **不加任何配额 / 次数上限**（用户明确说不要），但**必须尊重 `PI_HUB_MAX_LIVE`**：
+ *     槽满的记进 `deferred`，由 pump 路径（`retryDeferredResumes`）腾槽后补拉；
+ *   - `PI_HUB_AUTO_RESUME=off` 时完全回到旧行为（只判不拉）。
+ */
+export async function autoResumeInterrupted(now = Date.now()): Promise<AutoResumeOutcome> {
+	await ensureLoaded();
+	const outcome: AutoResumeOutcome = {
+		interrupted: [],
+		resumed: [],
+		deferred: [],
+		failed: [],
+		disabled: false,
+		notified: [],
+	};
+	deferredResumes.clear();
+	if (!autoResumeEnabled()) {
+		outcome.disabled = true;
+		return outcome;
+	}
+	const candidates = [...index!.values()]
+		.filter(autoResumable)
+		.sort((a, b) => a.createdAt - b.createdAt);
+	outcome.interrupted = candidates.map((task) => task.id);
+	for (const task of candidates) {
+		// 并发槽满了就跳过：不在这里排队等，交给 pump 路径补一次（迟早会被拉起）。
+		if (freeSlots() <= 0) {
+			deferredResumes.add(task.id);
+			outcome.deferred.push(task.id);
+			continue;
+		}
+		try {
+			if (await resumeInterrupted(task, now)) outcome.resumed.push(task.id);
+		} catch (error) {
+			outcome.failed.push(task.id);
+			process.stderr.write(
+				`[hub] 自动续跑失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		}
+	}
+	outcome.notified = await notifyOrchestrators(candidates, outcome.resumed.length, outcome.deferred.length);
+	return outcome;
+}
+
+/**
+ * 腾槽后补一次（K12）：由 pump 路径（任务收尾 / 取消 / 暂停让出额度）调用。
+ *
+ * 只碰 `autoResumeInterrupted` 记下的 `deferred`，不重新扫盘：一次启动只判一遍，
+ * 免得把主脑刚决定放弃的老打断又翻出来。返回这次真拉起来的 taskId。
+ */
+export async function retryDeferredResumes(now = Date.now()): Promise<string[]> {
+	await ensureLoaded();
+	if (!autoResumeEnabled()) {
+		deferredResumes.clear();
+		return [];
+	}
+	const resumed: string[] = [];
+	for (const id of [...deferredResumes]) {
+		const task = index!.get(id);
+		// 期间被取消 / 又被主脑接手 / 已经交卷：从等待队列里摘掉。
+		if (!task || !autoResumable(task)) {
+			deferredResumes.delete(id);
+			continue;
+		}
+		if (freeSlots() <= 0) break;
+		try {
+			if (await resumeInterrupted(task, now)) resumed.push(id);
+		} catch (error) {
+			process.stderr.write(
+				`[hub] 自动续跑（补拉）失败 ${id}：${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		}
+		deferredResumes.delete(id);
+	}
+	return resumed;
 }
 
 export async function markReportNudged(taskId: string, now = Date.now()): Promise<void> {
