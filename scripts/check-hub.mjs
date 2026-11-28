@@ -1227,6 +1227,149 @@ await ok('旧任务文件没有 isolation：读出来有默认值，不当成 wo
 	assert.equal(hubSpawn.taskView(legacy).isolation.mode, 'shared', 'taskView 也要带出去，UI 不用猜');
 });
 
+/* ---------------- P15：intoWorktree（复用已有开发树）必须在工具参数里 ---------------- */
+
+// 现场代价：指南教主脑用 intoWorktree 做冲突回退，但参数表里没声明这个字段 → SDK 按 schema
+// 把参数丢掉，服务照旧新开一棵空树（现场多出一棵空的 wt_4aae5913）。
+// 所以下面从「工具声明 + execute」整条路走，不直接调 spawnTask：只测 spawnTask 的话，
+// 删掉 hub-tools.ts 里的透传仍然会全绿，等于没锁住这次的坑。
+function reuseHub() {
+	const starts = [];
+	const makeChat = (options = {}) => ({
+		id: `hub:${options.hub?.taskId ?? 'reuse'}`,
+		sessionId: `s-reuse-${starts.length}`,
+		// 真服务的 Session 会按 worktreeId 复用那棵树；夹具照抄：把进来的 id 原样回显。
+		worktreeId: options.worktreeId,
+		busy: false,
+		async prompt() {},
+		async abort() {},
+		setHubLocked() {},
+		on() {
+			return () => {};
+		},
+	});
+	const registry = {
+		starts,
+		async start(options) {
+			starts.push(options);
+			return makeChat(options);
+		},
+		async open(options) {
+			return makeChat(options);
+		},
+		find() {
+			return undefined;
+		},
+	};
+	hubContracts.initHub({
+		registry,
+		wire() {},
+		readCard: async () => ({ id: 'agent-wt', kind: 'domain', domain: 'general', maxActive: 2, tools: ['read', 'edit'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 2, tools: ['read', 'edit'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isGitWorkspace: async () => true,
+		isWriteTool: (name) => ['bash', 'edit', 'write'].includes(name),
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	return { registry };
+}
+
+// 沙箱注册表里放一条「已存在」的树：目录真建出来，initWorktrees 的对账才不会判成 removed。
+const REUSE_WT = 'wt_checkreuse01';
+const reuseDir = join(sandbox, 'worktrees', 'ws', REUSE_WT);
+mkdirSync(reuseDir, { recursive: true });
+writeFileSync(
+	join(sandbox, 'worktrees.json'),
+	JSON.stringify({
+		version: 1,
+		worktrees: [
+			{
+				id: REUSE_WT,
+				workspaceId: 'ws',
+				path: reuseDir,
+				branch: `pi/ws/${REUSE_WT}`,
+				baseRef: 'HEAD',
+				baseCommit: '0'.repeat(40),
+				state: 'ready',
+				createdAt: new Date().toISOString(),
+			},
+		],
+	}),
+);
+const hubWorktrees = await import(join(root, 'server/worktrees.ts'));
+await hubWorktrees.initWorktrees();
+const hubTools = await import(join(root, 'server/hub-tools.ts'));
+const spawnTool = hubTools
+	.createHubTools({ sessionId: 'web-p15', cardKind: 'orchestrator', workspaceId: 'ws', agentId: 'main', domain: 'general' })
+	.find((tool) => tool.name === 'hub_spawn');
+
+await ok('P15 参数表声明 intoWorktree（指南教的动作必须能传进来）', async () => {
+	const param = spawnTool?.parameters?.properties?.intoWorktree;
+	assert.ok(param, 'hub_spawn.parameters 必须声明 intoWorktree，否则 SDK 按 schema 把字段丢掉');
+	assert.equal(param.type, 'string', JSON.stringify(param));
+	assert.ok(!(spawnTool.parameters.required ?? []).includes('intoWorktree'), '必须可选：不给就开新树');
+	const description = String(param.description ?? '').toLowerCase();
+	for (const word of ['reuse', 'develop', 'worktree', 'conflict']) {
+		assert.ok(description.includes(word), `描述要写清用途与限制，缺「${word}」：${description}`);
+	}
+});
+
+await ok('P15 intoWorktree：复用原树，不新建 worktree，任务挂同一棵树', async () => {
+	const { registry } = reuseHub();
+	const before = hubWorktrees.listWorktrees().length;
+	const result = await spawnTool.execute('p15-reuse', {
+		goal: '在原开发树里合 base、解冲突、跑测试并 commit',
+		agent: 'agent-wt',
+		delivery: 'git',
+		stage: 'develop',
+		intoWorktree: REUSE_WT,
+	});
+	const out = result.content[0].text;
+	const taskId = /已派活：(t-[a-z0-9-]+)/.exec(out)?.[1];
+	assert.ok(taskId, `派活结果里要有 taskId：${out}`);
+	const task = await hubStore.getTask(taskId);
+	assert.equal(task.worktreeId, REUSE_WT, '任务要挂在传入的那棵树上');
+	assert.equal(task.isolation.mode, 'worktree');
+	assert.match(task.isolation.reason, new RegExp(`复用 worktree ${REUSE_WT}`), task.isolation.reason);
+	assert.equal(hubWorktrees.listWorktrees().length, before, '不能新建 worktree');
+	assert.equal(registry.starts.at(-1)?.worktree, undefined, '不能同时要求新建');
+	assert.equal(registry.starts.at(-1)?.worktreeId, REUSE_WT, '起会话时要传复用 id');
+	await hubSpawn.cancelTask(taskId, { sessionId: 'web-p15' });
+});
+
+await ok('P15 不存在的 intoWorktree → E_WORKTREE', async () => {
+	reuseHub();
+	await rejectionCode(
+		() =>
+			spawnTool.execute('p15-missing', {
+				goal: 'x',
+				agent: 'agent-wt',
+				delivery: 'git',
+				stage: 'develop',
+				intoWorktree: 'wt_doesnotexist',
+			}),
+		'E_WORKTREE',
+	);
+});
+
+await ok('P15 stage:merge + intoWorktree → E_WORKFLOW', async () => {
+	reuseHub();
+	await rejectionCode(
+		() =>
+			spawnTool.execute('p15-merge', {
+				goal: 'x',
+				agent: 'agent-wt',
+				delivery: 'git',
+				stage: 'merge',
+				intoWorktree: REUSE_WT,
+			}),
+		'E_WORKFLOW',
+	);
+});
+
 /* ------------------------------ P2：决策 ------------------------------ */
 
 function decisionHub() {

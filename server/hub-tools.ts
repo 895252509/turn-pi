@@ -130,6 +130,12 @@ const hubSpawnMeta = {
 		worktree: Type.Optional(
 			Type.Boolean({ description: 'Run in an isolated git worktree. Default: on when the card has write tools.' }),
 		),
+		intoWorktree: Type.Optional(
+			Type.String({
+				description:
+					'Reuse an existing develop worktree instead of creating a new one: conflict fallback resolves the conflict in the original worktree. Only valid with stage:develop; omit it and a new worktree is created.',
+			}),
+		),
 		workspaceId: Type.Optional(
 			Type.String({
 				description:
@@ -823,6 +829,7 @@ export function createHubTools(host: HubToolHost) {
 					agent: typeof params?.agent === 'string' ? params.agent.trim() || undefined : undefined,
 					fork: params?.fork && typeof params.fork === 'object' ? params.fork : undefined,
 					worktree: typeof params?.worktree === 'boolean' ? params.worktree : undefined,
+					intoWorktree: typeof params?.intoWorktree === 'string' ? params.intoWorktree.trim() || undefined : undefined,
 					workspaceId: typeof params?.workspaceId === 'string' ? params.workspaceId.trim() || undefined : undefined,
 					delivery:
 						params?.delivery === 'git' || params?.delivery === 'shared' ? params.delivery : undefined,
