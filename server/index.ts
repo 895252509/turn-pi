@@ -1782,7 +1782,7 @@ try {
 const autoResumed = await autoResumeInterrupted();
 process.stdout.write(
 	`[hub] 自动续跑：resumed=${autoResumed.resumed.length} deferred=${autoResumed.deferred.length} failed=${autoResumed.failed.length}` +
-		`${autoResumed.notified.length ? ` 主脑核对=${autoResumed.notified.length}` : ''}` +
+		`${autoResumed.notified.length ? ` 核对提示=${autoResumed.notified.length}` : ''}` +
 		`${autoResumed.disabled ? '（PI_HUB_AUTO_RESUME=off）' : ''}\n`,
 );
 if (autoResumed.interrupted.length) {

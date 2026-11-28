@@ -1031,8 +1031,13 @@ const deferredResumes = new Set<string>();
 /** 正在拉起的：pump 路径可能同时被多处推到，别对同一条重复发话（会拿到同一个 chat）。 */
 const resuming = new Set<string>();
 
-/** 主脑核对轮只开一次：同一次启动已经告知过，就不再打扰。 */
+/** 核对轮只开一次：同一次启动已经告知过，就不再打扰。 */
 let resumeNoticeSent = false;
+
+/** 测试用：清掉「本次启动已发过核对提示」。生产只有启动序列调一次 `autoResumeInterrupted`，用不上。 */
+export function resetResumeNotice(): void {
+	resumeNoticeSent = false;
+}
 
 /** 开关：`off` 时完全回到旧行为（只判不拉）。每次调用现读，不缓存成模块级常量。 */
 function autoResumeEnabled(): boolean {
@@ -1101,9 +1106,14 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
 }
 
 /**
- * 主脑核对轮：只告诉派活的 main 会话「刚重启、拉起来了几个」，一句话、不列任务。
+ * 重启核对轮：告诉**派活的那个会话**「刚重启、拉起来了几个」，一句话、不列任务。
  *
- * 只在本次启动真判出被打断任务（且有 main 派活者）时才开；同一进程只开一次。
+ * 只认 `parent.sessionId`（谁派的活谁被告知），**不看 `parent.agent`**：那个字段是派活会话的
+ * `agentId`，主脑从 Hub 页开的会话记的是客户端 id（`web-d17d19a6` 这类，见
+ * `docs/hub-known-issues.md` 的 P14），拿角色名当白名单会把主脑自己派的任务全滤掉——
+ * 续跑成功了、提示却一条都发不出去（K12 实测现场）。
+ *
+ * 只在本次启动真判出被打断任务时才开；同一进程只开一次。
  * 会话打不开就算了（启动路径不能因为提示发不出去而失败）。
  */
 async function notifyOrchestrators(
@@ -1114,10 +1124,11 @@ async function notifyOrchestrators(
 	if (resumeNoticeSent) return [];
 	const parents = new Map<string, string | null>();
 	for (const task of candidates) {
-		// 只有编排角色（`main`，与 `spawn.ts` 的 `ORCHESTRATOR_AGENT` 同一个 id）的会话才需要：
-		// 任务是它派的，它得知道谁被拉起来了；执行岗位自己的会话不打扰。
-		if (task.parent.agent !== 'main' || !task.parent.sessionId) continue;
-		if (!parents.has(task.parent.sessionId)) parents.set(task.parent.sessionId, task.parent.domain);
+		const sessionId = task.parent.sessionId;
+		// 没有派活会话、或派的会话就是它自己（脏数据）：「谁该被通知」无解，跳过。
+		if (!sessionId || sessionId === task.sessionId) continue;
+		// 同一个会话派了多条（重启打断的那种批量派活）：只发一条，domain 取最早那条记的。
+		if (!parents.has(sessionId)) parents.set(sessionId, task.parent.domain);
 	}
 	if (!parents.size) return [];
 	resumeNoticeSent = true;
@@ -1128,6 +1139,8 @@ async function notifyOrchestrators(
 		try {
 			const chat = await registry.open({
 				clientId: `hub:resume-notice:${sessionId}`,
+				// 已有会话的卡按 session entry 恢复（`Session.create`），`agentId` 只影响「没有模板 entry」
+				// 的会话如何装载；能派活的就是主脑会话，所以这里写角色 id 不会改变它的卡。
 				agentId: 'main',
 				domain: domain?.trim() || 'general',
 				sessionId,
@@ -1142,7 +1155,7 @@ async function notifyOrchestrators(
 			notified.push(sessionId);
 		} catch (error) {
 			process.stderr.write(
-				`[hub] 重启核对提示打不开主脑会话 ${sessionId}：${error instanceof Error ? error.message : String(error)}\n`,
+				`[hub] 重启核对提示打不开派活会话 ${sessionId}：${error instanceof Error ? error.message : String(error)}\n`,
 			);
 		}
 	}
