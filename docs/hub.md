@@ -41,7 +41,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 | 工具 | 谁有 | 说明 |
 |---|---|---|
-| `hub_spawn` | 主脑 | 建任务 + 起班次；可 `fork:{from:'base',...}` 造新岗位；可绑定 `planId/stepId` |
+| `hub_spawn` | 主脑 | 建任务 + 起班次；可 `fork:{from:'base',...}` 造新岗位；**必须**带 `planId+stepId`（归属类型层必填）；卡忙可 `queue:true` |
 | `hub_plan` | 主脑 | 建 / 读 / 显式更新计划；计划状态的唯一写入口 |
 | `hub_send` | 主脑 | 给自己派出的班次发话；忙时默认排队 |
 | `hub_status` | 主脑 | 最近 20 个任务，或单个任务 |
@@ -82,6 +82,14 @@ interrupted|blocked ──hub_send / resume──▶ running
 - `stage=develop` 的 git 任务，`hub_accept` 只做冻结 / 验证 / 写记忆，**不自动合 worktree**；合并由 `stage=merge` 的独立任务执行。不保留旧任务「accept 即自动合并」的兼容分支。
 - **合并冲突回退**：合并任务发现 PR / base 同步冲突时立即 `hub_report(blocked)`，不动 base；主脑用 `intoWorktree=<原开发树>` 派一个 `stage=develop` 的冲突任务，操作员在原 worktree 里合 base、解冲突、测试、commit；验收后把冲突任务绑到 `develop`（判断 `acceptance=accepted`），再派 `merge` 任务重试——步骤状态会跟着任务事实自己变，不用手写。
 - `hub_spawn` 绑 `planId + stepId` 只做校验和 task 追溯：step kind 必须等于 task stage，计划 delivery 必须一致；spawn 不写 `step.taskId`、不改 `step.status`。
+- **归属是必填的（P0b）**：`spawnTask(binding, opts, caller)` 的第一个参数是判别联合 `SpawnBinding = {planId, stepId} | {direct:true}`，spawn **只接收**归属、不再决定归属（「忘了传」是类型错误）。运行期不再有兜底：
+  - 没有 `planId`（又不是 `direct`）→ `E_PLAN_REQUIRED`，报文列**最近 3 个 active 计划**（id + goal 摘要）；
+  - 有 `planId` 没 `stepId` → `E_PLAN_STEP_REQUIRED`，报文列该计划**所有未终态步骤**（id + kind + 派生状态）；
+  - **「默认绑第一个同 stage 未决步骤」的推定已删除**：哪怕只有一个候选步也不替你选。
+  - 内部委派（`closing` 的 `needs-worker` → `accept.ts` 的 `delegateClosingWorker`）**继承**父任务的 `planId/stepId`，不新建计划；退役前没有归属的老任务才走 `{direct:true}`。
+- **adhoc 计划已退役**：`hub_spawn` 不再自动建计划（`ADHOC_STEP_ID` / `createAdhocPlan` / `adhocReason` 写入路径全删）。老计划里的 `adhoc` / `adhocReason` / `template:'adhoc'` **只读兼容**：读得出来、`hub_plan read` 会标「自动生成（adhoc，已退役写法）」，`E_PLAN_ADHOC_LOCKED` 仍然拒它们加步骤。
+- **单卡恒 1**：同一张卡同时只允许 1 个占槽任务（`occupiesSlot` = running/waiting），`CARD.md` 的 `maxActive` 不再决定上限（只剩 `maxActive=0 = 不可激活` 的语义）。卡忙时默认 `E_LIMIT_AGENT-BUSY`，报文给三条出路：**fork 一张临时卡**（生命周期未实现，见 [`hub-card-fork-merge.md`](./hub-card-fork-merge.md)）/ **`queue:true` 显式排队** / **`hub_roster` 换一张已有卡**。
+- **「卡忙」和「工作区锁忙」是两件事**：卡忙**始终**检查（不因排队而跳过），报 `E_LIMIT_AGENT-BUSY`；工作区写锁忙是物理约束（fork 也绕不过去），照旧**排队**（`queued` + `pumpSerialWorkspace`），不报错。串行 pump 提队列时**跳过卡忙的排队任务**（否则单卡闸门会被队列绕过），等那张卡空出来再提（卡在别的工作区时由 60 秒心跳兜）。
 - **派活时会注入两样主脑以前只能手抄的东西**：`step.criteria`（验收判据，worker 看不到计划；旧计划里这个列表还叫 `acceptance`，读时自动搬过来）和**现场快照**（base 的 HEAD / 脏文件 / 与 upstream 的左右计数 / 开发树与分支，读不到就省掉那一行）。快照只陈述事实，不替执行者下结论——「能不能 ff」由执行者按实际状态判断。
 - `evidence` 是主脑手写的证据清单；`step.verify` 是可执行的验收判据（`closing.verifyStep` 优先用它）。`develop` / `merge` 步骤判 `acceptance=accepted` 必须带 `evidence` 或 `note`，否则 `E_PLAN_EVIDENCE`。
 - `hub_plan read` / `update` 的结果会附一段「计划与任务对不上」（`server/hub/reconcile.ts`）：step 说 `awaiting_accept` 但任务还在 `running` 这类偏差会被摆出来，以任务状态为准。工具仍然**不替你改计划**。

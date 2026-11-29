@@ -44,9 +44,9 @@ schema、派生规则、只读树 API、回填**；强制依赖（P2）和 `clos
   所以这条主要是给 store / 将来的班次入口兜底。
 - **建在哪**：`parentPlanId` / `parentStepId` 成对、父计划存在且未关闭、深度与扇出不超限（见上面的拒码）。
 - **能不能加 step**：加步骤是**结构增长**，入口是 `plan-store.ts` 的 `updatePlan({ steps })`（`hub_plan` 工具还没暴露）；
-  `adhoc: true` 的计划一律 `E_PLAN_ADHOC_LOCKED`——它是服务自动补的归属，要长大请新建正式计划（可用 `supersedes` 指向它）。
-  非 adhoc 计划可以追加，新步骤 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
-  adhoc 计划仍可正常 `close`，仍可写 `acceptance` / `evidence` / `verify` / `note`：那些是判断与证据，不是结构。
+  **退役前的** `adhoc: true` 计划（只读兼容，P0b 起不再产生新的）一律 `E_PLAN_ADHOC_LOCKED`——它是当年服务自动补的归属，
+  要长大请新建正式计划（可用 `supersedes` 指向它）。普通计划可以追加，新步骤 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
+  老 adhoc 计划仍可正常 `close`，仍可写 `acceptance` / `evidence` / `verify` / `note`：那些是判断与证据，不是结构。
 - **父计划关闭的前置**：`E_PLAN_ACCEPTANCE`（每步都下过判断）→ `E_PLAN_OPEN_TASKS`（没有 running / reported 的任务）
   → `E_PLAN_OPEN_CHILDREN`（没有未终态子计划），顺序就是检查顺序。
 - **收件箱汇总**：`createPlan` 成功且 `parentPlanId` 存在时，给**父计划的主脑会话**（`parent.parentSessionId`）发一条
@@ -251,48 +251,51 @@ hub_plan close plan=p-... outcome=done|blocked|cancelled reason=... evidence=[..
 - 间隔：`PI_HUB_AUTO_SYNC_MS`（默认 `60_000`，ticker 粒度是 60s，只能调稀）；
 - 失败只记日志：不建决策卡、不改任务状态。ff 触发重启是**预期**的，重启后 ticker 继续。
 
-## 10. ad-hoc 计划（`adhoc: true`）：无主任务从此不存在
+## 10. ad-hoc 计划已退役（`adhoc` / `adhocReason` 只剩读兼容）
 
-以前 `hub_spawn` 可以不带 `planId` 直接派活，于是「跑个报表」这类琐碎任务在计划树里没有归属：
-`/api/hub/tree` 看不到它，收尾也没有可关的东西。现在派活**强制有归属**，但**不硬拒**（硬拒会打断这类活）：
+> **P0b（2026-11-28）起这条整段作废，留下的是读兼容说明。** 归属改成类型层必填
+> （`spawnTask(binding, opts, caller)` 的 `SpawnBinding = {planId, stepId} | {direct:true}`），
+> 运行期不再替谁自动建计划，也**不再默认绑第一个步骤**（推定已删）。
 
-- 不给 `planId`：服务自动建一个 ad-hoc（即席）计划，并把新任务绑进去；返回值带 `adhoc: true` 自证。
-- 给了 `planId` 但缺 `stepId`：绑到该计划里第一个「同 stage + 判断（`acceptance`）未决定 + 没终结」的步骤；
-  找不到就报 `E_PLAN_STEP`，报文列出候选 step id 和它们的判断 / 记录状态（不猜）。
-- 给了已关闭的计划：`E_PLAN_CLOSED`（跟 §9.2 一致，关闭后只读）。
-- 只给 `stepId` 不给 `planId`：`E_PLAN_STEP`（不知道是哪个计划）。
+以前 `hub_spawn` 可以不带 `planId` 直接派活，服务就自动建一个 ad-hoc（即席）计划把任务挂进去
+（单步 `id=task`、`kind` 跟 stage 对齐、`taskIds` 是第二笔写）。这条路**已经整条删掉**：
+`createAdhocPlan` / `ADHOC_STEP_ID` / `ADHOC_REASON` / `createPlan({adhoc:true})` 都不在了。现在：
 
-自动生成的样子（`adhoc` / `adhocReason` 是**结构化字段**，别去 `goal` 文案里找字符串）：
+| 调用方给什么 | 结果 |
+| --- | --- |
+| `planId` + `stepId` | 正常派活（step kind 必须等于 task stage、计划 delivery 必须一致、计划必须 active 且未关闭） |
+| 只给 `planId` | `E_PLAN_STEP_REQUIRED`，报文列该计划**所有未终态步骤**（id + kind + 派生状态）——哪怕只有一个候选也不替你选 |
+| 什么都不给 | `E_PLAN_REQUIRED`，报文列**最近 3 个 active 计划**（id + goal 摘要） |
+| 只有 `stepId` | `E_PLAN_STEP`（不知道是哪个计划） |
+| 计划已关闭 | `E_PLAN_CLOSED`（跟 §9.2 一致，关闭后只读） |
+| `{ direct: true }` | 显式声明「这次派活没有计划归属」（agent 模块直开对话那一支，任务 `planId/stepId` 留空） |
+
+内部委派（收尾 `needs-worker` → `accept.ts` 的 `delegateClosingWorker`）**继承**父任务的
+`planId` / `stepId`：解冲突是那个步骤下的活，不是新的一支。父任务是退役前派下的、没有归属时才退成 `direct`。
+
+**读兼容**（现场的老计划文件里还带着这些字段，不批量改盘）：
 
 ```json
 {
   "adhoc": true,
   "adhocReason": "hub_spawn 未指定 planId，自动建 adhoc 计划",
-  "goal": "<任务 title；没有 title 就取 goal 前 200 字>",
   "template": "adhoc",
-  "createdBy": { "sessionId": "web-main", "taskId": null, "agent": "main" },
-  "context": { "workspaceId": "turn-pi", "isolation": "worktree" },
   "steps": [{ "id": "task", "kind": "develop", "owner": "worker", "taskIds": ["t-..."] }]
 }
 ```
 
-- 单步 `id` 固定是 `task`，`kind` 跟任务 `stage` 对齐（`develop` / `merge` / `cleanup`）：
-  跟显式绑定遵守同一条「step kind = task stage」规则（否则 spawn 自己的校验不成立）。
-- `taskIds` 是**第二笔写**：任务 id 只有 `createTask` 知道，所以顺序是「建计划 → 建任务 → 把任务写进 step」。
-  第二笔写失败只记日志（任务已经在了，不能让它被一个报错丢掉）。
-- 区分办法：`plan.adhoc === true`（主脑手排的计划和旧计划都是 `false`）；`hub_plan read` 会多一行
-  `自动生成（adhoc）：<adhocReason>`。
-- 关闭：**没有特殊通道**，走 §9.1 的既有前置（每个 step 都下过判断 + 没有 `running` / `reported` 任务）。
-  `develop` 类步骤判 `accepted` 仍要可核对的东西（`evidence` 或至少一条 `note`），所以琐碎任务的收尾顺序通常是
-  `hub_accept` → `hub_plan update step=task acceptance=accepted evidence=[...]` → `hub_plan close`。
-- 不做：ad-hoc 计划**不自动关闭**，也不挂父计划（它是顶层计划，`parentPlanId = null`）；
-  重复的琐碎任务各得一个计划，想合并就先 `hub_plan create` 再带 `planId` 派活。
-- 回归：`node scripts/check-hub-adhoc.mjs`（自动生成 / 落盘字段 / 缺 stepId 补全与报错 / 关闭）。
+- 读：`normalizePlan` 认出这两个字段，`plan.adhoc === true` 仍可判；`hub_plan read` 多一行
+  `自动生成（adhoc，已退役写法）：<adhocReason>`。
+- 写：`createPlan` 不再接受 `adhoc` / `adhocReason`（传了也不生效，新计划恒 `false` / `null`）。
+- 加步骤：老 adhoc 计划仍一律 `E_PLAN_ADHOC_LOCKED`（结构增长与它无关）；判断 / 证据 / `note` / `close` 照旧。
+- 回归：`node scripts/check-hub-plan-binding.mjs`（归属必填 / 缺参报错 / 委派继承 / 不再建计划 / 单卡闸门）+
+  `node scripts/check-hub-adhoc.mjs`（读兼容与所有权守卫）。
 
 ## 11. 范围
 
 - 不做：依赖强制（P2）、暂停冻结、关闭时的递归释放（P4；P1.5 只关自己，子计划必须各自终态）。
 - 回归：`node scripts/check-hub-plan-tree.mjs`（派生 / override / 旧数据 / 树组装 / worktree 归属 / 路由注册）；
   `node scripts/check-hub-plan-close.mjs`（close / 冻结拒码 / supersedes / main 步骤派生 / rev 乐观锁 / 待关闭）；
-  `node scripts/check-hub-adhoc.mjs`（ad-hoc 计划：自动生成 / 缺 stepId 补全 / 关闭）；
+  `node scripts/check-hub-adhoc.mjs`（adhoc 退役后的读兼容 + 计划所有权守卫）；
+  `node scripts/check-hub-plan-binding.mjs`（`SpawnBinding` 必填 / `E_PLAN_REQUIRED` / `E_PLAN_STEP_REQUIRED` / 单卡恒 1）；
   `node scripts/check-hub-auto-sync.mjs`（auto-sync 守卫，不真跑 git）。

@@ -30,9 +30,12 @@
 - **cleanup 走 `hub-clean`，不手敲 git。** 删树必须 `POST /api/worktrees/remove`，裸
   `git worktree remove` 只动磁盘、注册表留幽灵条目（`scripts/hub-clean.mjs:13-14`）。用法见 §3.3。
 
-没有 `planId` 的派活也不算「无主」：`resolvePlanBinding` 拿到空 planId 直接返回 undefined
-（`server/hub/spawn.ts:218-222`），spawn 接着建一个 adhoc 计划并把任务挂进去（`spawn.ts:706-714`）。
-adhoc 计划不能加步骤（`E_PLAN_ADHOC_LOCKED`，`plan-store.ts:1186`），所以它只是归属索引，不是任务书。
+**派活必须给归属**（P0b）：`spawnTask(binding, opts, caller)` 的第一个参数是
+`SpawnBinding = {planId, stepId} | {direct:true}`，spawn 只接收、不决定、也不兜底建计划
+（adhoc 计划已退役，老计划里的 `adhoc` / `adhocReason` 只读兼容）。缺参是**一次往返**报清：
+没 `planId` → `E_PLAN_REQUIRED`（列最近 3 个 active 计划）、有 `planId` 没 `stepId` →
+`E_PLAN_STEP_REQUIRED`（列该计划所有未终态步骤）；「默认绑第一个同 stage 未决步骤」的推定已删，
+只有一个候选也不替你选。所以模板第一句永远是「先 `hub_plan create` 拿 `planId` + 步骤 id」。
 
 ## 2. 派活模板（照抄）
 
@@ -43,7 +46,7 @@ adhoc 计划不能加步骤（`E_PLAN_ADHOC_LOCKED`，`plan-store.ts:1186`），
 
 | 内容 | 谁给 |
 | --- | --- |
-| 该步骤的验收判据 `criteria` | 计划里有就注入（`spawn.ts:443-456`）；adhoc / 非 git 任务没有，必须手写 |
+| 该步骤的验收判据 `criteria` | 计划里有就注入；`{direct:true}` 派活 / 没写 `criteria` 的任务没有，必须手写 |
 | base 分支 / HEAD / 脏文件 / 上游左右计数 / worktree | 自动注入，别在手抄上浪费时间 |
 | 目标、纪律（不许动什么）、验证命令、退出码取法 | 只能手写 |
 
