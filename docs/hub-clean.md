@@ -1,10 +1,11 @@
 # hub-clean：一条幂等的清理命令
 
-P2b 把 cleanup 从「派一个 AI 班次」换成「一条命令 + 一组不变量」。
+P2b 把 cleanup 从「派一个 AI 班次」换成「一条命令 + 一组不变量」；P4 起
+`hub_plan close` **自己承担清理**（资源账是关闭的前置条件，见下文「close 承担清理」）。
 
 背景：清理动作本来是确定性的（删 worktree、删已合并分支、跑 check），但曾经 5 次
-cleanup 班次合计烧掉约 760k token。现在这些动作由两条脚本承担，AI 班次只在
-`check-hub-clean` 报出违反项时介入。
+cleanup 班次合计烧掉约 760k token。现在这些动作由 `hub_plan close`（首选）或两条脚本承担，
+AI 班次只在 `check-hub-clean` 报出违反项时介入。
 
 ```
 node scripts/hub-clean.mjs       --workspace turn-pi --plan p-xxxx [--dry-run] [--yes]
@@ -30,11 +31,33 @@ node scripts/check-hub-clean.mjs --selftest
 （`workspaceId` 字段后加，旧任务没有它，但都在 turn-pi 里跑）；明确是别的 workspace 的无主任务
 会被跳过并在说明里点名。工作区模式**不查 git、不调 API、不读令牌**。
 
-## 以后的 cleanup 步骤
+## close 承担清理（P4，首选路径）
+
+cleanup 不是「一步任务」，而是**关闭的前置条件**：`hub_plan close` 会先派生该计划名下的资源账，
+能删的删掉；删不掉 / 判不了的**拒绝关闭**（`E_PLAN_RESOURCES`，逐条列树 / 分支、tip 与原因）。
+
+```
+hub_plan close plan=p-xxxx outcome=done reason=...            # 派生资源账 → 能删的删掉 → 关闭
+hub_plan close plan=p-xxxx outcome=done reason=... dryRun=true # 只报账：会删 / 会跳过 / 为什么跳过
+hub_plan close plan=p-xxxx outcome=done reason=... resourcesWaived={reason:"树留给下一个计划"}  # 决定不清
+```
+
+- 资源账从 `runtime/worktrees.json` + `runtime/hub/tasks/*.json` **现算**（三条归属路径），
+  不落第二份注册表；每棵树带 `tip` / `merged`（`git merge-base --is-ancestor`）/ `dirty`。
+- 清理动作与 `hub-clean --plan` **同一份实现**（`server/hub/plan-resources.ts`）：
+  worktree → 本地分支 → 远端分支 → 会话归档；远端只认 `git ls-remote` 的现查结果。
+- 输出落 `close.cleanup = { removed, skipped, blocked }`（快照，不是任务，跟 `derivedAtClose` 同一性质）。
+- 三种 outcome（`done` / `blocked` / `cancelled`）一视同仁：放弃也要收摊。
+- 老计划里的 cleanup 步在资源已空时按事实自动 `skipped`（系统记 `by=system` 的 waived），
+  **不需要人下判断**；资源非空就走 `E_PLAN_RESOURCES`。
+- 远端缺凭据时落 `blocked[].needs-credentials`（不失败半截），close 仍被拒；先 `cred_use`（或跑下面的脚本）再 close。
+
+## 手工清理（close 报 E_PLAN_RESOURCES 时）
 
 1. `node scripts/hub-clean.mjs --workspace <id> --plan <p-xxxx> --yes` —— 释放该计划名下的资源；
 2. `node scripts/check-hub-clean.mjs --workspace <id> --plan <p-xxxx>` —— 不变量检查，
-   必须是 `exit 0`（没有违反项）。
+   必须是 `exit 0`（没有违反项）；
+3. 再 `hub_plan close`（或 `dryRun=true` 先看账）。
 
 退出码不是 0 时再叫人：hub-clean 的 2 表示「该删但删不掉」，check 的 1 表示还有活资源。
 两条命令都不用模型，跑多少遍都不会多发一次 token。
@@ -42,6 +65,9 @@ node scripts/check-hub-clean.mjs --selftest
 ## hub-clean
 
 ### 收集什么
+
+**唯一实现**在 `server/hub/plan-resources.ts`（`collectPlanResources()`），
+`hub-clean` 与 `hub_plan close` 共用同一份；本文件只描述口径，别在别处再写一套。
 
 `--plan` 名下的资源来自两处（P1.5 起的树有 `planId`，旧树靠任务反查）：
 
