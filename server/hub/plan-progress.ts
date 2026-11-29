@@ -14,7 +14,8 @@
  * phase 只看事实：没任务 = `idle`，全 settled = `settled`，其余 = `active`。
  * **这里永远不返回 `ready`**：ready 是主脑对依赖的判断，任务事实推不出来（P1 起的约定）。
  *
- * 注意分工：progress 是**事实**，`step.acceptance` 是**判断**（`plan-store.ts`）。
+ * 注意分工：progress 是**事实**，`step.judgments` / `step.acceptance` 是**判断**（`plan-store.ts`；
+ * acceptance 是 judgments 最后一条的投影）。
  * 事实说「干完了」，判断说「算不算过」，两个都不许冒充对方。
  */
 import type { TaskHistoryEntry } from './task-store.ts';
@@ -120,14 +121,14 @@ export function stepProgress(tasks: readonly ProgressTaskInput[]): StepProgress 
  * 计划级投影：把每步的事实汇总成一份快照。
  *
  * 没有任务的步骤（dispatch / accept 这类主脑步骤）自己有判断：`acceptance.state` 为
- * `accepted` 时这一步算 settled，`rejected` 时算 active（有人否了，别当没发生）；
- * `pending` 就是 idle（还没开始，也没有事实）。
+ * `accepted` / `waived` 时这一步算 settled（做完了 / 决定不做，都是终态），`rejected` 时算
+ * active（有人否了，别当没发生）；`pending` 就是 idle（还没开始，也没有事实）。
  */
 export function planProgress(
 	steps: readonly {
 		id: string;
 		progress: StepProgress;
-		acceptance?: { state: 'pending' | 'accepted' | 'rejected' };
+		acceptance?: { state: 'pending' | 'accepted' | 'rejected' | 'waived' };
 	}[],
 ): PlanProgress {
 	const counts = emptyCounts();
@@ -138,7 +139,7 @@ export function planProgress(
 		}
 		let phase = step.progress.phase;
 		if (phase === 'idle' && step.acceptance) {
-			if (step.acceptance.state === 'accepted') phase = 'settled';
+			if (step.acceptance.state === 'accepted' || step.acceptance.state === 'waived') phase = 'settled';
 			else if (step.acceptance.state === 'rejected') phase = 'active';
 		}
 		rows.push({ id: step.id, phase });

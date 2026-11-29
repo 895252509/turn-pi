@@ -22,6 +22,7 @@ import type { PlanDerivedStatus, StepTaskIndex } from './hub/plan-derive.ts';
 import {
 	closePlan,
 	createPlan,
+	effectiveAcceptance,
 	getPlan,
 	listPlans,
 	planStepProgress,
@@ -189,15 +190,16 @@ const PLAN_GUIDELINES = [
 	'hub_plan 派活后用 hub_plan update 绑 taskId；步骤的 running / done 由任务事实投影出来，不用也不能手写（传 status 报 E_PLAN_DERIVED）。',
 	'hub_plan 的 git 计划是五步：dispatch → develop → accept → merge → cleanup；shared 计划是四步：dispatch → develop → accept → cleanup。PR 属于 merge 步骤，不单独拆一步。',
 	'hub_plan 的 planId / stepId 绑定只由 hub_spawn 做校验和任务追溯，不会替你写计划；工具结果里的提醒不是可选项。',
-	'hub_plan 的判断层是 acceptance：hub_plan update step=<id> acceptance=accepted|rejected（rejected 必须写 reason）；develop / merge 判 accepted 要有 evidence 或 note，否则 E_PLAN_EVIDENCE。',
+	'hub_plan 的判断层是 append-only 日志 judgments：hub_plan update step=<id> acceptance=accepted|rejected|waived（rejected / waived 必须写 reason）；develop / merge 判 accepted 要有 evidence 或 note，否则 E_PLAN_EVIDENCE。',
+	'hub_plan 的判断只能追加：撤回判断 = 再判一次（旧判断留在 judgments 里，acceptance / read 显示最后一条 + 判过几次）。',
 	'hub_plan 的 read / update 会附带「计划与任务对不上」清单（step 写着 awaiting_accept 但任务其实 running 等）；以任务状态为准，用 update 改计划。',
-	'hub_plan 的状态是三层投影：事实（任务 history）→ 进度（done/running/失败计数）→ 判断（acceptance）；read 会显示判断与判据，不一致时以任务事实为准。',
+	'hub_plan 的状态是三层投影：事实（任务 history）→ 进度（done/running/失败计数）→ 判断（judgments 最后一条）；read 会显示判过几次与最后一条，不一致时以任务事实为准。',
 	'hub_plan 建子计划要同时给 parentPlan + parentStep：子计划不需要审批，但受父计划的 maxDepth / maxFanout 限制；主脑收到的是收件箱汇总，不是决策卡。',
 	'hub_plan 的步骤可以写 verify（一条命令）：验收时在 worktree / base 里跑，退出码非 0 就挂决策卡。文档类任务可以不写，要跑测试的仓库应该写。',
 	'hub_plan 的合并冲突回退：merge 任务 failed / cancelled 时派生 blocked；起解冲突任务并绑到 merge step 后重新派生 running，不用手写状态。',
 	'hub_plan 的完成不等于关闭：全部步骤 done 后要显式 hub_plan close（outcome + reason + evidence）；服务只会在收件箱提醒一次 [待关闭]，绝不自动关。',
 	'hub_plan 关闭后一律只读：加 steps / 派任务 / 建子计划 / update（含 note、acceptance、verify）全部拒绝（E_PLAN_CLOSED）；要接着干请新开计划并 supersedes 指过去。',
-	'hub_plan close 的 outcome 是判断、derivedAtClose 是进度快照（phase + counts），两个都落盘；还有步骤 acceptance=pending 报 E_PLAN_ACCEPTANCE，还有 running/reported 任务报 E_PLAN_OPEN_TASKS，子计划没全终态报 E_PLAN_OPEN_CHILDREN。',
+	'hub_plan close 的 outcome 是判断、derivedAtClose 是进度快照（phase + counts），两个都落盘；还有步骤没终态判断（accepted / rejected / waived）报 E_PLAN_ACCEPTANCE，还有 running/reported 任务报 E_PLAN_OPEN_TASKS，子计划没全终态报 E_PLAN_OPEN_CHILDREN。',
 	'hub_plan update 可以带 rev（read 输出里有）：带了且磁盘 rev 不匹配 → E_PLAN_STALE（先 read 再改，别拿旧版本覆盖别人的写入）。',
 	'hub_plan 的 override 从 P3 起只读兼容：hub_plan update 不能再写（E_PLAN_OVERRIDE），要表达判断请用 acceptance。',
 ];
@@ -265,7 +267,7 @@ const hubPlanMeta = {
 				description: 'close: the judgment for this plan (derivedAtClose records the fact separately).',
 			}),
 		),
-		reason: Type.Optional(Type.String({ description: 'close: required. Why this outcome is right (what you judged by).' })),
+		reason: Type.Optional(Type.String({ description: 'update / close: why. Required for rejected and waived (waived = why it is not being done).' })),
 		rev: Type.Optional(
 			Type.Number({
 				description:
@@ -288,9 +290,9 @@ const hubPlanMeta = {
 		evidence: Type.Optional(Type.Array(Type.String(), { description: 'Commit / command / PR / merge evidence.' })),
 		note: Type.Optional(Type.String({ description: 'Why the judgment changed; blockers or handoff notes.' })),
 		acceptance: Type.Optional(
-			Type.Union([Type.Literal('accepted'), Type.Literal('rejected')], {
+			Type.Union([Type.Literal('accepted'), Type.Literal('rejected'), Type.Literal('waived')], {
 				description:
-					'update: the judgment for this step (accepted / rejected; rejected needs reason). Facts stay in task history — never written by hand.',
+					'update: the judgment for this step. accepted / rejected / waived (waived = decided not to do it, reason required; the step derives skipped). Facts stay in task history — never written by hand.',
 			}),
 		),
 		criteria: Type.Optional(
@@ -770,11 +772,19 @@ function renderPlan(
 		const task = bound.length ? ` · task=${bound.join(',')}` : '';
 		const deps = step.dependsOn.length ? ` · depends=${step.dependsOn.join(',')}` : '';
 		lines.push(`- [${status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
-		const judgment = step.acceptance;
-		lines.push(
-			`  判断：${judgment.state}${judgment.state !== 'pending' ? `（by ${judgment.by} · 基于 t=${judgment.basedOnT}` +
-				`${judgment.reason ? ` · ${judgment.reason}` : ''}）` : ''}`,
-		);
+		// 判断摘要走 `effectiveAcceptance`（append-only 日志为真相）：能看出「判过几次」，不只有最后值。
+		const judgment = effectiveAcceptance(plan, step.id);
+		if (judgment.count && judgment.last) {
+			const stamp = new Date(judgment.last.at).toISOString().slice(0, 16);
+			lines.push(
+				`  判断：${judgment.state}（by ${judgment.last.by} · ${judgment.count} 条记录 · 最后一条 ${stamp}` +
+					`${judgment.last.reason ? ` · ${judgment.last.reason}` : ''}）`,
+			);
+		} else {
+			lines.push(
+				`  判断：${judgment.state}${judgment.state === 'pending' ? '（还没人下判断）' : '（没有判断记录，只有投影值）'}`,
+			);
+		}
 		if (step.criteria.length) lines.push(`  验收判据：${step.criteria.join('；')}`);
 		const stepProgress = progress?.get(step.id);
 		if (stepProgress) {
@@ -946,7 +956,10 @@ export function createHubTools(host: HubToolHost) {
 					taskId: params?.clearTask === true ? null : typeof params?.taskId === 'string' ? params.taskId.trim() : undefined,
 					evidence: Array.isArray(params?.evidence) ? params.evidence.map(String) : undefined,
 					note: typeof params?.note === 'string' ? params.note : undefined,
-					acceptance: params?.acceptance === 'accepted' || params?.acceptance === 'rejected' ? params.acceptance : undefined,
+					acceptance:
+						params?.acceptance === 'accepted' || params?.acceptance === 'rejected' || params?.acceptance === 'waived'
+							? params.acceptance
+							: undefined,
 					reason: typeof params?.reason === 'string' ? params.reason : undefined,
 					criteria: Array.isArray(params?.criteria) ? params.criteria.map(String) : undefined,
 					verify: typeof params?.verify === 'string' ? params.verify : undefined,

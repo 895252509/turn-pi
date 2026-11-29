@@ -7,7 +7,7 @@
 | --- | --- | --- | --- |
 | 事实 | `task.history`（`runtime/hub/tasks/<id>.json`） | **只有系统**（状态机自动追加） | 这个任务发生过什么 |
 | 进度 | `step.progress`（读时投影，不落盘） | 纯函数从事实算 | 这一步干到哪了、算不算干完 |
-| 判断 | `step.acceptance`（`runtime/hub/plans/<id>.json`） | 主脑 / 人（`hub_plan update acceptance=...`） | 这一步过没过 |
+| 判断 | `step.judgments`（append-only）+ `step.acceptance`（投影） | 主脑 / 人（`hub_plan update acceptance=...`） | 这一步过没过 / 做不做（判过几次见 `docs/hub-plan-judgments.md`） |
 
 一句话：**事实不撒谎，判断不乱写，进度不拍脑袋。**
 
@@ -31,8 +31,8 @@ task.status: TaskStatus;                      // 只读投影 = history.at(-1).s
 
 - **history 只由系统追加。** 任何状态迁移（`transition()`，以及直接写 `status` 的路径）都会自动补一条；
   `by` 由调用方给，默认 `system`。主脑/人推进时必须写 `reason`（否则 `E_HISTORY_REASON`）。
-- **主脑的意见永远进 `acceptance`，不进 history。** 事实层记的是「发生了什么」，
-  「我觉得这算不算过」是判断，写进 `step.acceptance`。
+- **主脑的意见永远进 `step.judgments`，不进 history。** 事实层记的是「发生了什么」，
+  「我觉得这算不算过」是判断，追加到 `step.judgments`（`acceptance` 只是它的投影）。
 - `ref` 能从 `error` 里认出 `process-restart` 就自动写上（重启打断是最常见的一类）。
 - **`status` 是投影**：读旧数据（没有 history）时 `normalize` 合成一条
   `{ t: updatedAt ?? createdAt, s: status, by: 'migrated' }`，之后两个字段永不打假。
@@ -86,25 +86,41 @@ phase：没任务 = `idle`；全 `settled` = `settled`；其余 = `active`。
 `taskIds` 经常是空的。派生 / 进度计数 / tree 的 `tasks` / 「计划与任务对不上」检查都走这一个函数，
 别在四处各写一遍（否则同一个任务会同时被说成 running 和 pending）。
 
-## 3. 判断层：`step.acceptance`
+## 3. 判断层：`step.judgments`（append-only）+ `step.acceptance`（投影）
+
+判断是**日志**，不是单个值（详情见 `docs/hub-plan-judgments.md`）：
 
 ```ts
+step.judgments = {
+  at: number,
+  value: 'accepted' | 'rejected' | 'waived',
+  by: 'main' | 'user' | 'migrated',
+  reason?: string,       // rejected / waived 必填
+  ref?: string,
+  rev: number,
+}[];
+
+// 投影列：= judgments 最后一条（不是真相，唯一写入口 appendJudgment）
 step.acceptance = {
-  state: 'pending' | 'accepted' | 'rejected',
+  state: 'pending' | 'accepted' | 'rejected' | 'waived',
   by: 'main' | 'user' | 'migrated',
   at: number,
   basedOnT: number,      // 下判断时这一步名下任务 history 的最新 t（没任务记 0）
-  reason?: string,       // rejected 必填
+  reason?: string,       // rejected / waived 必填
   evidence: string[],
 };
 ```
 
+- 判断**只能追加**，撤回 = 追加一条新判断；`acceptance` 只是最后一条的投影。
+  对外输出（`hub_plan read`、close 前置、判断摘要）统一走 `effectiveAcceptance(plan, stepId)`。
 - 默认 `pending`：新建计划里每一步都是 pending，**判断要逐步给**（不是计划级一个）。
 - `hub_accept(task)` 顺手写该任务所属 step 的判断：`accepted`、`by: 'main'`、
   `basedOnT` 取该 step 名下任务 history 的最新 `t`。计划侧写失败只告警，不把已收完的任务打回去。
-- `hub_plan update`：`acceptance=accepted|rejected`（配 `reason` / `evidence`）。
-  `rejected` 不写 `reason` → `E_PLAN_ACCEPTANCE`；`develop` / `merge` 判 `accepted`
-  但既没 `evidence` 也没 `note` → `E_PLAN_EVIDENCE`。
+- `hub_plan update`：`acceptance=accepted|rejected|waived`（配 `reason` / `evidence`）。
+  `rejected` 不写 `reason` → `E_PLAN_ACCEPTANCE`；`waived` 不写 `reason` → `E_PLAN_WAIVED_REASON`；
+  `develop` / `merge` 判 `accepted` 但既没 `evidence` 也没 `note` → `E_PLAN_EVIDENCE`。
+- `waived` = 决定不做（第三态）：该步没有活任务时派生 `skipped`，计划因此能收口。
+- 老计划只有 `acceptance` 没 `judgments`：读时补一条 `by: 'migrated'`（不批量改盘）。
 - 判据列表（「怎么算过」）是另一件事：存在 `step.criteria`（创建时的 `steps[].acceptance` 会搬进这里）。
   旧计划把判据存在 `acceptance` 字符串数组里，读的时候自动搬进 `criteria`。
 
@@ -115,7 +131,8 @@ step.acceptance = {
 
 - 绑了任务：全 done → `accepted` 才是 `done`，`rejected` 是 `blocked`、没判断是 `awaiting_accept`；
   有 reported → `awaiting_accept`；有在跑 → `running`；停住 / 失败 / 取消 → `blocked`；
-- 没任务：只看判断（accepted → done / rejected → blocked / pending → pending）。
+- 没任务：只看判断（accepted → done / rejected → blocked / pending → pending）；
+- 判断是 `waived`（决定不做）且没有活任务：`skipped`（判断是 waived，生效状态是 skipped）。
 
 事实比判断强：任务还在跑时，谁判 accepted 都不能把它变成 done。
 
