@@ -217,15 +217,14 @@ await ok('显式 taskIds 优先：任务侧扫描不会把别的任务塞进这�
 	assert.deepEqual([...statuses.keys()], [explicit.id], '派生输入只含显式绑定的任务');
 });
 
-/* ③ adhoc 计划：spawn 会把任务写进 taskIds，行为不变 */
-await ok('adhoc 计划行为不变：taskIds 已写 → 只算一次', async () => {
+/* ③ 单步计划 + 事后写进 taskIds：显式与扫描是同一个任务时只算一次
+   （P0b 前这里用的是 adhoc 计划；adhoc 退役后同一条口径换普通单步计划验，断言不变） */
+await ok('单步计划：taskIds 事后写入 → 只算一次', async () => {
 	const adhoc = await planStore.createPlan({
 		parentSessionId: 'web-main',
 		goal: '琐碎任务',
 		delivery: 'shared',
-		adhoc: true,
-		adhocReason: 'hub_spawn 未指定 planId，自动建 adhoc 计划',
-		steps: [{ id: 'task', title: '开发（ad-hoc 派活）', kind: 'develop' }],
+		steps: [{ id: 'task', title: '开发（派活）', kind: 'develop' }],
 	});
 	const task = await newTask(adhoc.id, 'task', '跑个报表');
 	await taskStore.transition(task.id, 'running');
@@ -234,7 +233,7 @@ await ok('adhoc 计划行为不变：taskIds 已写 → 只算一次', async () 
 	await planStore.updatePlan(adhoc.id, { step: 'task', taskId: task.id });
 
 	const stored = await planStore.getPlan(adhoc.id);
-	assert.equal(stored.adhoc, true);
+	assert.equal(stored.adhoc, false, '新计划不再带 adhoc 标记（退役）');
 	assert.deepEqual(stored.steps[0].taskIds, [task.id]);
 	const progress = await planStore.planStepProgress(stored);
 	assert.equal(progress.get('task').counts.done, 1, '显式 + 扫描是同一任务，只算一次');

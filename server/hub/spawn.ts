@@ -38,8 +38,9 @@ import type {
 	TaskWaitingOn,
 } from './task-store.ts';
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
-import { createPlan, getPlan, updatePlan } from './plan-store.ts';
+import { getPlan, listPlans, planTaskFacts } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
+import { planDerivedStatus } from './plan-derive.ts';
 import { cascadeCancel } from './cascade.ts';
 import type { CascadeResult } from './cascade.ts';
 import { deps } from './contracts.ts';
@@ -60,18 +61,42 @@ import type { InboxEntry } from './inbox.ts';
 
 /* ------------------------------ 纯判定 ------------------------------ */
 
+/**
+ * 单卡并发上限：**恒为 1**（P0b）。
+ *
+ * 不再读卡的 `maxActive`（只有 `maxActive = 0 = 不可激活` 还留着语义）：上限写在每张卡的 YAML 里，
+ * 谁写个 2 就能把两个班次挤到一张卡上——上限不该是配置。要并行请 fork 一张临时卡
+ * （fork / merge 生命周期尚未实现，判据见 `docs/hub-card-fork-merge.md`）或换一张已有卡。
+ */
+const PER_CARD_CAP = 1;
+
 export interface SpawnFacts {
 	tasks: readonly Task[];
 	parentSessionId: string;
 	agent: string;
-	/** 目标卡自己的 maxActive；本步第一次真正执行它。 */
+	/** 目标卡自己的 maxActive：**只用于 `maxActive = 0 = 不可激活`**，不再决定单卡并发（恒为 1）。 */
 	agentMaxActive: number;
 	depth: number;
-	/** 这个任务只会排队、不起会话：不占并发额度，也不该撞岗位 maxActive。 */
+	/** 这个任务只会排队、不起会话：不占全局并发额度。卡忙那道照查（见 `cardQueue`）。 */
 	queueing?: boolean;
+	/** 调用方显式 `queue: true`：卡忙时排队而不是报错（报文里的第二条出路）。 */
+	cardQueue?: boolean;
 }
 
 export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children' | 'agent-busy'; message: string };
+
+/**
+ * 卡忙报文：三条出路一次说清（fork / queue:true / 换卡），别让模型自己猜该等还是该换卡。
+ * 和「工作区写锁忙」是两件事：后者排队（物理约束），前者必须显式选择。
+ */
+export function agentBusyMessage(agent: string, active: number): string {
+	return (
+		`岗位 ${agent} 已有 ${active} 个班次在跑（单卡恒 ${PER_CARD_CAP}，卡的 maxActive 不再放宽）：三条出路——` +
+		'① fork 一张临时卡专门跑它（fork/merge 生命周期尚未实现，见 docs/hub-card-fork-merge.md）；' +
+		'② 加 queue:true 显式排队，等这张卡空出来自动起；' +
+		'③ hub_roster 换一张已有的卡'
+	);
+}
 
 /** 派活前的上限检查；返回原因而不是布尔，UI/工具可以直接回给模型。 */
 export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: true } | SpawnDenial {
@@ -89,10 +114,11 @@ export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: 
 	if (children >= limits.maxChildren) {
 		return { ok: false, code: 'children', message: `这个会话派出的班次已达上限（${limits.maxChildren}）` };
 	}
+	// 卡忙**始终**检查：工作区锁忙导致的排队（`queueing`）不能把「两个班次挤一张卡」变成合法。
+	// `queue:true` 只是把「报错」换成「排队」，闸门本身一点不放宽。
 	const sameAgent = live.filter((task) => task.agent === facts.agent).length;
-	const cap = Math.max(1, Math.floor(facts.agentMaxActive || 1));
-	if (!facts.queueing && sameAgent >= cap) {
-		return { ok: false, code: 'agent-busy', message: `岗位 ${facts.agent} 已有 ${sameAgent} 个班次（maxActive=${cap}）` };
+	if (sameAgent >= PER_CARD_CAP && facts.cardQueue !== true) {
+		return { ok: false, code: 'agent-busy', message: agentBusyMessage(facts.agent, sameAgent) };
 	}
 	return { ok: true };
 }
@@ -126,6 +152,16 @@ export interface SpawnCaller {
 	domain?: string | null;
 }
 
+/**
+ * 任务归属：`spawnTask` **只接收**归属，不再自己决定归属（P0b）。
+ *
+ *  - `{ planId, stepId }`：落在某个计划的某一步上（内部委派把父任务的这一对原样继承下去）；
+ *  - `{ direct: true }`：显式声明「这次派活没有计划归属」（只有 agent 模块直开对话那一支用）。
+ *
+ * 「忘了传」是**类型错误**：运行期不再有「没给 planId 就自动建一个计划」的兜底。
+ */
+export type SpawnBinding = { planId: string; stepId: string } | { direct: true };
+
 export interface SpawnInput {
 	goal: string;
 	title?: string;
@@ -138,13 +174,14 @@ export interface SpawnInput {
 	workspaceId?: string;
 	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
 	allowShared?: boolean;
+	/**
+	 * 卡忙时排队而不是报错（默认 false = 当场报 `E_LIMIT_AGENT-BUSY` 并给三条出路）。
+	 * 和 `allowShared` 不是一回事：`allowShared` 是无视工作区写锁，`queue` 是「等卡空出来」。
+	 */
+	queue?: boolean;
 	/** 交付方式与流程位置；不传时按工作区/岗位自动判断，保持旧调用兼容。 */
 	delivery?: TaskDelivery;
 	stage?: TaskStage;
-	/** 绑定计划步骤；只写进 task 做追溯，不改计划状态。不给 planId 时自动建 ad-hoc 计划。 */
-	planId?: string;
-	/** 步骤 id；给了 planId 但缺 stepId 时，默认绑到第一个判断未决定的同 stage 步骤。 */
-	stepId?: string;
 	budget?: Partial<TaskBudget>;
 }
 
@@ -161,8 +198,6 @@ export interface SpawnResult {
 	worktreeId: string | null;
 	isolation: TaskIsolation;
 	queued: boolean;
-	/** 本次派活是否自动建了 ad-hoc 计划（没给 planId 时）；排队/起会话两种路径都可能带。 */
-	adhoc?: boolean;
 }
 
 /** 紧凑视图：SSE / `/api/hub` / `hub_status` 共用，不把 goal 和 result 整段带出去。 */
@@ -196,36 +231,19 @@ function isolationReason(
 	return `工作区 ${workspace.id} 不是 git 仓库（kind=${workspace.kind}），只能共享目录`;
 }
 
-/** ad-hoc 计划里那一步的固定 id：一眼认得出它不是主脑排的。 */
-export const ADHOC_STEP_ID = 'task';
-/** 写进 `plan.adhocReason` 的原文：结构化字段，不靠 goal 文案冒充。 */
-export const ADHOC_REASON = 'hub_spawn 未指定 planId，自动建 adhoc 计划';
-
-export interface PlanBinding {
-	planId: string;
-	stepId: string;
-}
-
 /**
- * 显式 `planId` / `stepId` 的校验与补全，**不写计划**（计划只由主脑和 ad-hoc 路径写）。
+ * 显式归属的校验，**不写计划、也不挑步骤**（P0b）：归属由调用方给，spawn 只核对它成立。
  *
- *  - 只给 stepId：`E_PLAN_STEP`（不知道是哪个计划）；
- *  - 给 planId 缺 stepId：绑到第一个「同 stage + 判断未决定 + 没终结」的步骤；
- *    找不到就报错并列出候选，不猜；
- *  - 一个都不给：返回 `undefined`，由 `runSpawn` 自动建 ad-hoc 计划（琐碎任务也要有归属）。
+ * 挑步骤以前是「默认绑第一个同 stage 未决步骤」——那是运行期推定：推错了任务照样跑，
+ * 收尾时才发现绑错步。现在缺什么由 `resolveSpawnBinding` 一次报清，这里一步都不猜。
  */
-async function resolvePlanBinding(
-	input: SpawnInput,
+async function validateSpawnBinding(
+	binding: { planId: string; stepId: string },
 	caller: SpawnCaller,
 	facts: { delivery: TaskDelivery; stage: TaskStage },
-): Promise<PlanBinding | undefined> {
-	const planId = input.planId?.trim();
-	if (!planId) {
-		if (input.stepId) throw hubError('E_PLAN_STEP', 'stepId 必须和 planId 一起给：只给 stepId 不知道绑到哪个计划');
-		return undefined;
-	}
-	const plan = await getPlan(planId);
-	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${planId}`);
+): Promise<{ planId: string; stepId: string }> {
+	const plan = await getPlan(binding.planId);
+	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${binding.planId}`);
 	if (plan.parentSessionId !== caller.sessionId) {
 		throw hubError('E_FORBIDDEN', '只能绑定自己主脑会话的计划');
 	}
@@ -239,29 +257,8 @@ async function resolvePlanBinding(
 	if (plan.delivery !== facts.delivery) {
 		throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${facts.delivery}`);
 	}
-	const explicit = input.stepId?.trim();
-	let step = explicit ? plan.steps.find((item) => item.id === explicit) : undefined;
-	if (explicit && !step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${explicit}`);
-	if (!step) {
-		// 缺 stepId：默认绑第一个「同 stage + 判断未决定 + 还没终结」的步骤。
-		step = plan.steps.find(
-			(item) =>
-				item.kind === facts.stage &&
-				item.acceptance.state === 'pending' &&
-				item.status !== 'done' &&
-				item.status !== 'skipped',
-		);
-		if (!step) {
-			const sameKind = plan.steps.filter((item) => item.kind === facts.stage);
-			const listed = (sameKind.length ? sameKind : plan.steps).map(
-				(item) => `${item.id}（${item.kind} · 判断 ${item.acceptance.state} · 记录 ${item.status}）`,
-			);
-			throw hubError(
-				'E_PLAN_STEP',
-				`计划 ${plan.id} 里没有可自动绑定的 ${facts.stage} 步骤（判断已下或步骤已终结）：请显式给 stepId；可选：${listed.join('；') || '（这个计划没有步骤）'}`,
-			);
-		}
-	}
+	const step = plan.steps.find((item) => item.id === binding.stepId);
+	if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${binding.stepId}`);
 	if (step.kind !== facts.stage) {
 		throw hubError('E_PLAN_STAGE', `步骤 ${step.id} 是 ${step.kind}，不能跑 ${facts.stage} 任务`);
 	}
@@ -271,38 +268,63 @@ async function resolvePlanBinding(
 	return { planId: plan.id, stepId: step.id };
 }
 
-/**
- * 自动建 ad-hoc 计划：`hub_spawn` 没给 `planId` 时给琐碎任务补一个归属。
- *
- * 固定的两步：`adhoc: true` + `adhocReason`（结构化标记，后来人一眼看得出是自动建的）。
- * 计划只有一步：id 固定 `task`、kind 跟任务 stage 对齐（否则 spawn 自己的 kind/stage 校验会不成立）。
- * `close` 走既有前置：判断已下 + 无 running 任务；不做任何特殊通道。
- *
- * **`createdBy.taskId` 故意留空（K14）**：计划不是班次主动排的，是框架替「没填 planId 的琐碎任务」
- * 补的归属，建计划的是框架、由会话触发。`plan-store.ts` 的所有权守卫拿 `createdBy.taskId` 判
- * 「班次在不在自己步骤下建计划」——在这里填 任务 id 就是把两种语义塞进一个字段：adhoc 计划
- * 根本不带 `parentPlanId/parentStepId`，班次派子任务（`caller.taskId` 有值）必然被判越权。
- * 触发它的任务不丢：`adhocReason` 记着原因，`step.taskIds` 记着这次派出来的任务。
- */
-async function createAdhocPlan(
-	input: SpawnInput,
-	caller: SpawnCaller,
-	facts: { delivery: TaskDelivery; stage: TaskStage; workspaceId: string | null; isolation: IsolationMode },
-): Promise<HubPlan> {
-	// goal 只要摘要：ad-hoc 计划是索引，不是任务书的副本（完整目标在任务上）。
-	const goal = clip(String(input.title ?? '').trim() || String(input.goal ?? '').trim(), 200);
-	const titles: Record<TaskStage, string> = { develop: '开发', merge: '合并', cleanup: '清理' };
-	return createPlan({
-		parentSessionId: caller.sessionId,
-		goal,
-		delivery: facts.delivery,
-		steps: [{ id: ADHOC_STEP_ID, title: `${titles[facts.stage]}（ad-hoc 派活）`, kind: facts.stage, owner: 'worker' }],
-		createdBy: { sessionId: caller.sessionId, taskId: null, agent: caller.agent?.trim() || null },
-		context: { workspaceId: facts.workspaceId, isolation: facts.isolation },
-		template: 'adhoc',
-		adhoc: true,
-		adhocReason: ADHOC_REASON,
+/** 计划里「未终态」的步骤（派生状态，不是记录值）：缺 stepId 时的候选清单。 */
+async function openStepCandidates(plan: HubPlan): Promise<string[]> {
+	const facts = await planTaskFacts(plan);
+	const derived = planDerivedStatus(plan, facts.statuses, facts.stepIds);
+	return plan.steps.flatMap((step) => {
+		const status = derived.steps.get(step.id)?.status ?? step.status;
+		if (status === 'done' || status === 'skipped') return [];
+		return [`${step.id}（${step.kind} · ${status}）`];
 	});
+}
+
+/**
+ * 工具层参数 → 归属：**一次往返把缺的参数和候选说清**，绝不推定（P0b）。
+ *
+ *  - 没有 `planId`（又不声明 direct）→ `E_PLAN_REQUIRED`，报文列最近 3 个 active 计划；
+ *  - 有 `planId` 没 `stepId` → `E_PLAN_STEP_REQUIRED`，报文列该计划所有未终态步骤；
+ *  - 只有 `stepId` → `E_PLAN_STEP`（不知道是哪个计划）。
+ *
+ * 这里只读计划；能不能真绑由 `spawnTask` 的 `validateSpawnBinding` 再核一遍
+ * （所有权 / 已关闭 / 交付方式 / stage，错误码沿用既有语义）。
+ */
+export async function resolveSpawnBinding(
+	input: { planId?: string; stepId?: string },
+	caller: SpawnCaller,
+): Promise<SpawnBinding> {
+	const planId = input.planId?.trim();
+	const stepId = input.stepId?.trim();
+	if (!planId) {
+		if (stepId) throw hubError('E_PLAN_STEP', 'stepId 必须和 planId 一起给：只给 stepId 不知道绑到哪个计划');
+		const plans = await listPlans({ parentSessionId: caller.sessionId, limit: 20 });
+		const active = plans.filter((plan) => plan.status === 'active' && !plan.close).slice(0, 3);
+		const listed = active.map((plan) => `${plan.id}（${clip(plan.goal.replace(/\s+/g, ' ').trim(), 60)}）`);
+		throw hubError(
+			'E_PLAN_REQUIRED',
+			'派活必须写清归属：planId（+ stepId）没给，运行期不再自动建计划。' +
+				(listed.length
+					? `最近 ${listed.length} 个 active 计划：${listed.join('；')}`
+					: '当前没有 active 计划：先 hub_plan create 再派活'),
+		);
+	}
+	const plan = await getPlan(planId);
+	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${planId}`);
+	if (plan.close) {
+		throw hubError(
+			'E_PLAN_CLOSED',
+			`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
+		);
+	}
+	if (!stepId) {
+		const open = await openStepCandidates(plan);
+		throw hubError(
+			'E_PLAN_STEP_REQUIRED',
+			`计划 ${plan.id} 给了 planId 但没给 stepId（不再默认绑第一个未决步骤）：` +
+				(open.length ? `未终态步骤：${open.join('；')}` : '这个计划没有未终态步骤'),
+		);
+	}
+	return { planId: plan.id, stepId };
 }
 
 /**
@@ -381,14 +403,28 @@ async function serialHolder(workspaceId: string | null): Promise<Task | undefine
 
 async function pumpOne(workspaceId: string | null): Promise<string | null> {
 	if (await serialWriter(workspaceId)) return null;
-	const next = (await listTasks({ limit: 1000 }))
-		.filter(
-			(task) =>
-				(task.workspaceId ?? null) === workspaceId && task.isolation.write && task.isolation.mode === 'shared',
-		)
-		.filter((task) => task.status === 'queued')
-		.sort((a, b) => a.createdAt - b.createdAt)[0];
+	const scoped = (await listTasks({ limit: 1000 }))
+		.filter((task) => (task.workspaceId ?? null) === workspaceId && task.status === 'queued')
+		.sort((a, b) => a.createdAt - b.createdAt);
+	if (!scoped.length) return null;
+	// 卡忙的排队任务不能被提上来：提上来就是把两个班次挤到同一张卡上（单卡恒 1，K18）。
+	// 这里只**跳过**它、不报错，也不空转重试：pump 只在事件里跑（收尾 / 取消 / 超时 / 心跳），
+	// 这张卡一空出来，下一次 pump 自然就把它提上去了——不会绕成死循环。
+	const busyAgents = new Set(
+		(await listTasks({ limit: 1000 })).filter((task) => occupiesSlot(task.status)).map((task) => task.agent),
+	);
+	// 共享目录的写任务必须按 FIFO：队首的卡忙就都别动（否则后来的会插队写同一棵树）。
+	// 其余（worktree / 只读）各占各的目录，挑最早那个卡空着的提。
+	const serialHead = scoped.find((task) => task.isolation.write && task.isolation.mode === 'shared');
+	const next =
+		serialHead && !busyAgents.has(serialHead.agent)
+			? serialHead
+			: scoped.find(
+					(task) => !(task.isolation.write && task.isolation.mode === 'shared') && !busyAgents.has(task.agent),
+				);
 	if (!next) return null;
+	// 读队列到起班之间它可能已经被取消/被别的 pump 提走：只认还在 queued 的，别把终态任务拉起来。
+	if ((await getTask(next.id))?.status !== 'queued') return null;
 	try {
 		await launchTask(next.id);
 		// 队列里剩下的人的 blockedBy 还指向上一个（可能已被取消）：改成真正的新队首，
@@ -396,12 +432,11 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
 		await refreshQueueHeads(workspaceId, next.id).catch(() => undefined);
 		return next.id;
 	} catch (error) {
-		// 只收拾还停在 queued 的那个：起班失败可能是「别人已经把它提上来了」，
-		// 那时任务正在跑，标 failed 等于把健康任务杀掉。
+		// 只收拾还停在 queued 的那个：起班失败可能是「别人已经把它提上来了」或「刚被取消」，
+		// 那时任务正在跑 / 已经终态，标 failed 等于把健康任务杀掉，也不该刷一条错误日志。
 		const current = await getTask(next.id);
-		if (current?.status === 'queued') {
-			await transition(next.id, 'failed', { error: clipError(error) }).catch(() => undefined);
-		}
+		if (current?.status !== 'queued') return null;
+		await transition(next.id, 'failed', { error: clipError(error) }).catch(() => undefined);
 		process.stderr.write(
 			`[hub] 串行队列起班失败 ${next.id}：${error instanceof Error ? error.message : String(error)}\n`,
 		);
@@ -465,7 +500,7 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 				);
 				if (blocked) {
 					emitTask(blocked, 'blocked');
-					await pumpSerialWorkspace(blocked.workspaceId ?? null).catch(() => undefined);
+					await pumpQueuedSerial().catch(() => undefined);
 				}
 			} finally {
 				settling = false;
@@ -599,7 +634,11 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
  * 共享目录里的第二个写任务不报错，排队等前一个（串行），
  * 因为报错会逼主脑自己重试，而用户看不到原因。
  */
-export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise<SpawnResult> {
+export async function spawnTask(
+	binding: SpawnBinding,
+	input: SpawnInput,
+	caller: SpawnCaller,
+): Promise<SpawnResult> {
 	const { readCard, forkCard, countAgents, workspaceInfo, isWriteTool, emit } = deps();
 
 	let card: HubCard | undefined;
@@ -717,9 +756,9 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		}
 	}
 
-	// 计划绑定：显式绑定先校验（缺 stepId 时补第一个未决的同 stage 步骤）；
-	// 一个都不给的琐碎任务在 runSpawn 里自动建 ad-hoc 计划——无主任务从此不存在。
-	const binding = await resolvePlanBinding(input, caller, { delivery, stage });
+	// 归属由调用方给（`SpawnBinding`）：spawn 只核对它成立，不挑步骤、也不建计划。
+	// `{ direct: true }` = 明确声明没有计划归属（agent 模块直开对话那一支），任务 planId/stepId 留空。
+	const bound = 'direct' in binding ? null : await validateSpawnBinding(binding, caller, { delivery, stage });
 	// 开发任务在 worktree；合并/清理在 base 共享目录；shared 交付永远不开树。
 	const mode: IsolationMode = input.intoWorktree
 		? 'worktree'
@@ -732,27 +771,26 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 		// 后者是为了 FIFO —— 否则新任务会插到早就排队的任务前面。
 		const holder = mode === 'shared' && wantsWrite && !input.allowShared ? await serialHolder(workspace?.id ?? null) : undefined;
 		const blockedBy = holder ? holder.id : null;
-
-		// 排队任务只占「每会话子数」，不占并发额度、也不撞岗位 maxActive——它还没起会话。
+		const tasks = await listTasks({ limit: 1000 });
+		// 卡忙（同一张卡已有 occupiesSlot 的任务）和「工作区写锁忙」是两件事：
+		//  - 卡忙 → 当场报 E_LIMIT_AGENT-BUSY（报文给三条出路），除非调用方显式 queue:true；
+		//  - 写锁忙 → 排队（物理约束，fork 也绕不过去，报文走 queued 分支）。
+		const cardBusy = tasks.find((task) => occupiesSlot(task.status) && task.agent === card.id);
+		const queueOnCard = Boolean(cardBusy) && input.queue === true;
+		// 排队任务只占「每会话子数」，不占全局并发额度——它还没起会话。
 		const limit = checkSpawnLimits({
-			tasks: await listTasks({ limit: 1000 }),
+			tasks,
 			parentSessionId: caller.sessionId,
 			agent: card.id,
 			agentMaxActive: card.maxActive,
 			depth,
-			queueing: Boolean(blockedBy),
+			queueing: Boolean(blockedBy) || queueOnCard,
+			cardQueue: input.queue === true,
 		});
 		if (!limit.ok) throw hubError(`E_LIMIT_${limit.code.toUpperCase()}`, limit.message);
 
-		// 没有 planId 的任务也要有归属：先建 ad-hoc 计划（adhoc: true），任务落到它的 taskIds。
-		let planId = binding?.planId ?? null;
-		let stepId = binding?.stepId ?? null;
-		let adhocPlan: HubPlan | null = null;
-		if (!planId) {
-			adhocPlan = await createAdhocPlan(input, caller, { delivery, stage, workspaceId: workspace?.id ?? null, isolation: mode });
-			planId = adhocPlan.id;
-			stepId = ADHOC_STEP_ID;
-		}
+		// 排队等谁：优先工作区写者（真的会挡住写盘），其次卡上那个班次（queue:true 才排队）。
+		const waitFor = blockedBy ?? (queueOnCard ? cardBusy!.id : null);
 
 		const task = await createTask({
 			goal: input.goal,
@@ -767,32 +805,22 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 			depth,
 			delivery,
 			stage,
-			planId,
-			stepId,
+			planId: bound?.planId ?? null,
+			stepId: bound?.stepId ?? null,
 			workspaceId: workspace?.id ?? null,
 			worktreeId: input.intoWorktree ?? null,
 			isolation: {
 				mode,
 				reason: input.intoWorktree ? `复用 worktree ${input.intoWorktree}` : isolationReason(workspace, git, stage),
 				write: wantsWrite,
-				blockedBy,
+				blockedBy: waitFor,
 			},
 			budget: input.budget,
 		});
 
-		// 任务 id 只有 createTask 才知道：ad-hoc 计划先建、任务后建，绑定是第二笔写。
-		// 绑定失败只记日志（任务已经在了，不能让它变成一个报错就丢掉的幽灵）。
-		if (adhocPlan) {
-			await updatePlan(adhocPlan.id, { step: ADHOC_STEP_ID, taskId: task.id }).catch((error) => {
-				process.stderr.write(
-					`[hub] ad-hoc 计划 ${adhocPlan?.id} 绑定任务失败：${error instanceof Error ? error.message : String(error)}\n`,
-				);
-			});
-		}
-
-		if (blockedBy) {
+		if (waitFor) {
 			await patchTask(task.id, {
-				waitingOn: { kind: 'queue', ref: blockedBy, owner: 'worker', since: Date.now() },
+				waitingOn: { kind: 'queue', ref: waitFor, owner: 'worker', since: Date.now() },
 			}).catch(() => undefined);
 			emit('hub_task', { type: 'queued', task: taskView((await getTask(task.id)) ?? task) });
 			return {
@@ -807,11 +835,9 @@ export async function spawnTask(input: SpawnInput, caller: SpawnCaller): Promise
 				worktreeId: null,
 				isolation: task.isolation,
 				queued: true,
-				...(adhocPlan ? { adhoc: true } : {}),
 			};
 		}
-		const launched = await launchTask(task.id, card);
-		return adhocPlan ? { ...launched, adhoc: true } : launched;
+		return launchTask(task.id, card);
 	};
 
 	// 只有「共享目录 + 写任务」需要闸门；worktree 与只读任务直接跑，并行面一点不缩。
@@ -1019,7 +1045,8 @@ export async function settlePause(taskId: string, meta: { ref: string; now?: num
 	);
 	emitTask(paused, 'paused');
 	// 冻结必须腾出并发额度：paused 仍是 live，但不再占 maxLive；顺带推一下串行队列。
-	void pumpSerialWorkspace(paused.workspaceId ?? null).catch(() => undefined);
+	// 全量扫（不只是自己的工作区）：`queue:true` 排下的任务可能在别的卡 / 别的目录等这张卡。
+	void pumpQueuedSerial().catch(() => undefined);
 	return paused;
 }
 
@@ -1284,7 +1311,7 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 		);
 		return undefined;
 	});
-	void pumpSerialWorkspace(cancelled.workspaceId ?? null).catch(() => undefined);
+	void pumpQueuedSerial().catch(() => undefined);
 	return cascade ? { ...cancelled, cascade } : cancelled;
 }
 
@@ -1333,7 +1360,7 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
 		const exhausted = await exhaustTask(current, now).catch(() => null);
 		if (!exhausted) continue;
-		void pumpSerialWorkspace(current.workspaceId ?? null).catch(() => undefined);
+		void pumpQueuedSerial().catch(() => undefined);
 		timedOut.push(current.id);
 	}
 	return timedOut;
@@ -1461,11 +1488,26 @@ async function refreshQueueHeads(workspaceId: string | null, holderId: string): 
 	}
 }
 
-/** 兜底：排队任务该起却没起（重启、前一个被外部收掉）时，把每个工作区各推一次。 */
+/**
+ * 兜底：排队任务该起却没起（重启、前一个被外部收掉、卡忙 `queue:true` 排下的）时，
+ * 把每个有排队任务的工作区各推一次。卡忙的任务由 `pumpOne` 自己跳过（等卡空）。
+ */
+let sweepingQueues = false;
+
 export async function pumpQueuedSerial(): Promise<string[]> {
-	const queued = (await listTasks({ limit: 1000 })).filter(
-		(task) => task.status === 'queued' && task.isolation.write && task.isolation.mode === 'shared',
-	);
+	// 再入保护：pump 自己不会回头调这里，但收尾路径（report / cancel / pause / 超时 / 心跳）
+	// 会同时来推，全量扫没必要叠着跑。
+	if (sweepingQueues) return [];
+	sweepingQueues = true;
+	try {
+		return await sweepQueues();
+	} finally {
+		sweepingQueues = false;
+	}
+}
+
+async function sweepQueues(): Promise<string[]> {
+	const queued = (await listTasks({ limit: 1000 })).filter((task) => task.status === 'queued');
 	const started: string[] = [];
 	for (const workspaceId of new Set(queued.map((task) => task.workspaceId ?? null))) {
 		const id = await pumpSerialWorkspace(workspaceId).catch(() => null);
@@ -1778,7 +1820,7 @@ export async function reportTask(
 			chat?.setHubLocked?.(false);
 			emit('hub_task', { type: 'reported', task: taskView(committed) });
 			// 串行队列：这个写任务结束了，把同工作区排队最久的那个提上来。
-			void pumpSerialWorkspace(committed.workspaceId ?? null).catch(() => undefined);
+			void pumpQueuedSerial().catch(() => undefined);
 			// 叫醒是"顺手推一下"：不能阻塞 report，也不能因为父会话打不开就让收尾失败。
 			void wakeSession(task.parent.sessionId, { agent: task.parent.agent, domain: task.parent.domain }).catch(
 				(error) => {

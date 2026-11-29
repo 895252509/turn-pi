@@ -265,7 +265,7 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 		emit() {},
 	});
 
-	const readOnly = await hubSpawn.spawnTask({ goal: '写一份说明', agent: 'agent-ro' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	const readOnly = await hubSpawn.spawnTask({ direct: true }, { goal: '写一份说明', agent: 'agent-ro' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
 	assert.equal(readOnly.status, 'running');
 	const task = await hubStore.getTask(readOnly.taskId);
 	assert.equal(task.sessionId, 's-1');
@@ -276,11 +276,12 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 	assert.ok(sent[0].text.includes(readOnly.taskId) && sent[0].text.includes('写一份说明'), sent[0].text);
 	assert.equal(sent[0].mode, 'prompt');
 
-	const write = await hubSpawn.spawnTask({ goal: '改代码', agent: 'agent-rw' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	const write = await hubSpawn.spawnTask({ direct: true }, { goal: '改代码', agent: 'agent-rw' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
 	assert.equal((await hubStore.getTask(write.taskId)).status, 'running');
 	assert.deepEqual(fakeChat.lastStart.worktree, {}, '有写工具的岗位必须隔离到 worktree');
 
 	const forked = await hubSpawn.spawnTask(
+		{ direct: true },
 		{ goal: '整理文档', fork: { name: 'docs', domain: 'docs', description: '文档整理', prompt: '你负责文档' } },
 		{ sessionId: 'web-main', taskId: null, workspaceId: 'ws' },
 	);
@@ -289,11 +290,11 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 
 await ok('派活被拒绝：未知岗位 / 环境卡 / base / 既给 agent 又 fork', async () => {
 	const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws' };
-	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'nope' }, caller), 'E_CARD');
-	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'environment' }, caller), 'E_CARD');
-	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'base' }, caller), 'E_CARD');
+	await rejectionCode(() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'nope' }, caller), 'E_CARD');
+	await rejectionCode(() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'environment' }, caller), 'E_CARD');
+	await rejectionCode(() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'base' }, caller), 'E_CARD');
 	await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-ro', fork: { name: 'd', domain: 'd', description: 'd', prompt: 'p' } }, caller),
+		() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-ro', fork: { name: 'd', domain: 'd', description: 'd', prompt: 'p' } }, caller),
 		'E_ARGS',
 	);
 });
@@ -451,6 +452,7 @@ await ok('建任务后起班失败：任务落 failed，不留 queued 僵尸', a
 	const before = new Set((await hubStore.listTasks({ limit: 200 })).map((item) => item.id));
 	await assert.rejects(() =>
 		hubSpawn.spawnTask(
+			{ direct: true },
 			{ goal: '会失败', agent: 'agent-rw', delivery: 'git', stage: 'develop' },
 			{ sessionId: 'web-main', taskId: null, workspaceId: 'ws' },
 		),
@@ -928,7 +930,7 @@ await ok('有写工具的岗位不能关 worktree', async () => {
 		emit() {},
 	});
 	await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-wt', worktree: false }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' }),
+		() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-wt', worktree: false }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' }),
 		'E_WORKTREE',
 	);
 });
@@ -947,7 +949,7 @@ await ok('只读工作区不接写任务', async () => {
 		emit() {},
 	});
 	await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-ro-write' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ro' }),
+		() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-ro-write' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ro' }),
 		'E_READONLY',
 	);
 });
@@ -984,7 +986,7 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 		isApprovalPending: () => false,
 		emit() {},
 	});
-	const result = await hubSpawn.spawnTask({ goal: '测试兜底', agent: 'agent-nudge' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	const result = await hubSpawn.spawnTask({ direct: true }, { goal: '测试兜底', agent: 'agent-nudge' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
 	await new Promise((resolve) => setTimeout(resolve, 10));
 	assert.equal(listeners.length, 3, 'spawn 注册了三个 settled 监听（active + 用量 + 兜底）');
 	listeners[2]();
@@ -1001,12 +1003,29 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 
 /* ------------------- P0：隔离自证 / 串行队列 / 目标工作区 ------------------- */
 
+/**
+ * 每个 P0 用例开跑前清掉上一个用例留下的活任务：
+ * 单卡恒 1（P0b）之后，前一个用例留着的 running 任务会让同卡的下一用例当场撞
+ * `E_LIMIT_AGENT-BUSY`——那时测到的就不是串行 / 隔离语义了。
+ */
+async function freshP0Hub(options = {}) {
+	for (const task of await hubStore.listTasks({ limit: 500 })) {
+		if (hubStore.isTerminal(task.status)) continue;
+		await hubSpawn.cancelTask(task.id, { sessionId: task.parent.sessionId }).catch(() => undefined);
+	}
+	return isolationHub(options);
+}
+
 function isolationHub(options = {}) {
 	const chats = [];
 	const state = { git: options.git ?? false, kind: options.kind ?? 'dir' };
 	const cards = {
 		'agent-p0rw': { id: 'agent-p0rw', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash'] },
 		'agent-p0ro': { id: 'agent-p0ro', kind: 'domain', domain: 'docs', maxActive: 2, tools: ['read'] },
+		// 单卡恒 1（P0b）：要验「不同卡并行」「只读可以并发」必须有第二张卡，
+		// 否则同卡第二个任务撞的是 E_LIMIT_AGENT-BUSY，而不是被测的串行 / 并发语义。
+		'agent-p0rw2': { id: 'agent-p0rw2', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash'] },
+		'agent-p0ro2': { id: 'agent-p0ro2', kind: 'domain', domain: 'docs', maxActive: 2, tools: ['read'] },
 	};
 	const makeChat = (taskId) => {
 		const sent = [];
@@ -1066,10 +1085,10 @@ function isolationHub(options = {}) {
 }
 
 await ok('P0 隔离自证：非 git 工作区如实报 shared，git 工作区报 worktree', async () => {
-	const { registry, state } = isolationHub({ git: false });
+	const { registry, state } = await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0', taskId: null, workspaceId: 'ws' };
 
-	const shared = await hubSpawn.spawnTask({ goal: '改代码', agent: 'agent-p0rw' }, caller);
+	const shared = await hubSpawn.spawnTask({ direct: true }, { goal: '改代码', agent: 'agent-p0rw' }, caller);
 	assert.equal(shared.queued, false);
 	assert.equal(shared.isolation.mode, 'shared');
 	assert.ok(shared.isolation.reason.includes('不是 git'), shared.isolation.reason);
@@ -1080,26 +1099,27 @@ await ok('P0 隔离自证：非 git 工作区如实报 shared，git 工作区报
 
 	// 用户中途把目录变成 git：实时判定要让下一次派活立刻拿到 worktree，不需要重启/刷新缓存。
 	state.git = true;
-	const isolated = await hubSpawn.spawnTask({ goal: '改另一个文件', agent: 'agent-p0rw' }, caller);
+	const isolated = await hubSpawn.spawnTask({ direct: true }, { goal: '改另一个文件', agent: 'agent-p0rw' }, caller);
 	assert.equal(isolated.isolation.mode, 'worktree');
 	assert.deepEqual(registry.starts.at(-1).opts.worktree, {}, 'git 工作区要给 worktree');
 	await hubSpawn.cancelTask(isolated.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('P0 非 git 工作区显式 worktree:true 不再静默 no-op', async () => {
-	isolationHub({ git: false });
+	await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0b', taskId: null, workspaceId: 'ws' };
-	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0rw', worktree: true }, caller), 'E_NO_WORKTREE');
+	await rejectionCode(() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-p0rw', worktree: true }, caller), 'E_NO_WORKTREE');
 });
 
 await ok('P0 串行队列：第二个写任务排队，前一个收尾后自动起，不报错', async () => {
-	const { registry } = isolationHub({ git: false });
+	const { registry } = await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0c', taskId: null, workspaceId: 'ws' };
 
-	const first = await hubSpawn.spawnTask({ goal: '第一个写任务', agent: 'agent-p0rw' }, caller);
+	const first = await hubSpawn.spawnTask({ direct: true }, { goal: '第一个写任务', agent: 'agent-p0rw' }, caller);
 	assert.equal(first.isolation.mode, 'shared');
 
-	const second = await hubSpawn.spawnTask({ goal: '第二个写任务', agent: 'agent-p0rw' }, caller);
+	// 同卡第二个任务：单卡恒 1（P0b）→ 必须显式 queue:true 才会排队（默认是 E_LIMIT_AGENT-BUSY）。
+	const second = await hubSpawn.spawnTask({ direct: true }, { goal: '第二个写任务', agent: 'agent-p0rw', queue: true }, caller);
 	assert.equal(second.queued, true, '同工作区的第二个写任务要排队而不是报错');
 	assert.equal(second.isolation.blockedBy, first.taskId);
 	const queued = await hubStore.getTask(second.taskId);
@@ -1121,10 +1141,11 @@ await ok('P0 串行队列：第二个写任务排队，前一个收尾后自动�
 });
 
 await ok('P0 队列兜底不影响读任务：只读岗位可以并发', async () => {
-	isolationHub({ git: false });
+	await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0d', taskId: null, workspaceId: 'ws' };
-	const a = await hubSpawn.spawnTask({ goal: '读一读', agent: 'agent-p0ro' }, caller);
-	const b = await hubSpawn.spawnTask({ goal: '再读一读', agent: 'agent-p0ro' }, caller);
+	const a = await hubSpawn.spawnTask({ direct: true }, { goal: '读一读', agent: 'agent-p0ro' }, caller);
+	// 不同卡才能真并发（单卡恒 1）：同卡第二个任务会撞 E_LIMIT_AGENT-BUSY。
+	const b = await hubSpawn.spawnTask({ direct: true }, { goal: '再读一读', agent: 'agent-p0ro2' }, caller);
 	assert.equal(a.queued, false);
 	assert.equal(b.queued, false, '只读任务不写盘，不该排队');
 	assert.equal((await hubStore.getTask(b.taskId)).status, 'running');
@@ -1133,10 +1154,11 @@ await ok('P0 队列兜底不影响读任务：只读岗位可以并发', async (
 });
 
 await ok('P0 allowShared 绕过串行（显式授权才真并发）', async () => {
-	isolationHub({ git: false });
+	await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0e', taskId: null, workspaceId: 'ws' };
-	const first = await hubSpawn.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
-	const forced = await hubSpawn.spawnTask({ goal: '写 B', agent: 'agent-p0rw', allowShared: true }, caller);
+	const first = await hubSpawn.spawnTask({ direct: true }, { goal: '写 A', agent: 'agent-p0rw' }, caller);
+	// allowShared 只绕工作区写锁，不绕单卡闸门：第二张写卡才测得到「真并发」。
+	const forced = await hubSpawn.spawnTask({ direct: true }, { goal: '写 B', agent: 'agent-p0rw2', allowShared: true }, caller);
 	assert.equal(forced.queued, false);
 	assert.equal(forced.status, 'running');
 	await hubSpawn.cancelTask(first.taskId, { sessionId: caller.sessionId });
@@ -1144,23 +1166,23 @@ await ok('P0 allowShared 绕过串行（显式授权才真并发）', async () =
 });
 
 await ok('P0 目标工作区：未知 / 非 git / 只读都拒绝，git 才放行', async () => {
-	const { state } = isolationHub({ git: false });
+	const { state } = await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0f', taskId: null, workspaceId: 'ws' };
-	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'nope' }, caller), 'E_WORKSPACE');
-	await rejectionCode(() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller), 'E_NO_WORKTREE');
+	await rejectionCode(() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-p0ro', workspaceId: 'nope' }, caller), 'E_WORKSPACE');
+	await rejectionCode(() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller), 'E_NO_WORKTREE');
 
 	state.git = true;
 	state.kind = 'git';
-	const okTask = await hubSpawn.spawnTask({ goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller);
+	const okTask = await hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-p0ro', workspaceId: 'ws' }, caller);
 	assert.equal(okTask.status, 'running');
 	await hubSpawn.cancelTask(okTask.taskId, { sessionId: caller.sessionId });
 });
 
 await ok('P0 串行队列不会把同一个排队任务起两个会话', async () => {
-	const { registry } = isolationHub({ git: false });
+	const { registry } = await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0g', taskId: null, workspaceId: 'ws-race' };
-	const first = await hubSpawn.spawnTask({ goal: '写 A', agent: 'agent-p0rw' }, caller);
-	const second = await hubSpawn.spawnTask({ goal: '写 B', agent: 'agent-p0rw' }, caller);
+	const first = await hubSpawn.spawnTask({ direct: true }, { goal: '写 A', agent: 'agent-p0rw' }, caller);
+	const second = await hubSpawn.spawnTask({ direct: true }, { goal: '写 B', agent: 'agent-p0rw', queue: true }, caller);
 	assert.equal(second.queued, true);
 	const before = registry.starts.length;
 	// 取消、ticker、显式补跑同时来推队列：只能起一个。
@@ -1178,17 +1200,17 @@ await ok('P0 串行队列不会把同一个排队任务起两个会话', async (
 });
 
 await ok('P0 取消与新派活并发：队列 FIFO，新任务不插队、不多起会话', async () => {
-	const { registry } = isolationHub({ git: false });
+	const { registry } = await freshP0Hub({ git: false });
 	const caller = { sessionId: 'web-p0h', taskId: null, workspaceId: 'ws-fifo' };
-	const running = await hubSpawn.spawnTask({ goal: '写 1', agent: 'agent-p0rw' }, caller);
-	const queued = await hubSpawn.spawnTask({ goal: '写 2', agent: 'agent-p0rw' }, caller);
+	const running = await hubSpawn.spawnTask({ direct: true }, { goal: '写 1', agent: 'agent-p0rw' }, caller);
+	const queued = await hubSpawn.spawnTask({ direct: true }, { goal: '写 2', agent: 'agent-p0rw', queue: true }, caller);
 	assert.equal(queued.queued, true);
 
 	const before = registry.starts.length;
 	// 同一瞬间：取消第一个（会推队列）+ 新派第三个（也可能抢到闸门）。
 	const [, third] = await Promise.all([
 		hubSpawn.cancelTask(running.taskId, { sessionId: caller.sessionId }),
-		hubSpawn.spawnTask({ goal: '写 3', agent: 'agent-p0rw' }, caller),
+		hubSpawn.spawnTask({ direct: true }, { goal: '写 3', agent: 'agent-p0rw', queue: true }, caller),
 	]);
 	await new Promise((resolve) => setTimeout(resolve, 120));
 
@@ -1305,12 +1327,19 @@ const hubTools = await import(join(root, 'server/hub-tools.ts'));
 const spawnTool = hubTools
 	.createHubTools({ sessionId: 'web-p15', cardKind: 'orchestrator', workspaceId: 'ws', agentId: 'main', domain: 'general' })
 	.find((tool) => tool.name === 'hub_spawn');
+// P0b 起 hub_spawn 必须显式给归属（运行期不再自动建计划）：这些用例先排一个 git 计划。
+const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
+const p15Plan = await hubPlans.createPlan({ parentSessionId: 'web-p15', goal: 'P15 worktree 复用', delivery: 'git' });
 
 await ok('P15 参数表声明 intoWorktree（指南教的动作必须能传进来）', async () => {
 	const param = spawnTool?.parameters?.properties?.intoWorktree;
 	assert.ok(param, 'hub_spawn.parameters 必须声明 intoWorktree，否则 SDK 按 schema 把字段丢掉');
 	assert.equal(param.type, 'string', JSON.stringify(param));
 	assert.ok(!(spawnTool.parameters.required ?? []).includes('intoWorktree'), '必须可选：不给就开新树');
+	// P15 的教训：指南里教的每一个动作都必须在参数表里有声明，否则 SDK 按 schema 把字段丢掉。
+	const queueParam = spawnTool?.parameters?.properties?.queue;
+	assert.ok(queueParam, 'hub_spawn.parameters 必须声明 queue（卡忙排队的显式开关）');
+	assert.equal(queueParam.type, 'boolean', JSON.stringify(queueParam));
 	const description = String(param.description ?? '').toLowerCase();
 	for (const word of ['reuse', 'develop', 'worktree', 'conflict']) {
 		assert.ok(description.includes(word), `描述要写清用途与限制，缺「${word}」：${description}`);
@@ -1326,6 +1355,8 @@ await ok('P15 intoWorktree：复用原树，不新建 worktree，任务挂同一
 		delivery: 'git',
 		stage: 'develop',
 		intoWorktree: REUSE_WT,
+		planId: p15Plan.id,
+		stepId: 'develop',
 	});
 	const out = result.content[0].text;
 	const taskId = /已派活：(t-[a-z0-9-]+)/.exec(out)?.[1];
@@ -1350,6 +1381,8 @@ await ok('P15 不存在的 intoWorktree → E_WORKTREE', async () => {
 				delivery: 'git',
 				stage: 'develop',
 				intoWorktree: 'wt_doesnotexist',
+				planId: p15Plan.id,
+				stepId: 'develop',
 			}),
 		'E_WORKTREE',
 	);
@@ -1365,6 +1398,8 @@ await ok('P15 stage:merge + intoWorktree → E_WORKFLOW', async () => {
 				delivery: 'git',
 				stage: 'merge',
 				intoWorktree: REUSE_WT,
+				planId: p15Plan.id,
+				stepId: 'merge',
 			}),
 		'E_WORKFLOW',
 	);

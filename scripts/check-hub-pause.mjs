@@ -186,7 +186,7 @@ async function runningTask(goal, sessionId, options = {}) {
 
 // 1 + 2：请求暂停 → 轮次边界消化。用真实的 spawnTask 起班次，让 attachTaskLifecycle 挂上 settled。
 let pausedTask; // 后面 4 / 5 / 10 复用
-const spawned = await hubSpawn.spawnTask({ goal: '写一份暂停说明', agent: 'agent-pause' }, caller);
+const spawned = await hubSpawn.spawnTask({ direct: true }, { goal: '写一份暂停说明', agent: 'agent-pause' }, caller);
 const spawnedChat = chats.get(spawned.sessionId);
 pausedTask = await hubStore.getTask(spawned.taskId);
 const initialPrompts = spawnedChat.prompts.length;
@@ -599,7 +599,7 @@ await ok('K7 paused 不占串行写槽，但仍是 live；写槽被占时恢复�
 	const { registry } = serialHub({ git: false });
 	const caller = { sessionId: 'web-serial', taskId: null, workspaceId: 'ws-k7' };
 
-	const first = await hubSpawn.spawnTask({ goal: '写 A', agent: 'agent-pause-w' }, caller);
+	const first = await hubSpawn.spawnTask({ direct: true }, { goal: '写 A', agent: 'agent-pause-w' }, caller);
 	assert.equal(first.isolation.mode, 'shared');
 	assert.equal(first.isolation.write, true, '夹具要真的是共享目录写任务');
 	// fake chat 当时没在跑 → hub_pause 当场冻结（ref=pause-request）。
@@ -612,7 +612,7 @@ await ok('K7 paused 不占串行写槽，但仍是 live；写槽被占时恢复�
 	assert.equal(hubStore.isActive(frozen.status), true, 'paused 仍算活班次，计入每会话子数');
 
 	// 修前：serialHolder 用 isLive 过滤 → 第二个写任务排队（queued=true），槽被永久钉死。
-	const second = await hubSpawn.spawnTask({ goal: '写 B', agent: 'agent-pause-w' }, caller);
+	const second = await hubSpawn.spawnTask({ direct: true }, { goal: '写 B', agent: 'agent-pause-w' }, caller);
 	assert.equal(second.queued, false, 'paused 不该占串行写槽');
 	assert.equal(second.status, 'running');
 	assert.equal(second.isolation.blockedBy, null);
