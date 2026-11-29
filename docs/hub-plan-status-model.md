@@ -133,6 +133,8 @@ step.acceptance = {
   有 reported → `awaiting_accept`；有在跑 → `running`；停住 / 失败 / 取消 → `blocked`；
 - 没任务：只看判断（accepted → done / rejected → blocked / pending → pending）；
 - 判断是 `waived`（决定不做）且没有活任务：`skipped`（判断是 waived，生效状态是 skipped）。
+- 步被 `dropStep` 软删（`step.removed` 有值，P2）：生效值直接 `skipped`（已不在范围内），
+  `judgments` 原样保留，只是不再参与「计划全完成了吗」与 close 的 pending 检查。
 
 事实比判断强：任务还在跑时，谁判 accepted 都不能把它变成 done。
 
@@ -143,6 +145,11 @@ step.acceptance = {
 | `status` | `E_PLAN_DERIVED`：状态由事实投影 + acceptance 决定，要表达判断请用 `acceptance` |
 | `override` | `E_PLAN_OVERRIDE`：override 只保留读取兼容（旧记录仍会显示 `overrideStale`），不再接受新写入 |
 | `acceptance` | 写判断层（见上） |
+| `addStep` | 加一步（P2）：`{id?, kind, title, dependsOn?, acceptance?, verify?}` + **`reason` 必填**。
+  id 省略按 kind 自动生成（`<kind>` / `<kind>-2` …，结果报新 id）；违规（kind / id 冲突 / dependsOn 不存在 / title 空）→ `E_PLAN_STRUCTURE`。
+  加到全 done 的计划 = 重新打开范围（派生 `done` → `active`），新步立即需要一条终态判断 |
+| `dropStep` | 软删一步（P2）+ **`reason` 必填**：步上写 `removed: {at,by,reason}`，`judgments` 一条不少；
+  有活任务 → `E_PLAN_STEP_BUSY`，已 `done` → `E_PLAN_STEP_DONE`。结构日志记 `structureLog` |
 | `verify` / `evidence` / `note` / `taskId` / `criteria` / `rev` | 照旧可写 |
 
 `planStatus` 仍然可写（旧通道），不写时计划状态照旧由步骤投影推导。
@@ -155,6 +162,7 @@ step.acceptance = {
    `kind === 'cleanup'` 的步骤**不参与这条检查**：它的完成条件就是资源账（第 4 条）。资源已空
    （或已 `resourcesWaived`，或 close 这一遍把它清空了）时按**事实**自动 `skipped`（系统记一条
    `by: 'system'` 的 waived）；资源非空就往下走 ④，不逼人先给 cleanup 下判断；
+   已被 `dropStep` 软删（`step.removed`）的步也**不参与**这条：它已经不在范围内了；
 2. 名下没有 `running` / `reported` 任务 → 否则 `E_PLAN_OPEN_TASKS`；
 3. 子计划全部终态 → 否则 `E_PLAN_OPEN_CHILDREN`（P1.5 起的规则，不变）；
 4. 资源账清空（P4）→ 否则 `E_PLAN_RESOURCES`：非空且没 `resourcesWaived` 时 close 会先尝试清理
@@ -187,6 +195,9 @@ node scripts/check-hub-plan-status.mjs
 # 覆盖：history 追加 / 上限 / 并发不丢；status === history.at(-1).s；四类 outcomeClass；
 # 逐步 acceptance；update status → E_PLAN_DERIVED；close 的 E_PLAN_ACCEPTANCE / E_PLAN_OPEN_TASKS；
 # hub_accept 写判断；迁移幂等。
+
+node scripts/check-hub-plan-structure.mjs
+# 覆盖：addStep / dropStep + structureLog（rev 锁 / 软删 / 加步把 done 拉回 active）。
 ```
 
 相关：`docs/hub-plan-tree.md`（计划树 / 派生状态）、`docs/hub.md`（任务状态机）。

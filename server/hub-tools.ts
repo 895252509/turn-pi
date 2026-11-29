@@ -210,7 +210,24 @@ const PLAN_GUIDELINES = [
 	'hub_plan close 的 cleanup 步不用人下判断：资源账已空时它按事实自动 skipped（系统记 by=system 的 waived）。资源还在但决定不清时，close 带 resourcesWaived:{reason:"…"}（必须写理由，落成计划级判断，read 里显示「主脑决定不清资源」）。',
 	'hub_plan update 可以带 rev（read 输出里有）：带了且磁盘 rev 不匹配 → E_PLAN_STALE（先 read 再改，别拿旧版本覆盖别人的写入）。',
 	'hub_plan 的 override 从 P3 起只读兼容：hub_plan update 不能再写（E_PLAN_OVERRIDE），要表达判断请用 acceptance。',
+	'hub_plan update 可以事后加一步：addStep={kind,title,dependsOn?,acceptance?,verify?} + reason（必填，记进 structureLog）；id 省略按 kind 自动生成（verify / verify-2 …，结果会告知新 id）。加到「各步都 done/skipped」的计划 = 重新打开范围：派生值从 done 回到 active，新步立即需要一条终态判断（否则 close 报 E_PLAN_ACCEPTANCE）。kind 不合法 / id 冲突 / dependsOn 指向不存在的步 / title 空 → E_PLAN_STRUCTURE。',
+	'hub_plan update 的 dropStep=<step> + reason 是软删：步上写 removed（read 显示「已移除（理由…）」），judgments / evidence 一条不少；已移除的步不参与 close 的 pending 检查与派生。删还有活任务的步 → E_PLAN_STEP_BUSY；删已 done 的步 → E_PLAN_STEP_DONE（做完的步不能删，要表达「后面不做了」用 acceptance=waived）。',
 ];
+
+const PLAN_STEP_KINDS = [
+	Type.Literal('dispatch'),
+	Type.Literal('develop'),
+	Type.Literal('accept'),
+	Type.Literal('merge'),
+	Type.Literal('cleanup'),
+	Type.Literal('review'),
+	Type.Literal('investigate'),
+	Type.Literal('verify'),
+	Type.Literal('spike'),
+] as const;
+
+/** 步骤 kind 枚举：`steps[]`（create）与 `addStep`（update）共用一份，别写两遍。 */
+const planStepKindSchema = Type.Union([...PLAN_STEP_KINDS]);
 
 const hubPlanMeta = {
 	name: 'hub_plan',
@@ -234,17 +251,7 @@ const hubPlanMeta = {
 			Type.Array(
 				Type.Object({
 					title: Type.String({ description: 'Step title.' }),
-					kind: Type.Union([
-						Type.Literal('dispatch'),
-						Type.Literal('develop'),
-						Type.Literal('accept'),
-						Type.Literal('merge'),
-						Type.Literal('cleanup'),
-						Type.Literal('review'),
-						Type.Literal('investigate'),
-						Type.Literal('verify'),
-						Type.Literal('spike'),
-					]),
+					kind: planStepKindSchema,
 					owner: Type.Optional(
 						Type.Union([Type.Literal('main'), Type.Literal('worker'), Type.Literal('system')]),
 					),
@@ -258,6 +265,37 @@ const hubPlanMeta = {
 			),
 		),
 		step: Type.Optional(Type.String({ description: 'Step id for update, e.g. develop / accept / merge / cleanup.' })),
+		addStep: Type.Optional(
+			Type.Object(
+				{
+					id: Type.Optional(
+						Type.String({
+							description:
+								'Step id (lowercase letters / digits / hyphen). Omit to auto-generate: <kind>, then <kind>-2 / <kind>-3 when taken (the result tells you the new id).',
+						}),
+					),
+					kind: planStepKindSchema,
+					title: Type.String({ description: 'Step title (required, non-empty).' }),
+					dependsOn: Type.Optional(
+						Type.Array(Type.String(), { description: 'Step ids this step depends on; they must already exist.' }),
+					),
+					acceptance: Type.Optional(
+						Type.Array(Type.String(), { description: 'Acceptance criteria (how this step is judged).' }),
+					),
+					verify: Type.Optional(Type.String({ description: 'Command that must exit 0 for this step.' })),
+				},
+				{
+					description:
+						'update: add one step (structure change). reason is REQUIRED and is written into structureLog. Adding a step to an all-done plan reopens its scope (derived done → active) and the new step owes a judgment. Invalid kind / id conflict / unknown dependsOn / empty title → E_PLAN_STRUCTURE.',
+				},
+			),
+		),
+		dropStep: Type.Optional(
+			Type.String({
+				description:
+					'update: soft-remove one step (reason REQUIRED). The step keeps its judgments / history; read shows 「已移除（理由…）」. Removed steps no longer block close and do not count in derivation. Fails with E_PLAN_STEP_BUSY while the step still has live tasks, E_PLAN_STEP_DONE once it is done.',
+			}),
+		),
 		parentPlan: Type.Optional(
 			Type.String({ description: 'Create a sub-plan under this plan id (pair with parentStep). Sub-plans need no approval.' }),
 		),
@@ -761,6 +799,11 @@ function renderPlan(
 	// 只读兼容：退役前的 adhoc 计划（当时在 hub_spawn 不给 planId 时自动建）要标出来，别让读的人
 	// 以为是自己排的。P0b 起不再产生这种计划，新计划恒 `adhoc: false`，这行不会出现。
 	if (plan.adhoc) lines.push(`自动生成（adhoc，已退役写法）：${plan.adhocReason ?? '未写理由'}；收尾后 hub_plan close 它。`);
+	// 结构变更日志（P2，append-only）：加 / 软删步骤都留痕，read 必须看得见。
+	for (const entry of plan.structureLog ?? []) {
+		const day = new Date(entry.at).toISOString().slice(0, 10);
+		lines.push(`结构变更：${day} ${entry.op === 'add' ? '+' : '-'} ${entry.step}（${entry.reason}）`);
+	}
 	// 计划级判断（P4，append-only）：资源还在但主脑决定不清时记一条，读的时候必须看得见。
 	for (const judgment of plan.judgments ?? []) {
 		if (judgment.kind !== 'resources-waived') continue;
@@ -803,6 +846,17 @@ function renderPlan(
 		);
 	}
 	for (const step of plan.steps) {
+		// 已移除（软删，P2）：历史与判断都还在，只是不再参与派生 / close；把它显示清楚，别让人以为步丢了。
+		if (step.removed) {
+			lines.push(`- [已移除] ${step.id} ${step.title}（${step.kind}/${step.owner}）`);
+			lines.push(
+				`  已移除（理由：${step.removed.reason} · by ${step.removed.by} · ` +
+					`${new Date(step.removed.at).toISOString().slice(0, 16)}）`,
+			);
+			const kept = effectiveAcceptance(plan, step.id);
+			if (kept.count) lines.push(`  判断：${kept.state}（${kept.count} 条记录保留，不参与派生 / close）`);
+			continue;
+		}
 		const effective = derived.steps.get(step.id);
 		// 记录值是「上一次写入时的投影」：跟派生值不一样时不是矛盾，是过期——标出来，
 		// 不然读的人会以为计划说 pending、任务在跑（同一个读里两套口径）。
@@ -1016,6 +1070,7 @@ export function createHubTools(host: HubToolHost) {
 				if (!existing || existing.parentSessionId !== host.sessionId) {
 					throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
 				}
+				const before = new Set((existing.steps ?? []).map((step) => step.id));
 				const updated = await updatePlan(planId, {
 					planStatus: params?.planStatus,
 					step: typeof params?.step === 'string' ? params.step.trim() || undefined : undefined,
@@ -1031,10 +1086,22 @@ export function createHubTools(host: HubToolHost) {
 					reason: typeof params?.reason === 'string' ? params.reason : undefined,
 					criteria: Array.isArray(params?.criteria) ? params.criteria.map(String) : undefined,
 					verify: typeof params?.verify === 'string' ? params.verify : undefined,
+					addStep: params?.addStep && typeof params.addStep === 'object' ? params.addStep : undefined,
+					dropStep: typeof params?.dropStep === 'string' ? params.dropStep.trim() || undefined : undefined,
 					rev: typeof params?.rev === 'number' ? params.rev : undefined,
 				});
 				emitPlan('updated', planView(updated));
-				return text(`已更新计划。\n${await renderPlanWithReality(updated)}`);
+				// 结构变更要自己说清楚改了哪一步（新生成的 id 不告知，调用方只能到 read 里猜）。
+				const added = params?.addStep
+					? updated.steps.filter((step) => !before.has(step.id)).map((step) => step.id)
+					: [];
+				const dropped = typeof params?.dropStep === 'string' ? updated.steps.filter((step) => step.removed).map((step) => step.id) : [];
+				const structureLine =
+					added.length || dropped.length
+						? `结构变更：${[...added.map((id) => `+ ${id}`), ...dropped.map((id) => `- ${id}（已移除）`)].join('；')}` +
+							`（已记 structureLog，rev ${updated.rev}）\n`
+						: '';
+				return text(`${structureLine}已更新计划。\n${await renderPlanWithReality(updated)}`);
 			}
 			if (op === 'read') {
 				const planId = typeof params?.plan === 'string' ? params.plan.trim() : '';

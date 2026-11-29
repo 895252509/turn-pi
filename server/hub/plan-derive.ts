@@ -30,6 +30,8 @@ export interface DeriveStep {
 	/** 判断层：过没过 / 做不做。没给 = pending（谁都没下判断）。
 	 * `waived` = 决定不做：生效状态派生 `skipped`（只要这一步没有活任务）。 */
 	acceptance?: { state: 'pending' | 'accepted' | 'rejected' | 'waived' };
+	/** 软删（P2）：有值 = 这一步已被 dropStep 移除。移除的步派生 `skipped`（不参与「计划是否全完成」）。 */
+	removed?: unknown;
 	evidence?: string[];
 	override?: HubPlanStep['override'];
 }
@@ -136,6 +138,9 @@ export function deriveStepStatus(
 	statuses: TaskStatusLookup,
 	index?: StepTaskIndex,
 ): PlanStepStatus {
+	// 已移除（软删，P2）：这一步已经不在范围内了 → 生效 `skipped`（终态，不卡 derivePlanStatus / close）。
+	// 判断日志原样留着（账本不可改），只是不再参与「计划完成了吗」。
+	if (step.removed) return 'skipped';
 	const judgment = step.acceptance?.state ?? 'pending';
 	const ids = stepTaskIds(step, index);
 	const states = ids.map((id) => statuses.get(id) ?? 'missing');
