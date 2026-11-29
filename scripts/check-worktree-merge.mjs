@@ -405,6 +405,8 @@ await ok('委派收尾：复用同一个 worktree，不新建树', async () => {
 	});
 	const before = worktrees.listWorktrees().length;
 	const result = await hubSpawn.spawnTask(
+		// 解冲突任务不挂计划：显式声明 direct（P0b 起缺归属是类型错误）。
+		{ direct: true },
 		{ goal: '解冲突：README.md', agent: 'agent-wt', intoWorktree: worktree.id },
 		{ sessionId: 'web-parent', taskId: null, workspaceId: 'workspace' },
 	);
@@ -414,6 +416,8 @@ await ok('委派收尾：复用同一个 worktree，不新建树', async () => {
 	assert.equal(started.at(-1)?.worktreeId, worktree.id, '起会话时传的是复用 id 而不是新建');
 	assert.equal(started.at(-1)?.worktree, undefined, '不能同时要求新建 worktree');
 	assert.equal(worktrees.listWorktrees().length, before, '不该多出一棵树');
+	// 收掉真任务：单卡恒 1（P0b），留着 running 会让后面同卡的派活撞 E_LIMIT_AGENT-BUSY。
+	await hubSpawn.cancelTask(result.taskId, { sessionId: 'web-parent' });
 });
 
 await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务接着收尾（真 git）', async () => {
@@ -467,7 +471,14 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 
 	// 冲突 → 决策卡 → 选 delegate → 真起子任务（同一棵树）。
 	hubClosing.setClosingDelegate(async (input) => {
+		// 委派要继承父任务的归属（accept.ts 的 delegateClosingWorker 就是这样做的）：
+		// 父任务没有归属（退役前派下的）才退成 direct。
+		const binding =
+			input.task.planId && input.task.stepId
+				? { planId: input.task.planId, stepId: input.task.stepId }
+				: { direct: true };
 		const spawned = await hubSpawn.spawnTask(
+			binding,
 			{ goal: input.goal, agent: input.agent ?? 'agent-wt', intoWorktree: input.task.worktreeId ?? undefined, workspaceId: 'workspace' },
 			{ sessionId: input.task.parent.sessionId, taskId: input.task.id, workspaceId: 'workspace' },
 		);
@@ -564,14 +575,13 @@ await ok('合并冲突回退：冲突任务挂回 develop 步（不改状态）�
 		emit() {},
 	});
 	const result = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'develop' },
 		{
 			goal: '把 base 合进当前分支，解冲突，跑测试并 commit',
 			agent: 'agent-wt',
 			delivery: 'git',
 			stage: 'develop',
 			intoWorktree: worktree.id,
-			planId: plan.id,
-			stepId: 'develop',
 		},
 		{ sessionId: 'web-parent', taskId: null, workspaceId: 'workspace' },
 	);

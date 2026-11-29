@@ -217,11 +217,11 @@ export interface HubPlan {
 	/** 模板名（如 `git` / `shared` / 自定义）；null = 没记。 */
 	template: string | null;
 	/**
-	 * 自动生成的计划（ad-hoc）：`hub_spawn` 没给 `planId` 时为「琐碎任务」补的归属。
-	 * 这是**结构化字段**，不是文案：UI / 收尾提示 / 统计都按它判，别去 goal 里找字符串。
+	 * **只读兼容**：P0b 起 adhoc 计划退役（`hub_spawn` 必须显式给归属），新计划恒为 `false`。
+	 * 退役前落盘的老计划里还带着 `true`，读的时候原样带出来给 `hub_plan read` 标一行。
 	 */
 	adhoc: boolean;
-	/** 为什么自动建（哪条路径触发的）；`adhoc=false` 读作 null。 */
+	/** 只读兼容：老计划里为什么自动建；`adhoc=false` 读作 null。新计划恒 `null`。 */
 	adhocReason: string | null;
 }
 
@@ -389,9 +389,6 @@ export interface CreatePlanInput {
 	template?: string | null;
 	/** 接替哪个已关闭的计划（历史链接，不建父子关系）。 */
 	supersedesPlanId?: string | null;
-	/** 自动生成的计划（`hub_spawn` 没给 planId 时补的归属）；`true` 必须配 `adhocReason`。 */
-	adhoc?: boolean;
-	adhocReason?: string | null;
 }
 
 export interface UpdatePlanInput {
@@ -413,8 +410,8 @@ export interface UpdatePlanInput {
 	criteria?: string[];
 	verify?: string;
 	/**
-	 * 追加步骤（结构增长）：`adhoc` 计划一律拒 `E_PLAN_ADHOC_LOCKED`；
-	 * 非 adhoc 计划可以追加，新 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
+	 * 追加步骤（结构增长）：**只读兼容老的 adhoc 计划**（退役前自动补的归属）一律拒
+	 * `E_PLAN_ADHOC_LOCKED`；正式计划可以追加，新 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
 	 */
 	steps?: PlanStepInput[];
 	/** 已停用：override 只保留读取兼容，传了就报 `E_PLAN_OVERRIDE`。 */
@@ -941,9 +938,8 @@ function buildSteps(
  * 带 `createdBy.taskId` 的班次只能在自己正在执行的步骤下开子计划（`E_PLAN_FORBIDDEN`）；
  * 主脑 / 人（`taskId` 为空）不受这条限制：既能建顶层，也能给任意未关闭的父计划挂子计划。
  *
- * **框架自动建的计划不走这条守卫**（K14）：`spawn.ts` 的 `createAdhocPlan` 不记 `createdBy.taskId`
- * （记成「这个会话建的」）。拿 `taskId` 同时表达「班次主动排计划」和「框架给琐碎任务补归属」，
- * 会让 adhoc 计划（不带 `parentPlanId/parentStepId`）必撞下面的守卫——两种语义必须分开判。
+ * `createdBy.taskId` 只表达「班次**主动**排计划」：主脑 / 人（`taskId` 为空）不受这条限制。
+ * P0b 起运行期不再自动建计划（adhoc 退役），所以这里只剩这一种语义，不再需要区分「框架补的归属」。
  */
 export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	await ensurePlansLoaded();
@@ -966,7 +962,6 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		? normalizeCreatedBy(input.createdBy)
 		: { sessionId: parentSessionId, taskId: null, agent: null };
 	// 所有权：班次在开计划时 `createdBy.taskId` 有值（主脑 / 人没有），它只能在自己**正在执行的步骤**下开子计划。
-	// 框架补的 adhoc 计划不带 `createdBy.taskId`（`createAdhocPlan` 记 `null`），所以不在这里被拦。
 	// 先把授权判掉再看目标：否则「拿别的计划去建」会先撞深度 / 扇出，报文指错方向。
 	if (createdBy?.taskId) {
 		const ownTask = await getTask(createdBy.taskId);
@@ -1024,12 +1019,6 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 			throw hubError('E_PLAN_FANOUT', `父计划 ${parent.id} 的子计划已达上限（${maxFanout}）`);
 		}
 	}
-	// ad-hoc 计划：结构化标记 + 理由，两者一起才看得出「这是自动补的归属」。
-	const adhoc = input.adhoc === true;
-	const adhocReason = clip(String(input.adhocReason ?? ''), 200).trim();
-	if (adhoc && !adhocReason) {
-		throw hubError('E_PLAN_ADHOC', 'ad-hoc 计划必须写 adhocReason：告诉后来人它是怎么被自动建出来的');
-	}
 	// 调用方给什么就记什么（过一遍 normalize 做校验/截断）；没给的字段用安全默认。
 	const given = normalizeContext(input.context, input.delivery);
 	const context: PlanContext = {
@@ -1068,8 +1057,9 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		createdBy,
 		context,
 		template: input.template ? clip(input.template, 80) : input.delivery,
-		adhoc,
-		adhocReason: adhoc ? adhocReason : null,
+		// adhoc 已退役：新计划一律不是自动生成的（老计划靠 `normalizePlan` 读兼容）。
+		adhoc: false,
+		adhocReason: null,
 	};
 	const saved = await savePlan(plan);
 	// 子计划建好后给父计划的主脑留一条汇总：**不是决策卡**，不阻塞、不需要回应。
@@ -1410,12 +1400,13 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 		})),
 	};
 
-	// 加 step 是**结构增长**：adhoc 计划是自动补的归属，不是主脑排的树，一律不长（关闭 / 判断 / 证据照旧）。
+	// 加 step 是**结构增长**：只读兼容退役前的 adhoc 计划——它是自动补的归属，不是主脑排的树，一律不长
+	// （关闭 / 判断 / 证据照旧）。P0b 起不再产生新的 adhoc 计划，这条只剩读兼容。
 	if (input.steps !== undefined) {
 		if (current.adhoc) {
 			throw hubError(
 				'E_PLAN_ADHOC_LOCKED',
-				`adhoc 计划 ${id} 是自动补的归属，不能加步骤：要长大请新建正式计划（可用 supersedes 指向它）`,
+				`计划 ${id} 是退役前的 adhoc 计划（自动补的归属），不能加步骤：要长大请新建正式计划（可用 supersedes 指向它）`,
 			);
 		}
 		if (!Array.isArray(input.steps) || !input.steps.length) {

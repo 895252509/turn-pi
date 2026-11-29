@@ -87,6 +87,8 @@ hubContracts.initHub({
 
 console.log('[e2e] 派活…');
 const spawned = await hubSpawn.spawnTask(
+	// 直开对话这条路径没有计划归属：显式声明 direct（P0b 起缺归属是类型错误）。
+	{ direct: true },
 	{
 		goal: '在这个仓库根目录新建 e2e.txt，内容一行 "hello e2e"。做完立刻调用 hub_report 交卷：outcome=done，did 写「新建 e2e.txt」，how 写「write」，evidence 写 ["e2e.txt 已创建"]。不要提交 git，不要做别的。',
 		agent: 'worker',

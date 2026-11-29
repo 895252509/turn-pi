@@ -12,7 +12,7 @@
 import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
-import { cancelTask, orphanNote, orphanOf, pauseTask, reportTask, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
+import { cancelTask, orphanNote, orphanOf, pauseTask, reportTask, resolveSpawnBinding, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
 import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
@@ -58,8 +58,8 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的 git 交付走五步：派活 → 开发（worktree + 测试 + commit）→ 验收 → 合并（push + PR + 合并执行者 + base 验证）→ 清理。非 git 交付走四步：派活 → 开发 → 验收 → 清理，没有合并/PR。',
 	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
-	'hub_spawn 不给 planId 时服务会自动建一个 adhoc 计划（adhoc:true + adhocReason，单步 id=task 绑这个任务）：任务不会无主，但收尾后记得 hub_plan close 它；能提前排计划就先 hub_plan create 再带 planId 派活。',
-	'hub_spawn 带 planId 却缺 stepId 时，默认绑到计划里第一个「同 stage + 判断未决定」的步骤；找不到会报 E_PLAN_STEP 并列出可选 step id，别猜。',
+	'hub_spawn 必须带 planId + stepId：不带 planId 报 E_PLAN_REQUIRED（报文列最近 3 个 active 计划），带了 planId 缺 stepId 报 E_PLAN_STEP_REQUIRED（列该计划所有未终态步骤）。运行期不再自动建计划、也不默认绑第一个步骤——缺什么就按报文补齐，别猜。',
+	'hub_spawn 的卡忙（同一张卡已有活班次，单卡恒 1）一律报 E_LIMIT_AGENT-BUSY，报文给三条出路：fork 一张临时卡（fork/merge 生命周期尚未实现，见 docs/hub-card-fork-merge.md）/ queue:true 显式排队 / hub_roster 换一张已有卡。工作区写锁忙是另一回事：那种排队仍然自动发生，不报错。',
 ];
 
 const SAY_GUIDELINES = [
@@ -158,13 +158,19 @@ const hubSpawnMeta = {
 		planId: Type.Optional(
 			Type.String({
 				description:
-					'Plan id (p-...). Omit it and an adhoc plan (adhoc:true, one step id=task) is created automatically and bound to this task. Must be active and not closed.',
+					'Plan id (p-...). Required: without it the spawn fails with E_PLAN_REQUIRED listing the last 3 active plans (no plan is created for you). Must be active and not closed.',
 			}),
 		),
 		stepId: Type.Optional(
 			Type.String({
 				description:
-					'Plan step id. With planId but no stepId, binds to the first same-stage step whose acceptance is still undecided; error lists the candidates.',
+					'Plan step id. Required together with planId: with planId but no stepId the spawn fails with E_PLAN_STEP_REQUIRED listing every non-terminal step. Nothing is auto-bound.',
+			}),
+		),
+		queue: Type.Optional(
+			Type.Boolean({
+				description:
+					'Queue instead of failing when the card is busy (single card = 1 running task). Default false: E_LIMIT_AGENT-BUSY with the three ways out (fork / queue:true / another card).',
 			}),
 		),
 		allowShared: Type.Optional(
@@ -738,8 +744,9 @@ function renderPlan(
 		`目标：${plan.goal}`,
 		`主脑会话：${plan.parentSessionId}`,
 	];
-	// ad-hoc 计划是服务自动建的（hub_spawn 没给 planId）：要让人看到它是自动补的归属。
-	if (plan.adhoc) lines.push(`自动生成（adhoc）：${plan.adhocReason ?? '未写理由'}；收尾后 hub_plan close 它。`);
+	// 只读兼容：退役前的 adhoc 计划（当时在 hub_spawn 不给 planId 时自动建）要标出来，别让读的人
+	// 以为是自己排的。P0b 起不再产生这种计划，新计划恒 `adhoc: false`，这行不会出现。
+	if (plan.adhoc) lines.push(`自动生成（adhoc，已退役写法）：${plan.adhocReason ?? '未写理由'}；收尾后 hub_plan close 它。`);
 	if (plan.close) {
 		// derivedAtClose 是进度层快照（phase + counts），不是主脑写的状态。
 		const snapshot = plan.close.derivedAtClose;
@@ -812,14 +819,10 @@ async function renderPlanWithReality(plan: HubPlan): Promise<string> {
 	return diff.length ? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}` : text;
 }
 
-/** 派活结果里的计划归属行：ad-hoc 计划要说清它是自动建的、收尾要关。 */
+/** 派活结果里的计划归属行（`direct` 派活没有归属，不显示）。 */
 function spawnPlanLine(result: SpawnResult): string[] {
 	if (!result.planId || !result.stepId) return [];
-	const adhoc = result.adhoc ? '（adhoc：服务自动建的，任务已绑进 taskIds）' : '';
-	return [
-		`计划：${result.planId}/${result.stepId}${adhoc}；步骤状态是派生值不要手写，验收走 hub_accept` +
-			(result.adhoc ? '；收尾后记得 hub_plan close 它。' : '。'),
-	];
+	return [`计划：${result.planId}/${result.stepId}；步骤状态是派生值不要手写，验收走 hub_accept。`];
 }
 
 export function createHubTools(host: HubToolHost) {
@@ -832,7 +835,23 @@ export function createHubTools(host: HubToolHost) {
 		...hubSpawnMeta,
 		async execute(_toolCallId: string, params: any) {
 			assertOrchestrator(host);
+			const caller = {
+				sessionId: host.sessionId,
+				taskId: claimed()?.id ?? null,
+				workspaceId: host.workspaceId ?? null,
+				agent: host.agentId ?? null,
+				domain: host.domain ?? null,
+			};
+			// 参数 → 归属：缺 planId / stepId 在这里一次说清（列候选），spawn 只接收不决定。
+			const binding = await resolveSpawnBinding(
+				{
+					planId: typeof params?.planId === 'string' ? params.planId.trim() || undefined : undefined,
+					stepId: typeof params?.stepId === 'string' ? params.stepId.trim() || undefined : undefined,
+				},
+				caller,
+			);
 			const result = await spawnTask(
+				binding,
 				{
 					goal: String(params?.goal ?? ''),
 					title: typeof params?.title === 'string' ? params.title : undefined,
@@ -847,21 +866,14 @@ export function createHubTools(host: HubToolHost) {
 						params?.stage === 'develop' || params?.stage === 'merge' || params?.stage === 'cleanup'
 							? params.stage
 							: undefined,
-					planId: typeof params?.planId === 'string' ? params.planId.trim() || undefined : undefined,
-					stepId: typeof params?.stepId === 'string' ? params.stepId.trim() || undefined : undefined,
 					allowShared: params?.allowShared === true,
+					queue: params?.queue === true,
 					budget:
 						params?.budget && typeof params.budget === 'object'
 							? { maxMs: Number(params.budget.maxMs) || undefined, maxTokens: Number(params.budget.maxTokens) || undefined }
 							: undefined,
 				},
-				{
-					sessionId: host.sessionId,
-					taskId: claimed()?.id ?? null,
-					workspaceId: host.workspaceId ?? null,
-					agent: host.agentId ?? null,
-					domain: host.domain ?? null,
-				},
+				caller,
 			);
 			if (result.queued) {
 				return text(

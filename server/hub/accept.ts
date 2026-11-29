@@ -21,6 +21,7 @@ import { setStepAcceptance } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { HUB_LIMITS, getTask, patchTask, transition } from './task-store.ts';
 import { spawnTask } from './spawn.ts';
+import type { SpawnBinding } from './spawn.ts';
 import { isTaskOverBudget } from './spawn.ts';
 import { budgetEnforceEnabled } from './budget.ts';
 import type { Task } from './task-store.ts';
@@ -71,10 +72,18 @@ async function resumeParentOf(task: Task): Promise<void> {
 	await runClosing(parent.id);
 }
 
-/** 收尾需要执行者时：在同一个 worktree 里派一个子任务，交卷后父任务接着收尾。 */
+/**
+ * 收尾需要执行者时：在同一个 worktree 里派一个子任务，交卷后父任务接着收尾。
+ *
+ * 归属**继承**父任务的 `planId` / `stepId`（P0b）：解冲突是这个步骤下的活，不是新的一支，
+ * 更不该替主脑新建计划。父任务是退役前派下的、没有计划归属时才退成 `{ direct: true }`。
+ */
 async function delegateClosingWorker(input: { task: Task; step: string; goal: string; agent?: string }): Promise<{ taskId: string }> {
 	const { task } = input;
+	const binding: SpawnBinding =
+		task.planId && task.stepId ? { planId: task.planId, stepId: task.stepId } : { direct: true };
 	const result = await spawnTask(
+		binding,
 		{
 			goal: input.goal,
 			agent: input.agent ?? task.agent,

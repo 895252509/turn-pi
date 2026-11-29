@@ -7,13 +7,14 @@
  * 守住的边界：
  *  - 班次（`createdBy.taskId` 有值）只能在自己正在执行的 plan/step 下建子计划，否则 `E_PLAN_FORBIDDEN`；
  *    主脑 / 人（`taskId` 为空）不受限：能建顶层，也能给任意未关闭的父计划挂子计划；
- *  - 加 step 是结构增长：adhoc 计划一律 `E_PLAN_ADHOC_LOCKED`（关闭 / 判断 / 证据仍可写）；
+ *  - 加 step 是结构增长：**退役前的 adhoc 计划**（只读兼容）一律 `E_PLAN_ADHOC_LOCKED`
+ *    （关闭 / 判断 / 证据仍可写）；P0b 起不再产生新的 adhoc 计划；
  *  - 深度超限 `E_PLAN_DEPTH`、扇出超限 `E_PLAN_FANOUT`、父计划已关闭 `E_PLAN_CLOSED`；
  *  - 子计划没终态时关父计划 `E_PLAN_OPEN_CHILDREN`；
  *  - 子计划建好后父计划主脑会话收到一条 `system` 收件箱汇总（不是决策卡）。
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -146,20 +147,29 @@ await ok('主脑（createdBy.taskId 为空）建子计划 / 顶层计划都不�
 	assert.equal(top.createdBy?.taskId, null);
 });
 
-await ok('adhoc 计划不能加 step（E_PLAN_ADHOC_LOCKED），但判断 / 证据 / 关闭照旧', async () => {
+await ok('退役前的 adhoc 计划不能加 step（E_PLAN_ADHOC_LOCKED，只读兼容），但判断 / 证据 / 关闭照旧', async () => {
+	// adhoc 已退役（P0b）：`createPlan` 不再接受这个入参，读兼容靠「盘上还留着老字段」——
+	// 这里就把计划文件改成退役前的样子再重读，模拟现场那些老计划。
 	const adhoc = await planStore.createPlan({
 		parentSessionId: 'web-main',
 		goal: '临时补的归属',
 		delivery: 'shared',
 		steps: [{ id: 'task', title: '开发（ad-hoc 派活）', kind: 'develop', owner: 'worker' }],
-		adhoc: true,
-		adhocReason: 'hub_spawn 没给 planId，服务补的归属',
 	});
+	const adhocPath = join(plansDir, `${adhoc.id}.json`);
+	const rawAdhoc = JSON.parse(readFileSync(adhocPath, 'utf8'));
+	writeFileSync(
+		adhocPath,
+		`${JSON.stringify({ ...rawAdhoc, adhoc: true, adhocReason: 'hub_spawn 没给 planId，服务补的归属', template: 'adhoc' }, null, 2)}\n`,
+		'utf8',
+	);
+	await planStore.loadPlans();
+	assert.equal((await planStore.getPlan(adhoc.id)).adhoc, true, '读兼容：老字段认得出来');
 	const rejected = await rejectionCode(
 		() => planStore.updatePlan(adhoc.id, { steps: [{ title: '再长一步', kind: 'verify', owner: 'main' }] }),
 		'E_PLAN_ADHOC_LOCKED',
 	);
-	assert.match(rejected.message, /adhoc 计划 .*不能加步骤/, rejected.message);
+	assert.match(rejected.message, /adhoc 计划.*不能加步骤/, rejected.message);
 	assert.match(rejected.message, /supersedes/, rejected.message);
 	assert.equal((await planStore.getPlan(adhoc.id)).steps.length, 1, '被拒的追加不能留下半截步骤');
 

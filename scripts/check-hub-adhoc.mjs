@@ -1,25 +1,23 @@
 #!/usr/bin/env node
 /**
- * 回归检查：ad-hoc 计划（hub_spawn 强制依赖）—— 琐碎任务也必须挂在某个计划上。
+ * 回归检查：adhoc 计划**退役后的读兼容** + 计划所有权守卫。
  *
  *   node scripts/check-hub-adhoc.mjs
  *
- * 守住的边界：
- *  - `hub_spawn` 不带 `planId` 不硬拒，而是自动建 ad-hoc 计划：`adhoc: true` + `adhocReason`（结构化字段），
- *    单步 `id=task` / kind 跟 stage 对齐 / `taskIds` 含新任务，任务 `planId/stepId` 指回来；
- *  - ad-hoc 计划落盘后重新加载仍是 adhoc（不是只在 goal 文案里写一句）；
- *  - 带已关闭计划派活 → `E_PLAN_CLOSED`（沿用既有语义）；
- *  - 带 planId 缺 stepId → 绑第一个「同 stage + 判断未决定」的步骤；没有就报 `E_PLAN_STEP` 并列出候选；
- *  - ad-hoc 计划走既有 close 前置（判断已下 + 无 running）、能正常关闭；
- *  - **框架建计划 ≠ 班次建计划**（K14）：`createAdhocPlan` 是框架替「没填 planId 的琐碎任务」
- *    补归属，不记 `createdBy.taskId`；所以班次（`caller.taskId` 有值）派活不给 planId 也不能
- *    撞上「班次不能背着主脑排计划」的所有权守卫。守卫本身不动：班次建**非 adhoc** 计划，
- *    不在自己正在执行的步骤下，照样 `E_PLAN_FORBIDDEN`，报文也不变。
+ * P0b（`SpawnBinding` 判别联合 + 归属类型层必填）之后：
+ *  - `hub_spawn` 不再自动建 adhoc 计划：没有 planId 就是 `E_PLAN_REQUIRED`（列候选，见
+ *    `scripts/check-hub-plan-binding.mjs` 的 ①②③），这里只守「不再产生计划文件」这一条事实；
+ *  - **读兼容**：退役前落盘的老计划还带 `adhoc: true` / `adhocReason`，读得出来、`hub_plan read`
+ *    标得出来、照样拒「加步骤」（`E_PLAN_ADHOC_LOCKED`），判断 / 证据 / 关闭照旧；
+ *  - 新计划恒 `adhoc: false`（`createPlan` 不再接受这个入参）；
+ *  - 带已关闭的计划派活 → `E_PLAN_CLOSED`（沿用既有语义）；
+ *  - **所有权守卫一个字没改**：带 `createdBy.taskId` 的班次只能在自己正在执行的步骤下开子计划，
+ *    主脑 / 人不受限。这段是 K14 的现场，P0b 不碰它——只把「框架建计划」那条路拆掉。
  *
  * 不建模型、不碰真实 git / worktree：registry / workspace 都是假的。
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -109,150 +107,127 @@ hubContracts.initHub({
 });
 
 const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws-shared' };
-const cleanup = async (id) => {
-	const task = await taskStore.getTask(id);
-	if (task && !taskStore.isTerminal(task.status)) await hubSpawn.cancelTask(id, { sessionId: caller.sessionId });
-};
+const planFiles = () => readdirSync(plansDir).filter((name) => name.endsWith('.json')).length;
 
-let adhocTaskId = null;
-let adhocPlanId = null;
+/** 关计划的前置是「每步都下了判断」：逐个判 accepted（develop 要证据），再关。 */
+async function closeAllAccepted(planId, reason) {
+	const plan = await planStore.getPlan(planId);
+	for (const step of plan.steps) {
+		await planStore.updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence: [`${step.id} 已核对`] });
+	}
+	return planStore.closePlan(planId, { outcome: 'done', reason, by: 'main', actorSessionId: 'web-main' });
+}
 
-await ok('无 planId 派活：自动建 adhoc 计划，任务与计划互相指向', async () => {
-	const result = await hubSpawn.spawnTask(
-		{
-			goal: '跑个报表：统计本周派了几次活，写成 md 放在 docs/ 下',
-			agent: 'agent-read',
-			workspaceId: 'ws-shared',
-			delivery: 'shared',
-			stage: 'develop',
-		},
-		caller,
+/** 把一份计划文件改成「退役前落盘的样子」：加回 `adhoc` / `adhocReason` / `template`，再从盘上重读。 */
+function markAsLegacyAdhoc(plan, reason) {
+	const path = join(plansDir, `${plan.id}.json`);
+	const raw = JSON.parse(readFileSync(path, 'utf8'));
+	const legacy = { ...raw, adhoc: true, adhocReason: reason, template: 'adhoc' };
+	writeFileSync(path, `${JSON.stringify(legacy, null, 2)}\n`, 'utf8');
+}
+
+await ok('不自动建计划：hub_spawn 缺 planId 只报错，plans/ 里一个文件都不多', async () => {
+	const spawnTool = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator', agentId: 'main' }).find(
+		(item) => item.name === 'hub_spawn',
 	);
-	adhocTaskId = result.taskId;
-	adhocPlanId = result.planId;
-	assert.equal(result.adhoc, true, '返回值自证：这次派活自动建了 adhoc 计划');
-	assert.ok(result.planId, '任务必须落在某个计划上（无主任务从此不存在）');
-	assert.equal(result.stepId, 'task', 'ad-hoc 计划的步骤 id 固定 task');
+	const before = planFiles();
+	const error = await rejectionCode(
+		() => spawnTool.execute('a1', { goal: '琐碎活', agent: 'agent-read', delivery: 'shared' }),
+		'E_PLAN_REQUIRED',
+	);
+	assert.match(error.message, /不再自动建计划/, error.message);
+	assert.equal(planFiles(), before, '缺归属不许兜底建计划');
+});
 
-	const plan = await planStore.getPlan(result.planId);
-	assert.ok(plan, '计划真的落盘了');
-	assert.equal(plan.adhoc, true, 'adhoc 是结构化字段');
-	assert.equal(typeof plan.adhocReason, 'string');
-	assert.match(plan.adhocReason, /未指定 planId/, plan.adhocReason);
-	assert.notEqual(plan.adhocReason, plan.goal, '理由不能只靠 goal 文案冒充');
-	assert.equal(plan.delivery, 'shared');
-	assert.equal(plan.parentSessionId, 'web-main');
-	assert.equal(plan.createdBy.sessionId, 'web-main', 'createdBy 记派活的主脑会话');
-	assert.equal(plan.context.workspaceId, 'ws-shared');
+await ok('读兼容：退役前的 adhoc 计划读得出来，hub_plan read 标「自动生成」', async () => {
+	const legacy = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: '退役前自动补的归属',
+		delivery: 'shared',
+		steps: [{ id: 'task', title: '开发（ad-hoc 派活）', kind: 'develop', owner: 'worker' }],
+	});
+	markAsLegacyAdhoc(legacy, 'hub_spawn 未指定 planId，自动建 adhoc 计划');
+	await planStore.loadPlans();
+	const reloaded = await planStore.getPlan(legacy.id);
+	assert.equal(reloaded.adhoc, true, '读兼容：老字段要认');
+	assert.equal(reloaded.adhocReason, 'hub_spawn 未指定 planId，自动建 adhoc 计划');
+	assert.equal(reloaded.template, 'adhoc');
 
-	assert.equal(plan.steps.length, 1, 'ad-hoc 计划只有一步');
-	const step = plan.steps[0];
-	assert.equal(step.id, 'task');
-	assert.equal(step.kind, 'develop', 'step kind 跟任务 stage 对齐');
-	assert.equal(step.owner, 'worker');
-	assert.deepEqual(step.taskIds, [result.taskId], 'taskIds 含这个新任务');
-
-	const task = await taskStore.getTask(result.taskId);
-	assert.equal(task.planId, plan.id, '任务指回 adhoc 计划');
-	assert.equal(task.stepId, 'task');
-
-	// 落盘的是字段，不是「读的时候现编」。
-	const onDisk = JSON.parse(readFileSync(join(plansDir, `${plan.id}.json`), 'utf8'));
-	assert.equal(onDisk.adhoc, true);
-	assert.equal(onDisk.adhocReason, plan.adhocReason);
-
-	// hub_plan read 里能看出它是自动生成的（不然主脑会以为是自己排的计划）。
 	const planTool = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator', agentId: 'main' }).find(
 		(item) => item.name === 'hub_plan',
 	);
-	const text = (await planTool.execute('x', { op: 'read', plan: plan.id })).content[0].text;
-	assert.match(text, /自动生成（adhoc）：/, text);
-});
+	const text = (await planTool.execute('x', { op: 'read', plan: legacy.id })).content[0].text;
+	assert.match(text, /自动生成（adhoc，已退役写法）：/, text);
 
-await ok('ad-hoc 计划能正常 close：报告 → 验收 → 关闭（走既有前置）', async () => {
-	await hubSpawn.reportTask(
-		{ outcome: 'done', did: '报表写好了', how: 'read + bash', pitfalls: [], tools: ['read'] },
-		{ sessionId: chats[0].sessionId, taskId: adhocTaskId },
+	// 读兼容的锁还在：老 adhoc 计划不许长步骤（它与「主脑排的树」是两种东西）。
+	const rejected = await rejectionCode(
+		() => planStore.updatePlan(legacy.id, { steps: [{ title: '再长一步', kind: 'verify', owner: 'main' }] }),
+		'E_PLAN_ADHOC_LOCKED',
 	);
-	// 判断还没下时不能关（既有前置，ad-hoc 没有特殊通道）。
-	const blocked = await rejectionCode(
-		() => planStore.closePlan(adhocPlanId, { outcome: 'done', reason: '报表已出', by: 'main', actorSessionId: 'web-main' }),
-		'E_PLAN_ACCEPTANCE',
-	);
-	assert.match(blocked.message, /task/, blocked.message);
-	// develop 类步骤判 accepted 要可核对的东西（既有规则，ad-hoc 没有豁免）。
-	await planStore.updatePlan(adhocPlanId, { step: 'task', acceptance: 'accepted', evidence: ['docs/report.md 已生成'] });
-	await hubAccept.acceptTask(adhocTaskId, { sessionId: 'web-main' });
-	const closed = await planStore.closePlan(adhocPlanId, {
+	assert.match(rejected.message, /不能加步骤/, rejected.message);
+	assert.match(rejected.message, /supersedes/, rejected.message);
+	assert.equal((await planStore.getPlan(legacy.id)).steps.length, 1, '被拒的追加不能留下半截步骤');
+	// 判断 / 证据 / 关闭照旧（那些是判断与证据，不是结构）。
+	await planStore.updatePlan(legacy.id, {
+		step: 'task',
+		acceptance: 'accepted',
+		reason: '老 adhoc 任务已收口',
+		note: '证据：t-xxx done',
+	});
+	const closed = await planStore.closePlan(legacy.id, {
 		outcome: 'done',
-		reason: '报表已出并验收',
+		reason: '老 adhoc 任务已收口',
 		by: 'main',
 		actorSessionId: 'web-main',
 	});
-	assert.equal(closed.close.outcome, 'done');
+	assert.equal(closed.close?.outcome, 'done');
 	assert.equal(closed.adhoc, true, '关掉之后 adhoc 标记还在（历史不改写）');
 	assert.equal(planStore.planView(closed).closed, true);
 });
 
-await ok('带已关闭的计划派活：E_PLAN_CLOSED', async () => {
+await ok('新计划恒 adhoc:false：createPlan 不再接受这个入参（也不再产生 adhoc 计划）', async () => {
+	const before = planFiles();
+	const fresh = await planStore.createPlan({ parentSessionId: 'web-main', goal: '正常计划', delivery: 'shared' });
+	assert.equal(fresh.adhoc, false, '新计划不是自动生成的');
+	assert.equal(fresh.adhocReason, null);
+	assert.equal(planFiles(), before + 1, '只有 createPlan 写计划文件');
+	// 老调用方还传着 adhoc:true 也不该把它变成 adhoc 计划（入参已删，不再有写入路径）。
+	const ignored = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: '带着旧入参的新计划',
+		delivery: 'shared',
+		adhoc: true,
+		adhocReason: '老代码还在传',
+	});
+	assert.equal(ignored.adhoc, false, 'adhoc 入参已退役：传了也不生效（不留隐形写入通道）');
+	assert.equal(ignored.adhocReason, null);
+});
+
+await ok('带已关闭的计划派活：E_PLAN_CLOSED（spawn 真跑）', async () => {
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '关掉之后不能派活', delivery: 'shared' });
+	await closeAllAccepted(plan.id, '收口');
 	const error = await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
-				{ goal: 'x', agent: 'agent-read', delivery: 'shared', stage: 'develop', planId: adhocPlanId, stepId: 'task' },
+				{ planId: plan.id, stepId: 'develop' },
+				{ goal: 'x', agent: 'agent-read', delivery: 'shared', stage: 'develop' },
 				caller,
 			),
 		'E_PLAN_CLOSED',
 	);
 	assert.match(error.message, /已关闭/, error.message);
-	// 只给 planId 也一样：关闭判定在挑步骤之前。
-	await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-read', delivery: 'shared', stage: 'develop', planId: adhocPlanId }, caller),
+	// 缺 stepId 也一样：关闭判定在挑步骤之前（一次往返就该说清计划已关闭）。
+	const noStep = await rejectionCode(
+		() => hubSpawn.resolveSpawnBinding({ planId: plan.id }, caller),
 		'E_PLAN_CLOSED',
 	);
+	assert.match(noStep.message, /新开计划/, noStep.message);
 });
 
-await ok('带 planId 缺 stepId：绑第一个判断未决定的 develop 步', async () => {
-	state.git = true;
-	state.kind = 'git';
-	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '缺 stepId', delivery: 'git' });
-	const result = await hubSpawn.spawnTask({ goal: 'x', agent: 'agent-dev', delivery: 'git', planId: plan.id }, caller);
-	assert.equal(result.planId, plan.id);
-	assert.equal(result.stepId, 'develop', '默认绑第一个未决的 develop 步');
-	assert.notEqual(result.adhoc, true, '显式给了 planId 就不是 adhoc');
-	// spawn 只写任务，不改计划（计划只有一个写者）。
-	const after = await planStore.getPlan(plan.id);
-	assert.deepEqual(after.steps.find((step) => step.id === 'develop').taskIds, [], 'spawn 不替主脑写 taskIds');
-	await cleanup(result.taskId);
-	state.git = false;
-	state.kind = 'dir';
-});
-
-await ok('带 planId 缺 stepId 且没有可绑步骤：E_PLAN_STEP 并列出候选', async () => {
-	state.git = true;
-	state.kind = 'git';
-	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '没有可绑步骤', delivery: 'git' });
-	// develop 的判断已经下了（accepted）：不能猜，宁可报错。
-	await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['diff 已核对'] });
-	const error = await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-dev', delivery: 'git', planId: plan.id }, caller),
-		'E_PLAN_STEP',
-	);
-	assert.match(error.message, /没有可自动绑定的 develop 步骤/, error.message);
-	assert.match(error.message, /可选：.*develop/, `报文要列出候选 step id：${error.message}`);
-	assert.match(error.message, /判断 accepted/, '报文要说清为什么不能绑');
-	// 只给 stepId 不给 planId 仍然拒绝（不知道是哪个计划）。
-	await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-dev', delivery: 'git', stepId: 'develop' }, caller),
-		'E_PLAN_STEP',
-	);
-	state.git = false;
-	state.kind = 'dir';
-});
-
-// ---- 框架建计划（adhoc）vs 班次建计划（所有权守卫）：一个字段两种语义的现场 ----
+// ---- 计划所有权守卫（K14 现场）：一个字段两种语义 ----
 //
-// `hub_spawn` 不给 planId 时，计划是**框架**补的归属，不是班次主动排计划；班次建计划
-// 才受 `plan-store.ts` 的所有权守卫约束。两个方向都要锁：adhoc 建得出来，非 adhoc 拦得住。
+// `createdBy.taskId` 只表示「班次**主动**排计划」：有值的班次只能在自己正在执行的步骤下开子计划。
+// P0b 把「框架替琐碎任务补归属」那条路整条删掉了（adhoc 退役），所以这里只剩一种语义——守卫原样。
 const sessionPlan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '班次自己的归属', delivery: 'shared' });
 const sessionTask = await taskStore.createTask({
 	goal: '带计划归属的班次',
@@ -268,34 +243,8 @@ const looseTask = await taskStore.createTask({
 	parent: { sessionId: 'web-main' },
 	workspaceId: 'ws-shared',
 });
-const sessionCaller = { sessionId: 's-session-owner', taskId: sessionTask.id, workspaceId: 'ws-shared' };
 
-await ok('班次派活不给 planId（自己有计划归属）：照样建 adhoc 计划，记在会话名下', async () => {
-	const result = await hubSpawn.spawnTask(
-		{ goal: '班次顺手派的琐碎活', agent: 'agent-read', workspaceId: 'ws-shared', delivery: 'shared', stage: 'develop' },
-		sessionCaller,
-	);
-	assert.equal(result.adhoc, true, '任务必须有归属：框架补 adhoc 计划');
-	const plan = await planStore.getPlan(result.planId);
-	assert.equal(plan.adhoc, true);
-	assert.equal(plan.createdBy.sessionId, 's-session-owner', '记「这个会话建的」');
-	assert.equal(plan.createdBy.taskId, null, '框架建的计划不冒充班次主动排的计划');
-	assert.equal(plan.parentPlanId, null, 'adhoc 计划不挂在任何步骤下');
-	await hubSpawn.cancelTask(result.taskId, { sessionId: 's-session-owner' });
-});
-
-await ok('班次派活不给 planId（自己没有计划归属）：同样建得出来', async () => {
-	const result = await hubSpawn.spawnTask(
-		{ goal: '没有归属的班次也顺手派活', agent: 'agent-read', workspaceId: 'ws-shared', delivery: 'shared', stage: 'develop' },
-		{ sessionId: 's-loose-owner', taskId: looseTask.id, workspaceId: 'ws-shared' },
-	);
-	assert.equal(result.adhoc, true);
-	const plan = await planStore.getPlan(result.planId);
-	assert.equal(plan.createdBy.taskId, null);
-	await hubSpawn.cancelTask(result.taskId, { sessionId: 's-loose-owner' });
-});
-
-await ok('反向：班次建非 adhoc 计划、不在自己步骤下 → 仍 E_PLAN_FORBIDDEN', async () => {
+await ok('反向：班次建计划、不在自己步骤下 → E_PLAN_FORBIDDEN', async () => {
 	// 不在自己步骤下（顶层）——报文与守卫原样：两个字段都要对上。
 	const topLevel = await rejectionCode(
 		() =>
@@ -342,7 +291,7 @@ await ok('反向：班次建非 adhoc 计划、不在自己步骤下 → 仍 E_P
 	assert.equal(child.parentStepId, 'develop');
 });
 
-await ok('反向：班次没有计划归属建非 adhoc 计划 → 仍 E_PLAN_FORBIDDEN（报文不变）', async () => {
+await ok('反向：班次没有计划归属建计划 → 仍 E_PLAN_FORBIDDEN（报文不变）', async () => {
 	const error = await rejectionCode(
 		() =>
 			planStore.createPlan({
@@ -357,6 +306,19 @@ await ok('反向：班次没有计划归属建非 adhoc 计划 → 仍 E_PLAN_FO
 		error.message,
 		`任务 ${looseTask.id} 没有计划归属（plan=空 step=空）：子计划必须挂在你正在执行的步骤下`,
 	);
+});
+
+await ok('主脑（createdBy.taskId 为空）建子计划 / 顶层计划都不受限', async () => {
+	const child = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: '主脑拆出来的子计划',
+		delivery: 'shared',
+		parentPlanId: sessionPlan.id,
+		parentStepId: 'develop',
+		createdBy: { sessionId: 'web-main', taskId: null, agent: 'main' },
+	});
+	assert.equal(child.parentPlanId, sessionPlan.id);
+	assert.equal(child.createdBy?.taskId, null);
 });
 
 rmSync(sandbox, { recursive: true, force: true });

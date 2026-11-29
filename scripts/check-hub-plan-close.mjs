@@ -228,7 +228,8 @@ await ok('冻结：往已关闭的计划派任务 → E_PLAN_CLOSED（spawn 真�
 	const error = await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
-				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop', planId: plan.id, stepId: 'develop' },
+				{ planId: plan.id, stepId: 'develop' },
+				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop' },
 				caller,
 			),
 		'E_PLAN_CLOSED',

@@ -265,13 +265,12 @@ await ok('派活绑定 plan：task 带字段，但计划本身不被 spawn 自�
 	state.kind = 'git';
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '开发', delivery: 'git' });
 	const result = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'develop' },
 		{
 			goal: '实现计划页',
 			agent: 'agent-dev',
 			delivery: 'git',
 			stage: 'develop',
-			planId: plan.id,
-			stepId: 'develop',
 		},
 		caller,
 	);
@@ -295,13 +294,12 @@ await ok('merge / cleanup 在 base 共享目录，不再开 worktree', async () 
 	state.git = true;
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '合并', delivery: 'git' });
 	const merge = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'merge' },
 		{
 			goal: '合并 PR',
 			agent: 'agent-merge',
 			delivery: 'git',
 			stage: 'merge',
-			planId: plan.id,
-			stepId: 'merge',
 		},
 		caller,
 	);
@@ -311,7 +309,8 @@ await ok('merge / cleanup 在 base 共享目录，不再开 worktree', async () 
 	await cleanup(merge.taskId);
 
 	const cleanupTask = await hubSpawn.spawnTask(
-		{ goal: '清理 worktree', agent: 'agent-merge', delivery: 'git', stage: 'cleanup', planId: plan.id, stepId: 'cleanup' },
+		{ planId: plan.id, stepId: 'cleanup' },
+		{ goal: '清理 worktree', agent: 'agent-merge', delivery: 'git', stage: 'cleanup' },
 		caller,
 	);
 	assert.equal(cleanupTask.stage, 'cleanup');
@@ -324,14 +323,13 @@ await ok('shared 计划：非 git 工作区显式 delivery:shared 可派，且�
 	state.kind = 'dir';
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '改共享目录', delivery: 'shared' });
 	const result = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'develop' },
 		{
 			goal: '改文档',
 			agent: 'agent-dev',
 			workspaceId: 'ws-shared',
 			delivery: 'shared',
 			stage: 'develop',
-			planId: plan.id,
-			stepId: 'develop',
 		},
 		caller,
 	);
@@ -359,14 +357,13 @@ await ok('report 不改计划；accept 只写判断（不绑任务、不手写�
 	state.kind = 'dir';
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '验收不回写', delivery: 'shared' });
 	const result = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'develop' },
 		{
 			goal: '写一段说明',
 			agent: 'agent-read',
 			workspaceId: 'ws-shared',
 			delivery: 'shared',
 			stage: 'develop',
-			planId: plan.id,
-			stepId: 'develop',
 		},
 		caller,
 	);
@@ -401,19 +398,33 @@ await ok('report 不改计划；accept 只写判断（不绑任务、不手写�
 	state.kind = 'git';
 });
 
-await ok('绑定校验：缺 step 自动补 / 工作流不匹配 / 步骤不匹配 / 计划完成 / 非 git 开发', async () => {
+await ok('绑定校验：缺 stepId 一次报清（不再自动补）/ 工作流不匹配 / 步骤不匹配 / 计划完成 / 非 git 开发', async () => {
 	state.git = true;
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '校验', delivery: 'git' });
-	// 缺 stepId：不再报错，绑到第一个「判断未决定」的 develop 步（任务不能无主）。
-	const auto = await hubSpawn.spawnTask({ goal: 'x', agent: 'agent-dev', delivery: 'git', planId: plan.id }, caller);
-	assert.equal(auto.planId, plan.id);
-	assert.equal(auto.stepId, 'develop', '缺 stepId 时绑到第一个未决的 develop 步');
-	assert.notEqual(auto.adhoc, true, '显式给了 planId 就不是 ad-hoc 计划');
-	await cleanup(auto.taskId);
+	// 缺 stepId（P0b）：不再默认绑第一个未决步骤，一次往返把候选步骤列清。
+	let missingMessage = '';
+	try {
+		await hubSpawn.resolveSpawnBinding({ planId: plan.id }, caller);
+		throw new Error('期望抛 E_PLAN_STEP_REQUIRED，实际成功');
+	} catch (error) {
+		assert.equal(error?.code, 'E_PLAN_STEP_REQUIRED', `期望 E_PLAN_STEP_REQUIRED，实际 ${error?.code ?? error}`);
+		missingMessage = error.message;
+	}
+	assert.match(missingMessage, /develop/, `报文要列未终态步骤：${missingMessage}`);
+	// 显式给全才派活：spawn 只接收归属，不挑步骤、不改计划。
+	const bound = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'develop' },
+		{ goal: 'x', agent: 'agent-dev', delivery: 'git' },
+		caller,
+	);
+	assert.equal(bound.planId, plan.id);
+	assert.equal(bound.stepId, 'develop');
+	await cleanup(bound.taskId);
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
-				{ goal: 'x', agent: 'agent-read', delivery: 'shared', stage: 'develop', planId: plan.id, stepId: 'develop' },
+				{ planId: plan.id, stepId: 'develop' },
+				{ goal: 'x', agent: 'agent-read', delivery: 'shared', stage: 'develop' },
 				caller,
 			),
 		'E_PLAN_DELIVERY',
@@ -421,7 +432,8 @@ await ok('绑定校验：缺 step 自动补 / 工作流不匹配 / 步骤不匹�
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
-				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop', planId: plan.id, stepId: 'accept' },
+				{ planId: plan.id, stepId: 'accept' },
+				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop' },
 				caller,
 			),
 		'E_PLAN_STAGE',
@@ -430,7 +442,8 @@ await ok('绑定校验：缺 step 自动补 / 工作流不匹配 / 步骤不匹�
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
-				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop', planId: plan.id, stepId: 'develop' },
+				{ planId: plan.id, stepId: 'develop' },
+				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop' },
 				caller,
 			),
 		'E_PLAN_STATE',
@@ -442,14 +455,13 @@ await ok('绑定校验：缺 step 自动补 / 工作流不匹配 / 步骤不匹�
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
+				{ planId: sharedPlan.id, stepId: 'develop' },
 				{
 					goal: 'x',
 					agent: 'agent-dev',
 					workspaceId: 'ws',
 					delivery: 'git',
 					stage: 'develop',
-					planId: sharedPlan.id,
-					stepId: 'develop',
 				},
 				caller,
 			),
@@ -462,12 +474,13 @@ await ok('绑定校验：缺 step 自动补 / 工作流不匹配 / 步骤不匹�
 await ok('shared 不能跑 merge；git 开发不能 worktree:false', async () => {
 	state.git = true;
 	await rejectionCode(
-		() => hubSpawn.spawnTask({ goal: 'x', agent: 'agent-dev', delivery: 'shared', stage: 'merge' }, caller),
+		() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-dev', delivery: 'shared', stage: 'merge' }, caller),
 		'E_WORKFLOW',
 	);
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
+				{ direct: true },
 				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop', worktree: false },
 				caller,
 			),
