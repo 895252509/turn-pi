@@ -262,6 +262,10 @@ async function validateSpawnBinding(
 	if (step.kind !== facts.stage) {
 		throw hubError('E_PLAN_STAGE', `步骤 ${step.id} 是 ${step.kind}，不能跑 ${facts.stage} 任务`);
 	}
+	// 已软删（P2）的步不再接收任务：它的判断 / 历史还在，但已经不在范围里了。
+	if (step.removed) {
+		throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已被移除（${step.removed.reason}）：不能再往它派任务`);
+	}
 	if (step.status === 'done' || step.status === 'skipped') {
 		throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已经是 ${step.status}，不能再派任务`);
 	}

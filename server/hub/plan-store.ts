@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { PLANS_DIR } from '../paths.ts';
 import { deriveStepStatus, planDerivedStatus, planNeedsClose, stepTaskIds, taskSideIndex } from './plan-derive.ts';
 import type { StepTaskIndex, TaskStatusLookup } from './plan-derive.ts';
-import { getTask, listTasks } from './task-store.ts';
+import { getTask, isTerminal, listTasks } from './task-store.ts';
 import type { Task } from './task-store.ts';
 import { planProgress, latestFactT, stepProgress } from './plan-progress.ts';
 import type { PlanProgress, StepProgressCounts, StepProgress } from './plan-progress.ts';
@@ -139,6 +139,29 @@ export interface PlanStepOverride {
 	at: number;
 }
 
+/**
+ * 软删记录（P2）：步骤不物理删除，只标一声「什么时候、谁、为什么移除」。
+ * `judgments` / `evidence` 全部留着——物理删掉判断记录等于改账本。
+ */
+export interface PlanStepRemoved {
+	at: number;
+	by: 'main' | 'user';
+	/** 必填：移除这一步的理由（写进结构日志的是同一条）。 */
+	reason: string;
+}
+
+/** 结构变更日志的一条（P2）：append-only，加 / 软删步骤都记。 */
+export interface PlanStructureLogEntry {
+	at: number;
+	by: 'main' | 'user';
+	op: 'add' | 'drop';
+	/** 变更的步骤 id（加的是**生成后**的 id，读的人不用再猜）。 */
+	step: string;
+	reason: string;
+	/** 写这条日志时的计划 rev（审计用）。 */
+	rev: number;
+}
+
 export interface HubPlanStep {
 	id: string;
 	title: string;
@@ -158,6 +181,12 @@ export interface HubPlanStep {
 	taskIds: string[];
 	/** 派生值的覆盖；失效后不删除，只标 `overrideStale`。P3 起只读兼容，不再接受新写入。 */
 	override?: PlanStepOverride;
+	/**
+	 * 软删记录（P2）：有值 = 这一步已被 `dropStep` 移除。
+	 * 不参与派生（生效值按 `skipped` 算）、不参与 close 的「每步都有终态判断」检查；
+	 * `judgments` / `evidence` 原样保留。
+	 */
+	removed?: PlanStepRemoved;
 	dependsOn: string[];
 	/**
 	 * 判据列表：这一步「怎么算过」的验收条件（创建时给）。
@@ -247,6 +276,8 @@ export interface HubPlan {
 	template: string | null;
 	/** 计划级判断（append-only）：资源不清的豁免等；老计划没有 → 空数组。 */
 	judgments: PlanJudgmentEntry[];
+	/** 结构变更日志（P2，append-only）：加 / 软删步骤各记一条；老计划没有 → 空数组。 */
+	structureLog: PlanStructureLogEntry[];
 	/**
 	 * **只读兼容**：P0b 起 adhoc 计划退役（`hub_spawn` 必须显式给归属），新计划恒为 `false`。
 	 * 退役前落盘的老计划里还带着 `true`，读的时候原样带出来给 `hub_plan read` 标一行。
@@ -441,10 +472,23 @@ export interface UpdatePlanInput {
 	criteria?: string[];
 	verify?: string;
 	/**
-	 * 追加步骤（结构增长）：**只读兼容老的 adhoc 计划**（退役前自动补的归属）一律拒
+	 * 追加步骤（旧的结构增长通道，仅程序入口）：**只读兼容老的 adhoc 计划**（退役前自动补的归属）一律拒
 	 * `E_PLAN_ADHOC_LOCKED`；正式计划可以追加，新 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
+	 * 工具入口是 `addStep`（带 `reason`、记结构日志）。
 	 */
 	steps?: PlanStepInput[];
+	/**
+	 * 加一步（P2 工具入口）：**必须带 `reason`**（写进 `structureLog`）。
+	 * 加到「各步都 done/skipped」的计划 = 重新打开范围：派生值会从 done 回到 active。
+	 * 校验：kind 合法、id 不与已有步（含已移除步）冲突、`dependsOn` 只能指向已存在的步、title 非空，
+	 * 违规一律 `E_PLAN_STRUCTURE`；id 省略时按 kind 自动生成（`<kind>` / `<kind>-2` …）。
+	 */
+	addStep?: PlanStepInput;
+	/**
+	 * 软删一步（P2 工具入口）：**必须带 `reason`**；步上写 `removed`，`judgments` 一条不少。
+	 * 有活任务（非终态）→ `E_PLAN_STEP_BUSY`；已 `done`（派生值）→ `E_PLAN_STEP_DONE`。
+	 */
+	dropStep?: string;
 	/** 已停用：override 只保留读取兼容，传了就报 `E_PLAN_OVERRIDE`。 */
 	override?: unknown;
 	/** 乐观锁：带了就与磁盘 rev 对比，不符报 E_PLAN_STALE；不带保持旧行为。 */
@@ -506,6 +550,35 @@ function stringList(value: unknown, max: number, itemMax: number): string[] {
 		.map((item) => clip(String(item ?? ''), itemMax))
 		.filter(Boolean)
 		.slice(0, max);
+}
+
+/** 软删记录归一：没有理由的「移除」不能算数（说不清为什么就不是决定）。 */
+function normalizeRemoved(raw: any): PlanStepRemoved | undefined {
+	if (!raw || typeof raw !== 'object') return undefined;
+	const reason = clip(String(raw.reason ?? ''), 500);
+	if (!reason) return undefined;
+	return { at: Number(raw.at) || 0, by: raw.by === 'user' ? 'user' : 'main', reason };
+}
+
+/** 结构日志归一（P2，append-only）：只收认识的结构，坏条目丢掉、不编。 */
+function normalizeStructureLog(raw: any): PlanStructureLogEntry[] {
+	if (!Array.isArray(raw)) return [];
+	const out: PlanStructureLogEntry[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== 'object') continue;
+		if (item.op !== 'add' && item.op !== 'drop') continue;
+		if (typeof item.step !== 'string' || !item.step) continue;
+		out.push({
+			at: Number(item.at) || 0,
+			by: item.by === 'user' ? 'user' : 'main',
+			op: item.op,
+			step: item.step,
+			reason: clip(String(item.reason ?? ''), 500),
+			rev: Number.isFinite(Number(item.rev)) ? Math.max(1, Math.trunc(Number(item.rev))) : 1,
+		});
+		if (out.length >= 100) break;
+	}
+	return out;
 }
 
 function normalizeOverride(raw: any): PlanStepOverride | undefined {
@@ -618,6 +691,7 @@ function normalizeStep(raw: any, fallbackId: string, createdAt: number, fallback
 		// by/at/basedOnT/evidence 是写判断那一刻的元数据，保留盘上的值（迁移条目 by=migrated 不覆盖真实作者）。
 		acceptance = { ...acceptance, state: judgments[judgments.length - 1].value };
 	}
+	const removed = normalizeRemoved(raw.removed);
 	return {
 		id,
 		title: clip(String(raw.title ?? raw.kind), 80) || String(raw.kind),
@@ -627,6 +701,8 @@ function normalizeStep(raw: any, fallbackId: string, createdAt: number, fallback
 		taskId: taskIds[0] ?? null,
 		taskIds,
 		override: normalizeOverride(raw.override),
+		// 软删（P2）：有值 = 已移除；没有理由的移除读作「没移除」（见 normalizeRemoved）。
+		...(removed ? { removed } : {}),
 		dependsOn: stringList(raw.dependsOn, 10, 30),
 		criteria,
 		judgments,
@@ -832,6 +908,8 @@ function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 		template: typeof raw.template === 'string' && raw.template ? clip(raw.template, 80) : null,
 		// 计划级判断（P4，append-only）：老计划没有 → 空数组（读兼容，不批量改盘）。
 		judgments: normalizePlanJudgments(raw.judgments),
+		// 结构日志（P2，append-only）：老计划没有 → 空数组。
+		structureLog: normalizeStructureLog(raw.structureLog),
 		// 旧计划没有这两个字段：读作「不是自动生成的」。
 		adhoc: raw.adhoc === true,
 		adhocReason: raw.adhoc === true && typeof raw.adhocReason === 'string' ? clip(raw.adhocReason, 200) || null : null,
@@ -922,6 +1000,8 @@ async function savePlan(plan: HubPlan): Promise<HubPlan> {
 		})),
 		// 计划级判断也是 append-only 日志：写盘时复制一份，别把内存里的数组交给磁盘快照。
 		judgments: (plan.judgments ?? []).map((entry) => ({ ...entry })),
+		// 结构日志同理（P2）。
+		structureLog: (plan.structureLog ?? []).map((entry) => ({ ...entry })),
 	};
 	// 写盘只写 taskIds；taskId 是读旧数据时的兼容字段，不再落盘。
 	const persisted = {
@@ -1029,6 +1109,30 @@ function buildSteps(
 		}
 	}
 	return steps;
+}
+
+/**
+ * 结构增长用的单步构造（P2）：复用 `buildSteps`（同一套 kind / id / title / dependsOn 校验），
+ * 但错误码统一成 `E_PLAN_STRUCTURE`——结构变更的拒码只有一个。
+ *
+ * `existingIds` 含**已移除**步骤的 id：软删保留历史，新步也不该把老 id 抢回去（否则 read 里两条同 id）。
+ */
+function buildAddedStep(
+	delivery: PlanDelivery,
+	raw: PlanStepInput,
+	now: number,
+	existingIds: readonly string[],
+): HubPlanStep {
+	try {
+		const [step] = buildSteps(delivery, [raw], now, existingIds);
+		return step;
+	} catch (error) {
+		const code = (error as { code?: string }).code;
+		if (code === 'E_PLAN_STEP' || code === 'E_PLAN_DELIVERY') {
+			throw hubError('E_PLAN_STRUCTURE', `不能加这一步：${(error as Error).message}`);
+		}
+		throw error;
+	}
 }
 
 /**
@@ -1157,6 +1261,8 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		template: input.template ? clip(input.template, 80) : input.delivery,
 		// 计划级判断（P4）：新计划从空日志开始，只有 close 时决定不清资源才会追加。
 		judgments: [],
+		// 结构日志（P2）：新计划没有结构变更。
+		structureLog: [],
 		// adhoc 已退役：新计划一律不是自动生成的（老计划靠 `normalizePlan` 读兼容）。
 		adhoc: false,
 		adhocReason: null,
@@ -1498,7 +1604,71 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 			judgments: step.judgments.map((entry) => ({ ...entry })),
 			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
 		})),
+		// 结构日志 append-only：先拷一份，追加时不动内存里的旧数组。
+		structureLog: [...(current.structureLog ?? [])],
 	};
+
+	// 结构变更（P2）：`addStep` / `dropStep` 走同一个写入口（rev 锁 / 已关闭 / 所有权都在上面判过了）。
+	// reason 必填：加步到「全 done 未关闭」的计划 = 重新打开范围；软删也要说清为什么。
+	if (input.addStep !== undefined || input.dropStep !== undefined) {
+		if (current.adhoc) {
+			throw hubError(
+				'E_PLAN_ADHOC_LOCKED',
+				`计划 ${id} 是退役前的 adhoc 计划（自动补的归属），不能改结构：要长大请新建正式计划（可用 supersedes 指向它）`,
+			);
+		}
+		const reason = clip(String(input.reason ?? ''), 500);
+		if (!reason.trim()) {
+			throw hubError(
+				'E_PLAN_STRUCTURE',
+				`改计划结构必须写 reason（${input.addStep !== undefined ? 'addStep' : 'dropStep'}）：` +
+					'加 / 删步骤都会记进结构日志，说不清为什么就不许改',
+			);
+		}
+		const by: 'main' | 'user' = input.acceptanceBy === 'user' ? 'user' : 'main';
+		if (input.addStep !== undefined) {
+			// 新 id 不得与已有步（含已移除步）冲突；dependsOn 只能指向已存在的步。违规 → E_PLAN_STRUCTURE。
+			const added = buildAddedStep(
+				current.delivery,
+				input.addStep,
+				now,
+				plan.steps.map((step) => step.id),
+			);
+			plan.steps.push(added);
+			plan.structureLog.push({ at: now, by, op: 'add', step: added.id, reason, rev: plan.rev + 1 });
+		}
+		if (input.dropStep !== undefined) {
+			const stepId = String(input.dropStep).trim();
+			const target = plan.steps.find((item) => item.id === stepId);
+			if (!target) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${id} 没有步骤：${stepId}`);
+			if (target.removed) {
+				throw hubError('E_PLAN_STRUCTURE', `步骤 ${stepId} 已移除（${target.removed.reason}）；不能重复移除`);
+			}
+			const facts = await planTaskFacts(plan);
+			// 做完的步不能删：删了就等于改写历史（判断日志还在，但「这一步存在过」被抹掉）。
+			if (deriveStepStatus(target, facts.statuses, facts.stepIds) === 'done') {
+				throw hubError(
+					'E_PLAN_STEP_DONE',
+					`步骤 ${stepId} 已经 done（派生值）：做完的步不能删；要表达「后面不做了」请用 acceptance=waived`,
+				);
+			}
+			// 活任务还在路上：删了就等于把它从计划里丢掉（任务本身还在跑）。
+			const live = stepTaskIds(target, facts.stepIds)
+				.map((taskId) => facts.tasks.get(taskId))
+				.filter((task): task is Task => Boolean(task))
+				.filter((task) => !isTerminal(task.status));
+			if (live.length) {
+				throw hubError(
+					'E_PLAN_STEP_BUSY',
+					`步骤 ${stepId} 还有没收口的任务：${live.map((task) => `${task.id}(${task.status})`).join('、')}；` +
+						'先等它收口（hub_accept / hub_cancel）再 dropStep',
+				);
+			}
+			// 软删：只写 removed，judgments / evidence / 历史全部保留（关不掉账本）。
+			target.removed = { at: now, by, reason };
+			plan.structureLog.push({ at: now, by, op: 'drop', step: target.id, reason, rev: plan.rev + 1 });
+		}
+	}
 
 	// 加 step 是**结构增长**：只读兼容退役前的 adhoc 计划——它是自动补的归属，不是主脑排的树，一律不长
 	// （关闭 / 判断 / 证据照旧）。P0b 起不再产生新的 adhoc 计划，这条只剩读兼容。
@@ -1655,6 +1825,8 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 	const skipCleanupSteps = (reason: string) => {
 		for (const step of steps) {
 			if (step.kind !== 'cleanup') continue;
+			// 已移除的步不参与 close：不补判断（补判断等于给已移除的步续命）。
+			if (step.removed) continue;
 			const draft = { ...current, steps };
 			if (effectiveAcceptance(draft, step.id).state !== 'pending') continue;
 			appendJudgment(
@@ -1677,8 +1849,9 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 	// ① 关计划 = 每个 step 都有**终态判断**（accepted / rejected / waived）：计划级 pending 等于「没人说它过没过」。
 	// 判断以 append-only 日志为真相：走 `effectiveAcceptance`，不要直接读投影列。
 	// cleanup 步**不参与**这条：它的完成条件就是资源账（④），资源非空时该报 E_PLAN_RESOURCES 而不是逼人下判断。
+	// 已移除（软删）的步也不参与：它已经不在范围内了，历史判断原样留着。
 	const pending = steps.filter(
-		(step) => step.kind !== 'cleanup' && effectiveAcceptance(draft, step.id).state === 'pending',
+		(step) => !step.removed && step.kind !== 'cleanup' && effectiveAcceptance(draft, step.id).state === 'pending',
 	);
 	if (pending.length) {
 		throw hubError(
@@ -1802,10 +1975,13 @@ export async function nudgeClosablePlans(now = Date.now()): Promise<string[]> {
  * 显式 `taskIds` 优先，空则用任务表里的 `planId`/`stepId` 扫描结果。
  */
 export function planView(plan: HubPlan, tasks: TaskLookup = new Map()): PlanView {
-	const done = plan.steps.filter((step) => step.status === 'done' || step.status === 'skipped').length;
+	// 已移除（软删）的步不进完成度分母：它已经不在范围内了（历史仍在 steps 里，带 removed）。
+	const live = plan.steps.filter((step) => !step.removed);
+	const done = live.filter((step) => step.status === 'done' || step.status === 'skipped').length;
 	const facts = factsOf(plan, tasks);
 	return {
 		...plan,
+		structureLog: (plan.structureLog ?? []).map((entry) => ({ ...entry })),
 		steps: plan.steps.map((step) => ({
 			...step,
 			taskIds: [...step.taskIds],
@@ -1814,10 +1990,11 @@ export function planView(plan: HubPlan, tasks: TaskLookup = new Map()): PlanView
 			criteria: [...step.criteria],
 			judgments: step.judgments.map((entry) => ({ ...entry })),
 			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
+			...(step.removed ? { removed: { ...step.removed } } : {}),
 			evidence: [...step.evidence],
 			progress: stepProgressOf(step, facts),
 		})),
-		progress: { done, total: plan.steps.length },
+		progress: { done, total: live.length },
 		closed: isPlanClosed(plan),
 	};
 }

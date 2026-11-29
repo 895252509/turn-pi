@@ -54,6 +54,7 @@
 		"check:hub-plan-judgments": "node scripts/check-hub-plan-judgments.mjs",
 		"check:hub-plan-binding": "node scripts/check-hub-plan-binding.mjs",
 		"check:hub-plan-resources": "node scripts/check-hub-plan-resources.mjs",
+		"check:hub-plan-structure": "node scripts/check-hub-plan-structure.mjs",
 		"check:hub-auto-sync": "node scripts/check-hub-auto-sync.mjs",
 		"check:hub-inbox": "node scripts/check-hub-inbox.mjs",
 		"check:hub-decisions": "node scripts/check-hub-decisions.mjs",
