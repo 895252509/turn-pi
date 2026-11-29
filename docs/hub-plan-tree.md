@@ -43,9 +43,11 @@ schema、派生规则、只读树 API、回填**；强制依赖（P2）和 `clos
   任务没有计划归属（少见：手工建的任务）也一律拒。工具层的 `hub_plan create` 目前只给主脑（`assertOrchestrator`），
   所以这条主要是给 store / 将来的班次入口兜底。
 - **建在哪**：`parentPlanId` / `parentStepId` 成对、父计划存在且未关闭、深度与扇出不超限（见上面的拒码）。
-- **能不能加 step**：加步骤是**结构增长**，入口是 `plan-store.ts` 的 `updatePlan({ steps })`（`hub_plan` 工具还没暴露）；
-  **退役前的** `adhoc: true` 计划（只读兼容，P0b 起不再产生新的）一律 `E_PLAN_ADHOC_LOCKED`——它是当年服务自动补的归属，
-  要长大请新建正式计划（可用 `supersedes` 指向它）。普通计划可以追加，新步骤 id 不得与已有步骤冲突，`dependsOn` 可以指向已有步骤。
+- **能不能加 step**：加步骤是**结构增长**，P2 起有工具入口 `hub_plan update addStep={kind,title,...}+reason`
+  （同时提供软删 `dropStep=<id>+reason`，见 §9.2.1；程序入口仍是 `updatePlan({ addStep / dropStep })`）；
+  **退役前的** `adhoc: true` 计划（只读兼容，P0b 起不再产生新的）仍一律 `E_PLAN_ADHOC_LOCKED`——它是当年服务自动补的归属，
+  要长大请新建正式计划（可用 `supersedes` 指向它）。普通计划加步时新步骤 id 不得与已有步骤（含已移除步）冲突，
+  `dependsOn` 只能指向**已存在**的步骤，违规报 `E_PLAN_STRUCTURE`。
   老 adhoc 计划仍可正常 `close`，仍可写 `acceptance` / `evidence` / `verify` / `note`：那些是判断与证据，不是结构。
 - **父计划关闭的前置**：`E_PLAN_ACCEPTANCE`（每步都下过判断）→ `E_PLAN_OPEN_TASKS`（没有 running / reported 的任务）
   → `E_PLAN_OPEN_CHILDREN`（没有未终态子计划），顺序就是检查顺序。
@@ -180,6 +182,10 @@ node scripts/hub-plan-close-backfill.mjs --write       # 写前备份到 /runtim
 **计划不是可生长的树**：原始目标完成 = 关闭；关闭后**不允许再挂 step / 任务 / 子计划**。
 要接着干活 → **新计划 + `supersedesPlanId`**，不做「复活」。
 
+活着（未关闭）的计划结构可变（P2，§9.2.1）：「可生长」= **加一步 / 软删一步，都要写 `reason` 并记结构日志**；
+关闭之后同样一律只读。两件事不矛盾：§9 说的是**终态**，P2 说的是**终态之前**——加步到「各步都 done 但还没关闭」
+的计划 = 重新打开范围（派生值从 `done` 回到 `active`）。
+
 ### 9.1 close：显式动作，绝不自动
 
 ```
@@ -213,10 +219,41 @@ hub_plan close plan=p-... outcome=done|blocked|cancelled reason=... evidence=[..
 | `E_PLAN_CLOSE` | close 参数不合法（`outcome` 枚举、`reason` 必填） |
 | `E_PLAN_SUPERSEDES` | `supersedesPlanId` 指向不存在、或**还没关闭**的计划 |
 | `E_PLAN_STALE` | 带了 `rev` 但与磁盘不符（见 9.4） |
+| `E_PLAN_STRUCTURE` | `addStep` / `dropStep` 结构不合法：`reason` 缺失、`kind` 不认识 / 与 delivery 不匹配、`title` 空、`id` 非法或与已有步（含已移除步）冲突、`dependsOn` 指向不存在的步、重复移除 |
+| `E_PLAN_STEP_BUSY` | `dropStep` 的目标步还有**非终态任务**（`running` / `waiting` / `closing` / `reported` 等，终态只有 `done` / `failed` / `cancelled`）；报文列出还活着的任务 |
+| `E_PLAN_STEP_DONE` | `dropStep` 的目标步**派生值已是 `done`**：做完的步不能删（删了就等于改写历史）；要表达「后面不做了」用 `acceptance=waived` |
 
-「加 step」目前没有 `hub_plan` 工具入口（程序入口是 `updatePlan({ steps })`，见 §1 子计划小节）；
-任何加步骤的入口都必须先查 `closed`（`E_PLAN_CLOSED`），再拒 `adhoc`（`E_PLAN_ADHOC_LOCKED`）。
-冻结现在落在「建子计划 / 派任务 / 改历史 / 加步骤」四条路径上。
+结构变更（`addStep` / `dropStep`）与其它写一样受「已关闭 / adhoc / rev」三道闸门约束：
+先查 `closed`（`E_PLAN_CLOSED`）、再拒 `adhoc`（`E_PLAN_ADHOC_LOCKED`）、再比 `rev`（`E_PLAN_STALE`）。
+
+### 9.2.1 结构可变（P2）：`addStep` / `dropStep`
+
+```
+# 加一步：id 省略时按 kind 自动生成（verify / verify-2 / verify-3 …），结果里会告知新 id
+hub_plan update plan=p-... addStep={kind:"develop", title:"并行开发 K14", dependsOn:["dispatch"], acceptance:["K14 已修并有回归"]} reason="并行 develop：K13/K14 合一个计划"
+
+# 软删一步（保留判断与历史）
+hub_plan update plan=p-... dropStep=verify-2 reason="已并入 develop"
+```
+
+- **`reason` 必填**：结构变更落 `plan.structureLog`（append-only）——
+  `{ at, by, op: 'add'|'drop', step, reason, rev }`；`hub_plan read` 里显示成
+  「结构变更：2026-11-28 + develop-6（并行 develop：K13/K14 合一个计划）」。
+- **加步 = 重新打开范围**：加到「各步都 `done` / `skipped`」的计划，派生值从 `done` 回到 `active`，
+  `[待关闭]` 提示消失；新步立即带验收义务（没有终态判断 → close 报 `E_PLAN_ACCEPTANCE`）。
+  加步**不碰**已有步的 `judgments`（反向断言在 `scripts/check-hub-plan-structure.mjs` ③）。
+- **`dropStep` 是软删，不是物理删**：步上写 `removed: { at, by, reason }`，`judgments` / `evidence` / 任务绑定
+  全部保留（物理删掉判断记录违反「账本不可改」）；`read` 里显示成
+  「- [已移除] verify-2 …」+「已移除（理由：已并入 develop · by main · …）」。
+- 已移除的步**不参与**派生（生效值算 `skipped`），也**不参与** close 的「每步都有终态判断」检查：
+  一个 `waived` 步被删掉后计划照旧能派生成 `done` 并正常关闭。
+- 守卫（都是「先拒绝，不猜」）：
+  - 目标步有活任务（非终态：`running` / `waiting` / `closing` / `reported` / `paused` …）→ `E_PLAN_STEP_BUSY`；
+  - 目标步**派生值已是 `done`** → `E_PLAN_STEP_DONE`（做完的步不能删）；
+  - `dependsOn` 指向不存在的步 / `kind` 不合法 / `title` 空 / `id` 冲突（含已移除步的 id）→ `E_PLAN_STRUCTURE`；
+  - 已移除的步不再接任务：`hub_spawn` 带它的 `stepId` 报 `E_PLAN_STEP_STATE`。
+- 回归：`node scripts/check-hub-plan-structure.mjs`（11 项：加步 / 自动 id / 重新打开 / 验收义务 /
+  结构校验 / reason 必填 / busy / done / 软删 / waived 步被删 / rev 锁）。
 
 ### 9.3 supersedesPlanId
 

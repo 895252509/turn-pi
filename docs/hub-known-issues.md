@@ -63,7 +63,7 @@
 | --- | --- | --- | --- | --- |
 | D1 | 主脑自身开销入账 | 不做 | 用户 2026-11-26「先不管」 | 与 K3 同一条，别重复提 |
 | D2 | 隐藏 adhoc 计划 | 不隐藏，跟正常 plan 一样显示 | 用户 | 与 L4 同一条 |
-| D3 | adhoc 计划追加 step | 不允许；要长大就新建正式计划（可用 `supersedes` 指过去） | 代码即决策 | `E_PLAN_ADHOC_LOCKED`（`server/hub/plan-store.ts:1221`） |
+| D3 | adhoc 计划追加 step | 不允许；要长大就新建正式计划（可用 `supersedes` 指过去）。普通（非 adhoc）计划 P2 起可 `addStep` / `dropStep`（带 reason、记 `structureLog`），见 `docs/hub-plan-tree.md` §9.2.1 | 代码即决策 | `E_PLAN_ADHOC_LOCKED`（`server/hub/plan-store.ts:1221`） |
 | D4 | 计划自动关闭 | 不做：`outcome` 是判断，自动关闭会抹平事实差异 | 架构决策 | `docs/hub-plan-tree.md:237`；`server/hub/cascade.ts:11-12` |
 
 ## 表 5 易踩坑（PITFALL）
