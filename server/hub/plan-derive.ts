@@ -2,7 +2,7 @@
  * 计划派生状态（纯函数，不碰 IO）。
  *
  * P3 起状态分三层：事实（task.history）→ 进度（`plan-progress.ts`）→ 判断
- * （`step.acceptance`）。这里的派生值 = 进度 + 判断，**主脑不能再手写 `step.status`**
+ * （`step.judgments` 的最后一条，投影到 `step.acceptance`）。这里的派生值 = 进度 + 判断，**主脑不能再手写 `step.status`**
  * （`hub_plan update status` 报 `E_PLAN_DERIVED`）。
  *
  * override 是 P1 留下的「盖掉派生值」通道：P3 起**只读兼容**，不再接受新写入
@@ -17,7 +17,7 @@ import type { HubPlan, HubPlanStep, PlanStatus, PlanStepStatus } from './plan-st
 
 /**
  * 派生只看这两件事：这一步绑了哪些任务、这些任务现在什么状态；再加一个**判断**
- * （`acceptance.state`，P3 起）。记录值 `status` 只是展示用的投影，不再参与派生。
+ * （`acceptance.state`，P3 起；它是 `judgments` 最后一条的投影）。记录值 `status` 只是展示用的投影，不再参与派生。
  */
 export interface DeriveStep {
 	/** 步骤 id：只有任务侧扫描（`step.taskIds` 为空）才用到。 */
@@ -27,8 +27,9 @@ export interface DeriveStep {
 	taskId?: string | null;
 	/** 记录值（= 上一次写入时的投影）；不参与派生，`effectiveStepStatus` 拿它做对照。 */
 	status?: PlanStepStatus;
-	/** 判断层：过没过。没给 = pending（谁都没下判断）。 */
-	acceptance?: { state: 'pending' | 'accepted' | 'rejected' };
+	/** 判断层：过没过 / 做不做。没给 = pending（谁都没下判断）。
+	 * `waived` = 决定不做：生效状态派生 `skipped`（只要这一步没有活任务）。 */
+	acceptance?: { state: 'pending' | 'accepted' | 'rejected' | 'waived' };
 	evidence?: string[];
 	override?: HubPlanStep['override'];
 }
@@ -118,6 +119,8 @@ export function inputSignature(taskIds: readonly string[], statuses: TaskStatusL
 
 /**
  * 步骤派生值 = 事实（任务状态） + 判断（acceptance）。优先级按「最需要人动」排：
+ *  - 判断是 `waived`（决定不做）且没有活任务 → `skipped`（**waived 是判断，skipped 是生效状态**，
+ *    这样 `derivePlanStatus` / `planNeedsClose` 自然把它当终态，计划能收口）；
  *  - 绑了任务：全 done → accepted 才是 done，rejected 是 blocked，没判断是 awaiting_accept；
  *    有 reported → awaiting_accept；有在跑 → running；有停住 / 失败 / 取消 → blocked；
  *  - 没任务（`owner=main` 的 dispatch / accept 这类）：只看判断，accepted → done、
@@ -135,12 +138,17 @@ export function deriveStepStatus(
 ): PlanStepStatus {
 	const judgment = step.acceptance?.state ?? 'pending';
 	const ids = stepTaskIds(step, index);
+	const states = ids.map((id) => statuses.get(id) ?? 'missing');
+	// waived = 决定不做：没有活任务（在跑 / 待验收）时生效成 skipped。
+	// 事实比判断强：活任务还在跑就等它收口，不能把没干完的活写成 skipped。
+	if (judgment === 'waived' && !states.some((status) => RUNNING.has(status) || status === 'reported')) {
+		return 'skipped';
+	}
 	if (!ids.length) {
 		if (judgment === 'accepted') return 'done';
 		if (judgment === 'rejected') return 'blocked';
 		return 'pending';
 	}
-	const states = ids.map((id) => statuses.get(id) ?? 'missing');
 	if (states.every((status) => status === 'done')) {
 		if (judgment === 'accepted') return 'done';
 		if (judgment === 'rejected') return 'blocked';
