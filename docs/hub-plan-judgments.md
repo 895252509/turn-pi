@@ -61,6 +61,19 @@ step.acceptance                              // 投影列，不是真相
 - 补的 `at` 用计划 `updatedAt`，不拿老的 `acceptance.at` 冒充（那是判断时间，不是迁移时间）。
 - `effectiveAcceptance` 的结果与原来的 `acceptance.state` 一致。
 
+## 计划级判断（P4：资源不清的豁免）
+
+`resourcesWaived:{reason}` 不是步骤判断，而是**计划级判断**，跟步骤判断同一套 append-only 语义：
+
+```ts
+plan.judgments: { at, kind: 'resources-waived', value: 'waived', by, reason, rev }[]
+```
+
+- 只能通过 `hub_plan close ... resourcesWaived={reason}` 追加；`reason` 必填（否则 `E_PLAN_WAIVED_REASON`）；
+- `hub_plan read` 显示一行：`资源：主脑决定不清资源（理由：…；by main · 时间）`；
+- 跟步骤 waived 的区别：它表达「树 / 分支 / 会话不清了」，不改变任何步骤的生效状态
+  （cleanup 步会另记一条 `by: 'system'` 的 waived 表示「资源已空 / 已豁免」）。
+
 ## 不变量：判断不碰事实层
 
 判断只写 `runtime/hub/plans/<id>.json` 的 `judgments` / `acceptance` 投影，

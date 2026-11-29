@@ -26,6 +26,13 @@ import type { Task } from './task-store.ts';
 import { planProgress, latestFactT, stepProgress } from './plan-progress.ts';
 import type { PlanProgress, StepProgressCounts, StepProgress } from './plan-progress.ts';
 import { appendInbox } from './inbox.ts';
+import {
+	cleanupPlanResources,
+	loadPlanResourceLedger,
+	resourceDryRunText,
+	resourceErrorText,
+} from './plan-resources.ts';
+import type { PlanCleanupSnapshot } from './plan-resources.ts';
 import { clip, hubError, isPlanId, isTaskId, newPlanId, positiveInt } from './util.ts';
 
 export type PlanDelivery = 'git' | 'shared';
@@ -87,8 +94,8 @@ export interface JudgmentEntry {
 	at: number;
 	/** 判断值。`waived` = 决定不做（第三态，必须带 reason）。 */
 	value: PlanStepJudgmentValue;
-	/** 谁下的判断；`migrated` = 老计划读时补的记录（不是当时真的写过）。 */
-	by: 'main' | 'user' | 'migrated';
+	/** 谁下的判断；`migrated` = 老计划读时补的记录，`system` = 按事实自动补的（不是人下的判断）。 */
+	by: 'main' | 'user' | 'migrated' | 'system';
 	/** rejected / waived 必填：到底要改什么 / 为什么不做。 */
 	reason?: string;
 	/** 可核对的引用（commit / 命令 / PR）。 */
@@ -108,7 +115,7 @@ export interface JudgmentEntry {
  */
 export interface PlanStepAcceptance {
 	state: PlanStepAcceptanceState;
-	by: 'main' | 'user' | 'migrated';
+	by: 'main' | 'user' | 'migrated' | 'system';
 	at: number;
 	/** 下判断时这一步名下任务 history 的最新 t（没任务记 0）。 */
 	basedOnT: number;
@@ -174,15 +181,37 @@ export interface HubPlanStep {
 }
 
 /**
+ * 计划级判断（P4）：跟步骤判断同一套 append-only 语义，只追加、不改写。
+ * 目前只有一种：`resources-waived` = 资源还在，但主脑决定**不清**（必须写 reason）。
+ */
+export type PlanJudgmentKind = 'resources-waived';
+
+export interface PlanJudgmentEntry {
+	at: number;
+	kind: PlanJudgmentKind;
+	value: 'waived';
+	by: PlanClosedBy | 'system';
+	/** 必填：为什么不清资源。 */
+	reason: string;
+	/** 写这条判断时的计划 rev（审计用）。 */
+	rev: number;
+}
+
+/**
  * 计划终态。`outcome` 是**判断**（主脑/人决定这件事算什么结果），
- * `derivedAtClose` 是**事实**（关的那一刻进度层投影出的 phase + counts 快照）。
- * 两个都要留，别互相冒充；旧记录里的字符串形式按 legacy 读。
+ * `derivedAtClose` / `cleanup` 是**事实**（关的那一刻的进度快照 / 清理快照）。
+ * 都要留，别互相冒充；旧记录里的字符串形式按 legacy 读。
  */
 export interface PlanClose {
 	outcome: PlanOutcome;
 	reason: string;
 	evidence: string[];
 	derivedAtClose: PlanProgress;
+	/**
+	 * 清理快照（P4）：close 承担清理，关的那一刻删了什么 / 跳过什么 / 卡在哪。
+	 * **事实、不是任务**（跟 `derivedAtClose` 同一性质）；老记录没有这个字段 → null。
+	 */
+	cleanup: PlanCleanupSnapshot | null;
 	by: PlanClosedBy;
 	at: number;
 }
@@ -216,6 +245,8 @@ export interface HubPlan {
 	context: PlanContext | null;
 	/** 模板名（如 `git` / `shared` / 自定义）；null = 没记。 */
 	template: string | null;
+	/** 计划级判断（append-only）：资源不清的豁免等；老计划没有 → 空数组。 */
+	judgments: PlanJudgmentEntry[];
 	/**
 	 * **只读兼容**：P0b 起 adhoc 计划退役（`hub_spawn` 必须显式给归属），新计划恒为 `false`。
 	 * 退役前落盘的老计划里还带着 `true`，读的时候原样带出来给 `hub_plan read` 标一行。
@@ -430,6 +461,12 @@ export interface ClosePlanInput {
 	actorSessionId?: string | null;
 	rev?: number;
 	now?: number;
+	/** 只报账不动手：列出会删 / 会跳过什么，不删任何东西、也不关计划。 */
+	dryRun?: boolean;
+	/** 资源还在但决定不清：必须写 reason，落一条计划级判断（append-only）。 */
+	resourcesWaived?: { reason?: string } | null;
+	/** 测试缝：替换资源账 / 删除动作（生产不传）。 */
+	resourceDeps?: any;
 }
 
 /** 视图里的步骤：原字段 + 一层**读时投影**（不落盘）。 */
@@ -505,7 +542,14 @@ function normalizeJudgments(raw: any): JudgmentEntry[] {
 	const out: JudgmentEntry[] = [];
 	for (const item of raw) {
 		if (!item || typeof item !== 'object' || !isJudgmentValue(item.value)) continue;
-		const by = item.by === 'user' ? 'user' : item.by === 'migrated' ? 'migrated' : 'main';
+		const by =
+			item.by === 'user'
+				? 'user'
+				: item.by === 'migrated'
+					? 'migrated'
+					: item.by === 'system'
+						? 'system'
+						: 'main';
 		const reason = clip(String(item.reason ?? ''), 500);
 		const ref = clip(String(item.ref ?? ''), 300);
 		out.push({
@@ -530,7 +574,8 @@ function normalizeAcceptance(raw: any, createdAt: number): PlanStepAcceptance {
 		return { state: 'pending', by: 'migrated', at: createdAt, basedOnT: 0, evidence: [] };
 	}
 	const state = normalizeAcceptanceState(raw.state) ?? 'pending';
-	const by = raw.by === 'user' ? 'user' : raw.by === 'main' ? 'main' : 'migrated';
+	const by =
+		raw.by === 'user' ? 'user' : raw.by === 'main' ? 'main' : raw.by === 'system' ? 'system' : 'migrated';
 	const reason = clip(String(raw.reason ?? ''), 500);
 	return {
 		state,
@@ -658,6 +703,54 @@ function normalizePlanProgress(raw: any): PlanProgress {
 	};
 }
 
+/** 计划级判断归一（P4，append-only）：只认 `resources-waived`，坏条目丢掉、不编。 */
+function normalizePlanJudgments(raw: any): PlanJudgmentEntry[] {
+	if (!Array.isArray(raw)) return [];
+	const out: PlanJudgmentEntry[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== 'object' || item.kind !== 'resources-waived') continue;
+		out.push({
+			at: Number(item.at) || 0,
+			kind: 'resources-waived',
+			value: 'waived',
+			by:
+				item.by === 'user' || item.by === 'worker' || item.by === 'system' ? item.by : 'main',
+			reason: clip(String(item.reason ?? ''), 500),
+			rev: Number.isFinite(Number(item.rev)) ? Math.max(1, Math.trunc(Number(item.rev))) : 1,
+		});
+		if (out.length >= 50) break;
+	}
+	return out;
+}
+
+/** 清理快照归一：只留事实字段，坏条目丢掉（老记录没有 close.cleanup → null）。 */
+function normalizeCleanupSnapshot(raw: any): PlanCleanupSnapshot | null {
+	if (!raw || typeof raw !== 'object') return null;
+	const list = (value: any) =>
+		(Array.isArray(value) ? value : [])
+			.filter((item: any) => item && typeof item === 'object' && typeof item.kind === 'string')
+			.slice(0, 100)
+			.map((item: any) => ({
+				kind: item.kind,
+				target: String(item.target ?? ''),
+				branch: typeof item.branch === 'string' ? item.branch : null,
+				tip: typeof item.tip === 'string' ? item.tip : null,
+				state: item.state === 'unmerged' || item.state === 'dirty' || item.state === 'remote-skip'
+					? item.state
+					: item.state === 'clean'
+						? 'clean'
+						: 'ready',
+				code: typeof item.code === 'string' ? item.code : null,
+				reason: clip(String(item.reason ?? ''), 300),
+			}));
+	return {
+		baseHead: typeof raw.baseHead === 'string' ? raw.baseHead : null,
+		removed: list(raw.removed),
+		skipped: list(raw.skipped),
+		blocked: list(raw.blocked),
+	};
+}
+
 function normalizeClose(raw: any): PlanClose | null {
 	if (!raw || typeof raw !== 'object') return null;
 	if (!isPlanOutcome(raw.outcome)) return null;
@@ -669,6 +762,7 @@ function normalizeClose(raw: any): PlanClose | null {
 		derivedAtClose: normalizePlanProgress(raw.derivedAtClose),
 		by: raw.by === 'user' || raw.by === 'worker' ? raw.by : 'main',
 		at: Number(raw.at) || 0,
+		cleanup: normalizeCleanupSnapshot(raw.cleanup),
 	};
 }
 
@@ -736,6 +830,8 @@ function normalizePlan(raw: any, expectedId: string): HubPlan | undefined {
 		createdBy: normalizeCreatedBy(raw.createdBy),
 		context: normalizeContext(raw.context, raw.delivery),
 		template: typeof raw.template === 'string' && raw.template ? clip(raw.template, 80) : null,
+		// 计划级判断（P4，append-only）：老计划没有 → 空数组（读兼容，不批量改盘）。
+		judgments: normalizePlanJudgments(raw.judgments),
 		// 旧计划没有这两个字段：读作「不是自动生成的」。
 		adhoc: raw.adhoc === true,
 		adhocReason: raw.adhoc === true && typeof raw.adhocReason === 'string' ? clip(raw.adhocReason, 200) || null : null,
@@ -824,6 +920,8 @@ async function savePlan(plan: HubPlan): Promise<HubPlan> {
 			taskIds: [...step.taskIds],
 			judgments: step.judgments.map((entry) => ({ ...entry })),
 		})),
+		// 计划级判断也是 append-only 日志：写盘时复制一份，别把内存里的数组交给磁盘快照。
+		judgments: (plan.judgments ?? []).map((entry) => ({ ...entry })),
 	};
 	// 写盘只写 taskIds；taskId 是读旧数据时的兼容字段，不再落盘。
 	const persisted = {
@@ -1057,6 +1155,8 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		createdBy,
 		context,
 		template: input.template ? clip(input.template, 80) : input.delivery,
+		// 计划级判断（P4）：新计划从空日志开始，只有 close 时决定不清资源才会追加。
+		judgments: [],
 		// adhoc 已退役：新计划一律不是自动生成的（老计划靠 `normalizePlan` 读兼容）。
 		adhoc: false,
 		adhocReason: null,
@@ -1487,6 +1587,13 @@ export async function currentDerivedStatus(plan: HubPlan): Promise<PlanStatus> {
  *  - worker 关父（顶层）计划 / 关别人的子计划 → `E_PLAN_FORBIDDEN`（只能关自己的子计划）。
  *
  * `outcome` 是判断，`derivedAtClose` 是关那一刻的事实，两个都落盘。
+ *
+ * P4 起 close **承担清理**：先派生该计划名下的资源账（`plan-resources.ts`），
+ *  - 资源已空（或 `resourcesWaived`）→ cleanup 步按事实自动 skipped；
+ *  - 非空 → 能删的删掉（worktree / 已并入的本地 + 远端分支 / 会话归档），
+ *    删不掉或判不了的仍然拒绝关闭（`E_PLAN_RESOURCES`，逐条列树 / 分支与原因）；
+ *  - 清什么落 `close.cleanup` 快照（事实，不是任务）；`dryRun` 只报账不动手。
+ * 三种 outcome（done / blocked / cancelled）一视同仁：放弃也要收摊。
  */
 export async function closePlan(id: string, input: ClosePlanInput): Promise<HubPlan> {
 	await ensurePlansLoaded();
@@ -1522,9 +1629,57 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 	} else if (by === 'main' && actor && current.parentSessionId !== actor) {
 		throw hubError('E_PLAN_FORBIDDEN', `只能关自己主脑会话的计划：${id} 属于 ${current.parentSessionId}`);
 	}
-	// 关计划 = 每个 step 都有**终态判断**（accepted / rejected / waived）：计划级 pending 等于「没人说它过没过」。
+	const now = input.now ?? Date.now();
+	// 资源不清的豁免（P4）：跟步骤 waived 同一条规矩 —— 决定不做必须说为什么。
+	const waiverInput = input.resourcesWaived ?? null;
+	const waivedReason = waiverInput ? clip(String(waiverInput.reason ?? ''), 500) : '';
+	if (waiverInput && !waivedReason.trim()) {
+		throw hubError(
+			'E_PLAN_WAIVED_REASON',
+			`resourcesWaived 必须写 reason：决定不清资源要说为什么（跟步骤 waived 同一条规矩），例如 "树留给下一个计划接着用"`,
+		);
+	}
+	// 资源账（P4）：close 承担清理。先派生 —— cleanup 步的「跳过」是**事实**（资源已空），
+	// 不需要人再下一条判断；资源非空且没豁免才走 ④。
+	const tasks = await listTasks({ limit: 100_000 });
+	const ledger = await loadPlanResourceLedger({ planId: id, plan: current, tasks, deps: input.resourceDeps });
+	const steps = current.steps.map((step) => ({
+		...step,
+		taskIds: [...step.taskIds],
+		criteria: [...step.criteria],
+		judgments: step.judgments.map((entry) => ({ ...entry })),
+		acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
+	}));
+	const settledForClose = ledger.blocking.length === 0 || Boolean(waivedReason);
+	/** cleanup 步按事实记一条 waived：生效状态变 skipped，不需要人再下判断。 */
+	const skipCleanupSteps = (reason: string) => {
+		for (const step of steps) {
+			if (step.kind !== 'cleanup') continue;
+			const draft = { ...current, steps };
+			if (effectiveAcceptance(draft, step.id).state !== 'pending') continue;
+			appendJudgment(
+				step,
+				{ state: 'waived', by: 'system', at: now, basedOnT: 0, reason, evidence: [] },
+				current.rev + 1,
+			);
+		}
+	};
+	if (settledForClose) {
+		skipCleanupSteps(
+			waivedReason
+				? `资源账不挡 close（${waivedReason}）：cleanup 步按事实跳过`
+				: '资源账已空：cleanup 步按事实跳过（系统按事实记录，不需要人下判断）',
+		);
+	}
+	const draft: HubPlan = { ...current, steps };
+	// `dryRun`：只报账。删什么 / 跳过什么 / 为什么跳过都摆出来，但不删、不关。
+	if (input.dryRun) throw hubError('E_PLAN_CLOSE_DRYRUN', resourceDryRunText(ledger));
+	// ① 关计划 = 每个 step 都有**终态判断**（accepted / rejected / waived）：计划级 pending 等于「没人说它过没过」。
 	// 判断以 append-only 日志为真相：走 `effectiveAcceptance`，不要直接读投影列。
-	const pending = current.steps.filter((step) => effectiveAcceptance(current, step.id).state === 'pending');
+	// cleanup 步**不参与**这条：它的完成条件就是资源账（④），资源非空时该报 E_PLAN_RESOURCES 而不是逼人下判断。
+	const pending = steps.filter(
+		(step) => step.kind !== 'cleanup' && effectiveAcceptance(draft, step.id).state === 'pending',
+	);
 	if (pending.length) {
 		throw hubError(
 			'E_PLAN_ACCEPTANCE',
@@ -1532,7 +1687,7 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 				`逐个 hub_plan update step=<id> acceptance=accepted|rejected|waived（rejected / waived 要写 reason）再关计划 ${id}`,
 		);
 	}
-	// 事实层还开着（running / reported）就不能关：稿子还在路上，收口等于把它丢了。
+	// ② 事实层还开着（running / reported）就不能关：稿子还在路上，收口等于把它丢了。
 	const statuses = await planTaskStatuses(current);
 	const openTasks = [...statuses.entries()].filter(([, status]) => status === 'running' || status === 'reported');
 	if (openTasks.length) {
@@ -1541,6 +1696,7 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 			`还有任务在跑 / 待验收：${openTasks.map(([taskId, status]) => `${taskId}(${status})`).join('、')}；先等它收口（hub_accept / hub_cancel）再关计划 ${id}`,
 		);
 	}
+	// ③ 子计划还没终态的不能越过。
 	const openChildren = [...index!.values()].filter((plan) => plan.parentPlanId === id && !isPlanClosed(plan));
 	if (openChildren.length) {
 		throw hubError(
@@ -1548,23 +1704,55 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 			`子计划还没终态：${openChildren.map((plan) => plan.id).join('、')}；先关子计划（或它们自己关）再关父计划 ${id}`,
 		);
 	}
-	const now = input.now ?? Date.now();
+	// ④ 资源账 + 清理：免清理就走 skip 快照；否则能删的删掉，删不掉 / 判不了的一律拒绝关闭
+	// （不能「删不掉就算成功」）。三种 outcome 一视同仁：放弃也要收摊。
+	let cleanup: PlanCleanupSnapshot;
+	const planJudgments: PlanJudgmentEntry[] = (current.judgments ?? []).map((entry) => ({ ...entry }));
+	if (waivedReason) {
+		const result = await cleanupPlanResources({
+			planId: id,
+			plan: current,
+			tasks,
+			ledger,
+			waivedReason,
+			deps: input.resourceDeps,
+		});
+		cleanup = result.snapshot;
+		planJudgments.push({
+			at: now,
+			kind: 'resources-waived',
+			value: 'waived',
+			by,
+			reason: waivedReason,
+			rev: current.rev + 1,
+		});
+	} else if (ledger.blocking.length) {
+		const result = await cleanupPlanResources({ planId: id, plan: current, tasks, ledger, deps: input.resourceDeps });
+		cleanup = result.snapshot;
+		if (result.remaining.length) {
+			const applied = { changed: cleanup.removed, failed: cleanup.blocked };
+			// 用 remaining（已叠上「刚才为什么没删掉」）而不是原始账：报文要回答「为什么还在」。
+			const report = { ...(result.after ?? ledger), blocking: result.remaining };
+			throw hubError('E_PLAN_RESOURCES', resourceErrorText(report, applied));
+		}
+		// 资源是 close 自己清空的：cleanup 步同样按事实跳过（不是人下的判断）。
+		skipCleanupSteps('close 已清空资源账：cleanup 步按事实跳过（系统按事实记录，不需要人下判断）');
+	} else {
+		cleanup = { baseHead: ledger.baseHead, removed: [], skipped: [], blocked: [] };
+	}
 	// 事实快照必须来自进度层投影（`plan-progress.ts`），不许手填、也不许拿记录状态冒充。
-	const derivedAtClose = await progressOfPlan(current);
+	// 用 `draft`：cleanup 步按事实记的 waived 也要算进去，否则关闭那一刻的进度会停在 idle。
+	const derivedAtClose = await progressOfPlan(draft);
 	return savePlan({
 		...current,
-		steps: current.steps.map((step) => ({
-			...step,
-			taskIds: [...step.taskIds],
-			criteria: [...step.criteria],
-			judgments: step.judgments.map((entry) => ({ ...entry })),
-			acceptance: { ...step.acceptance, evidence: [...step.acceptance.evidence] },
-		})),
+		steps,
+		judgments: planJudgments,
 		close: {
 			outcome: input.outcome,
 			reason,
 			evidence: stringList(input.evidence, 20, 300),
 			derivedAtClose,
+			cleanup,
 			by,
 			at: now,
 		},

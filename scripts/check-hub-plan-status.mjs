@@ -439,13 +439,24 @@ await ok('close 前置：还有 pending 判断 → E_PLAN_ACCEPTANCE（报文列
 		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '做完了', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_ACCEPTANCE',
 	);
-	for (const id of ['develop', 'accept', 'cleanup']) assert.match(error.message, new RegExp(id), error.message);
+	for (const id of ['develop', 'accept']) assert.match(error.message, new RegExp(id), error.message);
 	assert.doesNotMatch(error.message, /dispatch/, '已经判过的步骤不列出来');
+	// P4：cleanup 步不用人下判断 —— 资源账已空时它按事实自动 skipped（close 里记 by=system 的 waived）。
+	assert.doesNotMatch(error.message, /cleanup/, '资源已空的 cleanup 步不再要求人下判断');
 	// 补完判断就能关；derivedAtClose 是进度快照。
-	for (const id of ['develop', 'accept', 'cleanup']) {
+	for (const id of ['develop', 'accept']) {
 		await planStore.updatePlan(plan.id, { step: id, acceptance: 'accepted', evidence: ['看过'] });
 	}
 	const closed = await planStore.closePlan(plan.id, { outcome: 'done', reason: '全部判过', by: 'main', actorSessionId: 'web-main' });
+	const cleanupStep = closed.steps.find((step) => step.id === 'cleanup');
+	assert.equal(cleanupStep.acceptance.state, 'waived', 'cleanup 步按事实记 waived（by system）');
+	assert.equal(cleanupStep.acceptance.by, 'system');
+	const closedFacts = await planStore.planTaskFacts(closed);
+	assert.equal(
+		derive.deriveStepStatus(cleanupStep, closedFacts.statuses, closedFacts.stepIds),
+		'skipped',
+		'资源已空 → cleanup 步生效 skipped（不需要人下判断）',
+	);
 	assert.equal(closed.close.derivedAtClose.phase, 'settled', 'derivedAtClose 来自进度层投影');
 	assert.deepEqual(Object.keys(closed.close.derivedAtClose.counts).sort(), [
 		'awaitingAccept',

@@ -149,13 +149,21 @@ step.acceptance = {
 
 ## 5. 关计划的前置（`closePlan`）
 
-三个条件同时满足才能关，缺哪个报哪个：
+四个条件按顺序判，缺哪个报哪个：
 
 1. 所有 step 的 `acceptance.state !== 'pending'` → 否则 `E_PLAN_ACCEPTANCE`（报文列出还 pending 的 step id）；
+   `kind === 'cleanup'` 的步骤**不参与这条检查**：它的完成条件就是资源账（第 4 条）。资源已空
+   （或已 `resourcesWaived`，或 close 这一遍把它清空了）时按**事实**自动 `skipped`（系统记一条
+   `by: 'system'` 的 waived）；资源非空就往下走 ④，不逼人先给 cleanup 下判断；
 2. 名下没有 `running` / `reported` 任务 → 否则 `E_PLAN_OPEN_TASKS`；
-3. 子计划全部终态 → 否则 `E_PLAN_OPEN_CHILDREN`（P1.5 起的规则，不变）。
+3. 子计划全部终态 → 否则 `E_PLAN_OPEN_CHILDREN`（P1.5 起的规则，不变）；
+4. 资源账清空（P4）→ 否则 `E_PLAN_RESOURCES`：非空且没 `resourcesWaived` 时 close 会先尝试清理
+   （已并入 base 的树 / 本地 / 远端分支 + 会话归档），清完还有剩的逐条列出（`ready` / `unmerged` /
+   `dirty` / `remote-skip`，带树 id 与 tip）并拒绝关闭。
 
-关的时候照旧落 `close.derivedAtClose`，但值换成了进度层快照（phase + counts）。
+关的时候照旧落 `close.derivedAtClose`（进度层快照 phase + counts）与 `close.cleanup`
+（清理快照 `{removed, skipped, blocked}`）；两者都是**事实**，`outcome` 才是判断。
+细节见 `docs/hub-clean.md` 的「close 承担清理」。
 
 ## 6. 迁移（`scripts/hub-plan-status-migrate.mjs`）
 

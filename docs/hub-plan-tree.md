@@ -187,12 +187,16 @@ hub_plan close plan=p-... outcome=done|blocked|cancelled reason=... evidence=[..
 ```
 
 - 谁关：主脑关**自己的**计划；人（`by: 'user'`）关任何计划；worker **只能关自己的子计划**（顶层 / 别人的 → `E_PLAN_FORBIDDEN`）。
-- 落 `plan.close = { outcome, reason, evidence, derivedAtClose, by, at }`：
+- 落 `plan.close = { outcome, reason, evidence, derivedAtClose, cleanup, by, at }`：
   `outcome` 是**判断**（这件事算什么结果，主脑/人给），`derivedAtClose` 是关闭那一刻的**事实**
   （派生值），两者都留痕，谁也不能冒充谁。历史计划补录时会出现「`outcome: done` + `derivedAtClose: blocked`」——
   正是要留下「活儿干完了、但当时派生卡住了」这个事实。
 - 展示：`closed:done` 之类，`PlanView.closed === true`；计划行前缀改成 `closed:<outcome>`，
-  并附「关闭理由 / 关闭证据 / 关闭时派生」。
+  并附「关闭理由 / 关闭证据 / 关闭时派生 / 清理快照」。
+- **P4 起 close 承担清理**：先派生计划名下的资源账（`server/hub/plan-resources.ts`，三条归属路径现算，
+  不落第二份注册表），能删的删掉、删不掉的 `E_PLAN_RESOURCES` 拒绝关闭；`dryRun` 只报账，
+  `resourcesWaived:{reason}` 落一条计划级判断（append-only，read 显示「主脑决定不清资源」）。
+  三种 outcome 都要清账；老 cleanup 步在资源已空时自动 `skipped`。见 `docs/hub-clean.md`。
 - **关闭后一律只读**：任何 `hub_plan update`（含 `note` / `acceptance` / `verify`）→ `E_PLAN_CLOSED`。
 - 关闭不自动发生：全部步骤完成只在收件箱提醒一次（见 9.5）。
 
@@ -202,6 +206,8 @@ hub_plan close plan=p-... outcome=done|blocked|cancelled reason=... evidence=[..
 | --- | --- |
 | `E_PLAN_CLOSED` | 向已关闭计划 `update`、建子计划、`hub_spawn` 带该 `planId`/`stepId`、再关一次 |
 | `E_PLAN_OPEN_CHILDREN` | 子计划没全部终态时关父计划（报文列出还开着的子计划） |
+| `E_PLAN_RESOURCES` | 计划名下还有资源（树 / 分支 / 会话），清理后仍有剩（未并入 / 脏树 / 缺凭据）；报文逐条列出 |
+| `E_PLAN_WAIVED_REASON` | `resourcesWaived` 没写 reason（决定不清资源必须说为什么） |
 | `E_PLAN_FORBIDDEN` | worker 关顶层（父）计划 / 关别人的子计划；班次在自己步骤之外建子计划 |
 | `E_PLAN_ADHOC_LOCKED` | 给 `adhoc: true` 的计划加 step（结构增长；关闭 / 判断 / 证据不受影响） |
 | `E_PLAN_CLOSE` | close 参数不合法（`outcome` 枚举、`reason` 必填） |

@@ -206,6 +206,8 @@ const PLAN_GUIDELINES = [
 	'hub_plan 的完成不等于关闭：全部步骤 done 后要显式 hub_plan close（outcome + reason + evidence）；服务只会在收件箱提醒一次 [待关闭]，绝不自动关。',
 	'hub_plan 关闭后一律只读：加 steps / 派任务 / 建子计划 / update（含 note、acceptance、verify）全部拒绝（E_PLAN_CLOSED）；要接着干请新开计划并 supersedes 指过去。',
 	'hub_plan close 的 outcome 是判断、derivedAtClose 是进度快照（phase + counts），两个都落盘；还有步骤没终态判断（accepted / rejected / waived）报 E_PLAN_ACCEPTANCE，还有 running/reported 任务报 E_PLAN_OPEN_TASKS，子计划没全终态报 E_PLAN_OPEN_CHILDREN。',
+	'hub_plan close 承担清理（P4）：先派生该计划名下的 worktree / 本地分支 / 远端分支 / 残留会话；能删的删掉（已并入 base），删不掉或判不了的报 E_PLAN_RESOURCES 并逐条列树 / 分支与原因。清什么落 close.cleanup 快照；dryRun:true 只报账（会删 / 会跳过 / 为什么跳过），不删也不关。',
+	'hub_plan close 的 cleanup 步不用人下判断：资源账已空时它按事实自动 skipped（系统记 by=system 的 waived）。资源还在但决定不清时，close 带 resourcesWaived:{reason:"…"}（必须写理由，落成计划级判断，read 里显示「主脑决定不清资源」）。',
 	'hub_plan update 可以带 rev（read 输出里有）：带了且磁盘 rev 不匹配 → E_PLAN_STALE（先 read 再改，别拿旧版本覆盖别人的写入）。',
 	'hub_plan 的 override 从 P3 起只读兼容：hub_plan update 不能再写（E_PLAN_OVERRIDE），要表达判断请用 acceptance。',
 ];
@@ -279,6 +281,18 @@ const hubPlanMeta = {
 				description:
 					'update / close: optimistic lock. Pass the rev from your last read; mismatch → E_PLAN_STALE. Omit to keep the old behavior.',
 			}),
+		),
+		dryRun: Type.Optional(
+			Type.Boolean({
+				description:
+					'close: only report the resource ledger (what would be removed / skipped and why). Nothing is deleted and the plan is not closed.',
+			}),
+		),
+		resourcesWaived: Type.Optional(
+			Type.Object(
+				{ reason: Type.String({ description: 'Why the remaining resources are being left alone (required).' }) },
+				{ description: 'close: resources still exist but you decide NOT to clean them; records a plan-level judgment.' },
+			),
 		),
 		status: Type.Optional(
 			Type.String({
@@ -747,6 +761,14 @@ function renderPlan(
 	// 只读兼容：退役前的 adhoc 计划（当时在 hub_spawn 不给 planId 时自动建）要标出来，别让读的人
 	// 以为是自己排的。P0b 起不再产生这种计划，新计划恒 `adhoc: false`，这行不会出现。
 	if (plan.adhoc) lines.push(`自动生成（adhoc，已退役写法）：${plan.adhocReason ?? '未写理由'}；收尾后 hub_plan close 它。`);
+	// 计划级判断（P4，append-only）：资源还在但主脑决定不清时记一条，读的时候必须看得见。
+	for (const judgment of plan.judgments ?? []) {
+		if (judgment.kind !== 'resources-waived') continue;
+		lines.push(
+			`资源：主脑决定不清资源（理由：${judgment.reason}；by ${judgment.by} · ` +
+				`${new Date(judgment.at).toISOString().slice(0, 16)}）`,
+		);
+	}
 	if (plan.close) {
 		// derivedAtClose 是进度层快照（phase + counts），不是主脑写的状态。
 		const snapshot = plan.close.derivedAtClose;
@@ -758,6 +780,21 @@ function renderPlan(
 			...(plan.close.evidence.length ? [`关闭证据：${plan.close.evidence.join('；')}`] : []),
 			'关闭后只读：要接着干请新开计划（supersedes 指过来），不做「复活」。',
 		);
+		// 清理快照（P4）：close 承担清理，删了什么 / 跳过什么 / 卡在哪都要能回看。
+		const cleanup = plan.close.cleanup;
+		if (cleanup) {
+			const base = cleanup.baseHead ? ` · base ${cleanup.baseHead.slice(0, 8)}` : '';
+			lines.push(
+				`清理快照：removed ${cleanup.removed.length} / skipped ${cleanup.skipped.length} / ` +
+					`blocked ${cleanup.blocked.length}${base}`,
+			);
+			for (const item of cleanup.blocked) {
+				lines.push(`  阻塞：${item.kind} ${item.target}（${item.state}）${item.reason ? `：${item.reason}` : ''}`);
+			}
+			for (const item of cleanup.removed) {
+				lines.push(`  已清理：${item.kind} ${item.target}${item.tip ? `（tip ${String(item.tip).slice(0, 8)}）` : ''}`);
+			}
+		}
 	}
 	if (plan.supersedesPlanId) lines.push(`历史：接替已关闭的计划 ${plan.supersedesPlanId}`);
 	if (closable) {
@@ -914,16 +951,35 @@ export function createHubTools(host: HubToolHost) {
 				const planId = String(params?.plan ?? '').trim();
 				if (!planId) throw new Error('close 需要 plan id');
 				const by: PlanClosedBy = host.cardKind === 'orchestrator' ? 'main' : 'worker';
-				const closed = await closePlan(planId, {
-					outcome: params?.outcome,
-					reason: String(params?.reason ?? ''),
-					evidence: Array.isArray(params?.evidence) ? params.evidence.map(String) : [],
-					by,
-					actorSessionId: host.sessionId,
-					rev: typeof params?.rev === 'number' ? params.rev : undefined,
-				});
+				let closed: HubPlan;
+				try {
+					closed = await closePlan(planId, {
+						outcome: params?.outcome,
+						reason: String(params?.reason ?? ''),
+						evidence: Array.isArray(params?.evidence) ? params.evidence.map(String) : [],
+						by,
+						actorSessionId: host.sessionId,
+						rev: typeof params?.rev === 'number' ? params.rev : undefined,
+						dryRun: params?.dryRun === true,
+						resourcesWaived:
+							params?.resourcesWaived && typeof params.resourcesWaived === 'object'
+								? { reason: String(params.resourcesWaived.reason ?? '') }
+								: undefined,
+					});
+				} catch (error: any) {
+					// dryRun 是「只报账」，不是失败：把清单当正常结果给出去。
+					if (error?.code === 'E_PLAN_CLOSE_DRYRUN') return text(error.message);
+					throw error;
+				}
 				emitPlan('updated', planView(closed));
-				return text(`已关闭计划 ${closed.id}（${closed.close?.outcome}），之后只读。\n${await renderPlanWithReality(closed)}`);
+				const cleaned = closed.close?.cleanup;
+				const cleanupLine = cleaned
+					? `清理：removed ${cleaned.removed.length} / skipped ${cleaned.skipped.length} / blocked ${cleaned.blocked.length}。\n`
+					: '';
+				return text(
+					`已关闭计划 ${closed.id}（${closed.close?.outcome}），之后只读。\n${cleanupLine}` +
+						`${await renderPlanWithReality(closed)}`,
+				);
 			}
 			if (op === 'create') {
 				const created = await createPlan({
