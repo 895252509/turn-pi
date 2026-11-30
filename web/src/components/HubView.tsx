@@ -70,14 +70,42 @@ interface HubStepProgress {
 	tasks?: { id: string; status: string; outcomeClass: string; lastAt: number }[];
 }
 
-/** 判断层（P3）：主脑/人下的判断（过没过）；旧后端可能缺失，缺失时按未判断降级。 */
+/** 判断值（P1 起三态）：`waived` = 决定不做，必须带 reason，生效状态投影成 skipped。 */
+type JudgmentValue = 'accepted' | 'rejected' | 'waived';
+
+/** 下判断的人；`migrated` = 老计划读时补的，`system` = 按事实自动补的（都不是人下的）。 */
+type JudgmentBy = 'main' | 'user' | 'migrated' | 'system';
+
+/** 判断日志的一条（append-only）：判过几次全在 `step.judgments` 里，最后一条 = 当前判断。 */
+interface HubJudgmentEntry {
+	at: number;
+	value: JudgmentValue;
+	by: JudgmentBy;
+	/** rejected / waived 必填；accepted 建议写。 */
+	reason?: string;
+	/** 可核对的引用（commit / 命令 / PR）。 */
+	ref?: string;
+	rev: number;
+}
+
+/**
+ * 判断层（P3）投影：= `judgments` 最后一条，**不是真相**（真相是日志本身）。
+ * 旧后端可能整段缺失，缺失时按「未判断」降级。
+ */
 interface HubStepAcceptance {
-	state: 'pending' | 'accepted' | 'rejected';
-	by: 'main' | 'user' | 'migrated';
+	state: 'pending' | JudgmentValue;
+	by: JudgmentBy;
 	at: number;
 	basedOnT: number;
 	reason?: string;
 	evidence: string[];
+}
+
+/** 软删记录（P2）：有值 = 这一步已被移除；判断 / 证据保留，不参与派生与 close。 */
+interface HubStepRemoved {
+	at: number;
+	by: 'main' | 'user';
+	reason: string;
 }
 
 interface HubPlanStep {
@@ -95,10 +123,53 @@ interface HubPlanStep {
 	dependsOn: string[];
 	/** 判据列表（怎么算过）。 */
 	criteria: string[];
-	/** 判断层：主脑/人下的判断（过没过）。 */
+	/** 判断日志（append-only）：判过几次、谁判的、为什么都在这；末尾一条 = 当前判断。 */
+	judgments?: HubJudgmentEntry[];
+	/** 判断层投影（= judgments 最后一条）；旧后端缺失时整行按未判断降级。 */
 	acceptance?: HubStepAcceptance;
+	/** 软删（P2）：有值 = 已移除；页面必须划掉并说明理由，且**不算进进度分母**。 */
+	removed?: HubStepRemoved;
 	evidence: string[];
 	note: string;
+}
+
+/** 结构变更日志（P2，append-only）：加一步 / 软删一步各一条，读的人不用再猜。 */
+interface HubStructureLogEntry {
+	at: number;
+	by: 'main' | 'user';
+	op: 'add' | 'drop';
+	step: string;
+	reason: string;
+	rev: number;
+}
+
+/** 计划级判断（P4）：目前只有一种 —— 资源还在、但主脑决定不清。 */
+interface HubPlanJudgment {
+	at: number;
+	kind: 'resources-waived';
+	value: 'waived';
+	by: JudgmentBy;
+	reason: string;
+	rev: number;
+}
+
+/** close 的清理快照里的一条资源（事实：关的那一刻删了什么 / 跳过什么 / 卡在哪）。 */
+interface HubCleanupItem {
+	kind: string;
+	target: string;
+	branch: string | null;
+	tip: string | null;
+	state: string;
+	code: string | null;
+	reason: string;
+}
+
+/** close 的清理快照（P4）：跟 `derivedAtClose` 同一性质 —— 事实，不是任务。 */
+interface HubCleanupSnapshot {
+	baseHead: string | null;
+	removed: HubCleanupItem[];
+	skipped: HubCleanupItem[];
+	blocked: HubCleanupItem[];
 }
 
 interface HubPlan {
@@ -117,9 +188,17 @@ interface HubPlan {
 		outcome: 'done' | 'blocked' | 'cancelled';
 		reason: string;
 		evidence: string[];
+		/** 关闭那一刻的进度快照（事实），不是主脑写的状态。 */
+		derivedAtClose?: HubStepProgress;
+		/** 关闭时的清理快照（事实）；老记录没有这个字段 → null。 */
+		cleanup?: HubCleanupSnapshot | null;
 		by: string;
 		at: number;
 	} | null;
+	/** 计划级判断（append-only）：资源不清的豁免等；老计划没有 → 空数组。 */
+	judgments?: HubPlanJudgment[];
+	/** 结构变更日志（append-only）：加 / 软删步骤各记一条；老计划没有 → 空数组。 */
+	structureLog?: HubStructureLogEntry[];
 }
 
 interface HubAgent {
@@ -213,17 +292,27 @@ const PLAN_STEP_PHASE_LABELS: Record<string, string> = {
 	settled: '已结算',
 };
 
-/** 判断层 acceptance.state；pending 用中性色，accepted 成功色，rejected 警告色。 */
+/** 判断层 acceptance.state；pending 中性，accepted 成功色，rejected 警告色，waived（第三态）用虚线轮廓。 */
 const ACCEPTANCE_STATE_LABELS: Record<string, string> = {
 	pending: '未判断',
 	accepted: '已接受',
 	rejected: '已驳回',
+	waived: '已豁免',
 };
 
 const ACCEPTANCE_BY_LABELS: Record<string, string> = {
 	main: '主脑',
 	user: '人',
 	migrated: '迁移',
+	system: '系统',
+};
+
+/** 清理快照 / 资源账里的资源类型。未知值按原字符串展示，不崩。 */
+const CLEANUP_KIND_LABELS: Record<string, string> = {
+	worktree: '工作树',
+	'local-branch': '本地分支',
+	'remote-branch': '远端分支',
+	session: '会话',
 };
 
 const PLAN_STEP_KIND_LABELS: Record<string, string> = {
@@ -277,6 +366,49 @@ function stepProgressText(progress: HubStepProgress | undefined): string | null 
 	const cancelled = (counts.cancelledAfterReport ?? 0) + (counts.cancelledBare ?? 0);
 	if (cancelled) parts.push(`取消 ${cancelled}`);
 	return `${phase} · ${parts.length ? parts.join(' / ') : '无任务'}`;
+}
+
+/**
+ * 判断层一行文字：**以日志为真相**，`acceptance` 只是投影。
+ *
+ * `count` 三态：数字 = 日志条数；null = 旧数据没有 `judgments`（投影有值但没日志，**不编条数**）。
+ * 返回值只用于展示，不拿去算进度：判断是输入，`step.status` / `progress` 才是派生结果。
+ */
+function judgmentOf(step: HubPlanStep): { state: string; count: number | null; last: HubJudgmentEntry | null } {
+	const entries = step.judgments;
+	if (Array.isArray(entries) && entries.length) {
+		const last = entries[entries.length - 1];
+		return { state: last.value, count: entries.length, last };
+	}
+	const state = step.acceptance?.state ?? 'pending';
+	// `judgments` 整段缺失（旧后端）但要展示一个非 pending 的投影：没有日志就不报条数。
+	if (!Array.isArray(entries) && state !== 'pending') return { state, count: null, last: null };
+	return { state, count: 0, last: null };
+}
+
+/** 判断条数的写法：1 条就是 1 条，多过 1 次要说「判过 N 次」，让人看得出历史。 */
+function judgmentCountText(count: number | null): string {
+	if (count === null) return '无判断日志（旧数据）';
+	if (count === 0) return '0 条记录';
+	if (count === 1) return '1 条记录';
+	return `判过 ${count} 次`;
+}
+
+/** 清理快照的一行：资源类型 + 目标 + 原因（明细要能核对，不能只报个数）。 */
+function cleanupLine(item: HubCleanupItem): string {
+	const kind = CLEANUP_KIND_LABELS[item.kind] ?? item.kind;
+	const tip = item.tip ? `（tip ${item.tip.slice(0, 8)}）` : '';
+	const reason = item.reason ? `：${item.reason}` : '';
+	return `${kind} ${item.target}${tip}${reason}`;
+}
+
+/** 关闭时的进度快照一行。 */
+function derivedAtCloseText(snapshot: HubStepProgress | undefined): string | null {
+	if (!snapshot) return null;
+	const phase = PLAN_STEP_PHASE_LABELS[snapshot.phase] ?? snapshot.phase;
+	const counts: Partial<HubStepProgressCounts> = snapshot.counts ?? {};
+	const parts = [`完成 ${counts.done ?? 0}`, `待验收 ${counts.awaitingAccept ?? 0}`, `失败 ${counts.failed ?? 0}`];
+	return `${phase}（${parts.join(' / ')}）`;
 }
 
 /** 判断层的「谁 · 何时」；没有判断记录返回 null。 */
@@ -649,7 +781,17 @@ export function HubView() {
 									<strong>主脑会话 {sessionId}</strong>
 									<span className="hub-muted">{sessionPlans.length} 个计划</span>
 								</div>
-								{sessionPlans.map((plan) => (
+								{sessionPlans.map((plan) => {
+									// 已移除的步（软删）：历史与判断都还在，但**不进进度分母**，单独一排展示。
+									const liveSteps = plan.steps.filter((step) => !step.removed);
+									const removedSteps = plan.steps.filter((step) => step.removed);
+									const progress = plan.progress ?? { done: 0, total: liveSteps.length };
+									const structureLog = plan.structureLog ?? [];
+									const planJudgments = (plan.judgments ?? []).filter((entry) => entry.kind === 'resources-waived');
+									const close = plan.close ?? null;
+									const cleanup = close?.cleanup ?? null;
+									const closedSnapshot = derivedAtCloseText(close?.derivedAtClose);
+									return (
 									<article className={`hub-plan status-${plan.status}`} key={plan.id}>
 										<header className="hub-plan-head">
 											<div className="hub-plan-title">
@@ -664,8 +806,13 @@ export function HubView() {
 													{PLAN_STATUS_LABELS[plan.status] ?? plan.status}
 												</span>
 												<span className="hub-muted">
-													{plan.progress.done}/{plan.progress.total}
+													{progress.done}/{progress.total}
 												</span>
+												{removedSteps.length ? (
+													<span className="hub-muted" title="软删的步不进进度分母">
+														· 已移除 {removedSteps.length} 步（不计入）
+													</span>
+												) : null}
 												{plan.closed ? (
 													<span className="hub-muted">
 														已关闭
@@ -676,15 +823,95 @@ export function HubView() {
 												) : null}
 											</span>
 										</header>
+										{/* 结构变更日志（append-only）：加 / 软删各一条，带着理由；老计划没有就整块不画。 */}
+										{structureLog.length ? (
+											<div className="hub-plan-structure">
+												<span className="hub-plan-block-title">结构变更（{structureLog.length}）</span>
+												{structureLog.map((entry, index) => (
+													<span className="hub-plan-structure-line" key={`${entry.at}-${entry.op}-${entry.step}-${index}`}>
+														<span className={`hub-plan-structure-op op-${entry.op}`}>{entry.op === 'add' ? '+' : '−'}</span>
+														<code className="hub-decision-task">{entry.step}</code>
+														<span className="hub-plan-step-meta">
+															{entry.reason} · {ACCEPTANCE_BY_LABELS[entry.by] ?? entry.by} · {when(entry.at)}
+														</span>
+													</span>
+												))}
+											</div>
+										) : null}
+										{/* 计划级判断（P4）：资源还在、但主脑决定不清 —— 判断，不是事实。 */}
+										{planJudgments.length ? (
+											<div className="hub-plan-flags">
+												{planJudgments.map((entry, index) => (
+													<span className="hub-plan-flag" key={`${entry.at}-${index}`}>
+														资源：主脑决定不清资源（{entry.reason}；{ACCEPTANCE_BY_LABELS[entry.by] ?? entry.by} · {when(entry.at)}）
+													</span>
+												))}
+											</div>
+										) : null}
+										{/* 关闭快照：outcome / 理由 / 证据是判断，derivedAtClose / cleanup 是事实，分开画。 */}
+										{close ? (
+											<div className="hub-plan-close">
+												<div className="hub-plan-close-head">
+													<span className="hub-plan-close-tag">已关闭</span>
+													<span className={`hub-status status-${close.outcome}`}>
+														{PLAN_STATUS_LABELS[close.outcome] ?? close.outcome}
+													</span>
+													<span className="hub-plan-step-meta">
+														由 {ACCEPTANCE_BY_LABELS[close.by] ?? close.by} · {when(close.at)}
+													</span>
+												</div>
+												<span className="hub-plan-step-meta">关闭理由：{close.reason}</span>
+												{close.evidence.length ? (
+													<span className="hub-plan-step-meta">关闭证据：{close.evidence.join('；')}</span>
+												) : null}
+												{closedSnapshot ? (
+													<span className="hub-plan-step-meta">关闭时进度：{closedSnapshot}</span>
+												) : null}
+												<div className="hub-plan-cleanup">
+													<span className="hub-plan-block-title">
+														清理快照：removed {cleanup?.removed.length ?? 0} / skipped {cleanup?.skipped.length ?? 0} /
+														blocked {cleanup?.blocked.length ?? 0}
+														{cleanup?.baseHead ? ` · base ${cleanup.baseHead.slice(0, 8)}` : ''}
+													</span>
+													{cleanup ? (
+														<>
+															{([
+																['blocked', '阻塞', cleanup.blocked],
+																['removed', '已清理', cleanup.removed],
+																['skipped', '已跳过', cleanup.skipped],
+															] as const)
+																.filter(([, , items]) => items.length)
+																.map(([key, label, items]) => (
+																	<ul className="hub-plan-cleanup-list" key={key}>
+																		{items.map((item, index) => (
+																			<li className={`hub-plan-cleanup-item is-${key}`} key={`${item.kind}-${item.target}-${index}`}>
+																				<span className="hub-plan-cleanup-kind">{label}</span>
+																				<span className="hub-plan-step-meta">{cleanupLine(item)}</span>
+																			</li>
+																		))}
+																	</ul>
+																	))}
+														</>
+													) : (
+														<span className="hub-plan-step-meta">无（旧记录没有这个字段，不代表没清）</span>
+													)}
+												</div>
+											</div>
+										) : null}
 										<ol className="hub-plan-steps">
-											{plan.steps.map((step) => {
+											{liveSteps.map((step) => {
 												// 旧数据只有单个 taskId：按单元素数组处理；新数据用 taskIds（可扇出）。
 												const taskIds = step.taskIds?.length ? step.taskIds : step.taskId ? [step.taskId] : [];
 												const progressText = stepProgressText(step.progress);
-												const acceptance = step.acceptance;
-												const acceptanceText = acceptanceMeta(acceptance);
+												// 判断以日志为真相（judgments 最后一条），acceptance 只是投影；旧数据只有投影。
+												const judgment = judgmentOf(step);
+												const lastJudgment = judgment.last;
+												const judgmentReason = lastJudgment?.reason ?? step.acceptance?.reason;
+												const projectedMeta = lastJudgment
+													? `${ACCEPTANCE_BY_LABELS[lastJudgment.by] ?? lastJudgment.by} · ${when(lastJudgment.at)}`
+													: acceptanceMeta(step.acceptance);
 												// 事实已 settled、判断还 pending：最容易漏看的一格。
-												const needsJudgement = acceptance?.state === 'pending' && step.progress?.phase === 'settled';
+												const needsJudgement = judgment.state === 'pending' && step.progress?.phase === 'settled';
 												return (
 													<li className={`hub-plan-step status-${step.status}`} key={step.id}>
 														<span className="hub-plan-dot" aria-hidden="true" />
@@ -705,20 +932,28 @@ export function HubView() {
 															</div>
 															<div className="hub-plan-step-layer">
 																<span className="hub-plan-step-layer-tag">判断</span>
-																<span className={`hub-plan-step-acceptance state-${acceptance?.state ?? 'none'}`}>
-																	{ACCEPTANCE_STATE_LABELS[acceptance?.state ?? ''] ?? '未判断'}
+																<span className={`hub-plan-step-acceptance state-${judgment.state}`}>
+																	{ACCEPTANCE_STATE_LABELS[judgment.state] ?? judgment.state}
 																</span>
-																{acceptanceText ? <span className="hub-plan-step-meta">{acceptanceText}</span> : null}
+																{judgment.state === 'waived' ? (
+																	<span className="hub-plan-step-projection" title="判断是输入，生效状态是投影输出">
+																		→ 跳过
+																	</span>
+																) : null}
+																<span className="hub-plan-step-judgment-count">{judgmentCountText(judgment.count)}</span>
+																{projectedMeta ? <span className="hub-plan-step-meta">{projectedMeta}</span> : null}
 																{needsJudgement ? (
 																	<span className="hub-plan-step-needs-judgement">待判断</span>
 																) : null}
-																{acceptance?.reason ? (
-																	<details className="hub-plan-step-reason">
-																		<summary>判断理由</summary>
-																		<span>{acceptance.reason}</span>
-																	</details>
-																) : null}
 															</div>
+															{judgmentReason ? (
+																<span className="hub-plan-step-judgment-reason">
+																	理由：{judgmentReason}
+																	{lastJudgment?.ref ? `（ref：${lastJudgment.ref}）` : ''}
+																</span>
+															) : lastJudgment?.ref ? (
+																<span className="hub-plan-step-meta">ref：{lastJudgment.ref}</span>
+															) : null}
 															{step.evidence.length ? (
 																<span className="hub-plan-step-meta">证据：{step.evidence.join('；')}</span>
 															) : null}
@@ -758,8 +993,45 @@ export function HubView() {
 												);
 											})}
 										</ol>
+										{/* 已移除（软删）：划掉 + 理由 + 保留几条判断；单独一排，不混进上面的进度分母。 */}
+										{removedSteps.length ? (
+											<div className="hub-plan-removed">
+												<span className="hub-plan-block-title">已移除 {removedSteps.length} 步（不计入进度）</span>
+												<ol className="hub-plan-steps">
+													{removedSteps.map((step) => {
+														const removed = step.removed!;
+														const judgment = judgmentOf(step);
+														return (
+															<li className="hub-plan-step is-removed" key={step.id}>
+																<span className="hub-plan-dot" aria-hidden="true" />
+																<div className="hub-plan-step-main">
+																	<div className="hub-plan-step-title">
+																		<strong className="is-removed">{step.title}</strong>
+																		<span className="hub-muted">
+																			{PLAN_STEP_KIND_LABELS[step.kind] ?? step.kind} · {step.owner}
+																		</span>
+																		<span className="hub-plan-step-removed-tag">已移除</span>
+																	</div>
+																	<span className="hub-plan-step-meta">
+																		已移除（理由：{removed.reason} · {ACCEPTANCE_BY_LABELS[removed.by] ?? removed.by} ·{' '}
+																		{when(removed.at)}）；判断记录
+																		{judgment.count === 0
+																			? '无'
+																			: judgment.count === 1
+																				? ' 1 条保留'
+																				: ` ${judgment.count} 条保留`}
+																		，不参与派生 / close
+																	</span>
+																</div>
+															</li>
+														);
+													})}
+												</ol>
+											</div>
+										) : null}
 									</article>
-								))}
+								);
+								})}
 							</div>
 						))
 					) : (
