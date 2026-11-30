@@ -542,6 +542,13 @@ body {
 	padding: 12px; overflow-x: auto; font: 12px/1.55 var(--mono); margin: 8px 0;
 }
 .msg .body pre code { border: 0; background: none; padding: 0; }
+/*
+ * 消息里的图片必须自己封顶：图片有固有宽度，不参与换行。
+ * 一旦它比消息列宽，`.messages`（overflow-y:auto，按 CSS 规则 overflow-x 也算 auto）
+ * 就会从「只纵向滚动」变成「纵横双向滚动」——手机上就是两条滚动条同时出现。
+ * 这里跟 `.markdown-body img` 同一个口径，不需要新增颜色。
+ */
+.msg .body img { max-width: 100%; height: auto; }
 /* 代码块外层只负责固定右上角的图章；真正的横向滚动在 pre 里，图章不会跟着滚走。
    上边距留出一条 24px 的头部条：复制图标（16px 盒）与语言标签都落在这一条里，
    两者都不会压在代码第一行的字上（图标没有底色，压字会糊）。 */
