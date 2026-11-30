@@ -49,6 +49,15 @@ const hubSpawn = await import(join(serverDir, 'hub/spawn.ts'));
 const hubStore = await import(join(serverDir, 'hub/task-store.ts'));
 const hubClosing = await import(join(serverDir, 'hub/closing.ts'));
 const hubPlans = await import(join(serverDir, 'hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await hubPlans.getPlan(id)).rev;
+const updatePlan = async (id, input) => hubPlans.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => hubPlans.closePlan(id, { rev: await revOf(id), ...input });
+
 const planDerive = await import(join(serverDir, 'hub/plan-derive.ts'));
 const { renderStatus } = await import(join(serverDir, 'hub/decisions-flow.ts'));
 const workspaces = await import(join(serverDir, 'workspaces.ts'));
@@ -532,14 +541,14 @@ await ok('合并冲突回退：冲突任务挂回 develop 步（不改状态）�
 	// P3 起步骤状态是**投影**（任务事实 + 判断），手写一律 E_PLAN_DERIVED。
 	let denied = null;
 	try {
-		await hubPlans.updatePlan(plan.id, { step: 'develop', status: 'running', note: '回退解冲突' });
+		await updatePlan(plan.id, { step: 'develop', status: 'running', note: '回退解冲突' });
 	} catch (error) {
 		denied = error;
 	}
 	assert.equal(denied?.code, 'E_PLAN_DERIVED', '「重开一步」不是改状态：手写必须被拒');
 	assert.match(denied.message, /acceptance=accepted\|rejected/, denied.message);
 	// dispatch 是 main 的步骤：判 accepted 即 done（用判断表达，不写 status）。
-	await hubPlans.updatePlan(plan.id, { step: 'dispatch', acceptance: 'accepted' });
+	await updatePlan(plan.id, { step: 'dispatch', acceptance: 'accepted' });
 
 	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
 	// 这个用例需要 registry 把 intoWorktree 原样回显；上面的闭环用例为了模拟
@@ -604,11 +613,11 @@ await ok('合并冲突回退：冲突任务挂回 develop 步（不改状态）�
 	assert.equal(effective.steps.get('develop').status, 'running', '任务在跑 → 这一步投影成 running');
 	assert.equal(effective.status, 'active', '有步骤在跑，计划是 active');
 	// merge 冲突只影响 merge 步：develop 在跑时计划不被一起冻住（recomputeStatus 的既有口径）。
-	const conflicted = await hubPlans.updatePlan(plan.id, { step: 'merge', acceptance: 'rejected', reason: 'PR 冲突' });
+	const conflicted = await updatePlan(plan.id, { step: 'merge', acceptance: 'rejected', reason: 'PR 冲突' });
 	assert.equal(conflicted.steps.find((item) => item.id === 'merge').status, 'blocked');
 	assert.equal(conflicted.status, 'active', '有步骤在跑时 merge blocked 不把计划一起冻住');
 	// 事实比判断强：develop 的任务还在跑，判 rejected 也不能把这一步写成 blocked。
-	const judged = await hubPlans.updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '回退解冲突' });
+	const judged = await updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '回退解冲突' });
 	assert.equal(judged.steps.find((item) => item.id === 'develop').status, 'running', '任务在跑时判断不能把步骤改成 blocked');
 	assert.equal(judged.status, 'active');
 	await hubSpawn.cancelTask(result.taskId, { sessionId: 'web-parent' });

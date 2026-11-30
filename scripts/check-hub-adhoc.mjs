@@ -32,6 +32,15 @@ process.env.PI_HUB_DIR = hubDir;
 
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubAccept = await import(join(root, 'server/hub/accept.ts'));
@@ -113,9 +122,9 @@ const planFiles = () => readdirSync(plansDir).filter((name) => name.endsWith('.j
 async function closeAllAccepted(planId, reason) {
 	const plan = await planStore.getPlan(planId);
 	for (const step of plan.steps) {
-		await planStore.updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence: [`${step.id} 已核对`] });
+		await updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence: [`${step.id} 已核对`] });
 	}
-	return planStore.closePlan(planId, { outcome: 'done', reason, by: 'main', actorSessionId: 'web-main' });
+	return closePlan(planId, { outcome: 'done', reason, by: 'main', actorSessionId: 'web-main' });
 }
 
 /** 把一份计划文件改成「退役前落盘的样子」：加回 `adhoc` / `adhocReason` / `template`，再从盘上重读。 */
@@ -161,20 +170,20 @@ await ok('读兼容：退役前的 adhoc 计划读得出来，hub_plan read 标�
 
 	// 读兼容的锁还在：老 adhoc 计划不许长步骤（它与「主脑排的树」是两种东西）。
 	const rejected = await rejectionCode(
-		() => planStore.updatePlan(legacy.id, { steps: [{ title: '再长一步', kind: 'verify', owner: 'main' }] }),
+		() => updatePlan(legacy.id, { steps: [{ title: '再长一步', kind: 'verify', owner: 'main' }] }),
 		'E_PLAN_ADHOC_LOCKED',
 	);
 	assert.match(rejected.message, /不能加步骤/, rejected.message);
 	assert.match(rejected.message, /supersedes/, rejected.message);
 	assert.equal((await planStore.getPlan(legacy.id)).steps.length, 1, '被拒的追加不能留下半截步骤');
 	// 判断 / 证据 / 关闭照旧（那些是判断与证据，不是结构）。
-	await planStore.updatePlan(legacy.id, {
+	await updatePlan(legacy.id, {
 		step: 'task',
 		acceptance: 'accepted',
 		reason: '老 adhoc 任务已收口',
 		note: '证据：t-xxx done',
 	});
-	const closed = await planStore.closePlan(legacy.id, {
+	const closed = await closePlan(legacy.id, {
 		outcome: 'done',
 		reason: '老 adhoc 任务已收口',
 		by: 'main',

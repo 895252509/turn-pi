@@ -208,7 +208,7 @@ const PLAN_GUIDELINES = [
 	'hub_plan close 的 outcome 是判断、derivedAtClose 是进度快照（phase + counts），两个都落盘；还有步骤没终态判断（accepted / rejected / waived）报 E_PLAN_ACCEPTANCE，还有 running/reported 任务报 E_PLAN_OPEN_TASKS，子计划没全终态报 E_PLAN_OPEN_CHILDREN。',
 	'hub_plan close 承担清理（P4）：先派生该计划名下的 worktree / 本地分支 / 远端分支 / 残留会话；能删的删掉（已并入 base），删不掉或判不了的报 E_PLAN_RESOURCES 并逐条列树 / 分支与原因。清什么落 close.cleanup 快照；dryRun:true 只报账（会删 / 会跳过 / 为什么跳过），不删也不关。',
 	'hub_plan close 的 cleanup 步不用人下判断：资源账已空时它按事实自动 skipped（系统记 by=system 的 waived）。资源还在但决定不清时，close 带 resourcesWaived:{reason:"…"}（必须写理由，落成计划级判断，read 里显示「主脑决定不清资源」）。',
-	'hub_plan update 可以带 rev（read 输出里有）：带了且磁盘 rev 不匹配 → E_PLAN_STALE（先 read 再改，别拿旧版本覆盖别人的写入）。',
+	'hub_plan update / close 必须带 rev（read 输出里有，每次写入 +1）：不带 → E_PLAN_REV_REQUIRED，对不上磁盘 rev → E_PLAN_STALE。先 read 拿最新 rev 再改，别拿旧版本覆盖别人的写入；并发写同一个 rev 只有一个能落盘，其余收 E_PLAN_STALE（修前不带 rev 就跳过校验，4 个并行写只有 1 个落盘、其余静默丢）。',
 	'hub_plan 的 override 从 P3 起只读兼容：hub_plan update 不能再写（E_PLAN_OVERRIDE），要表达判断请用 acceptance。',
 	'hub_plan update 可以事后加一步：addStep={kind,title,dependsOn?,acceptance?,verify?} + reason（必填，记进 structureLog）；id 省略按 kind 自动生成（verify / verify-2 …，结果会告知新 id）。加到「各步都 done/skipped」的计划 = 重新打开范围：派生值从 done 回到 active，新步立即需要一条终态判断（否则 close 报 E_PLAN_ACCEPTANCE）。kind 不合法 / id 冲突 / dependsOn 指向不存在的步 / title 空 → E_PLAN_STRUCTURE。',
 	'hub_plan update 的 dropStep=<step> + reason 是软删：步上写 removed（read 显示「已移除（理由…）」），judgments / evidence 一条不少；已移除的步不参与 close 的 pending 检查与派生。删还有活任务的步 → E_PLAN_STEP_BUSY；删已 done 的步 → E_PLAN_STEP_DONE（做完的步不能删，要表达「后面不做了」用 acceptance=waived）。',
@@ -317,7 +317,7 @@ const hubPlanMeta = {
 		rev: Type.Optional(
 			Type.Number({
 				description:
-					'update / close: optimistic lock. Pass the rev from your last read; mismatch → E_PLAN_STALE. Omit to keep the old behavior.',
+					'update / close: REQUIRED optimistic lock. Pass the rev from your last hub_plan read; mismatch → E_PLAN_STALE, omitted → E_PLAN_REV_REQUIRED (read again, then retry with the current rev). Writes that concurrently claim the same rev: only one lands, the rest get E_PLAN_STALE.',
 			}),
 		),
 		dryRun: Type.Optional(
@@ -1101,7 +1101,7 @@ export function createHubTools(host: HubToolHost) {
 						? `结构变更：${[...added.map((id) => `+ ${id}`), ...dropped.map((id) => `- ${id}（已移除）`)].join('；')}` +
 							`（已记 structureLog，rev ${updated.rev}）\n`
 						: '';
-				return text(`${structureLine}已更新计划。\n${await renderPlanWithReality(updated)}`);
+				return text(`${structureLine}已更新计划（rev → ${updated.rev}）。\n${await renderPlanWithReality(updated)}`);
 			}
 			if (op === 'read') {
 				const planId = typeof params?.plan === 'string' ? params.plan.trim() : '';

@@ -40,6 +40,15 @@ process.env.PI_ARCHIVE_DIR = join(sandbox, 'archive');
 
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const progress = await import(join(root, 'server/hub/plan-progress.ts'));
 const derive = await import(join(root, 'server/hub/plan-derive.ts'));
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
@@ -281,8 +290,8 @@ await ok('判断层：每一步都有自己的 acceptance（默认 pending），
 	const task = await newTask('开发');
 	await taskStore.transition(task.id, 'running');
 	await taskStore.transition(task.id, 'done');
-	await planStore.updatePlan(plan.id, { step: 'develop', taskId: task.id, evidence: ['commit abc1234'] });
-	const accepted = await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'accepted' });
+	await updatePlan(plan.id, { step: 'develop', taskId: task.id, evidence: ['commit abc1234'] });
+	const accepted = await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted' });
 	const step = accepted.steps.find((item) => item.id === 'develop');
 	assert.equal(step.acceptance.state, 'accepted');
 	assert.equal(step.acceptance.by, 'main');
@@ -295,14 +304,14 @@ await ok('判断层：每一步都有自己的 acceptance（默认 pending），
 		['accept', 'cleanup', 'dispatch', 'merge'],
 	);
 	// rejected 必须写 reason；acceptance 只收两种值。
-	const rejected = await planStore.updatePlan(plan.id, {
+	const rejected = await updatePlan(plan.id, {
 		step: 'develop',
 		acceptance: 'rejected',
 		reason: '测试没跑',
 	});
 	assert.equal(rejected.steps.find((item) => item.id === 'develop').status, 'blocked', 'rejected → blocked');
 	await rejectionCode(
-		() => planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'pending' }),
+		() => updatePlan(plan.id, { step: 'develop', acceptance: 'pending' }),
 		'E_PLAN_ACCEPTANCE',
 	);
 	await taskStore.transition(task.id, 'cancelled', { error: null }).catch(() => undefined);
@@ -319,9 +328,9 @@ await ok('PlanView 契约：step.progress 由任务 history 投影 / acceptance 
 	await taskStore.transition(reported.id, 'running');
 	await taskStore.transition(reported.id, 'reported');
 	await taskStore.transition(reported.id, 'cancelled');
-	await planStore.updatePlan(plan.id, { step: 'develop', taskId: finished.id, evidence: ['commit abc1234'] });
-	await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'accepted' });
-	await planStore.updatePlan(plan.id, { step: 'merge', taskId: reported.id });
+	await updatePlan(plan.id, { step: 'develop', taskId: finished.id, evidence: ['commit abc1234'] });
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted' });
+	await updatePlan(plan.id, { step: 'merge', taskId: reported.id });
 
 	// /api/hub 走的这条读路径：listPlanViews → planView
 	const view = (await planStore.listPlanViews({ limit: 50 })).find((item) => item.id === plan.id);
@@ -411,13 +420,13 @@ await ok('PlanView 老数据兼容：缺 taskIds / 任务不存在 → progress 
 
 await ok('update 语义：status 报 E_PLAN_DERIVED，override 报 E_PLAN_OVERRIDE，verify/note/evidence 仍可写', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '写入收紧', delivery: 'shared' });
-	const derivedError = await rejectionCode(() => planStore.updatePlan(plan.id, { step: 'develop', status: 'done' }), 'E_PLAN_DERIVED');
+	const derivedError = await rejectionCode(() => updatePlan(plan.id, { step: 'develop', status: 'done' }), 'E_PLAN_DERIVED');
 	assert.match(derivedError.message, /acceptance/, derivedError.message);
 	await rejectionCode(
-		() => planStore.updatePlan(plan.id, { step: 'develop', override: { status: 'done' } }),
+		() => updatePlan(plan.id, { step: 'develop', override: { status: 'done' } }),
 		'E_PLAN_OVERRIDE',
 	);
-	const written = await planStore.updatePlan(plan.id, {
+	const written = await updatePlan(plan.id, {
 		step: 'develop',
 		verify: 'npm test',
 		note: '判据写清',
@@ -429,14 +438,17 @@ await ok('update 语义：status 报 E_PLAN_DERIVED，override 报 E_PLAN_OVERRI
 	assert.deepEqual(step.evidence, ['commit abc1234']);
 	// 工具层同一套：传 status 直接失败，不悄悄忽略。
 	const tool = toolOf();
-	await assert.rejects(() => tool.execute('x', { op: 'update', plan: plan.id, step: 'develop', status: 'done' }), /E_PLAN_DERIVED|步骤状态不可手写/);
+	await assert.rejects(
+		() => tool.execute('x', { op: 'update', plan: plan.id, step: 'develop', status: 'done' }),
+		/E_PLAN_DERIVED|步骤状态不可手写/,
+	);
 });
 
 await ok('close 前置：还有 pending 判断 → E_PLAN_ACCEPTANCE（报文列出 step id）', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '关计划前要判断', delivery: 'shared' });
-	await planStore.updatePlan(plan.id, { step: 'dispatch', acceptance: 'accepted' });
+	await updatePlan(plan.id, { step: 'dispatch', acceptance: 'accepted' });
 	const error = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '做完了', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '做完了', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_ACCEPTANCE',
 	);
 	for (const id of ['develop', 'accept']) assert.match(error.message, new RegExp(id), error.message);
@@ -445,9 +457,9 @@ await ok('close 前置：还有 pending 判断 → E_PLAN_ACCEPTANCE（报文列
 	assert.doesNotMatch(error.message, /cleanup/, '资源已空的 cleanup 步不再要求人下判断');
 	// 补完判断就能关；derivedAtClose 是进度快照。
 	for (const id of ['develop', 'accept']) {
-		await planStore.updatePlan(plan.id, { step: id, acceptance: 'accepted', evidence: ['看过'] });
+		await updatePlan(plan.id, { step: id, acceptance: 'accepted', evidence: ['看过'] });
 	}
-	const closed = await planStore.closePlan(plan.id, { outcome: 'done', reason: '全部判过', by: 'main', actorSessionId: 'web-main' });
+	const closed = await closePlan(plan.id, { outcome: 'done', reason: '全部判过', by: 'main', actorSessionId: 'web-main' });
 	const cleanupStep = closed.steps.find((step) => step.id === 'cleanup');
 	assert.equal(cleanupStep.acceptance.state, 'waived', 'cleanup 步按事实记 waived（by system）');
 	assert.equal(cleanupStep.acceptance.by, 'system');
@@ -473,13 +485,13 @@ await ok('close 前置：还有 running / reported 任务 → E_PLAN_OPEN_TASKS'
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '任务还开着', delivery: 'shared' });
 	const task = await newTask('还没交卷');
 	await taskStore.transition(task.id, 'running');
-	await planStore.updatePlan(plan.id, { step: 'develop', taskId: task.id, evidence: ['commit 1'] });
+	await updatePlan(plan.id, { step: 'develop', taskId: task.id, evidence: ['commit 1'] });
 	// 判断先给全（任务还开着时判断也可以是 accepted），这样才测得到「任务没关」这条前置。
 	for (const id of ['dispatch', 'develop', 'accept', 'cleanup']) {
-		await planStore.updatePlan(plan.id, { step: id, acceptance: 'accepted' });
+		await updatePlan(plan.id, { step: id, acceptance: 'accepted' });
 	}
 	const error = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想关', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '想关', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_OPEN_TASKS',
 	);
 	assert.match(error.message, new RegExp(task.id), error.message);
@@ -487,7 +499,7 @@ await ok('close 前置：还有 running / reported 任务 → E_PLAN_OPEN_TASKS'
 	// reported 也一样：稿子在路上不能关。
 	await taskStore.transition(task.id, 'reported', { error: null });
 	const reportedError = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想关', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '想关', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_OPEN_TASKS',
 	);
 	assert.match(reportedError.message, /reported/, reportedError.message);
@@ -500,7 +512,7 @@ await ok('close 前置：还有 running / reported 任务 → E_PLAN_OPEN_TASKS'
 		const current = await taskStore.getTask(task.id);
 		if (current.status === 'closing') await taskStore.transition(task.id, 'done');
 	}
-	const closed = await planStore.closePlan(plan.id, { outcome: 'done', reason: '任务收口了', by: 'main', actorSessionId: 'web-main' });
+	const closed = await closePlan(plan.id, { outcome: 'done', reason: '任务收口了', by: 'main', actorSessionId: 'web-main' });
 	assert.equal(closed.close.outcome, 'done');
 	assert.equal(closed.close.derivedAtClose.counts.done, 1, '快照里数到那个 done');
 });
@@ -509,12 +521,12 @@ await ok('hub_accept：顺手写所属 step 的 acceptance（by main），basedO
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '验收写判断', delivery: 'shared' });
 	const task = await newTask('交卷');
 	await taskStore.transition(task.id, 'running');
-	await planStore.updatePlan(plan.id, { step: 'develop', taskId: task.id });
+	await updatePlan(plan.id, { step: 'develop', taskId: task.id });
 	// 任务 → 步骤的绑定字段（生产里是 hub_spawn 写的）：hub_accept 靠它找所属 step。
 	await taskStore.patchTask(task.id, { planId: plan.id, stepId: 'develop' });
 	await taskStore.transition(task.id, 'reported', { error: null });
 	// 让 step 有可核对的证据（develop 判 accepted 要求有 evidence / note）。
-	await planStore.updatePlan(plan.id, { step: 'develop', evidence: ['commit abc1234'] });
+	await updatePlan(plan.id, { step: 'develop', evidence: ['commit abc1234'] });
 	const accepted = await hubAccept.acceptTask(task.id, { sessionId: caller.sessionId });
 	assert.equal(accepted.status, 'done');
 	const after = await planStore.getPlan(plan.id);

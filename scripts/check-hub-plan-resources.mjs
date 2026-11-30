@@ -63,6 +63,15 @@ const baseHead = initRepo();
 
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const derive = await import(join(root, 'server/hub/plan-derive.ts'));
 const workspaces = await import(join(root, 'server/workspaces.ts'));
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
@@ -147,7 +156,7 @@ function writeRegistry(list) {
 async function makePlan(goal, delivery = 'git') {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal, delivery });
 	for (const step of plan.steps) {
-		await planStore.updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['夹具核对'], note: '夹具' });
+		await updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['夹具核对'], note: '夹具' });
 	}
 	return planStore.getPlan(plan.id);
 }
@@ -217,7 +226,7 @@ await ok('① 有活树：close 被拒 E_PLAN_RESOURCES，报文含树 id、tip 
 	const task = await bindTask(plan.id, 'develop', { worktreeId: TREE_ID });
 	writeRegistry([tree({ planId: plan.id, taskId: task.id })]);
 	const error = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
 		'E_PLAN_RESOURCES',
 	);
 	assert.match(error.message, new RegExp(TREE_ID), error.message);
@@ -238,7 +247,7 @@ await ok('② dryRun：只报账（planned），目录还在、一项都没删�
 	const task = await bindTask(plan.id, 'develop', { worktreeId: TREE_ID });
 	writeRegistry([tree({ planId: plan.id, taskId: task.id, path })]);
 	const error = await rejectionCode(() =>
-		planStore.closePlan(plan.id, { outcome: 'done', reason: '先看账', by: 'main', actorSessionId: 'web-main', dryRun: true, resourceDeps: deps }),
+		closePlan(plan.id, { outcome: 'done', reason: '先看账', by: 'main', actorSessionId: 'web-main', dryRun: true, resourceDeps: deps }),
 	);
 	assert.match(error.message, /dry-run/, error.message);
 	assert.match(error.message, /planned/, error.message);
@@ -263,7 +272,7 @@ await ok('③ 执行 close（真 git 夹具）：树 / 分支进 removed，close
 	registry.worktrees[0].taskId = task.id;
 	writeRegistry(registry.worktrees);
 
-	const closed = await planStore.closePlan(plan.id, {
+	const closed = await closePlan(plan.id, {
 		outcome: 'done',
 		reason: '真夹具：树 / 分支都删了',
 		by: 'main',
@@ -281,7 +290,7 @@ await ok('③ 执行 close（真 git 夹具）：树 / 分支进 removed，close
 	assert.match(text, /清理快照：removed [1-9]/, text);
 	// 幂等：再 close 一次是只读（E_PLAN_CLOSED），不会重复删。
 	await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '再关一次', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '再关一次', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_CLOSED',
 	);
 });
@@ -292,7 +301,7 @@ await ok('④ 未并入 base 的树：不动手，close 仍被拒（不能删不
 	const task = await bindTask(plan.id, 'develop', { worktreeId: TREE_ID });
 	writeRegistry([tree({ planId: plan.id, taskId: task.id })]);
 	const error = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
 		'E_PLAN_RESOURCES',
 	);
 	assert.match(error.message, /unmerged/, error.message);
@@ -308,7 +317,7 @@ await ok('⑤ 脏树：拒绝删除并说明原因（未提交改动），close 
 	const task = await bindTask(plan.id, 'develop', { worktreeId: TREE_ID });
 	writeRegistry([tree({ planId: plan.id, taskId: task.id })]);
 	const error = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
 		'E_PLAN_RESOURCES',
 	);
 	assert.match(error.message, /dirty/, error.message);
@@ -324,7 +333,7 @@ await ok('⑥ resourcesWaived 没 reason：报错（跟步骤 waived 同一条�
 	writeRegistry([tree({ planId: plan.id, taskId: task.id })]);
 	const error = await rejectionCode(
 		() =>
-			planStore.closePlan(plan.id, {
+			closePlan(plan.id, {
 				outcome: 'done',
 				reason: '想收口',
 				by: 'main',
@@ -344,7 +353,7 @@ await ok('⑦ resourcesWaived + reason：close 通过，read 里能看到这条�
 	const plan = await makePlan('决定不清资源');
 	const task = await bindTask(plan.id, 'develop', { worktreeId: TREE_ID });
 	writeRegistry([tree({ planId: plan.id, taskId: task.id })]);
-	const closed = await planStore.closePlan(plan.id, {
+	const closed = await closePlan(plan.id, {
 		outcome: 'done',
 		reason: '树留给下一个计划',
 		by: 'main',
@@ -368,10 +377,10 @@ await ok('⑧ 老 cleanup 步：资源已空 → 按事实自动 skipped（不�
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: 'cleanup 步自动跳过', delivery: 'git' });
 	for (const step of plan.steps) {
 		if (step.kind === 'cleanup') continue; // 故意不判 cleanup
-		await planStore.updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['夹具核对'], note: '夹具' });
+		await updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['夹具核对'], note: '夹具' });
 	}
 	writeRegistry([]);
-	const closed = await planStore.closePlan(plan.id, {
+	const closed = await closePlan(plan.id, {
 		outcome: 'done',
 		reason: '资源已空，cleanup 无事可做',
 		by: 'main',
@@ -389,7 +398,7 @@ await ok('⑨ cancelled 的 close 同样清账（不是只有 done 才清）', a
 	const plan = await makePlan('放弃也要收摊');
 	const task = await bindTask(plan.id, 'develop', { worktreeId: TREE_ID });
 	writeRegistry([tree({ planId: plan.id, taskId: task.id })]);
-	const closed = await planStore.closePlan(plan.id, {
+	const closed = await closePlan(plan.id, {
 		outcome: 'cancelled',
 		reason: '不做了，但树要收',
 		by: 'main',
@@ -408,12 +417,12 @@ await ok('⑩ cleanup 步待判 + 资源非空：报 E_PLAN_RESOURCES（不是�
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '资源非空走 ④', delivery: 'git' });
 	for (const step of plan.steps) {
 		if (step.kind === 'cleanup') continue; // cleanup 故意留 pending
-		await planStore.updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['夹具核对'], note: '夹具' });
+		await updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['夹具核对'], note: '夹具' });
 	}
 	const task = await bindTask(plan.id, 'develop', { worktreeId: TREE_ID });
 	writeRegistry([tree({ planId: plan.id, taskId: task.id })]);
 	const error = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: deps }),
 		'E_PLAN_RESOURCES',
 	);
 	assert.match(error.message, /unmerged/, error.message);
@@ -438,7 +447,7 @@ await ok('⑪ 残留会话：cancelled 任务的会话归档进 archive/（只 m
 		writeFileSync(join(sessionsDir, `${stamp}_s-fixture-1.jsonl${suffix}`), '{}', 'utf8');
 	}
 	writeRegistry([]);
-	const closed = await planStore.closePlan(plan.id, {
+	const closed = await closePlan(plan.id, {
 		outcome: 'cancelled',
 		reason: '放弃，但会话要归档',
 		by: 'main',
@@ -480,7 +489,7 @@ await ok('⑫ 远端缺凭据：落 blocked[].needs-credentials（不是静默�
 	// 再 close 一遍（新夹具）：仍然是 E_PLAN_RESOURCES，报文提示 cred_use。
 	const fresh = withCredsFailure();
 	const error = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: fresh }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '想收口', by: 'main', actorSessionId: 'web-main', resourceDeps: fresh }),
 		'E_PLAN_RESOURCES',
 	);
 	assert.match(error.message, /remote-skip/, error.message);

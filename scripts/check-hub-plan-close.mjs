@@ -10,7 +10,7 @@
  *  - 子计划没全终态时不许关父计划（E_PLAN_OPEN_CHILDREN）；
  *  - worker 只能关自己的子计划（顶层 / 别人的 → E_PLAN_FORBIDDEN）；
  *  - `owner=main` 的步骤：有证据 + 状态显式写过 → 派生 done，否则 pending；
- *  - rev 乐观锁：带的 rev 不符 → E_PLAN_STALE（报文给当前 rev），不带 rev 保持旧行为；
+ *  - rev 乐观锁：**必传**（K19）——不符 → E_PLAN_STALE（报文给当前 rev），缺了 → E_PLAN_REV_REQUIRED；
  *  - `[待关闭]` 判定与「只提一次」的收件箱提示（绝不自动关闭）；
  *  - 补录脚本默认 dry-run、需要 --write。
  */
@@ -38,6 +38,15 @@ process.env.PI_ARCHIVE_DIR = join(sandbox, 'archive');
 
 const derive = await import(join(root, 'server/hub/plan-derive.ts'));
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const planTree = await import(join(root, 'server/hub/plan-tree.ts'));
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
@@ -104,7 +113,7 @@ const readText = async (planId, sessionId = 'web-main') =>
 async function acceptAll(planId, evidence = ['主脑逐条核对']) {
 	const plan = await planStore.getPlan(planId);
 	for (const step of plan.steps) {
-		await planStore.updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence });
+		await updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence });
 	}
 	return planStore.getPlan(planId);
 }
@@ -120,7 +129,7 @@ async function liveGitPlan(goal, extra = {}) {
 		cleanup: ['分支已删'],
 	};
 	for (const step of plan.steps) {
-		await planStore.updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: evidence[step.id] });
+		await updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: evidence[step.id] });
 	}
 	return planStore.getPlan(plan.id);
 }
@@ -128,12 +137,12 @@ async function liveGitPlan(goal, extra = {}) {
 await ok('close 必填：outcome 必须合法，reason 不能空（E_PLAN_CLOSE）', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '必填校验', delivery: 'shared' });
 	const bad = await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'finished', reason: 'x', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(plan.id, { outcome: 'finished', reason: 'x', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_CLOSE',
 	);
 	assert.match(bad.message, /done \/ blocked \/ cancelled/, bad.message);
 	await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '   ', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(plan.id, { outcome: 'done', reason: '   ', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_CLOSE',
 	);
 	// 校验失败不能留下半截 close。
@@ -146,7 +155,7 @@ await ok('close 成功：outcome/derivedAtClose 都留痕，closed=true，rev +1
 	const before = plan.rev;
 	const derivedBefore = derive.planDerivedStatus(plan, new Map()).status;
 	assert.equal(derivedBefore, 'done', 'main 步骤有证据 + 显式 done 时计划派生 done');
-	const closed = await planStore.closePlan(plan.id, {
+	const closed = await closePlan(plan.id, {
 		outcome: 'done',
 		reason: 'PR 已合并，清理已完成',
 		evidence: ['PR #111', 'merge commit 0123456'],
@@ -178,14 +187,14 @@ await ok('close 成功：outcome/derivedAtClose 都留痕，closed=true，rev +1
 	assert.doesNotMatch(text, /\[待关闭\]/, '关了就不再提示待关闭');
 	// 重开也只读：再关一次是 E_PLAN_CLOSED。
 	await rejectionCode(
-		() => planStore.closePlan(plan.id, { outcome: 'cancelled', reason: 'x', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(plan.id, { outcome: 'cancelled', reason: 'x', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_CLOSED',
 	);
 });
 
 await ok('关闭后只读：update（含 note/acceptance/verify）→ E_PLAN_CLOSED', async () => {
 	const plan = await liveGitPlan('关闭后拒改');
-	await planStore.closePlan(plan.id, { outcome: 'done', reason: '收口', by: 'main', actorSessionId: 'web-main' });
+	await closePlan(plan.id, { outcome: 'done', reason: '收口', by: 'main', actorSessionId: 'web-main' });
 	for (const input of [
 		{ note: '事后补一句' },
 		{ step: 'develop', note: '事后补一句' },
@@ -194,7 +203,7 @@ await ok('关闭后只读：update（含 note/acceptance/verify）→ E_PLAN_CLO
 		{ step: 'develop', status: 'running' },
 		{ planStatus: 'active' },
 	]) {
-		const error = await rejectionCode(() => planStore.updatePlan(plan.id, input), 'E_PLAN_CLOSED');
+		const error = await rejectionCode(() => updatePlan(plan.id, input), 'E_PLAN_CLOSED');
 		assert.match(error.message, /关闭后一律只读/, error.message);
 	}
 	// 历史就是历史：磁盘上的记录值没被改成 running。
@@ -205,7 +214,7 @@ await ok('关闭后只读：update（含 note/acceptance/verify）→ E_PLAN_CLO
 
 await ok('冻结：已关闭计划不能再挂子计划（E_PLAN_CLOSED）', async () => {
 	const parent = await liveGitPlan('已关闭的父计划');
-	await planStore.closePlan(parent.id, { outcome: 'done', reason: '完成', by: 'main', actorSessionId: 'web-main' });
+	await closePlan(parent.id, { outcome: 'done', reason: '完成', by: 'main', actorSessionId: 'web-main' });
 	const error = await rejectionCode(
 		() =>
 			planStore.createPlan({
@@ -224,7 +233,7 @@ await ok('冻结：往已关闭的计划派任务 → E_PLAN_CLOSED（spawn 真�
 	const plan = await liveGitPlan('已关闭计划不能派活');
 	// 五步都 done 时 plan.status 已经是 done；关之前先确认一下，免得测的是 E_PLAN_STATE。
 	assert.equal(plan.status, 'done');
-	await planStore.closePlan(plan.id, { outcome: 'done', reason: '收口', by: 'main', actorSessionId: 'web-main' });
+	await closePlan(plan.id, { outcome: 'done', reason: '收口', by: 'main', actorSessionId: 'web-main' });
 	const error = await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
@@ -248,14 +257,14 @@ await ok('子计划没全终态时不许关父计划（E_PLAN_OPEN_CHILDREN）',
 		parentStepId: 'develop',
 	});
 	const error = await rejectionCode(
-		() => planStore.closePlan(parent.id, { outcome: 'done', reason: '父先关', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(parent.id, { outcome: 'done', reason: '父先关', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_OPEN_CHILDREN',
 	);
 	assert.match(error.message, new RegExp(child.id), error.message);
 	// 子计划先关（先补判断），父计划就能关。
 	await acceptAll(child.id);
-	await planStore.closePlan(child.id, { outcome: 'done', reason: '子做完了', by: 'main', actorSessionId: 'web-main' });
-	const closedParent = await planStore.closePlan(parent.id, {
+	await closePlan(child.id, { outcome: 'done', reason: '子做完了', by: 'main', actorSessionId: 'web-main' });
+	const closedParent = await closePlan(parent.id, {
 		outcome: 'done',
 		reason: '子计划已终态',
 		by: 'main',
@@ -268,7 +277,7 @@ await ok('worker 只能关自己的子计划：顶层 / 别人的 → E_PLAN_FOR
 	// 顶层计划：worker 不能关。
 	const top = await planStore.createPlan({ parentSessionId: 'web-main', goal: '顶层', delivery: 'shared' });
 	const error = await rejectionCode(
-		() => planStore.closePlan(top.id, { outcome: 'cancelled', reason: '不想干了', by: 'worker', actorSessionId: 's-work-1' }),
+		() => closePlan(top.id, { outcome: 'cancelled', reason: '不想干了', by: 'worker', actorSessionId: 's-work-1' }),
 		'E_PLAN_FORBIDDEN',
 	);
 	assert.match(error.message, /worker 只能关自己的子计划/, error.message);
@@ -290,12 +299,12 @@ await ok('worker 只能关自己的子计划：顶层 / 别人的 → E_PLAN_FOR
 		parentStepId: 'develop',
 	});
 	await rejectionCode(
-		() => planStore.closePlan(other.id, { outcome: 'done', reason: 'x', by: 'worker', actorSessionId: 's-work-1' }),
+		() => closePlan(other.id, { outcome: 'done', reason: 'x', by: 'worker', actorSessionId: 's-work-1' }),
 		'E_PLAN_FORBIDDEN',
 	);
 	// 关计划要求每一步都有判断：worker 关自己的子计划前也要有（它自己能写自己的计划）。
 	await acceptAll(own.id, ['worker 自查通过']);
-	const closed = await planStore.closePlan(own.id, {
+	const closed = await closePlan(own.id, {
 		outcome: 'cancelled',
 		reason: '子任务不需要了',
 		by: 'worker',
@@ -305,7 +314,7 @@ await ok('worker 只能关自己的子计划：顶层 / 别人的 → E_PLAN_FOR
 	assert.equal(closed.close.outcome, 'cancelled');
 	// 主脑关别人的计划也不行（工具层已经挡过一次，这里守 store）。
 	await rejectionCode(
-		() => planStore.closePlan(other.id, { outcome: 'done', reason: 'x', by: 'main', actorSessionId: 'web-main' }),
+		() => closePlan(other.id, { outcome: 'done', reason: 'x', by: 'main', actorSessionId: 'web-main' }),
 		'E_PLAN_FORBIDDEN',
 	);
 });
@@ -342,21 +351,25 @@ await ok('owner=main 步骤派生：只看判断（accepted → done，rejected 
 	);
 });
 
-await ok('rev 乐观锁：带的 rev 不符 → E_PLAN_STALE；不带 rev 保持旧行为', async () => {
+await ok('rev 乐观锁：rev 不符 → E_PLAN_STALE；缺 rev → E_PLAN_REV_REQUIRED（K19 不再「不带就跳过」）', async () => {
 	const plan = await liveGitPlan('乐观锁');
 	const rev = (await planStore.getPlan(plan.id)).rev;
-	const error = await rejectionCode(() => planStore.updatePlan(plan.id, { note: '并发写入', rev: rev + 99 }), 'E_PLAN_STALE');
+	const error = await rejectionCode(() => updatePlan(plan.id, { note: '并发写入', rev: rev + 99 }), 'E_PLAN_STALE');
 	assert.match(error.message, new RegExp(`rev=${rev}`), error.message);
 	assert.match(error.message, /hub_plan read/, error.message);
 	// 带对的 rev 能写，写完 rev+1。
-	const okPlan = await planStore.updatePlan(plan.id, { step: 'cleanup', note: '带 rev 写入', rev });
+	const okPlan = await updatePlan(plan.id, { step: 'cleanup', note: '带 rev 写入', rev });
 	assert.equal(okPlan.rev, rev + 1);
-	// 不带 rev：老调用方照旧能写（兼容），rev 照样 +1。
-	const legacy = await planStore.updatePlan(plan.id, { step: 'cleanup', note: '不带 rev' });
-	assert.equal(legacy.rev, rev + 2);
+	// 不带 rev：K19 起直接拒（上面这个 updatePlan 夹具会自动补 rev，所以这里走裸入口）。
+	const missing = await rejectionCode(
+		() => planStore.updatePlan(plan.id, { step: 'cleanup', note: '不带 rev' }),
+		'E_PLAN_REV_REQUIRED',
+	);
+	assert.match(missing.message, /hub_plan read/, missing.message);
+	assert.equal((await planStore.getPlan(plan.id)).rev, rev + 1, '被拒的写入不能推进 rev');
 	// read 输出里要能看到 rev。
 	const text = await readText(plan.id);
-	assert.match(text, new RegExp(`rev ${rev + 2}`), text);
+	assert.match(text, new RegExp(`rev ${rev + 1}`), text);
 });
 
 await ok('supersedes：只能指向已关闭的计划，树里只是 history 链接（不是子节点）', async () => {
@@ -376,7 +389,7 @@ await ok('supersedes：只能指向已关闭的计划，树里只是 history 链
 		'E_PLAN_SUPERSEDES',
 	);
 	const old = await liveGitPlan('旧计划');
-	await planStore.closePlan(old.id, { outcome: 'done', reason: '旧目标已完成', by: 'main', actorSessionId: 'web-main' });
+	await closePlan(old.id, { outcome: 'done', reason: '旧目标已完成', by: 'main', actorSessionId: 'web-main' });
 	const next = await planStore.createPlan({
 		parentSessionId: 'web-main',
 		goal: '新计划（接着干）',
@@ -408,7 +421,7 @@ await ok('[待关闭]：全部生效状态 done/skipped 且没关 → 提示；�
 	const tree = planTree.assemblePlanTree([plan], [], { includeDone: true });
 	assert.equal(tree.plans[0].needsClose, true);
 	// 关了就都不提示。
-	await planStore.closePlan(plan.id, { outcome: 'done', reason: '收口', by: 'main', actorSessionId: 'web-main' });
+	await closePlan(plan.id, { outcome: 'done', reason: '收口', by: 'main', actorSessionId: 'web-main' });
 	assert.doesNotMatch(await readText(plan.id), /\[待关闭\]/);
 	const closedTree = planTree.assemblePlanTree([await planStore.getPlan(plan.id)], [], { includeDone: true });
 	assert.equal(closedTree.plans[0].needsClose, false);

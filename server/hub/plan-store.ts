@@ -259,7 +259,7 @@ export interface HubPlan {
 	close: PlanClose | null;
 	/** 接替哪个**已关闭**的计划（历史链接，不是子计划：树里不当子节点）。 */
 	supersedesPlanId: string | null;
-	/** 乐观锁版本号：每次写盘 +1；`hub_plan update` 带 `rev` 时对不上就报 E_PLAN_STALE。 */
+	/** 乐观锁版本号：每次写盘 +1；`hub_plan update` / `close` 的 `rev` 对不上就报 E_PLAN_STALE。 */
 	rev: number;
 	/** 「已完成未关闭」提示只提一次的去重标记（绝不据此自动关闭）。 */
 	nudgeAt: number | null;
@@ -491,8 +491,11 @@ export interface UpdatePlanInput {
 	dropStep?: string;
 	/** 已停用：override 只保留读取兼容，传了就报 `E_PLAN_OVERRIDE`。 */
 	override?: unknown;
-	/** 乐观锁：带了就与磁盘 rev 对比，不符报 E_PLAN_STALE；不带保持旧行为。 */
-	rev?: number;
+	/**
+	 * 乐观锁：**必传**（K19）——与磁盘 rev 对比，不符报 `E_PLAN_STALE`，缺了报 `E_PLAN_REV_REQUIRED`。
+	 * 「不带就跳过校验」等于给并发写开后门：4 个并行 update 各读同一份快照，最后落盘的赢、其余静默丢。
+	 */
+	rev: number;
 }
 
 export interface ClosePlanInput {
@@ -503,7 +506,8 @@ export interface ClosePlanInput {
 	by?: PlanClosedBy;
 	/** 谁在调：`by=worker` / `by=main` 时用它判「是不是自己的计划」。 */
 	actorSessionId?: string | null;
-	rev?: number;
+	/** 乐观锁：**必传**，与 `update` 同一把锁（缺失 → `E_PLAN_REV_REQUIRED`，不符 → `E_PLAN_STALE`）。 */
+	rev: number;
 	now?: number;
 	/** 只报账不动手：列出会删 / 会跳过什么，不删任何东西、也不关计划。 */
 	dryRun?: boolean;
@@ -988,7 +992,15 @@ function enqueueWrite(work: () => Promise<void>): Promise<void> {
 	return next;
 }
 
-async function savePlan(plan: HubPlan): Promise<HubPlan> {
+/**
+ * 落盘。`expectedRev`（可选）是调用方**声明的基版本**：
+ *
+ * 乐观锁的校验在 `updatePlan` / `closePlan` 入口做一次，但「读快照 → 改 → 落盘」之间还有 await，
+ * 同一份 rev 可能被别的调用先写掉。所以真正不可绕过的校验必须在**串行化的写队列里**再做一次：
+ * 进队列时内存索引的 rev 已经变了 → 抛 `E_PLAN_STALE`（不是静默覆盖）。
+ * 没有这一步，「rev 必传」只能拦「没带 rev」，拦不住「4 个带同一个 rev 的并发写」（K19 现场）。
+ */
+async function savePlan(plan: HubPlan, expectedRev?: number): Promise<HubPlan> {
 	const snapshot: HubPlan = {
 		...plan,
 		// 每次写盘 rev +1：乐观锁靠它判断「你读到的版本是不是已经被别人改过」。
@@ -1012,6 +1024,17 @@ async function savePlan(plan: HubPlan): Promise<HubPlan> {
 		}),
 	};
 	await enqueueWrite(async () => {
+		// 读-改-写的竞态窗口：同一份 rev 的并发写只能有一个进到这里，其余在这里被拒。
+		if (expectedRev !== undefined) {
+			const live = index?.get(plan.id);
+			if (live && Math.trunc(Number(live.rev)) !== Math.trunc(expectedRev)) {
+				throw hubError(
+					'E_PLAN_STALE',
+					`计划 ${plan.id} 已被其他写入改过（你给的 rev=${Math.trunc(expectedRev)}，磁盘 rev=${live.rev}）；` +
+						'这次写入没落盘，先 hub_plan read 拿最新 rev 再改',
+				);
+			}
+		}
 		await mkdir(PLANS_DIR, { recursive: true });
 		const tmp = `${planPath(plan.id)}.${process.pid}.tmp`;
 		await writeFile(tmp, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
@@ -1338,18 +1361,32 @@ function recomputeStatus(plan: HubPlan): PlanStatus {
 	return 'active';
 }
 
-/** 乐观锁：带了 rev 就必须与当前一致（不带保持旧行为，兼容老调用方）。 */
-function assertRev(plan: HubPlan, rev: number | undefined): void {
-	if (rev === undefined || rev === null) return;
+/**
+ * 乐观锁（K19 起 `rev` **必传**）：返回这次写入声明的基版本，供落盘前再校验一次。
+ *
+ * 缺失不再「跳过校验」：那就是并发丢更新的入口——调用方各读同一份快照、各写各的，
+ * 最后落盘的那份赢，其余连错误都收不到（现场 4 个并行 update 只有 1 个落盘）。
+ * 所以缺 `rev` 直接拒，并把出路写进报文：先 `hub_plan read` 拿最新 rev 再改。
+ */
+function assertRev(plan: HubPlan, rev: number | undefined | null): number {
+	if (rev === undefined || rev === null) {
+		throw hubError(
+			'E_PLAN_REV_REQUIRED',
+			`改计划必须带 rev（乐观锁）：计划 ${plan.id} 当前 rev=${plan.rev}；` +
+				`先 hub_plan read plan=${plan.id} 拿最新 rev 再改（不带 rev 视为「不知道自己在改哪一版」，会静默覆盖别人的写入）`,
+		);
+	}
 	if (!Number.isFinite(Number(rev))) {
 		throw hubError('E_PLAN_STALE', `rev 必须是数字；计划 ${plan.id} 当前 rev=${plan.rev}`);
 	}
-	if (Math.trunc(Number(rev)) !== plan.rev) {
+	const expected = Math.trunc(Number(rev));
+	if (expected !== plan.rev) {
 		throw hubError(
 			'E_PLAN_STALE',
-			`计划 ${plan.id} 已被其他写入改过（磁盘 rev=${plan.rev}，你给的 rev=${Number(rev)}）；先 hub_plan read 拿最新 rev 再改`,
+			`计划 ${plan.id} 已被其他写入改过（磁盘 rev=${plan.rev}，你给的 rev=${expected}）；先 hub_plan read 拿最新 rev 再改`,
 		);
 	}
+	return expected;
 }
 
 /**
@@ -1593,7 +1630,8 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 			`override 已停用（P3）：旧记录保留读取兼容，但不再接受新写入；判断请用 acceptance=accepted|rejected。`,
 		);
 	}
-	assertRev(current, input.rev);
+	// rev 必传（K19）：返回声明的基版本，落盘前在写队列里再核一次。
+	const expectedRev = assertRev(current, input.rev);
 	const now = Date.now();
 	const plan: HubPlan = {
 		...current,
@@ -1726,7 +1764,7 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 	const synced = await syncProjection(plan);
 	// 计划级手写状态是旧通道（P3 只管步骤）：显式写了就以它为准，其余时候一律投影。
 	if (input.planStatus !== undefined) synced.status = input.planStatus;
-	return savePlan(synced);
+	return savePlan(synced, expectedRev);
 }
 
 /** 每步的进度投影（读路径用：`hub_plan read` 把 done / 跑 / 待验收计数摆出来）。 */
@@ -1775,7 +1813,8 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 			`计划 ${id} 已经关闭（${current.close?.outcome}）；关闭后只读，要接着干请新开计划并 supersedes 指过去`,
 		);
 	}
-	assertRev(current, input.rev);
+	// rev 必传（K19）：close 与 update 同一把锁，落盘前在写队列里再核一次。
+	const expectedRev = assertRev(current, input.rev);
 	if (!isPlanOutcome(input.outcome)) {
 		throw hubError('E_PLAN_CLOSE', `关闭计划要给 outcome（done / blocked / cancelled）：收到 ${String(input.outcome)}`);
 	}
@@ -1916,21 +1955,24 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 	// 事实快照必须来自进度层投影（`plan-progress.ts`），不许手填、也不许拿记录状态冒充。
 	// 用 `draft`：cleanup 步按事实记的 waived 也要算进去，否则关闭那一刻的进度会停在 idle。
 	const derivedAtClose = await progressOfPlan(draft);
-	return savePlan({
-		...current,
-		steps,
-		judgments: planJudgments,
-		close: {
-			outcome: input.outcome,
-			reason,
-			evidence: stringList(input.evidence, 20, 300),
-			derivedAtClose,
-			cleanup,
-			by,
-			at: now,
+	return savePlan(
+		{
+			...current,
+			steps,
+			judgments: planJudgments,
+			close: {
+				outcome: input.outcome,
+				reason,
+				evidence: stringList(input.evidence, 20, 300),
+				derivedAtClose,
+				cleanup,
+				by,
+				at: now,
+			},
+			updatedAt: now,
 		},
-		updatedAt: now,
-	});
+		expectedRev,
+	);
 }
 
 /**

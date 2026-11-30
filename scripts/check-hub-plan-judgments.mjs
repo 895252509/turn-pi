@@ -32,6 +32,15 @@ process.env.PI_HUB_DIR = hubDir;
 
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const derive = await import(join(root, 'server/hub/plan-derive.ts'));
 const { createHubTools } = await import(join(root, 'server/hub-tools.ts'));
 
@@ -85,9 +94,9 @@ await ok('① 连续三次判断（accepted → rejected → accepted）：judgm
 	judgePlanId = plan.id;
 	assert.deepEqual(plan.steps.find((step) => step.id === 'develop').judgments, [], '新计划没有判断记录');
 
-	await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['commit abc1234'] });
-	await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '测试没跑' });
-	const judged = await planStore.updatePlan(plan.id, {
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['commit abc1234'] });
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '测试没跑' });
+	const judged = await updatePlan(plan.id, {
 		step: 'develop',
 		acceptance: 'accepted',
 		evidence: ['commit abc1234', 'node scripts/check-hub-plan-judgments.mjs'],
@@ -114,7 +123,7 @@ await ok('① 连续三次判断（accepted → rejected → accepted）：judgm
 await ok('② waived 不给 reason → E_PLAN_WAIVED_REASON（且不写入判断）', async () => {
 	const before = await stepOf(judgePlanId, 'accept');
 	const error = await rejectionCode(
-		() => planStore.updatePlan(judgePlanId, { step: 'accept', acceptance: 'waived' }),
+		() => updatePlan(judgePlanId, { step: 'accept', acceptance: 'waived' }),
 		'E_PLAN_WAIVED_REASON',
 	);
 	assert.match(String(error.message), /waived 必须说明为什么不做/, `报文要说清原因必填：${error.message}`);
@@ -124,7 +133,7 @@ await ok('② waived 不给 reason → E_PLAN_WAIVED_REASON（且不写入判断
 
 /* ③ waived 给 reason → 该步生效状态 skipped，计划可 close */
 await ok('③ waived + reason → 该步生效状态 skipped，计划可以 close', async () => {
-	const waived = await planStore.updatePlan(judgePlanId, {
+	const waived = await updatePlan(judgePlanId, {
 		step: 'accept',
 		acceptance: 'waived',
 		reason: '这次只出代码，不做人工验收',
@@ -142,7 +151,7 @@ await ok('③ waived + reason → 该步生效状态 skipped，计划可以 clos
 	assert.equal(derived.status, 'done', 'develop accepted + accept waived → 计划 done');
 	assert.equal(derive.planNeedsClose([...derived.steps.values()].map((item) => item.status)), true);
 
-	const closed = await planStore.closePlan(judgePlanId, {
+	const closed = await closePlan(judgePlanId, {
 		outcome: 'done',
 		reason: '代码已交付，人工验收决定不做',
 		by: 'main',
@@ -200,7 +209,7 @@ await ok('④ 老计划（只有 acceptance）读时补一条 by=migrated，effe
 	assert.equal(planStore.effectiveAcceptance(legacy, 'develop').state, 'accepted', '与原来的 acceptance 一致');
 
 	// 下次写入自然落新形态（不再只有 acceptance）。
-	await planStore.updatePlan(id, { step: 'develop', note: '写一笔触发落盘' });
+	await updatePlan(id, { step: 'develop', note: '写一笔触发落盘' });
 	const reloaded = JSON.parse(
 		await (await import('node:fs/promises')).readFile(join(plansDir, `${id}.json`), 'utf8'),
 	);
@@ -219,7 +228,7 @@ await ok('⑤ 全 waived 的步骤派生进 derivePlanStatus → 计划 done', a
 		],
 	});
 	for (const stepId of ['develop', 'cleanup']) {
-		await planStore.updatePlan(plan.id, {
+		await updatePlan(plan.id, {
 			step: stepId,
 			acceptance: 'waived',
 			reason: '需求取消，两步都不做',
@@ -257,8 +266,8 @@ await ok('⑥ 判断不改变事实层：task.history 一字不动（反向断�
 	await taskStore.transition(task.id, 'running');
 	const before = JSON.stringify((await taskStore.getTask(task.id)).history);
 
-	await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '测试没跑' });
-	await planStore.updatePlan(plan.id, {
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '测试没跑' });
+	await updatePlan(plan.id, {
 		step: 'develop',
 		acceptance: 'accepted',
 		evidence: ['node scripts/check-hub-plan-judgments.mjs'],
