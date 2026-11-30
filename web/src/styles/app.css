@@ -70,7 +70,11 @@ body {
 	 * 没有再退回动态视口单位。桌面端 visualViewport 与窗口一致，不受影响。 */
 	height: 100vh;
 	height: 100dvh;
-	height: var(--app-height, 100dvh);
+	/* --app-height 是 JS 写进来的可视高度，可能比当前动态视口大（写完之后地址栏
+	 * 又弹回来、或浏览器只认 100vh）。它一大，.app 就比布局视口高，body 被撑出
+	 * 一截；过去只靠 `html, body { overflow: hidden }` 把那一截裁掉。这里直接封顶：
+	 * 应用永远不超过可视视口，页面级纵向滚动在算术上就不可能发生。 */
+	height: min(var(--app-height, 100dvh), 100dvh);
 	overflow: hidden;
 }
 /* 右栏收起 */
@@ -2702,16 +2706,18 @@ body.drawer-open { overflow: hidden; }
 	.rail .rail-collapse { display: none; }
 	.only-mobile { display: grid; }
 
-	/* 左右两栏变成抽屉 */
+	/* 左右两栏变成抽屉。高度跟 .app 用同一个来源（可视视口）：
+	 * top:0;bottom:0 贴的是布局视口，iOS 工具栏可见时抽屉底部（设置入口 /
+	 * 文件操作条）会被工具栏盖掉，差出一个工具栏的高度。 */
 	.rail, .panel {
-		position: fixed; top: 0; bottom: 0; z-index: 30;
+		position: fixed; top: 0; height: var(--app-height, 100dvh); z-index: 30;
 		background: var(--panel);
 		transition: transform 0.22s ease;
 		will-change: transform;
 		padding-bottom: calc(16px + env(safe-area-inset-bottom));
 	}
 	.panel {
-		right: 0; left: auto; width: 100vw; border-left: 1px solid var(--line);
+		right: 0; left: auto; width: 100%; border-left: 1px solid var(--line);
 		transform: translateX(101%);
 		padding-top: 0;
 	}
@@ -2780,6 +2786,8 @@ body.drawer-open { overflow: hidden; }
 	.session-group-add { width: 30px; height: 30px; }
 	.session-title { font-size: 13.5px; }
 	.rail-section input, .select { font-size: 16px; padding: 9px 10px; }
+	/* 同上：定时任务的数字输入框原本 12px，iOS 聚焦会放大页面 */
+	.job-input-wrap input { font-size: 16px; }
 	/* 长按搜索框聚焦后左右图标会挡住文字，把内边距吃回去 */
 	.session-search input { padding-left: 26px; padding-right: 26px; }
 	.session-search-clear { width: 24px; height: 24px; }

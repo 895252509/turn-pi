@@ -4017,7 +4017,7 @@ assert(
 	'下载按钮有触屏常显样式',
 );
 const appCss = readFileSync(`${WEB}/src/styles/app.css`, 'utf8');
-assert(/\.app\s*\{[^}]*height:\s*var\(--app-height, 100dvh\)/s.test(appCss), '应用高度优先用可见视口，避开地址栏');
+assert(/height:\s*100dvh;/.test(appCss) && /height:\s*min\(var\(--app-height, 100dvh\), 100dvh\)/.test(appCss), '应用高度优先用可见视口，避开地址栏；并用 100dvh 封顶（量到的可视高度比视口大时不许把 body 撑高）');
 const narrowGridRules = appCss.match(/@media \(max-width: 1439px\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
 assert(
 	narrowGridRules.includes('calc(var(--ctx-w, 220px) * var(--ctx-f))'),
