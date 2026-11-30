@@ -4108,6 +4108,51 @@ for (const instance of stackSources) {
 		expiresAt: Date.now() + 120000,
 	});
 }
+// ---------- 移动端双向滚动条 / 新 plan 语义（静态断言）----------
+// 背景：`.messages` / `.hub-view` 这些纵向滚动容器只有 overflow-y:auto，
+// 按 CSS 规则 overflow-x 会算成 auto —— 任何比容器宽的子元素都会让它们变成「纵横双向滚动」。
+// 所以这里守两件事：① 内容自身必须能收敛（图片封顶 / 长 token 可断行）；② 该自己横滚的容器不许被禁掉。
+const appCssScroll = readFileSync(`${WEB}/src/styles/app.css`, 'utf8');
+const hubCssScroll = readFileSync(`${WEB}/src/styles/hub.css`, 'utf8');
+assert(
+	/\.msg \.body img\s*\{[^}]*max-width:\s*100%/s.test(appCssScroll),
+	'消息里的图片宽度封顶（否则一张宽截图就把 .messages 撑成双向滚动）',
+);
+assert(
+	/\.msg \.body pre\s*\{[^}]*overflow-x:\s*auto/s.test(appCssScroll),
+	'代码块仍在自己容器里横滚（修滚动条不能把它一起禁掉）',
+);
+assert(
+	/\.msg \.body table\s*\{[^}]*overflow-x:\s*auto/s.test(appCssScroll),
+	'表格仍在自己容器里横滚（修滚动条不能把它一起禁掉）',
+);
+assert(
+	/\.hub-decision-details\s*\{[^}]*overflow-wrap:\s*anywhere/s.test(hubCssScroll),
+	'决策卡的补充说明能断开长 token（否则 .hub-view 会双向滚动）',
+);
+assert(
+	/\.hub-plan-step-title strong\s*\{[^}]*overflow-wrap:\s*anywhere/s.test(hubCssScroll),
+	'计划步骤标题能断开长 token（命令 / 路径 / URL）',
+);
+// 新 plan 语义：光改类型不算，页面上得有对应的文字，否则“看得到”就是空的。
+const hubViewSource = readFileSync(`${WEB}/src/components/HubView.tsx`, 'utf8');
+assert(
+	hubViewSource.includes('judgmentCountText') && hubViewSource.includes('判过 '),
+	'计划步骤显示判断条数（1 条记录 / 判过 N 次）',
+);
+assert(
+	hubViewSource.includes("waived: '已豁免'") && hubViewSource.includes('→ 跳过'),
+	'waived 第三态可见，并标出它投影成 skipped',
+);
+assert(
+	hubViewSource.includes('已移除') && hubViewSource.includes('不计入进度'),
+	'已移除的步划掉并写明不计入进度',
+);
+assert(
+	hubViewSource.includes('结构变更') && hubViewSource.includes('清理快照'),
+	'structureLog 与 close 清理快照可见',
+);
+
 const buildErrors = errors.length;
 console.log(`\n${buildErrors ? `${buildErrors} failure(s)` : 'all checks passed'}`);
 process.exit(buildErrors ? 1 : 0);
