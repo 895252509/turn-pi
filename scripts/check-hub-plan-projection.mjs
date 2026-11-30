@@ -33,6 +33,15 @@ process.env.PI_HUB_DIR = hubDir;
 
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const derive = await import(join(root, 'server/hub/plan-derive.ts'));
 const planTree = await import(join(root, 'server/hub/plan-tree.ts'));
 const reconcile = await import(join(root, 'server/hub/reconcile.ts'));
@@ -112,7 +121,7 @@ await ok('复现：spawn 只写任务侧归属（step.taskIds 为空）→ 读�
 	assert.equal(derive.deriveStepStatus({ id: 'develop', taskIds: [] }, statuses, index), 'running', '派生 running');
 
 	// 写一笔 note 触发 syncProjection：落盘的记录值也得是 running（不是 pending）。
-	const synced = await planStore.updatePlan(plan.id, { step: 'develop', note: '同步一次投影' });
+	const synced = await updatePlan(plan.id, { step: 'develop', note: '同步一次投影' });
 	assert.equal(synced.steps.find((step) => step.id === 'develop').status, 'running', '记录值 = 派生值');
 });
 
@@ -177,7 +186,7 @@ await ok('任务做完 + 判 accepted：步骤 done、计数 done 1、对不上�
 	let progress = await planStore.planStepProgress(plan);
 	assert.equal(progress.get('develop').phase, 'settled');
 	assert.equal(progress.get('develop').counts.done, 1, 'done 1');
-	const judged = await planStore.updatePlan(boundPlanId, {
+	const judged = await updatePlan(boundPlanId, {
 		step: 'develop',
 		acceptance: 'accepted',
 		evidence: ['commit abc1234'],
@@ -203,7 +212,7 @@ await ok('显式 taskIds 优先：任务侧扫描不会把别的任务塞进这�
 	const alsoSaysDevelop = await newTask(plan.id, 'develop', '任务侧也说在 develop');
 	await taskStore.transition(explicit.id, 'running');
 	await taskStore.transition(alsoSaysDevelop.id, 'running');
-	await planStore.updatePlan(plan.id, { step: 'develop', taskId: explicit.id });
+	await updatePlan(plan.id, { step: 'develop', taskId: explicit.id });
 
 	const stored = await planStore.getPlan(plan.id);
 	const step = stored.steps.find((item) => item.id === 'develop');
@@ -230,7 +239,7 @@ await ok('单步计划：taskIds 事后写入 → 只算一次', async () => {
 	await taskStore.transition(task.id, 'running');
 	await taskStore.transition(task.id, 'done');
 	// spawn 的第二笔写：任务 id 出来后绑进 taskIds。
-	await planStore.updatePlan(adhoc.id, { step: 'task', taskId: task.id });
+	await updatePlan(adhoc.id, { step: 'task', taskId: task.id });
 
 	const stored = await planStore.getPlan(adhoc.id);
 	assert.equal(stored.adhoc, false, '新计划不再带 adhoc 标记（退役）');
@@ -262,8 +271,8 @@ await ok('已关闭计划：只读，投影照常可读（taskIds 仍空也按�
 	const task = await newTask(plan.id, 'develop', '干完就关');
 	await taskStore.transition(task.id, 'running');
 	await taskStore.transition(task.id, 'done');
-	await planStore.updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['commit abc1234'] });
-	const closed = await planStore.closePlan(plan.id, {
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['commit abc1234'] });
+	const closed = await closePlan(plan.id, {
 		outcome: 'done',
 		reason: '干完了并验收',
 		by: 'main',
@@ -288,7 +297,7 @@ await ok('已关闭计划：只读，投影照常可读（taskIds 仍空也按�
 	assert.deepEqual(node.steps[0].tasks.map((item) => item.id), [task.id]);
 
 	// 只读：写入仍然被拒。
-	await rejectionCode(() => planStore.updatePlan(plan.id, { step: 'develop', note: '改' }), 'E_PLAN_CLOSED');
+	await rejectionCode(() => updatePlan(plan.id, { step: 'develop', note: '改' }), 'E_PLAN_CLOSED');
 });
 
 rmSync(sandbox, { recursive: true, force: true });

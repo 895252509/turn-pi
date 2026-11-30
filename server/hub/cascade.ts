@@ -14,7 +14,7 @@
  * 开关：`PI_HUB_CANCEL_CASCADE=0` 关掉（默认开），关掉时只取消根任务，行为回到 P2d2 之前。
  */
 import { appendInbox } from './inbox.ts';
-import { defaultMaxDepth, isPlanClosed, listPlans, updatePlan } from './plan-store.ts';
+import { defaultMaxDepth, getPlan, isPlanClosed, listPlans, updatePlan } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
 import { listTasks, transition } from './task-store.ts';
 import type { Task, TaskStatus } from './task-store.ts';
@@ -208,13 +208,16 @@ async function notePlanCascade(
 	context: { root: Task; reason: string; total: number; ids: string[]; stopped: string[]; maxDepth: number },
 ): Promise<void> {
 	const marker = `[cancel-cascade:${context.root.id}]`;
-	if (plan.steps.some((step) => step.note.includes(marker))) return;
-	if (isPlanClosed(plan)) {
+	// K19 起 `updatePlan` 的 `rev` 必传：写之前重读一次（`hub_plan read` 的程序等价物），
+	// 别拿 `listPlans` 的那份快照去写——它可能已经被别人的写入超过，旧 rev 只会报 E_PLAN_STALE。
+	const fresh = (await getPlan(plan.id).catch(() => undefined)) ?? plan;
+	if (fresh.steps.some((step) => step.note.includes(marker))) return;
+	if (isPlanClosed(fresh)) {
 		warn(`计划 ${plan.id} 已关闭（只读）：级联 note 不写`);
 		return;
 	}
 	const step =
-		plan.steps.find((item) => item.taskIds.some((id) => context.ids.includes(id))) ?? plan.steps[0];
+		fresh.steps.find((item) => item.taskIds.some((id) => context.ids.includes(id))) ?? fresh.steps[0];
 	if (!step) return;
 	const lines = [
 		`${marker} 上游任务 ${context.root.id} 已取消（${context.reason}），其下 ${context.total} 个任务已级联取消`,
@@ -225,9 +228,10 @@ async function notePlanCascade(
 		'子计划未自动关闭：是否 close 请自己判断（关闭是判断，不是系统动作）。',
 	].filter(Boolean);
 	try {
-		await updatePlan(plan.id, {
+		await updatePlan(fresh.id, {
 			step: step.id,
 			note: clip([step.note.trim(), ...lines].filter(Boolean).join('\n'), 1000),
+			rev: fresh.rev,
 		});
 	} catch (error) {
 		warn(`计划 ${plan.id} 的级联 note 没写进去：${errorText(error)}`);

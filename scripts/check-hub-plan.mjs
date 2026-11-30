@@ -27,6 +27,15 @@ process.env.PI_HUB_MAX_CHILDREN = '9';
 
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await hubPlans.getPlan(id)).rev;
+const updatePlan = async (id, input) => hubPlans.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => hubPlans.closePlan(id, { rev: await revOf(id), ...input });
+
 const hubDerive = await import(join(root, 'server/hub/plan-derive.ts'));
 const hubReconcile = await import(join(root, 'server/hub/reconcile.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
@@ -130,18 +139,18 @@ await ok('合并冲突回退：merge 判 rejected 时计划 blocked，改判 acc
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '冲突回退', delivery: 'git' });
 	// 判断层：主脑逐个下判断（状态是投影，不再手写）。
 	for (const step of ['dispatch', 'develop', 'accept', 'cleanup']) {
-		await hubPlans.updatePlan(plan.id, { step, acceptance: 'accepted', evidence: ['commit abc1234'] });
+		await updatePlan(plan.id, { step, acceptance: 'accepted', evidence: ['commit abc1234'] });
 	}
 	// reject 必须写 reason：不写就等于「你不行，但我不说为什么」。
-	await rejectionCode(() => hubPlans.updatePlan(plan.id, { step: 'merge', acceptance: 'rejected' }), 'E_PLAN_ACCEPTANCE');
-	const blocked = await hubPlans.updatePlan(plan.id, {
+	await rejectionCode(() => updatePlan(plan.id, { step: 'merge', acceptance: 'rejected' }), 'E_PLAN_ACCEPTANCE');
+	const blocked = await updatePlan(plan.id, {
 		step: 'merge',
 		acceptance: 'rejected',
 		reason: 'PR 冲突待解',
 	});
 	assert.equal(blocked.steps.find((step) => step.id === 'merge').status, 'blocked');
 	assert.equal(blocked.status, 'blocked', '没有进行中的步骤时，blocked 步骤让计划 blocked');
-	const reopened = await hubPlans.updatePlan(plan.id, {
+	const reopened = await updatePlan(plan.id, {
 		step: 'merge',
 		acceptance: 'accepted',
 		evidence: ['merge commit 0123456789abcdef0123456789abcdef01234567'],
@@ -171,8 +180,9 @@ await ok('hub_plan 工具：只有主脑能建，create/update/read 都能用', 
 	const read = await planTool.execute('x', { op: 'read', plan: planId });
 	assert.match(read.content[0].text, /develop/);
 	// 状态是投影：工具不再接 status（store 报 E_PLAN_DERIVED，不悄悄忽略）。
+	const beforeRev = (await hubPlans.getPlan(planId)).rev;
 	await assert.rejects(
-		() => planTool.execute('x', { op: 'update', plan: planId, step: 'develop', status: 'running' }),
+		() => planTool.execute('x', { op: 'update', plan: planId, step: 'develop', status: 'running', rev: beforeRev }),
 		/E_PLAN_DERIVED|步骤状态不可手写/,
 	);
 	const updated = await planTool.execute('x', {
@@ -182,6 +192,8 @@ await ok('hub_plan 工具：只有主脑能建，create/update/read 都能用', 
 		acceptance: 'accepted',
 		reason: '代码看过没问题',
 		evidence: ['commit abc1234'],
+		// K19：update 必须带 rev（先 read 拿最新 rev）。
+		rev: beforeRev,
 	});
 	assert.match(updated.content[0].text, /判断：accepted/, updated.content[0].text);
 	const denied = createHubTools({ sessionId: 's-worker', cardKind: 'domain', agentId: 'agent-dev' }).find(
@@ -210,7 +222,7 @@ await ok('计划更新：主脑只写 taskId / evidence / 判断，状态由任�
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '更新', delivery: 'git' });
 	const task = await hubStore.createTask({ goal: '干活', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
 	await hubStore.transition(task.id, 'running');
-	const running = await hubPlans.updatePlan(plan.id, {
+	const running = await updatePlan(plan.id, {
 		step: 'develop',
 		taskId: task.id,
 		evidence: ['commit abc123'],
@@ -223,7 +235,7 @@ await ok('计划更新：主脑只写 taskId / evidence / 判断，状态由任�
 	await hubStore.transition(task.id, 'done');
 	for (const step of running.steps) {
 		// develop / merge 判 accepted 要带可核对的东西（E_PLAN_EVIDENCE）。
-		await hubPlans.updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['commit abc1234'] });
+		await updatePlan(plan.id, { step: step.id, acceptance: 'accepted', evidence: ['commit abc1234'] });
 	}
 	const done = await hubPlans.getPlan(plan.id);
 	assert.equal(done.steps.find((step) => step.id === 'develop').status, 'done', '任务 done + 判断 accepted → done');
@@ -254,10 +266,10 @@ await ok('非法计划：空目标 / shared 带 merge / 未知依赖 / 未知步
 		'E_PLAN_STEP',
 	);
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: 'x', delivery: 'git' });
-	await rejectionCode(() => hubPlans.updatePlan(plan.id, { step: 'nope', note: 'x' }), 'E_PLAN_STEP_NOT_FOUND');
-	await rejectionCode(() => hubPlans.updatePlan(plan.id, { note: 'x' }), 'E_PLAN_STEP');
+	await rejectionCode(() => updatePlan(plan.id, { step: 'nope', note: 'x' }), 'E_PLAN_STEP_NOT_FOUND');
+	await rejectionCode(() => updatePlan(plan.id, { note: 'x' }), 'E_PLAN_STEP');
 	// 状态不可手写：无论带不带 step 都是 E_PLAN_DERIVED。
-	await rejectionCode(() => hubPlans.updatePlan(plan.id, { status: 'done' }), 'E_PLAN_DERIVED');
+	await rejectionCode(() => updatePlan(plan.id, { status: 'done' }), 'E_PLAN_DERIVED');
 });
 
 await ok('派活绑定 plan：task 带字段，但计划本身不被 spawn 自动改写', async () => {
@@ -368,7 +380,7 @@ await ok('report 不改计划；accept 只写判断（不绑任务、不手写�
 		caller,
 	);
 	// 主脑显式绑定任务 + 证据；之后计划只读事实，不再手写状态。
-	await hubPlans.updatePlan(plan.id, { step: 'develop', taskId: result.taskId, evidence: ['report: 写完了'] });
+	await updatePlan(plan.id, { step: 'develop', taskId: result.taskId, evidence: ['report: 写完了'] });
 	await hubSpawn.reportTask(
 		{ outcome: 'done', did: '写完了', how: 'read + report', pitfalls: [], tools: ['read'] },
 		{ sessionId: result.sessionId, taskId: result.taskId },
@@ -438,7 +450,7 @@ await ok('绑定校验：缺 stepId 一次报清（不再自动补）/ 工作流
 			),
 		'E_PLAN_STAGE',
 	);
-	await hubPlans.updatePlan(plan.id, { planStatus: 'done' });
+	await updatePlan(plan.id, { planStatus: 'done' });
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
@@ -508,15 +520,15 @@ await ok('计划与任务对账：step 说 awaiting_accept、任务还在 runnin
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '对账', delivery: 'git' });
 	const task = await hubStore.createTask({ goal: '还在干', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
 	await hubStore.transition(task.id, 'running');
-	await hubPlans.updatePlan(plan.id, { step: 'develop', taskId: task.id });
+	await updatePlan(plan.id, { step: 'develop', taskId: task.id });
 	await hubStore.transition(task.id, 'reported');
 	// 交卷时盘上的投影是 awaiting_accept；主脑打回让任务回 running，盘还没来得及刷。
-	await hubPlans.updatePlan(plan.id, { step: 'develop', note: '等验收' });
+	await updatePlan(plan.id, { step: 'develop', note: '等验收' });
 	await hubStore.transition(task.id, 'running');
 	const diff = await hubReconcile.planDivergence(await hubPlans.getPlan(plan.id));
 	assert.ok(diff.some((line) => /awaiting_accept/.test(line) && /running/.test(line)), diff.join('|'));
 	await hubStore.transition(task.id, 'reported');
-	await hubPlans.updatePlan(plan.id, { step: 'develop', note: '重新交卷' });
+	await updatePlan(plan.id, { step: 'develop', note: '重新交卷' });
 	const after = await hubReconcile.planDivergence(await hubPlans.getPlan(plan.id));
 	assert.equal(after.length, 0, after.join('|'));
 	await cleanup(task.id);

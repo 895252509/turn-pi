@@ -38,6 +38,15 @@ const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
 const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await hubPlans.getPlan(id)).rev;
+const updatePlan = async (id, input) => hubPlans.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => hubPlans.closePlan(id, { rev: await revOf(id), ...input });
+
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 
@@ -274,7 +283,7 @@ await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async ()
 	await hubSpawn.reportTask({ outcome: 'done', did: '完成' }, { sessionId: 's-accept-11', taskId: task.id });
 	assert.equal((await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' })).status, 'done');
 
-	const failing = await hubPlans.updatePlan(plan.id, { step: 'develop', verify: 'exit 1' });
+	const failing = await updatePlan(plan.id, { step: 'develop', verify: 'exit 1' });
 	const second = await runningTask('验证失败', 's-accept-12');
 	await hubStore.patchTask(second.id, { planId: failing.id, stepId: 'develop', delivery: 'shared' });
 	await hubSpawn.reportTask({ outcome: 'done', did: '完成' }, { sessionId: 's-accept-12', taskId: second.id });

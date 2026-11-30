@@ -34,6 +34,15 @@ process.env.PI_HUB_PLAN_MAX_FANOUT = '2';
 
 const derive = await import(join(root, 'server/hub/plan-derive.ts'));
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const planTree = await import(join(root, 'server/hub/plan-tree.ts'));
 const worktreeStore = await import(join(root, 'server/worktrees.ts'));
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
@@ -186,7 +195,7 @@ await ok('旧数据兼容：只有 taskId / 缺 rootPlanId / 缺 context 都能�
 	assert.equal(plan.template, null);
 
 	// 写入只写 taskIds：磁盘上不能残留旧字段。
-	await planStore.updatePlan(plan.id, { step: 'develop', taskId: 't-def-5678' });
+	await updatePlan(plan.id, { step: 'develop', taskId: 't-def-5678' });
 	const raw = JSON.parse(readFileSync(join(plansDir, 'p-old-0001.json'), 'utf8'));
 	assert.deepEqual(raw.steps[0].taskIds, ['t-def-5678']);
 	assert.equal(Object.hasOwn(raw.steps[0], 'taskId'), false, '写盘只写 taskIds');
@@ -435,10 +444,10 @@ await ok('hub_plan read：记录值 / 派生值并排，override 失效显式标
 		parent: { sessionId: 'web-main' },
 	});
 	await taskStore.transition(task.id, 'running');
-	await planStore.updatePlan(plan.id, { step: 'develop', taskId: task.id });
+	await updatePlan(plan.id, { step: 'develop', taskId: task.id });
 	// 交卷时盘上的投影是 awaiting_accept；主脑打回把任务改回 running，盘还没刷 → 两边并排。
 	await taskStore.transition(task.id, 'reported');
-	await planStore.updatePlan(plan.id, { step: 'develop', note: '等验收' });
+	await updatePlan(plan.id, { step: 'develop', note: '等验收' });
 	await taskStore.transition(task.id, 'running');
 	const tool = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator', agentId: 'main' }).find(
 		(item) => item.name === 'hub_plan',

@@ -33,6 +33,15 @@ process.env.PI_HUB_PLAN_MAX_DEPTH = '2';
 process.env.PI_HUB_PLAN_MAX_FANOUT = '2';
 
 const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+
+/**
+ * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
+ * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
+ */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
 const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 
 const failures = [];
@@ -75,7 +84,7 @@ const bindTask = (planId, stepId = 'develop') =>
 async function acceptAll(planId) {
 	const plan = await planStore.getPlan(planId);
 	for (const step of plan.steps) {
-		await planStore.updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence: [`核对过 ${step.id}`] });
+		await updatePlan(planId, { step: step.id, acceptance: 'accepted', evidence: [`核对过 ${step.id}`] });
 	}
 }
 
@@ -166,7 +175,7 @@ await ok('退役前的 adhoc 计划不能加 step（E_PLAN_ADHOC_LOCKED，只读
 	await planStore.loadPlans();
 	assert.equal((await planStore.getPlan(adhoc.id)).adhoc, true, '读兼容：老字段认得出来');
 	const rejected = await rejectionCode(
-		() => planStore.updatePlan(adhoc.id, { steps: [{ title: '再长一步', kind: 'verify', owner: 'main' }] }),
+		() => updatePlan(adhoc.id, { steps: [{ title: '再长一步', kind: 'verify', owner: 'main' }] }),
 		'E_PLAN_ADHOC_LOCKED',
 	);
 	assert.match(rejected.message, /adhoc 计划.*不能加步骤/, rejected.message);
@@ -174,13 +183,13 @@ await ok('退役前的 adhoc 计划不能加 step（E_PLAN_ADHOC_LOCKED，只读
 	assert.equal((await planStore.getPlan(adhoc.id)).steps.length, 1, '被拒的追加不能留下半截步骤');
 
 	// 判断 / 证据 / note 不是结构增长，照旧可写；关计划也不受影响。
-	await planStore.updatePlan(adhoc.id, {
+	await updatePlan(adhoc.id, {
 		step: 'task',
 		acceptance: 'accepted',
 		reason: 'ad-hoc 任务已收口',
 		note: '证据：t-xxx done',
 	});
-	const closed = await planStore.closePlan(adhoc.id, {
+	const closed = await closePlan(adhoc.id, {
 		outcome: 'done',
 		reason: 'ad-hoc 任务已收口',
 		by: 'main',
@@ -190,7 +199,7 @@ await ok('退役前的 adhoc 计划不能加 step（E_PLAN_ADHOC_LOCKED，只读
 
 	// 非 adhoc 计划仍可追加：新 id 不撞已有的，且能 dependsOn 已有步骤。
 	const normal = await planStore.createPlan({ parentSessionId: 'web-main', goal: '正常计划可以长', delivery: 'shared' });
-	const grown = await planStore.updatePlan(normal.id, {
+	const grown = await updatePlan(normal.id, {
 		steps: [{ title: '补一次核对', kind: 'verify', owner: 'main', dependsOn: ['develop'] }],
 	});
 	assert.equal(grown.steps.length, normal.steps.length + 1);
@@ -219,7 +228,7 @@ await ok('深度超限 E_PLAN_DEPTH / 扇出超限 E_PLAN_FANOUT / 父计划已�
 	// 父计划关闭后不许再挂子计划。
 	const closedParent = await makeParent('已关闭的父计划');
 	await acceptAll(closedParent.id);
-	await planStore.closePlan(closedParent.id, {
+	await closePlan(closedParent.id, {
 		outcome: 'done',
 		reason: '父计划已经收口',
 		by: 'main',
@@ -238,7 +247,7 @@ await ok('父计划有未终态子计划时关父：E_PLAN_OPEN_CHILDREN（关�
 	await acceptAll(parent.id);
 	const blocked = await rejectionCode(
 		() =>
-			planStore.closePlan(parent.id, {
+			closePlan(parent.id, {
 				outcome: 'done',
 				reason: '父计划想先收口',
 				by: 'main',
@@ -249,13 +258,13 @@ await ok('父计划有未终态子计划时关父：E_PLAN_OPEN_CHILDREN（关�
 	assert.match(blocked.message, new RegExp(child.id), blocked.message);
 
 	await acceptAll(child.id);
-	await planStore.closePlan(child.id, {
+	await closePlan(child.id, {
 		outcome: 'done',
 		reason: '子计划已经收口',
 		by: 'main',
 		actorSessionId: 'web-main',
 	});
-	const closed = await planStore.closePlan(parent.id, {
+	const closed = await closePlan(parent.id, {
 		outcome: 'done',
 		reason: '子计划都终态了',
 		by: 'main',
