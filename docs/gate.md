@@ -16,7 +16,7 @@ await reportGate({
 });
 ```
 
-## 三条规矩
+## 四条规矩
 
 1. **`status` 必须显式声明**，取值 `passed | warned | failed | skipped`。
    没声明（或写了别的值）= 契约违约 → 一律按 `failed`、退出码 1 处理。**不默认 passed**。
@@ -24,6 +24,9 @@ await reportGate({
    所以 `check-hub-clean` 的 `0=passed / 3=warned / 1=failed` 三档原样保留。
 3. `details` 放机读明细（`failures` / `violations` 等），`human` 放人读文本：
    字符串走 stdout，`{ stdout, stderr }` 分别指定 —— 原来走 stderr 的错误行继续走 stderr。
+4. **`skipped` 必须先在运行时探依赖**（目录 / 端口 / 命令 / 环境变量），`reason` 写清探的是哪一项、探到什么；
+   探到了但不能读（EACCES、ENOTDIR…）仍算 `failed`。blanket `try/catch` 直接 skipped 不允许
+   （`scripts/check-gate-skip-probe.mjs` 守这条）。
 
 ## 两种输出
 

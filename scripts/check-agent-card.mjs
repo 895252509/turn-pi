@@ -11,8 +11,12 @@
  * 但同样的分叉还会以别的名字出现，所以这条检查保留。
  *
  * 退出码：有未注册工具 / 模板结构错误 → 1。
+ *
+ * 缺席 ≠ 通过：`runtime/` 是运行态（gitignored），干净的 worktree / CI 里整个目录都不存在，
+ * 这时一个模板都没有可校验的，必须声明 `skipped`（探针在 `probeDir()`，reason 里写清探的路径）。
+ * 目录在但读不了（权限、ENOTDIR…）仍然是 `failed` —— 那是坏，不是缺席。
  */
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
@@ -30,24 +34,70 @@ const { staticToolSpecs } = await import(join(root, 'server/tools.ts'));
 
 const PINNED = ['cred_list', 'cred_use'];
 
+/**
+ * 探针：卡目录在不在、能不能读。
+ *
+ * 只有 `ENOENT` 算缺席（整个 runtime 不存在 = 这份部署没有卡）；
+ * `EACCES` / `ENOTDIR` / 别的一律是读失败，交给调用方判红 —— 把错误当缺席就是假绿。
+ */
+async function probeDir(path) {
+	try {
+		const info = await stat(path);
+		return { path, state: info.isDirectory() ? 'dir' : 'not-directory' };
+	} catch (error) {
+		if (error?.code === 'ENOENT') return { path, state: 'absent' };
+		return { path, state: 'error', error: `${error?.code ?? ''} ${error?.message ?? error}`.trim() };
+	}
+}
+
+const probes = { agents: await probeDir(agentsDir), main: await probeDir(mainDir) };
+const stateText = (probe) => (probe.state === 'error' ? `读失败 ${probe.error}` : probe.state);
+
+// 结构坏（路径是文件 / 读失败）：红。绝不能因为「没读到卡」就当成缺席。
+const broken = Object.values(probes).filter((probe) => probe.state === 'error' || probe.state === 'not-directory');
+if (broken.length) {
+	const reason = `读不了卡目录：${broken.map((probe) => `${probe.path}（${stateText(probe)}）`).join('、')}`;
+	await reportGate({
+		name: 'check-agent-card',
+		status: 'failed',
+		reason,
+		exitCode: 1,
+		details: { probes },
+		human: { stderr: reason },
+	});
+}
+
+// 两个卡目录都不存在 = 这台机器没有 runtime，没有模板可校验。
+if (Object.values(probes).every((probe) => probe.state === 'absent')) {
+	const reason = `没有 agent 模板可校验：探到 ${agentsDir} 与 ${mainDir} 都不存在（ENOENT）`;
+	await reportGate({
+		name: 'check-agent-card',
+		status: 'skipped',
+		reason,
+		exitCode: 0,
+		details: { probes },
+		human: `跳过：${reason}`,
+	});
+}
+
 async function cardFiles() {
 	const files = [];
-	const main = join(mainDir, 'CARD.md');
-	try {
-		await readFile(main, 'utf8');
-		files.push(main);
-	} catch {
-		/* 没有 mainAgent 的部署也合法 */
+	if (probes.main.state === 'dir') {
+		const main = join(mainDir, 'CARD.md');
+		try {
+			await readFile(main, 'utf8');
+			files.push(main);
+		} catch (error) {
+			// 没有 mainAgent 的部署也合法；但读失败（EISDIR / EACCES）不是「没有」。
+			if (error?.code !== 'ENOENT') throw new Error(`读不了 ${main}：${error?.code ?? ''} ${error?.message ?? error}`.trim());
+		}
 	}
-	let entries = [];
-	try {
-		entries = await readdir(agentsDir, { withFileTypes: true });
-	} catch {
-		/* 没有 agents 目录 = 没有模板 */
-	}
-	for (const entry of entries) {
-		if (!entry.isDirectory()) continue;
-		files.push(join(agentsDir, entry.name, 'CARD.md'));
+	if (probes.agents.state === 'dir') {
+		const entries = await readdir(agentsDir, { withFileTypes: true });
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			files.push(join(agentsDir, entry.name, 'CARD.md'));
+		}
 	}
 	return files;
 }
@@ -59,7 +109,14 @@ const asList = (value) => {
 
 const problems = [];
 const known = new Set([...staticToolSpecs().map((tool) => tool.name), ...TOOLS]);
-for (const file of await cardFiles()) {
+let files;
+try {
+	files = await cardFiles();
+} catch (error) {
+	const reason = `读取卡目录失败：${error instanceof Error ? error.message : String(error)}`;
+	await reportGate({ name: 'check-agent-card', status: 'failed', reason, exitCode: 1, details: { probes }, human: { stderr: reason } });
+}
+for (const file of files) {
 	let text;
 	try {
 		text = await readFile(file, 'utf8');
@@ -67,6 +124,7 @@ for (const file of await cardFiles()) {
 		problems.push({ file, message: '目录存在但没有 CARD.md' });
 		continue;
 	}
+	// 有卡：逐条校验结构（判定口径不动）。
 	const { frontmatter } = parseFrontmatter(text);
 	const id = String(frontmatter.id ?? '').trim();
 	if (!id) problems.push({ file, message: 'CARD 缺少 id' });
@@ -118,6 +176,6 @@ await reportGate({
 	status: problems.length ? 'failed' : 'passed',
 	reason: problems.length ? `${problems.length} 个问题` : '\nCARD 与工具注册表一致',
 	exitCode: problems.length ? 1 : 0,
-	details: { problems },
+	details: { problems, probes, templates: files.length },
 	human: { stdout: problems.length ? '' : '\nCARD 与工具注册表一致' },
 });
