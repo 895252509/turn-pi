@@ -1,0 +1,360 @@
+#!/usr/bin/env node
+/**
+ * 门禁汇总运行器：把 `scripts/check-*.mjs` 的声明结果收成一张表。
+ *
+ *   node scripts/gate.mjs -- <脚本> [参数]      # 跑单个，转成结构化结果
+ *   node scripts/gate.mjs --all                # 跑全部登记过的门禁
+ *   node scripts/gate.mjs --suite hub          # 跑一套名单（hub / plan / worktree / static）
+ *   node scripts/gate.mjs --all --json         # 聚合 JSON
+ *
+ * 规则：
+ *   - 只看脚本自己 `reportGate` 声明的结果。**没声明的一律不算 passed**（标 failed/未登记）。
+ *   - `warned` 不算失败（它的退出码通常是 3），只有 `failed`（含未登记、契约违约）才非零退出。
+ *   - 每个脚本必须在下面的 REGISTRY 里登记：新加的 check-*.mjs 忘了登记会直接变红，
+ *     不会被 --all 悄悄跳过。
+ */
+
+import { spawnSync } from 'node:child_process';
+import { readdirSync } from 'node:fs';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const scriptsDir = join(root, 'scripts');
+
+/**
+ * 登记表（唯一真相）：脚本名 → 默认参数与备注。
+ * 加新门禁脚本必须在这里登记，并在它自己的结尾声明 status 语义。
+ */
+export const REGISTRY = {
+	'check-agent-card': {},
+	'check-agent-spec': {},
+	'check-architecture': {},
+	'check-assembly': { note: '模型运行时不满足时声明 skipped' },
+	'check-chat-golden': {},
+	'check-closing-driver': {},
+	'check-credential-policy': {},
+	'check-credentials': {},
+	'check-diff': {},
+	'check-e2e': { note: '要真模型运行时，环境不具备时红' },
+	'check-gate-golden': {},
+	'check-git-panel': {},
+	'check-history': {},
+	'check-hub': {},
+	'check-hub-accept': {},
+	'check-hub-adhoc': {},
+	'check-hub-aging': {},
+	'check-hub-auto-sync': {},
+	'check-hub-budget': {},
+	'check-hub-budget-account': {},
+	'check-hub-budget-negotiate': {},
+	'check-hub-cancel-cascade': {},
+	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
+	'check-hub-decisions': {},
+	'check-hub-evidence-roots': {},
+	'check-hub-exhausted': {},
+	'check-hub-inbox': {},
+	'check-hub-metrics': {},
+	'check-hub-pause': {},
+	'check-hub-plan': {},
+	'check-hub-plan-binding': {},
+	'check-hub-plan-close': {},
+	'check-hub-plan-judgments': {},
+	'check-hub-plan-ownership': {},
+	'check-hub-plan-projection': {},
+	'check-hub-plan-resources': {},
+	'check-hub-plan-rev-required': {},
+	'check-hub-plan-status': {},
+	'check-hub-plan-structure': {},
+	'check-hub-plan-tree': {},
+	'check-hub-startup-recover': {},
+	'check-hub-ticker': {},
+	'check-markdown': {},
+	'check-mcp': {},
+	'check-network': { note: 'docker 不可用时声明 skipped' },
+	'check-refactor-golden': {},
+	'check-reference': {},
+	'check-routes': {},
+	'check-search': {},
+	'check-server': {},
+	'check-server-undefined': {},
+	'check-session-claim': {},
+	'check-shared-sections': {},
+	'check-skills': {},
+	'check-tools': {},
+	'check-turn-context': {},
+	'check-wakeme': {},
+	'check-workspace-tools': {},
+	'check-worktree-deps': {},
+	'check-worktree-guidance': {},
+	'check-worktree-merge': {},
+	'check-worktree-reconcile': {},
+};
+
+/** 一套名单：名字 → 脚本名列表（顺序即运行顺序）。 */
+export const SUITES = {
+	hub: Object.keys(REGISTRY).filter((name) => name.startsWith('check-hub')),
+	plan: Object.keys(REGISTRY).filter((name) => name.startsWith('check-hub-plan')),
+	worktree: Object.keys(REGISTRY).filter((name) => name.startsWith('check-worktree')),
+	static: [
+		'check-gate',
+		'check-architecture',
+		'check-server',
+		'check-server-undefined',
+		'check-tools',
+		'check-routes',
+		'check-agent-card',
+		'check-agent-spec',
+		'check-skills',
+		'check-markdown',
+		'check-diff',
+		'check-history',
+		'check-mcp',
+	],
+};
+
+/** 盘上的全部门禁脚本（含没登记的 —— 那些会被判未登记，不会被静默跳过）。 */
+export function scriptsOnDisk() {
+	return readdirSync(scriptsDir)
+		.filter((name) => /^check-.*\.mjs$/.test(name))
+		.map((name) => name.replace(/\.mjs$/, ''))
+		.sort();
+}
+
+/** 从子进程 stdout 里取最后一行合法 JSON 结果；取不到返回 null。 */
+export function parseGateResult(stdout) {
+	const lines = String(stdout ?? '')
+		.split('\n')
+		.map((line) => line.trim())
+		.filter(Boolean);
+	for (let i = lines.length - 1; i >= 0; i -= 1) {
+		let parsed;
+		try {
+			parsed = JSON.parse(lines[i]);
+		} catch {
+			continue;
+		}
+		if (parsed && typeof parsed === 'object' && typeof parsed.name === 'string' && 'exitCode' in parsed) return parsed;
+	}
+	return null;
+}
+
+/**
+ * 跑一个脚本并归一成结构化结果。
+ * `scriptPath` 可以是名字（check-xxx）、名字带 .mjs 或绝对路径（测试用）。
+ */
+export function runScript(scriptPath, args = [], options = {}) {
+	const timeout = options.timeout ?? 300_000;
+	const name = isAbsolute(scriptPath) ? basename(scriptPath).replace(/\.mjs$/, '') : scriptPath.replace(/\.mjs$/, '');
+	const file = isAbsolute(scriptPath) ? scriptPath : join(scriptsDir, `${name}.mjs`);
+	const startedAt = Date.now();
+	const env = options.env ?? process.env;
+	const proc = spawnSync(process.execPath, [file, ...args, '--json'], {
+		cwd: options.cwd ?? root,
+		encoding: 'utf8',
+		timeout,
+		env,
+		maxBuffer: 32 * 1024 * 1024,
+	});
+	const durationMs = Date.now() - startedAt;
+	const actual = typeof proc.status === 'number' ? proc.status : 1;
+	const base = { script: name, declaredExitCode: null, actualExitCode: actual, durationMs };
+
+	if (proc.error) {
+		const timedOut = proc.error.code === 'ETIMEDOUT' || /timed? ?out/i.test(String(proc.error.message));
+		return {
+			...base,
+			status: 'failed',
+			reason: timedOut ? `超时（>${timeout}ms）` : `跑不起来：${proc.error.message}`,
+			exitCode: actual,
+			details: {},
+		};
+	}
+
+	const declared = parseGateResult(proc.stdout);
+	if (!declared) {
+		// 没有 reportGate 声明：绝不当 passed。
+		return {
+			...base,
+			status: 'failed',
+			reason: '没有 reportGate 声明（不是合法 JSON 结果），不能当作通过',
+			exitCode: actual || 1,
+			details: { tail: String(proc.stdout ?? '').split('\n').slice(-3).join('\n') },
+		};
+	}
+	if (declared.exitCode !== actual) {
+		// 声明与真实退出码对不上：输出通路本身有问题，必须红。
+		return {
+			...base,
+			declaredExitCode: declared.exitCode,
+			status: 'failed',
+			reason: `声明的 exitCode=${declared.exitCode} 与进程退出码 ${actual} 不一致`,
+			exitCode: actual,
+			details: declared.details ?? {},
+		};
+	}
+	return {
+		...base,
+		declaredExitCode: declared.exitCode,
+		status: declared.status,
+		reason: declared.reason,
+		exitCode: declared.exitCode,
+		details: declared.details ?? {},
+	};
+}
+
+/** 未登记 = 不算通过（状态改写为 failed，退出码保留它自己声明的）。 */
+export function markRegistered(result, registry = REGISTRY) {
+	if (Object.hasOwn(registry, result.script)) return { ...result, registered: true, ok: result.status !== 'failed' };
+	return {
+		...result,
+		registered: false,
+		status: 'failed',
+		reason: `未登记在 scripts/gate.mjs 的 REGISTRY 里（脚本自报 status=${result.status}）`,
+		ok: false,
+	};
+}
+
+/** warned / skipped 不算失败；failed（含未登记、契约违约）才算。 */
+export function summarize(results) {
+	const counts = { passed: 0, warned: 0, failed: 0, skipped: 0 };
+	for (const result of results) counts[result.status] = (counts[result.status] ?? 0) + 1;
+	const failed = results.filter((result) => result.status === 'failed');
+	return { counts, failed, exitCode: failed.length ? 1 : 0 };
+}
+
+function displayWidth(text) {
+	// 中文按 2 列算，表格才对得齐（grep 出来的表要能直接贴进报告）。
+	let width = 0;
+	for (const char of text) {
+		const code = char.codePointAt(0);
+		width += code >= 0x1100 && (code <= 0x115f || (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0xfe30 && code <= 0xfe6f) || (code >= 0xff00 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6)) ? 2 : 1;
+	}
+	return width;
+}
+
+/** 表格单元格：换行/多余空白压成一行，否则一行结果会被 reason 撑成两行。 */
+function cellText(value) {
+	return String(value ?? '')
+		.replace(/\s*\n\s*/g, ' ')
+		.trim();
+}
+
+export function renderTable(results) {
+	const head = ['脚本', 'status', 'exitCode', 'reason'];
+	const rows = results.map((result) => [cellText(result.script), cellText(result.status), cellText(result.exitCode), cellText(result.reason)]);
+	const widths = head.map((cell, i) => Math.max(displayWidth(cell), ...rows.map((row) => displayWidth(row[i]))));
+	const pad = (cell, width) => cell + ' '.repeat(Math.max(0, width - displayWidth(cell)));
+	const line = (row) => row.map((cell, i) => pad(cell, widths[i])).join('  ').trimEnd();
+	return [line(head), ...rows.map(line)].join('\n');
+}
+
+function parseArgs(argv) {
+	const options = { all: false, suite: null, json: false, timeout: 300_000, single: null, singleArgs: [] };
+	// 先收掉 --json：它永远属于运行器（子进程的 --json 由 runScript 自动追加），
+	// 放在 `--` 后面也一样——不然后面的脚本会把它当自己的参数。
+	const rest = argv.filter((arg) => {
+		if (arg !== '--json') return true;
+		options.json = true;
+		return false;
+	});
+	const separator = rest.indexOf('--');
+	const own = separator >= 0 ? rest.slice(0, separator) : rest;
+	if (separator >= 0) {
+		options.single = rest[separator + 1] ?? null;
+		options.singleArgs = rest.slice(separator + 2);
+	}
+	for (let i = 0; i < own.length; i += 1) {
+		const arg = own[i];
+		if (arg === '--all') options.all = true;
+		else if (arg === '--suite') options.suite = own[(i += 1)] ?? null;
+		else if (arg === '--timeout') options.timeout = Number(own[(i += 1)]);
+		else if (arg === '-h' || arg === '--help') options.help = true;
+		else throw new Error(`未知参数：${arg}`);
+	}
+	return options;
+}
+
+function usage() {
+	return [
+		'用法：node scripts/gate.mjs -- <脚本> [参数]   跑单个（退出码跟随该脚本）',
+		'      node scripts/gate.mjs --all            跑全部（含未登记检查）',
+		'      node scripts/gate.mjs --suite <名字>   跑一套名单',
+		'      --json  聚合 JSON；--timeout <ms> 单脚本超时（默认 300000）',
+		`名单：all / ${Object.keys(SUITES).join(' / ')}`,
+	].join('\n');
+}
+
+function main() {
+	const options = parseArgs(process.argv.slice(2));
+	if (options.help) {
+		process.stdout.write(`${usage()}\n`);
+		return 0;
+	}
+
+	if (options.single) {
+		const result = markRegistered(runScript(options.single, options.singleArgs, options));
+		if (options.json) process.stdout.write(`${JSON.stringify(result)}\n`);
+		else process.stdout.write(`${renderTable([result])}\n`);
+		return result.status === 'failed' ? 1 : result.exitCode;
+	}
+
+	let names;
+	let suiteName;
+	if (options.all) {
+		// --all 取盘上的全集：没登记的会以 failed 露出来，不会被静默跳过。
+		names = scriptsOnDisk();
+		suiteName = 'all';
+	} else if (options.suite) {
+		if (!Object.hasOwn(SUITES, options.suite)) throw new Error(`没有这套名单：${options.suite}\n${usage()}`);
+		names = SUITES[options.suite];
+		suiteName = options.suite;
+	} else {
+		process.stdout.write(`${usage()}\n`);
+		return 2;
+	}
+
+	const results = [];
+	for (const name of names) {
+		const registered = Object.hasOwn(REGISTRY, name);
+		const args = registered ? (REGISTRY[name].args ?? []) : [];
+		const result = markRegistered(runScript(name, args, options), REGISTRY);
+		results.push(result);
+		// 进度走 stderr（一套名单要跑几分钟），stdout 只留最终那张表。
+		if (!options.json) process.stderr.write(`[gate] ${result.script} ${result.status}（exit ${result.exitCode}）\n`);
+	}
+
+	const { counts, failed, exitCode } = summarize(results);
+	if (options.json) {
+		process.stdout.write(
+			`${JSON.stringify({
+				suite: suiteName,
+				total: results.length,
+				counts,
+				exitCode,
+				failed: failed.map((result) => ({ script: result.script, status: result.status, reason: result.reason })),
+				results,
+			})}\n`,
+		);
+	} else {
+		process.stdout.write(`${renderTable(results)}\n`);
+		process.stdout.write(
+			`\n[gate] ${suiteName}：${results.length} 个脚本 → ${counts.passed} passed / ${counts.warned} warned / ${counts.failed} failed / ${counts.skipped} skipped\n`,
+		);
+		if (failed.length) {
+			process.stdout.write('[gate] 失败项：\n');
+			for (const result of failed) process.stdout.write(`  - ${result.script}（exit ${result.exitCode}）：${result.reason}\n`);
+		}
+	}
+	return exitCode;
+}
+
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) {
+	try {
+		process.exitCode = main();
+	} catch (error) {
+		process.stderr.write(`[gate] ${error instanceof Error ? error.message : String(error)}\n`);
+		process.exitCode = 2;
+	}
+}
