@@ -18,7 +18,7 @@
  */
 import { execFile } from 'node:child_process';
 import { readFile, stat } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { isAbsolute, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
@@ -27,6 +27,7 @@ import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, getTask, patchTask, transition } from './task-store.ts';
 import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
+import { REPO_ROOT } from '../paths.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -122,11 +123,85 @@ async function stepVerifyCommand(task: Task): Promise<string | undefined> {
 	return plan?.steps.find((step) => step.id === task.stepId)?.verify?.trim() || undefined;
 }
 
-/** 把 `path:12` 拆成「路径 + 行号」；没有行号就只验存在性。 */
+/**
+ * 把 ref 拆成「路径 + 行号」；没有行号就只验存在性。
+ *
+ * 要容忍的写法都是实跑里真出现过的噪声：
+ *   - `file:` / `file://` 前缀（`file:docs/x.md:12`、`file:///workspace/x.md:12`）；
+ *   - 行号后缀 `:12`；
+ *   - Windows 盘符（`C:\repo\a.ts`）：盘符后面的冒号不是行号分隔符，
+ *     旧正则会把 `C:12` 拆成「路径 `C` 的第 12 行」，那是另一回事（盘符相对路径）。
+ */
 function parseRef(ref: string): { path: string; line?: number } {
-	const match = /^(.*\S):(\d{1,7})$/.exec(ref.trim());
-	if (!match) return { path: ref.trim() };
+	let value = String(ref ?? '').trim();
+	// `file:///C:/x` 这类 URI：剥掉 scheme 之后还要补回被 `file://` 吃掉那个斜杠。
+	if (/^file:\/\//i.test(value)) {
+		value = value.slice('file://'.length);
+		if (/^[A-Za-z]:[\\/]/.test(value)) value = value.replace(/^\/+/, '');
+	} else if (/^file:/i.test(value)) {
+		value = value.slice('file:'.length);
+	}
+	const match = /^(.*\S):(\d{1,7})$/.exec(value);
+	if (!match) return { path: value };
+	// 单字母 + 冒号是盘符（`C:12`），不是行号：整串当路径。
+	if (/^[A-Za-z]$/.test(match[1])) return { path: value };
 	return { path: match[1], line: Number(match[2]) };
+}
+
+/** 一个候选根；`label` 只用于报文（一条都没命中时要能看出试过哪几家）。 */
+interface EvidenceRoot {
+	label: string;
+	root: string;
+}
+
+/**
+ * 证据 ref 的候选根，按「先私有、后共享」排：
+ *
+ *   1. 绝对的 ref 直接用（走 `evidenceStep` 里的 `isAbsolute` 分支），不拼根；
+ *   2. 任务自己的 worktree：本任务的产物优先在这里找；
+ *   3. base / 仓库根（`REPO_ROOT`，生产就是 `/workspace/turn-pi`）：`runtime/` 是 gitignored、
+ *      压根不进 worktree，而任务书与主脑写 evidence 用的是 **base 相对路径**（正常写法）。
+ *      2026-11-30 那次「证据核对失败（6/8）」全是这一类：旧实现只拿 worktree 根拼，于是假失败；
+ *   4. 任务的工作区根：shared 任务没有 worktree，产物直接落在工作区里。
+ *
+ * 顺序不能反：同一相对路径在 worktree 与 base 里都存在时，要报工作区（任务自己的活）那一份；
+ * base 是所有人共享的账本，只在更私有的根都没有时才兜底。
+ */
+function evidenceCandidates(task: Task): EvidenceRoot[] {
+	const { workspaceInfo } = deps();
+	const worktree = task.worktreeId ? getWorktree(task.worktreeId) : undefined;
+	const workspace = workspaceInfo(task.workspaceId ?? undefined);
+	const wanted: EvidenceRoot[] = [
+		{ label: 'worktree', root: worktree?.path ?? '' },
+		{ label: 'base', root: REPO_ROOT },
+		{ label: 'workspace', root: workspace?.root ?? '' },
+	];
+	// 同一个目录只试一次（生产里 REPO_ROOT 就是工作区根）：报文别把同一路径列两遍。
+	const seen = new Set<string>();
+	const list: EvidenceRoot[] = [];
+	for (const item of wanted) {
+		if (!item.root) continue;
+		const root = resolve(item.root);
+		if (seen.has(root)) continue;
+		seen.add(root);
+		list.push({ label: item.label, root });
+	}
+	return list;
+}
+
+/** 一次探测的两种结果：找到了可读的普通文件，或者为什么没找到（报文要照抄这句）。 */
+type Probe = { abs: string } | { state: string };
+
+async function probeEvidenceFile(abs: string): Promise<Probe> {
+	try {
+		const info = await stat(abs);
+		// 证据只该指向代码/文档：几十 MB 的产物不该在这个步骤里整份读进内存。
+		if (!info.isFile()) return { state: '不是普通文件' };
+		if (info.size > 2 * 1024 * 1024) return { state: '超过 2MB' };
+		return { abs };
+	} catch {
+		return { state: '不存在' };
+	}
 }
 
 /**
@@ -140,6 +215,10 @@ function parseRef(ref: string): { path: string; line?: number } {
  * 以前失败落 `blocked`，整个任务从「已交卷」掉进 blocked，主脑又被预算/状态机卡住，
  * 最后只能 cancel 一个已经干完的活（实跑里一天两次）。活是不是真白干，归主脑验收时判断。
  * 两者区别要保住：`verify` 命令跑失败仍然是真失败（挂决策卡），不跟这里混。
+ *
+ * ref 不是只对一个根：绝对路径 → 任务自己的 worktree → base / 仓库根 → 工作区根，命中即通过
+ * （顺序与理由见 `evidenceCandidates`）。一条都没命中时，报文要把「试过哪些根、各自拼出的绝对路径」
+ * 全写出来：现场里「文件不存在」这四个字让主脑花了一整轮去猜是哪个根错了。
  */
 /**
  * 证据允许引用的运行目录（工作区之外）。
@@ -165,11 +244,8 @@ export const evidenceStep: ClosingStep = {
 	async run({ task }) {
 		const items = (task.result?.evidence ?? []).filter((item) => item.kind === 'file');
 		if (!items.length) return { kind: 'done', data: { evidence: 'none' } };
-		const { workspaceInfo } = deps();
-		const worktree = task.worktreeId ? getWorktree(task.worktreeId) : undefined;
-		const cwd = worktree?.path ?? workspaceInfo(task.workspaceId ?? undefined)?.root;
-		if (!cwd) return { kind: 'done', data: { evidence: 'skipped（找不到目录）' } };
-		const root = resolve(cwd);
+		const candidates = evidenceCandidates(task);
+		if (!candidates.length) return { kind: 'done', data: { evidence: 'skipped（找不到目录）' } };
 		const allowed = evidenceRoots();
 		const inside = (abs: string, dir: string) => abs === dir || abs.startsWith(dir + sep);
 		const problems: string[] = [];
@@ -177,29 +253,54 @@ export const evidenceStep: ClosingStep = {
 		for (const item of items.slice(0, 20)) {
 			const parsed = parseRef(item.ref);
 			const line = item.line ?? parsed.line;
-			const abs = resolve(root, parsed.path);
-			// 放宽的只有「在不在哪个目录」这一条；下面的普通文件 / 2MB / 行号 / contains 检查照旧。
-			if (!inside(abs, root) && !allowed.some((dir) => inside(abs, dir))) {
-				problems.push(`${item.ref}：路径跑出了工作区（也不在允许的运行目录内）`);
+			// 每条 ref 试过哪几家、各自拼出的绝对路径与结果：一条都没命中时要原样进报文。
+			const tried: { label: string; abs: string; state: string }[] = [];
+			let abs: string | undefined;
+			if (isAbsolute(parsed.path)) {
+				// 绝对路径直接用。放宽的只有「在不在哪个目录」这一条；
+				// 下面的普通文件 / 2MB / 行号 / contains 检查照旧。
+				const target = resolve(parsed.path);
+				if (!candidates.some((each) => inside(target, each.root)) && !allowed.some((dir) => inside(target, dir))) {
+					problems.push(`${item.ref}：路径跑出了工作区（也不在允许的运行目录内）`);
+					continue;
+				}
+				const probe = await probeEvidenceFile(target);
+				tried.push({ label: '绝对路径', abs: target, state: 'abs' in probe ? '命中' : probe.state });
+				if ('abs' in probe) abs = probe.abs;
+			} else {
+				// 相对路径按候选根依次尝试，命中即通过（见 `evidenceCandidates` 的顺序）。
+				for (const candidate of candidates) {
+					const target = resolve(candidate.root, parsed.path);
+					const probe = await probeEvidenceFile(target);
+					tried.push({ label: candidate.label, abs: target, state: 'abs' in probe ? '命中' : probe.state });
+					if ('abs' in probe) {
+						abs = probe.abs;
+						break;
+					}
+				}
+			}
+			if (!abs) {
+				// 报文要能自证：只写「文件不存在」会逼着人猜是哪个根拼错了（2026-11-30 就花了一轮）。
+				const where = tried.map((each) => `${each.label} ${each.abs}（${each.state}）`).join('、');
+				const unusable = tried.find((each) => each.state !== '不存在' && each.state !== '命中');
+				problems.push(
+					unusable
+						? `${item.ref}：${unusable.state}，不适合作为行级证据；试过：${where}`
+						: `${item.ref}：文件不存在；试过：${where}`,
+				);
 				continue;
 			}
 			let body: string;
 			try {
-				// 证据只该指向代码/文档：几十 MB 的产物不该在这个步骤里整份读进内存。
-				const info = await stat(abs);
-				if (!info.isFile() || info.size > 2 * 1024 * 1024) {
-					problems.push(`${item.ref}：不是普通文件或超过 2MB，不适合作为行级证据`);
-					continue;
-				}
 				body = await readFile(abs, 'utf8');
 			} catch {
-				problems.push(`${item.ref}：文件不存在`);
+				problems.push(`${item.ref}：文件读不了（${abs}）`);
 				continue;
 			}
 			const lines = body.split('\n');
 			if (line !== undefined) {
 				if (!Number.isFinite(line) || line < 1 || line > lines.length) {
-					problems.push(`${item.ref}：行号超出范围（文件 ${lines.length} 行）`);
+					problems.push(`${item.ref}：行号超出范围（${abs} 只有 ${lines.length} 行）`);
 					continue;
 				}
 				if (item.contains && !lines[line - 1].includes(item.contains)) {
@@ -211,7 +312,9 @@ export const evidenceStep: ClosingStep = {
 		}
 		if (!problems.length) return { kind: 'done', data: { evidence: `${checked} 条通过` } };
 		// 对不上只提醒：活已经干完，自述里一条证据写错不该把任务判死。
-		const warning = `证据核对失败（${problems.length}/${items.length}）：${clip(problems.slice(0, 3).join('；'), 280)}`;
+		// 报文留宽一点：多根解析后一条里带着三个绝对路径（一条就能到 300 字），
+		// 旧的 280 会把「试过哪些根」截掉一半，等于换了个地方继续让人猜。
+		const warning = `证据核对失败（${problems.length}/${items.length}）：${clip(problems.slice(0, 3).join('；'), 900)}`;
 		if (task.result) await patchTask(task.id, { result: { ...task.result, warning } });
 		process.stderr.write(`[hub] 证据核对有出入（${task.id}）：${clip(warning, 280)}\n`);
 		return {

@@ -67,6 +67,7 @@
 		"check:hub-pause": "node scripts/check-hub-pause.mjs",
 		"check:hub-cancel-cascade": "node scripts/check-hub-cancel-cascade.mjs",
 		"check:hub-accept": "node scripts/check-hub-accept.mjs",
+		"check:hub-evidence": "node scripts/check-hub-evidence.mjs",
 		"check:hub-evidence-roots": "node scripts/check-hub-evidence-roots.mjs",
 		"check:hub-startup-recover": "node scripts/check-hub-startup-recover.mjs",
 		"check:hub-budget-negotiate": "node scripts/check-hub-budget-negotiate.mjs",
