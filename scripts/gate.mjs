@@ -28,6 +28,7 @@ const scriptsDir = join(root, 'scripts');
  */
 export const REGISTRY = {
 	'check-agent-card': {},
+	'check-agent-card-templates': { note: '记忆目录不算模板；缺 CARD.md 的坏模板仍红（反向用例）' },
 	'check-agent-spec': {},
 	'check-architecture': {},
 	'check-assembly': { note: '模型运行时不满足时声明 skipped' },
@@ -37,6 +38,7 @@ export const REGISTRY = {
 	'check-credentials': {},
 	'check-diff': {},
 	'check-e2e': { note: '要真模型运行时，环境不具备时红' },
+	'check-e2e-merge-timing': { note: 'develop 不合入 / merge 步才合入（反向：假 merge 步 advance 但没合 → 红）' },
 	'check-gate': { note: '门禁契约自检' },
 	'check-gate-golden': {},
 	'check-gate-skip-probe': { note: 'skipped 必须先探依赖（目录/错误码），blanket skip 会被拦' },
@@ -77,6 +79,7 @@ export const REGISTRY = {
 	'check-mcp': {},
 	'check-network': { note: 'docker 不可用时声明 skipped' },
 	'check-refactor-golden': {},
+	'check-refactor-golden-tamper': { note: '反向：system prompt 改一字节 → 基线必须红；--record 拒绝 specHash 真变更' },
 	'check-reference': {},
 	'check-routes': {},
 	'check-search': {},
