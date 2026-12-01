@@ -440,6 +440,54 @@ for (const view of ['skills', 'jobs', 'chat']) {
 	await page.close();
 }
 
+// ---------- 真机诊断面板：`?diag=1` 才出现，且自己不许引入溢出 ----------
+// 真机上「谁在滚、谁越界」只能靠它报数字；所以它不能在普通访问里出现，也不能把页面撑宽。
+{
+	const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+	await page.goto(`${BASE}${ENTRY}`, { waitUntil: 'networkidle' });
+	await page.waitForTimeout(500);
+	check((await page.locator('#pi-diag').count()) === 0, '不带 ?diag=1 时不渲染诊断面板');
+
+	await page.goto(`${BASE}${ENTRY}${ENTRY.includes('?') ? '&' : '?'}diag=1`, { waitUntil: 'networkidle' });
+	await page.waitForTimeout(1200);
+	const diag = await page.evaluate(() => {
+		const panel = document.getElementById('pi-diag');
+		if (!panel) return null;
+		const rect = panel.getBoundingClientRect();
+		const style = getComputedStyle(panel);
+		const outside = [];
+		for (const el of document.querySelectorAll('body *')) {
+			if (el.closest('#pi-diag')) continue;
+			const r = el.getBoundingClientRect();
+			if (r.width === 0 && r.height === 0) continue;
+			if (r.right <= innerWidth + 1 || r.right < 0 || r.left > innerWidth) continue;
+			const cs = getComputedStyle(el);
+			if (cs.overflowX !== 'visible' && el.getBoundingClientRect().right <= innerWidth + 1) continue;
+			outside.push(`${el.tagName.toLowerCase()}+${(r.right - innerWidth).toFixed(0)}`);
+		}
+		return {
+			right: Math.round(rect.right),
+			position: style.position,
+			zIndex: style.zIndex,
+			text: panel.textContent.slice(0, 400),
+			hits: panel.dataset.hits ?? '',
+			docScrollWidth: document.scrollingElement.scrollWidth,
+			docClientWidth: document.scrollingElement.clientWidth,
+			outside,
+		};
+	});
+	check(diag !== null, '带 ?diag=1 时渲染诊断面板');
+	check(diag?.position === 'fixed' && diag?.zIndex === '99999', `诊断面板是 fixed / z-index 99999（${diag?.position} / ${diag?.zIndex}）`);
+	check((diag?.right ?? 0) <= 391, `诊断面板自己没有超出视口（right ${diag?.right} / 390）`);
+	check(/innerWidth/.test(diag?.text ?? '') && /--app-height/.test(diag?.text ?? ''), '诊断面板里有关键指标（innerWidth / --app-height）');
+	check(/\d+/.test(diag?.hits ?? ''), `诊断面板列出了越界元素个数（hits=${diag?.hits}）`);
+	check((diag?.outside.length ?? 0) === 0, `装了诊断面板后页面仍然没有横向溢出（document ${diag?.docScrollWidth}/${diag?.docClientWidth}）`);
+	await page.click('#pi-diag button:last-of-type');
+	await page.waitForTimeout(300);
+	check((await page.locator('#pi-diag').count()) === 0, '诊断面板可以关闭');
+	await page.close();
+}
+
 // ---------- 桌面端回归 ----------
 const chatWidth = (page) => page.evaluate(() => document.querySelector('.chat')?.getBoundingClientRect().width ?? 0);
 const railWidth = (page) => page.evaluate(() => document.querySelector('.rail-nav')?.getBoundingClientRect().width ?? 0);
