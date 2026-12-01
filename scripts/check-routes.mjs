@@ -20,6 +20,7 @@
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { reportGate } from './lib/gate.mjs';
 
 const ROOT = process.cwd();
 const WEB_DIR = join(ROOT, 'web', 'src');
@@ -157,9 +158,22 @@ if (missingCritical.length) {
 if (failed) {
 	console.error('');
 	console.error('前后端契约对不上。要么把后端路由补回来，要么同步改前端调用点。');
-	process.exit(1);
 }
-console.log(
-	'ok: ' + front.size + ' 个前端 /api 路径都能在后端路由表里找到（' +
-	routes.exact.size + ' 条精确 + ' + routes.prefixes.size + ' 条前缀）',
-);
+
+const okLine =
+	'ok: ' +
+	front.size +
+	' 个前端 /api 路径都能在后端路由表里找到（' +
+	routes.exact.size +
+	' 条精确 + ' +
+	routes.prefixes.size +
+	' 条前缀）';
+
+await reportGate({
+	name: 'check-routes',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? '前后端契约对不上' : okLine,
+	exitCode: failed ? 1 : 0,
+	details: { front: front.size, exact: routes.exact.size, prefixes: routes.prefixes.size },
+	human: { stdout: failed ? '' : okLine },
+});

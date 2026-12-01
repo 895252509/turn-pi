@@ -19,6 +19,7 @@
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const h = await import(join(root, 'server/chat/history.ts'));
@@ -349,6 +350,13 @@ await ok('contextChars：字符数四项求和，token 按 /4 向上取整', () 
 
 if (failures.length) {
 	console.error(`\n历史渲染检查失败：${failures.length} 项（通过 ${passed} 项）`);
-	process.exit(1);
 }
-console.log(`\n${passed} 项通过：历史渲染的纯函数契约`);
+
+await reportGate({
+	name: 'check-history',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败（通过 ${passed} 项）` : `\n${passed} 项通过：历史渲染的纯函数契约`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n${passed} 项通过：历史渲染的纯函数契约` },
+});

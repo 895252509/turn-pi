@@ -19,6 +19,7 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -136,6 +137,13 @@ await ok('引用数量上限：超过 8 条只取前 8', async () => {
 
 if (failures.length) {
 	console.error(`\n文件引用检查失败：${failures.length} 项（通过 ${passed} 项）`);
-	process.exit(1);
 }
-console.log(`\n${passed} 项通过：@ 文件引用的读取与边界`);
+
+await reportGate({
+	name: 'check-reference',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败（通过 ${passed} 项）` : `\n${passed} 项通过：@ 文件引用的读取与边界`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n${passed} 项通过：@ 文件引用的读取与边界` },
+});

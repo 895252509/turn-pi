@@ -22,6 +22,7 @@
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -54,7 +55,13 @@ const run = spawnSync('npx', ['--no-install', 'tsc', ...args], {
 
 if (run.error) {
 	console.error('跑不动 tsc：' + run.error.message);
-	process.exit(1);
+	await reportGate({
+		name: 'check-server-undefined',
+		status: 'failed',
+		reason: '跑不动 tsc：' + run.error.message,
+		exitCode: 1,
+		details: { stage: 'tsc' },
+	});
 }
 
 const output = (run.stdout ?? '') + (run.stderr ?? '');
@@ -66,7 +73,13 @@ if (undefinedLines.length) {
 	console.error('server 里有未定义/未导入的标识符（运行时一定会抛 ReferenceError）：');
 	for (const line of undefinedLines.slice(0, 20)) console.error('  ' + line.trim());
 	if (undefinedLines.length > 20) console.error(`  …还有 ${undefinedLines.length - 20} 条`);
-	process.exit(1);
+	await reportGate({
+		name: 'check-server-undefined',
+		status: 'failed',
+		reason: `${undefinedLines.length} 个未定义/未导入的标识符`,
+		exitCode: 1,
+		details: { undefinedLines: undefinedLines.slice(0, 20), otherCount, maxOther: MAX_OTHER },
+	});
 }
 
 if (otherCount > MAX_OTHER) {
@@ -76,10 +89,23 @@ if (otherCount > MAX_OTHER) {
 	);
 	const added = lines.filter((line) => !/error TS(2304|2552)/.test(line));
 	for (const line of added.slice(0, 10)) console.error('  ' + line.trim());
-	process.exit(1);
+	await reportGate({
+		name: 'check-server-undefined',
+		status: 'failed',
+		reason: `历史类型错误从 ${MAX_OTHER} 涨到 ${otherCount}`,
+		exitCode: 1,
+		details: { otherCount, maxOther: MAX_OTHER, added: added.slice(0, 10) },
+	});
 }
 
-console.log(
+const okLine =
 	'ok: server 没有未定义标识符' +
-		(otherCount ? `（历史类型错误 ${otherCount}/${MAX_OTHER}，预算只降不升）` : ''),
-);
+	(otherCount ? `（历史类型错误 ${otherCount}/${MAX_OTHER}，预算只降不升）` : '');
+await reportGate({
+	name: 'check-server-undefined',
+	status: 'passed',
+	reason: okLine,
+	exitCode: 0,
+	details: { otherCount, maxOther: MAX_OTHER },
+	human: { stdout: okLine },
+});

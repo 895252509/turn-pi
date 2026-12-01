@@ -24,6 +24,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-binding-'));
@@ -400,6 +401,13 @@ await ok('⑩ 串行 pump 不把「卡忙的排队任务」提上来（单卡恒
 rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);
-	process.exit(1);
 }
-console.log(`\n${passed} 项通过`);
+
+await reportGate({
+	name: 'check-hub-plan-binding',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `\n${passed} 项通过`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n${passed} 项通过` },
+});

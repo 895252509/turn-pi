@@ -15,6 +15,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const runtime = process.env.PI_RUNTIME_DIR ?? join(root, 'runtime');
@@ -110,6 +111,13 @@ for (const file of await cardFiles()) {
 if (problems.length) {
 	console.error(`\n${problems.length} 个问题：`);
 	for (const problem of problems) console.error(`  ${problem.file}\n    ${problem.message}`);
-	process.exit(1);
 }
-console.log('\nCARD 与工具注册表一致');
+
+await reportGate({
+	name: 'check-agent-card',
+	status: problems.length ? 'failed' : 'passed',
+	reason: problems.length ? `${problems.length} 个问题` : '\nCARD 与工具注册表一致',
+	exitCode: problems.length ? 1 : 0,
+	details: { problems },
+	human: { stdout: problems.length ? '' : '\nCARD 与工具注册表一致' },
+});

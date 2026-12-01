@@ -30,6 +30,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 /** 与 `server/paths.ts` 的 REPO_ROOT 同一条公式：脚本在 `<repo>/scripts/` 下。 */
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -226,6 +227,13 @@ rmSync(dir, { recursive: true, force: true });
 
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败，${passed} 项通过`);
-	process.exit(1);
 }
-console.log(`\n全部通过（${passed} 项）`);
+
+await reportGate({
+	name: 'check-hub-evidence',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败，${passed} 项通过` : `\n全部通过（${passed} 项）`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n全部通过（${passed} 项）` },
+});

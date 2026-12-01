@@ -10,6 +10,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = await mkdtemp(join(tmpdir(), 'pi-ws-check-'));
 const wsRoot = join(root, 'ws');
@@ -108,6 +109,13 @@ check(!has('bash'), '下一轮开始前应已收缩');
 await rm(root, { recursive: true, force: true });
 if (failed) {
 	console.error(`workspace-tools check: ${failed} 项失败`);
-	process.exit(1);
 }
-console.log('workspace-tools check: ok (8/8)');
+
+await reportGate({
+	name: 'check-workspace-tools',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed} 项失败` : 'workspace-tools check: ok (8/8)',
+	exitCode: failed ? 1 : 0,
+	details: { failed },
+	human: { stdout: failed ? '' : 'workspace-tools check: ok (8/8)' },
+});

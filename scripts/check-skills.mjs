@@ -21,6 +21,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -168,6 +169,13 @@ await rm(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	process.stderr.write(`\n${failures.length} 个问题：\n`);
 	for (const failure of failures) process.stderr.write(`  - ${failure}\n`);
-	process.exit(1);
 }
-process.stdout.write(`${checks.length} 项通过：技能只从 CARD.skills 生效\n`);
+
+await reportGate({
+	name: 'check-skills',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 个问题` : `${checks.length} 项通过：技能只从 CARD.skills 生效`,
+	exitCode: failures.length ? 1 : 0,
+	details: { checks: checks.length, failures },
+	human: { stdout: failures.length ? '' : `${checks.length} 项通过：技能只从 CARD.skills 生效` },
+});

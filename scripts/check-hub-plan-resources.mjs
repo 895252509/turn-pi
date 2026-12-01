@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-plan-resources-'));
@@ -503,6 +504,13 @@ rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败：`);
 	for (const name of failures) console.error(' -', name);
-	process.exit(1);
 }
-console.log(`\n${passed} 项通过：close 承担清理（资源账 / dryRun / 快照 / 豁免 / cleanup 步 / cancelled）`);
+
+await reportGate({
+	name: 'check-hub-plan-resources',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `\n${passed} 项通过：close 承担清理（资源账 / dryRun / 快照 / 豁免 / cleanup 步 / cancelled）`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n${passed} 项通过：close 承担清理（资源账 / dryRun / 快照 / 豁免 / cleanup 步 / cancelled）` },
+});

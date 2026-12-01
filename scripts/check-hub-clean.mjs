@@ -42,6 +42,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { reportGate } from './lib/gate.mjs';
 import {
 	applyCleanup,
 	ARCHIVABLE_STATUSES,
@@ -1166,7 +1167,10 @@ async function selftest() {
 /* ---------------------------------------------------------------------- CLI */
 
 async function main(argv) {
-	if (argv.includes('--selftest')) return selftest();
+	if (argv.includes('--selftest')) {
+		await selftest();
+		return { exitCode: 0, reason: `selftest 全过（${passed} 项）`, details: { mode: 'selftest', passed } };
+	}
 	const options = { planId: null, workspaceId: null, runtimeDir: null, network: true, ignoreTasks: [], strict: false };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
@@ -1182,6 +1186,7 @@ async function main(argv) {
 		else if (arg === '--ignore-task') options.ignoreTasks.push(value());
 		else if (arg === '--strict') options.strict = true;
 		else if (arg === '--no-network') options.network = false;
+		else if (arg === '--json') continue; // 门禁契约的机读开关，由 lib/gate.mjs 消费
 		else if (arg === '-h' || arg === '--help') {
 			process.stdout.write(
 				'用法：node scripts/check-hub-clean.mjs --plan p-xxxx [--workspace turn-pi] [--runtime dir] [--no-network] [--ignore-task t-xxx] [--selftest]\n' +
@@ -1192,7 +1197,7 @@ async function main(argv) {
 					'  --ignore-task  不算违反的任务 id（可重复；cleanup 步骤自身的任务已默认排除）\n' +
 					'  --no-network  不动网络：远端只标 unknown（不再看本地 refs/remotes 当结论）\n',
 			);
-			return 0;
+			return { exitCode: 0, reason: '打印用法', details: { mode: 'help' } };
 		} else throw new Error(`未知参数：${arg}`);
 	}
 
@@ -1205,16 +1210,35 @@ async function main(argv) {
 	process.stdout.write(
 		`[check-hub-clean] ${summary} ${subject}：${result.violations.length} 条违反、${result.warnings.length} 条警告、${result.notes.length} 条说明\n`,
 	);
-	return result.exitCode;
+	return {
+		exitCode: result.exitCode,
+		reason: `${summary} ${subject}：${result.violations.length} 条违反、${result.warnings.length} 条警告、${result.notes.length} 条说明`,
+		details: { violations: result.violations, warnings: result.warnings, notes: result.notes },
+	};
 }
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly) {
+	// 三档退出码原样保留：0=passed / 3=warned / 1=failed（无其他档）。
+	const gateStatus = (code) => (code === 0 ? 'passed' : code === 3 ? 'warned' : 'failed');
 	main(process.argv.slice(2)).then(
-		(code) => process.exit(code),
+		(result) =>
+			reportGate({
+				name: 'check-hub-clean',
+				status: gateStatus(result.exitCode),
+				reason: result.reason,
+				exitCode: result.exitCode,
+				details: result.details,
+			}),
 		(error) => {
 			process.stderr.write(`[check-hub-clean] ${error instanceof Error ? error.message : String(error)}\n`);
-			process.exit(1);
+			return reportGate({
+				name: 'check-hub-clean',
+				status: 'failed',
+				reason: error instanceof Error ? error.message : String(error),
+				exitCode: 1,
+				details: { stage: 'cli' },
+			});
 		},
 	);
 }

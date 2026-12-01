@@ -25,6 +25,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -76,6 +77,13 @@ rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	console.error('ticker 跑了，但跳任务报错：');
 	for (const line of [...new Set(failures)].slice(0, 5)) console.error('  ' + line);
-	process.exit(1);
 }
-console.log('ok: 中枢心跳跑完若干跳，无错误');
+
+await reportGate({
+	name: 'check-hub-ticker',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `跳任务报错 ${failures.length} 次` : 'ok: 中枢心跳跑完若干跳，无错误',
+	exitCode: failures.length ? 1 : 0,
+	details: { failures: [...new Set(failures)] },
+	human: { stdout: failures.length ? '' : 'ok: 中枢心跳跑完若干跳，无错误' },
+});

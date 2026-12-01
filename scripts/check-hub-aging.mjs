@@ -21,6 +21,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-aging-'));
@@ -132,6 +133,13 @@ await ok('任务 aging：reported / blocked 卡久了在派活者收件箱留一
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`hub-aging check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`hub-aging check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-hub-aging',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `hub-aging check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `hub-aging check: ok (${passed}/${passed})` },
+});

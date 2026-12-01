@@ -10,8 +10,10 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
+import { gateArgs, reportGate } from './lib/gate.mjs';
 
-const roots = process.argv.slice(2);
+// 位置参数是「要检查的目录」；--json 是门禁契约的开关，不能被当成路径吃进去。
+const roots = gateArgs();
 const targets = roots.length ? roots : ['server'];
 const exts = new Set(['.ts', '.mts', '.cts', '.tsx']);
 let failed = 0;
@@ -53,6 +55,13 @@ for (const root of targets) {
 
 if (failed) {
 	console.error(`\n${failed}/${checked} 个文件有语法错误。容器里是 node --watch，改坏了会直接崩掉不重启。`);
-	process.exit(1);
 }
-console.log(`ok: ${checked} 个 TypeScript 文件通过语法检查`);
+
+await reportGate({
+	name: 'check-server',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed}/${checked} 个文件有语法错误` : `ok: ${checked} 个 TypeScript 文件通过语法检查`,
+	exitCode: failed ? 1 : 0,
+	details: { checked, failed },
+	human: { stdout: failed ? '' : `ok: ${checked} 个 TypeScript 文件通过语法检查` },
+});

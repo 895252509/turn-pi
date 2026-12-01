@@ -24,6 +24,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-accept-'));
@@ -295,6 +296,13 @@ await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async ()
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`hub-accept check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`hub-accept check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-hub-accept',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `hub-accept check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `hub-accept check: ok (${passed}/${passed})` },
+});

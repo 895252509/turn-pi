@@ -16,6 +16,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = await mkdtemp(join(tmpdir(), 'pi-search-check-'));
 process.env.PI_RUNTIME_DIR = join(root, 'runtime');
@@ -328,5 +329,13 @@ check('坏 HTML 有 source', brokenHtml.source === 'fallback' || brokenHtml.sour
 // 审计是串行追加写，先让队列落地再删临时目录
 await new Promise((r) => setTimeout(r, 100));
 await rm(root, { recursive: true, force: true });
-process.stdout.write(`\n${failed ? 'FAILED' : 'ok'}: ${passed} passed, ${failed} failed\n`);
-process.exit(failed ? 1 : 0);
+const summary = `\n${failed ? 'FAILED' : 'ok'}: ${passed} passed, ${failed} failed`;
+process.stdout.write(`${summary}\n`);
+
+await reportGate({
+	name: 'check-search',
+	status: failed ? 'failed' : 'passed',
+	reason: summary.trim(),
+	exitCode: failed ? 1 : 0,
+	details: { passed, failed },
+});
