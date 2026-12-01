@@ -37,6 +37,7 @@ export const REGISTRY = {
 	'check-credentials': {},
 	'check-diff': {},
 	'check-e2e': { note: '要真模型运行时，环境不具备时红' },
+	'check-gate': { note: '门禁契约自检' },
 	'check-gate-golden': {},
 	'check-git-panel': {},
 	'check-history': {},
