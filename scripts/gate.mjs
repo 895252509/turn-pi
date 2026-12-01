@@ -49,6 +49,7 @@ export const REGISTRY = {
 	'check-hub-budget': {},
 	'check-hub-budget-account': {},
 	'check-hub-budget-negotiate': {},
+	'check-hub-blocked-hints': { note: 'blocked 计划能否派活（A）+ 读侧出路提示是否真可用（C）' },
 	'check-hub-cancel-cascade': {},
 	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
 	'check-hub-decisions': {},

@@ -53,6 +53,7 @@
 		"check:hub-plan-ownership": "node scripts/check-hub-plan-ownership.mjs",
 		"check:hub-plan-judgments": "node scripts/check-hub-plan-judgments.mjs",
 		"check:hub-plan-binding": "node scripts/check-hub-plan-binding.mjs",
+		"check:hub-blocked-hints": "node scripts/check-hub-blocked-hints.mjs",
 		"check:hub-plan-resources": "node scripts/check-hub-plan-resources.mjs",
 		"check:hub-plan-structure": "node scripts/check-hub-plan-structure.mjs",
 		"check:hub-plan-rev-required": "node scripts/check-hub-plan-rev-required.mjs",

@@ -1,0 +1,398 @@
+#!/usr/bin/env node
+/**
+ * 回归检查：blocked 的两条出路 —— **A 解死锁（能不能派活）** + **C 读侧给出路（提示真可用）**。
+ *
+ *   node scripts/check-hub-blocked-hints.mjs
+ *
+ * 背景死锁（A）：计划派生 `blocked` 时 `validateSpawnBinding` 拦了 `status !== 'active'`，
+ * 于是「计划 blocked → 禁止派活 → 产生不了 running 步 → `derivePlanStatus` 的 `&& !running`
+ * 永远成立 → 永远 blocked」。步骤层本来就不拦 blocked 步，计划层这一行是多拦的一层。
+ *
+ * 背景幻觉（C）：读侧只给 `blocked` 不给「为什么 + 能做什么」，人只能自己翻任务历史；
+ * 而随手编一句出路（对终态任务提示 `hub_send`）是假话——终态唤不醒（`E_TERMINAL`）。
+ *
+ * 守住的边界（改一条就在这里加一条）：
+ *  ① blocked 计划可以派活（修前：`E_PLAN_STATE`）；
+ *  ② 派进去之后该步派生 `running`、计划派生回 `active`（记录值没人改：不用谁去「解除 blocked」）；
+ *  ③ `done` / `cancelled` / 已关闭的计划**仍然**被拦（不许把闸门全拆了）；
+ *  ④ 六种任务状态（interrupted / paused / exhausted / blocked / cancelled / failed）各自给出正确提示；
+ *  ⑤ 反向断言：`cancelled` / `failed` 的提示里**不得出现 `hub_send`**（终态唤不醒）；
+ *  ⑥ 提示里出现的每个 `hub_*` 都是 `hub-tools.ts` 里真实注册的工具名；
+ *  ⑦ `hub_plan read` 真的把「卡住原因 + 现在能做」渲染出来（含计划级「直接派新任务」那条）；
+ *  ⑧ 判断 `rejected` 同样给出路（只能再判一次），`done` / 任务记录查不到的事实也不许提示 `hub_send`。
+ *
+ * 不建模型、不碰真 git / worktree：registry / workspace 都是假的。
+ */
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
+
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-blocked-hints-'));
+const hubDir = join(sandbox, 'hub');
+mkdirSync(join(hubDir, 'plans'), { recursive: true });
+mkdirSync(join(hubDir, 'tasks'), { recursive: true });
+process.env.PI_RUNTIME_DIR = sandbox;
+process.env.PI_HUB_DIR = hubDir;
+
+const derive = await import(join(root, 'server/hub/plan-derive.ts'));
+const hints = await import(join(root, 'server/hub/plan-hints.ts'));
+const planStore = await import(join(root, 'server/hub/plan-store.ts'));
+const taskStore = await import(join(root, 'server/hub/task-store.ts'));
+const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
+const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
+const { createHubTools } = await import(join(root, 'server/hub-tools.ts'));
+
+/** K19：update / close 的 `rev` 必传——夹具跟工具调用方一样，写之前先 read 拿最新 rev。 */
+const revOf = async (id) => (await planStore.getPlan(id)).rev;
+const updatePlan = async (id, input) => planStore.updatePlan(id, { rev: await revOf(id), ...input });
+const closePlan = async (id, input) => planStore.closePlan(id, { rev: await revOf(id), ...input });
+
+/* ------------------------------ 夹具 ------------------------------ */
+
+const state = { git: false, kind: 'dir' };
+const cards = {
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] },
+	'agent-read': { id: 'agent-read', kind: 'domain', domain: 'docs', maxActive: 2, tools: ['read'] },
+};
+const chats = [];
+const registry = {
+	async start(options) {
+		const chat = {
+			id: `hub:${options.hub?.taskId ?? 'x'}`,
+			sessionId: `s-${chats.length + 1}`,
+			busy: false,
+			async prompt() {},
+			async abort() {},
+			setHubLocked() {},
+			on() {
+				return () => {};
+			},
+		};
+		chats.push(chat);
+		return chat;
+	},
+	async open() {
+		return chats.at(-1);
+	},
+	find() {
+		return undefined;
+	},
+};
+
+hubContracts.initHub({
+	registry,
+	wire() {},
+	readCard: async (id) => cards[id],
+	listCards: async () => Object.values(cards),
+	forkCard: async () => cards['agent-dev'],
+	countAgents: async () => 2,
+	workspaceInfo: (id) => ({ id: id ?? 'ws', kind: state.kind, readonly: false, root: '/tmp/ws' }),
+	isGitWorkspace: async () => state.git,
+	isWriteTool: (name) => ['bash', 'edit', 'write'].includes(name),
+	isApprovalPending: () => false,
+	emit() {},
+});
+
+const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws' };
+const tools = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator', agentId: 'main' });
+const planTool = tools.find((item) => item.name === 'hub_plan');
+const readText = async (planId) => (await planTool.execute('x', { op: 'read', plan: planId })).content[0].text;
+
+const failures = [];
+let passed = 0;
+async function ok(name, fn) {
+	try {
+		await fn();
+		passed += 1;
+		console.log('ok  :', name);
+	} catch (error) {
+		failures.push(name);
+		console.error('FAIL:', name);
+		console.error('     ', error instanceof Error ? error.stack ?? error.message : String(error));
+	}
+}
+
+async function rejectionCode(fn, code) {
+	try {
+		await fn();
+	} catch (error) {
+		assert.equal(error?.code, code, `期望 ${code}，实际 ${error?.code ?? error}`);
+		return error;
+	}
+	throw new Error(`期望抛 ${code}，实际成功`);
+}
+
+/** 造一个绑在 develop 上的任务，推到指定状态（capable 的迁移链写死在这里）。 */
+async function taskAt(planId, stepId, status, reason) {
+	const task = await taskStore.createTask({
+		goal: `夹具任务（${status}）`,
+		agent: 'agent-dev',
+		parent: { sessionId: 'web-main' },
+		workspaceId: 'ws',
+		planId,
+		stepId,
+	});
+	await taskStore.transition(task.id, 'running', {});
+	if (status === 'running') return task;
+	if (status === 'blocked' || status === 'exhausted' || status === 'paused') {
+		await taskStore.transition(task.id, status, { error: reason }, Date.now(), { reason: undefined });
+	} else if (status === 'cancelled' || status === 'failed') {
+		await taskStore.transition(task.id, status, { error: reason }, Date.now(), { reason });
+	} else if (status === 'done') {
+		await taskStore.transition(task.id, 'done', {});
+	}
+	return taskStore.getTask(task.id);
+}
+
+const cleanup = async (id) => {
+	const task = await taskStore.getTask(id);
+	if (task && !taskStore.isTerminal(task.status)) await hubSpawn.cancelTask(id, { sessionId: 'web-main' }).catch(() => undefined);
+};
+
+/* ------------------------------ ④ 提示文案（纯函数） ------------------------------ */
+
+/** 一条事实 → 提示原文。状态说明见任务书表格。 */
+const reasonOf = {
+	interrupted: 'process-restart',
+	paused: '主脑要求暂停：等用户确认口径',
+	exhausted: 'token 预算用尽（200000/200000）',
+	blocked: 'worker 未调用 hub_report',
+	cancelled: '派错了岗：应该给 docs 卡',
+	failed: '起会话失败：session 打不开',
+	done: undefined,
+};
+
+function hintTextFor(status, extra = {}) {
+	const task = { id: 't-hint', status, error: reasonOf[status] };
+	if (status === 'interrupted') task.history = [{ s: 'running' }, { s: 'interrupted', ref: 'process-restart' }];
+	return hints
+		.blockedStepHints({
+			planId: 'p-hint',
+			stepId: 'develop',
+			tasks: [hints.hintFactOf(task)],
+			judgment: 'pending',
+			planBlocked: false,
+			...extra,
+		})
+		.join('\n');
+}
+
+/* ------------------------------ 用例 ------------------------------ */
+
+await ok('① blocked 计划可以派活（修前：E_PLAN_STATE 死锁）', async () => {
+	const plan = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: 'blocked 计划也要能往卡住的步派解阻塞任务',
+		delivery: 'shared',
+	});
+	// 记录值 blocked（修前这一行直接让 spawn 报 E_PLAN_STATE）。
+	await updatePlan(plan.id, { planStatus: 'blocked' });
+	const stuck = await taskAt(plan.id, 'develop', 'blocked', 'worker 未调用 hub_report');
+	// 事实层也真的 blocked：一个 blocked 任务、没有 running 步 → 计划派生 blocked（死锁现场）。
+	const before = await planStore.getPlan(plan.id);
+	const facts = await planStore.planTaskFacts(before);
+	const derivedBefore = derive.planDerivedStatus(before, facts.statuses, facts.stepIds);
+	assert.equal(before.status, 'blocked', '夹具：记录值必须是 blocked');
+	assert.equal(derivedBefore.steps.get('develop').status, 'blocked', '夹具：develop 步派生 blocked');
+	assert.equal(derivedBefore.status, 'blocked', '夹具：计划派生也是 blocked（没有 running 步）');
+
+	const spawned = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'develop' },
+		{ goal: '解阻塞：照 reason 修前提后继续', agent: 'agent-read', delivery: 'shared' },
+		caller,
+	);
+	assert.equal(spawned.planId, plan.id, '必须真的派进这个计划');
+	assert.equal(spawned.stepId, 'develop');
+	assert.equal(spawned.status, 'running');
+
+	// ② 派生自己动：不用任何人去「解除 blocked」。
+	const after = await planStore.getPlan(plan.id);
+	const factsAfter = await planStore.planTaskFacts(after);
+	const derivedAfter = derive.planDerivedStatus(after, factsAfter.statuses, factsAfter.stepIds);
+	assert.equal(derivedAfter.steps.get('develop').status, 'running', '该步要派生 running（blocked + running 混合时 running 优先）');
+	assert.equal(derivedAfter.status, 'active', '计划派生要回 active（derivePlanStatus 的 && !running 不再成立）');
+	assert.equal(after.status, 'blocked', '记录值没人改：回 active 是派生的，不是谁手写「解除 blocked」');
+	await cleanup(spawned.taskId);
+	await cleanup(stuck.id);
+});
+
+await ok('② 派进去后 read 也一致：该步派生 running、计划派生 active', async () => {
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '读侧同一口径', delivery: 'shared' });
+	await updatePlan(plan.id, { planStatus: 'blocked' });
+	const stuck = await taskAt(plan.id, 'develop', 'blocked', 'worker 未调用 hub_report');
+	const blockedText = await readText(plan.id);
+	assert.match(blockedText, /记录 blocked \/ 派生 blocked/, blockedText);
+	const spawned = await hubSpawn.spawnTask(
+		{ planId: plan.id, stepId: 'develop' },
+		{ goal: '解阻塞任务', agent: 'agent-read', delivery: 'shared' },
+		caller,
+	);
+	const text = await readText(plan.id);
+	assert.match(text, /- \[记录 pending \/ 派生 running[^\]]*\] develop /, text);
+	assert.doesNotMatch(text, /卡住原因/, '步不在 blocked 上了，就不该再出「卡住原因」');
+	// 出去的路真的写在这里：这一步现在在跑，计划就不该再显示阻塞结局。
+	assert.match(text, /计划 .*· 记录 blocked \/ 派生 active/, text);
+	cleanup(stuck.id);
+	cleanup(spawned.taskId);
+});
+
+await ok('③ done / cancelled / 已关闭的计划仍然被拦（闸门没全拆）', async () => {
+	for (const status of ['done', 'cancelled']) {
+		const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: `终态计划不能派活（${status}）`, delivery: 'shared' });
+		await updatePlan(plan.id, { planStatus: status });
+		const error = await rejectionCode(
+			() =>
+				hubSpawn.spawnTask(
+					{ planId: plan.id, stepId: 'develop' },
+					{ goal: 'x', agent: 'agent-read', delivery: 'shared' },
+					caller,
+				),
+			'E_PLAN_STATE',
+		);
+		assert.match(error.message, new RegExp(status), `报文要说清是哪个终态：${error.message}`);
+	}
+	// 已关闭：更早一步按 close 拦（E_PLAN_CLOSED），与 E_PLAN_STATE 不混。
+	const closedPlan = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: '已关闭计划不能派活',
+		delivery: 'shared',
+		steps: [{ id: 'develop', title: '开发', kind: 'develop', owner: 'worker' }],
+	});
+	await updatePlan(closedPlan.id, { step: 'develop', acceptance: 'waived', reason: '这次不做了' });
+	await closePlan(closedPlan.id, { outcome: 'done', reason: '范围取消，计划收口', by: 'main', actorSessionId: 'web-main' });
+	const error = await rejectionCode(
+		() =>
+			hubSpawn.spawnTask(
+				{ planId: closedPlan.id, stepId: 'develop' },
+				{ goal: 'x', agent: 'agent-read', delivery: 'shared' },
+				caller,
+			),
+		'E_PLAN_CLOSED',
+	);
+	assert.match(error.message, /已关闭/, error.message);
+});
+
+await ok('④ interrupted：hub_send 续跑，原因带原文', async () => {
+	const text = hintTextFor('interrupted');
+	assert.match(text, /卡住原因：任务 t-hint 处于 interrupted（原始记录：process-restart）/, text);
+	assert.match(text, /现在能做：hub_send task=t-hint text=… 续跑/, text);
+	assert.match(text, /等系统自动续跑/, text);
+});
+
+await ok('④ paused：hub_send 恢复（断点摘要自动带上）', async () => {
+	const text = hintTextFor('paused');
+	assert.match(text, /处于 paused（原始记录：主脑要求暂停：等用户确认口径）/, text);
+	assert.match(text, /现在能做：hub_send task=t-hint text=… 恢复/, text);
+	assert.doesNotMatch(text, /hub_budget/, '暂停不需要加预算');
+});
+
+await ok('④ exhausted：先 hub_budget 加预算，再 hub_send（裸 hub_send 会撞 E_BUDGET）', async () => {
+	const text = hintTextFor('exhausted');
+	assert.match(text, /处于 exhausted（原始记录：token 预算用尽/, text);
+	assert.match(text, /现在能做：先用 hub_budget task=t-hint addTokens=…/, text);
+	assert.match(text, /再 hub_send task=t-hint 续跑/, text);
+});
+
+await ok('④ blocked（worker 报的）：先看 reason 修前提，修完续跑，或 waived + 新步承接', async () => {
+	const text = hintTextFor('blocked');
+	assert.match(text, /处于 blocked（原始记录：worker 未调用 hub_report）/, text);
+	assert.match(text, /现在能做：先照原始 reason 修前提，修完 hub_send task=t-hint 续跑/, text);
+	assert.match(text, /acceptance=waived reason=… 再用 addStep 新步承接/, text);
+});
+
+await ok('④ cancelled：终态唤不醒——只能 waived + addStep 承接，或 dropStep', async () => {
+	const text = hintTextFor('cancelled');
+	assert.match(text, /处于 cancelled（原始记录：派错了岗：应该给 docs 卡）/, text);
+	assert.match(text, /任务是终态（cancelled），唤不醒/, text);
+	assert.match(text, /acceptance=waived reason=… 再用 addStep 新步承接/, text);
+	assert.match(text, /dropStep=develop reason=… 丢掉这一步/, text);
+});
+
+await ok('④ failed：同上（终态）', async () => {
+	const text = hintTextFor('failed');
+	assert.match(text, /处于 failed（原始记录：起会话失败：session 打不开）/, text);
+	assert.match(text, /任务是终态（failed），唤不醒/, text);
+	assert.match(text, /acceptance=waived reason=… 再用 addStep 新步承接/, text);
+});
+
+await ok('⑤ 反向断言：cancelled / failed 的提示里不许出现 hub_send（终态唤不醒）', async () => {
+	for (const status of ['cancelled', 'failed']) {
+		const text = hintTextFor(status);
+		assert.ok(text.length > 0, `${status} 必须有提示`);
+		assert.ok(!text.includes('hub_send'), `${status} 的提示里出现了 hub_send（假出路）：\n${text}`);
+	}
+	// 终态 + 计划级出路：可以「派新任务进这一步」，但仍然不许对**这个任务**说 hub_send。
+	const withPlan = hintTextFor('cancelled', { planBlocked: true });
+	assert.match(withPlan, /hub_spawn planId=p-hint stepId=develop/, withPlan);
+	assert.ok(!withPlan.includes('hub_send'), `加计划级提示后仍然不许出现 hub_send：\n${withPlan}`);
+	// 对照组：还活着的状态就该给 hub_send（否则上面的反向断言靠「全都不给」也能过）。
+	for (const status of ['interrupted', 'paused', 'blocked']) {
+		assert.ok(hintTextFor(status).includes('hub_send'), `${status} 必须提示 hub_send`);
+	}
+});
+
+await ok('⑥ 提示里的动作名都是真实工具名（对着 hub-tools.ts 的清单核）', async () => {
+	const names = new Set(tools.map((item) => item.name));
+	// 覆盖所有分支：六种任务状态 + done / 查不到 + 判断 rejected + 计划级出路。
+	const texts = [
+		...['interrupted', 'paused', 'exhausted', 'blocked', 'cancelled', 'failed', 'done'].map((status) => hintTextFor(status)),
+		hintTextFor('missing', { tasks: [hints.hintFactOf({ id: 't-hint', status: 'missing' })] }),
+		hintTextFor('paused', { judgment: 'rejected', judgmentReason: '验收没通过：缺证据', planBlocked: true }),
+	];
+	const mentioned = new Set();
+	for (const text of texts) {
+		for (const token of text.match(/hub_[a-z_]+/g) ?? []) mentioned.add(token);
+	}
+	// 每条出路的核心动作都得提到（否则「一个都不提」也能过）。
+	for (const action of ['hub_send', 'hub_budget', 'hub_plan', 'hub_spawn', 'hub_status']) {
+		assert.ok(mentioned.has(action), `提示里缺动作 ${action}：${[...mentioned].join(',')}`);
+	}
+	for (const token of mentioned) assert.ok(names.has(token), `提示里提到了不存在的工具：${token}（真实：${[...names].join(', ')}）`);
+});
+
+await ok('⑦ hub_plan read 真的渲染「卡住原因 + 现在能做」，含计划级「直接派新任务」', async () => {
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '读侧给出路', delivery: 'shared' });
+	await updatePlan(plan.id, { planStatus: 'blocked' });
+	const stuck = await taskAt(plan.id, 'develop', 'blocked', 'worker 未调用 hub_report');
+	const text = await readText(plan.id);
+	assert.match(text, /派生 blocked/, text);
+	assert.match(text, /卡住原因：任务 t-[\w-]+ 处于 blocked（原始记录：worker 未调用 hub_report）/, text);
+	assert.match(text, /现在能做：先照原始 reason 修前提，修完 hub_send task=t-[\w-]+ 续跑/, text);
+	// A 之后成立的那条出路：计划级 blocked 且没有 running 步 → 直接派新任务，进来自动回 active。
+	assert.match(text, /现在能做：计划派生 blocked 且没有 running 步——直接 hub_spawn planId=[\w-]+ stepId=develop 派新任务/, text);
+	assert.match(text, /派进去这一步就派生 running、计划自动回 active/, text);
+	cleanup(stuck.id);
+	// 对照：没有卡点的计划不产出「卡住原因」（提示只跟着 blocked 步走）。
+	const clean = await planStore.createPlan({ parentSessionId: 'web-main', goal: '没有卡点', delivery: 'shared' });
+	const cleanText = await readText(clean.id);
+	assert.doesNotMatch(cleanText, /卡住原因/, cleanText);
+});
+
+await ok('⑧ 判断 rejected：只能再判一次（accepted / waived）', async () => {
+	const text = hintTextFor('done', { judgment: 'rejected', judgmentReason: '验收没通过：缺证据' });
+	assert.match(text, /卡住原因：这一步的判断是 rejected（原始记录：验收没通过：缺证据）/, text);
+	assert.match(text, /判断只能追加——hub_plan update plan=p-hint step=develop acceptance=accepted reason=… 再判一次/, text);
+	// done 的事实本身也不该被提示 hub_send（终态）；它的出路是判断。
+	assert.ok(!hintTextFor('done').includes('hub_send'), 'done 是终态，不许提示 hub_send');
+	assert.match(hintTextFor('done'), /任务已经 done，卡在判断/, hintTextFor('done'));
+	// 任务记录查不到：不猜状态，先核对。
+	assert.match(hintTextFor('missing', { tasks: [{ id: 't-gone', status: 'missing' }] }), /任务记录查不到/, '查不到也要给出路');
+});
+
+rmSync(sandbox, { recursive: true, force: true });
+if (failures.length) {
+	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);
+}
+
+await reportGate({
+	name: 'check-hub-blocked-hints',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败：${failures.join('；')}` : `${passed} 项通过`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n${passed} 项通过` },
+});
