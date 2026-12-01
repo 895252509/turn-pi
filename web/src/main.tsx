@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import { installCodeCopy } from './lib/codeCopy';
+import { installDiag } from './lib/diag';
 import { migrateLegacyStorageKeys } from './lib/legacyStorage';
 import { dismissSplash } from './lib/splash';
 
@@ -28,6 +29,9 @@ createRoot(document.getElementById('root')!).render(
 		<App />
 	</StrictMode>,
 );
+
+// 真机诊断浮层：只在 URL 带 `?diag=1` 时挂载（普通用户看不到），挂到 body 上，不进 .app 布局。
+installDiag();
 
 // 等这一帧真正提交（首屏 DOM 已经在屏幕上）再收启动画面，避免出现白屏的中间态。
 // 双重 rAF：第一次是提交后、第二次是下一次绘制前。

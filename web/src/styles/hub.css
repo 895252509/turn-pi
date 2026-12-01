@@ -68,6 +68,20 @@
 	font-weight: 600;
 }
 
+/* 中枢里的文字都是 server / agent 写进来的任意字符串（路径 / URL / 分支名 / 命令），
+ * 而 `.hub-view` 是 overflow:auto 的纵向滚动容器（overflow-x 因此也算 auto）。
+ * flex 行里的文字必须能被压缩 + 能在任意位置断行，否则 min-content 会把整个
+ * `.hub-view` 撑成「纵横双向滚动」。 */
+.hub-section-head > *,
+.hub-plan-group-head > *,
+.hub-plan-head > * {
+	min-width: 0;
+}
+.hub-muted,
+.hub-plan-group-head strong {
+	overflow-wrap: anywhere;
+}
+
 .hub-row {
 	display: flex;
 	align-items: flex-start;
@@ -408,6 +422,8 @@
 	border: 1px solid var(--line);
 	border-radius: 12px;
 	background: var(--panel);
+	/* 圆角裁切只负责头部底色 / 分割线，不承担「不让内容撑宽」的职责：
+	 * 内容靠上面的 overflow-wrap + min-width:0 自己就不会超出（smoke 里有断言）。 */
 	overflow: hidden;
 }
 
@@ -550,6 +566,8 @@
 	flex-wrap: wrap;
 	gap: 6px;
 	padding: 0 12px;
+	/* 行里放的是步骤 id / 理由（可能是路径），同样要能断行 */
+	overflow-wrap: anywhere;
 }
 
 .hub-plan-structure-op {
@@ -629,6 +647,8 @@
 	align-items: baseline;
 	flex-wrap: wrap;
 	gap: 6px;
+	/* worktree / 本地分支 / 远端分支的名字可能是很长的不可断 token */
+	overflow-wrap: anywhere;
 }
 
 .hub-plan-cleanup-kind {

@@ -260,6 +260,11 @@
 	.skills-banner { margin-left: 14px; margin-right: 14px; }
 	.skills-toast { bottom: calc(14px + env(safe-area-inset-bottom)); }
 	.skills-rail .rail-head { padding-top: 12px; }
+	/* iOS 对 font-size < 16px 的可聚焦输入框会在聚焦时自动放大页面，
+	 * 放大后可视视口比布局视口窄，页面就变成可以左右拖（用户看到的「横向滚动」）。
+	 * 输入框在移动端统一 16px，不要用 maximum-scale=1 去堵（那会禁掉用户的缩放）。 */
+	.skills-search input,
+	.skills-field input { font-size: 16px; }
 }
 
 /* 手机：副标题让位给列表，头部只留标题一行（必须排在 980 之后，否则被上面的 padding/字号覆盖） */
