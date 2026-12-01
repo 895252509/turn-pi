@@ -15,6 +15,12 @@
  * 缺席 ≠ 通过：`runtime/` 是运行态（gitignored），干净的 worktree / CI 里整个目录都不存在，
  * 这时一个模板都没有可校验的，必须声明 `skipped`（探针在 `probeDir()`，reason 里写清探的路径）。
  * 目录在但读不了（权限、ENOTDIR…）仍然是 `failed` —— 那是坏，不是缺席。
+ *
+ * 什么算模板：**有 `CARD.md` 才是模板**，判据与 `server/agent-cards.ts` 的 `readCards()` 对齐
+ * （它 stat 到普通文件才 parse，读不到 CARD.md 的目录直接跳过）。所以 `runtime/agents/web-*`
+ * 这类只有 `memory/` 的记忆目录（`server/hub/memory.ts:38` 把记忆写在 `<agents>/<agentId>/memory/`）
+ * 不是「缺 CARD.md 的模板」，不能报红。反过来，缺 CARD.md 又不像记忆目录的（空目录、只剩
+ * `lineage.json` 的半成品、混着别的文件）仍然是坏模板，照旧报红 —— 这条不是放宽判据。
  */
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -80,6 +86,21 @@ if (Object.values(probes).every((probe) => probe.state === 'absent')) {
 	});
 }
 
+/**
+ * 运行时记忆目录：除了一个 `memory/` 子目录什么都没有。
+ *
+ * 这是 `server/hub/memory.ts:38` 的记忆落点，不是模板目录。判定故意写得窄：
+ * 空目录、带 `lineage.json`（模板的 sidecar）、混着别的文件 —— 都不算，交给调用方报红。
+ * 隐藏文件（.DS_Store 之类）不参与判断，免得换台机器就变红。
+ */
+async function isMemoryOnly(path) {
+	const entries = await readdir(path, { withFileTypes: true });
+	const visible = entries.filter((entry) => !entry.name.startsWith('.'));
+	if (visible.length !== 1) return false;
+	const [only] = visible;
+	return only.name === 'memory' && only.isDirectory();
+}
+
 async function cardFiles() {
 	const files = [];
 	if (probes.main.state === 'dir') {
@@ -96,7 +117,25 @@ async function cardFiles() {
 		const entries = await readdir(agentsDir, { withFileTypes: true });
 		for (const entry of entries) {
 			if (!entry.isDirectory()) continue;
-			files.push(join(agentsDir, entry.name, 'CARD.md'));
+			const dir = join(agentsDir, entry.name);
+			const card = join(dir, 'CARD.md');
+			let info;
+			try {
+				info = await stat(card);
+			} catch (error) {
+				// 读失败（EACCES / ENOTDIR…）不是「没有卡」：交给调用方判红。
+				if (error?.code !== 'ENOENT') throw new Error(`读不了 ${card}：${error?.code ?? ''} ${error?.message ?? error}`.trim());
+				// CARD.md 缺席：记忆目录不是模板；其它目录是坏模板，照样报红。
+				if (await isMemoryOnly(dir)) continue;
+				problems.push({ file: card, message: '目录存在但没有 CARD.md' });
+				continue;
+			}
+			// readCards 只 parse 普通文件；CARD.md 是目录/设备文件同样是坏卡，不能静默跳过。
+			if (!info.isFile()) {
+				problems.push({ file: card, message: 'CARD.md 不是普通文件' });
+				continue;
+			}
+			files.push(card);
 		}
 	}
 	return files;
@@ -120,8 +159,9 @@ for (const file of files) {
 	let text;
 	try {
 		text = await readFile(file, 'utf8');
-	} catch {
-		problems.push({ file, message: '目录存在但没有 CARD.md' });
+	} catch (error) {
+		// 走到这里说明 stat 认过是普通文件，却读不出来（EACCES 之类）：读失败仍红。
+		problems.push({ file, message: `读不了 CARD.md：${error?.code ?? ''} ${error?.message ?? error}`.trim() });
 		continue;
 	}
 	// 有卡：逐条校验结构（判定口径不动）。

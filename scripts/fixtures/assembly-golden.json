@@ -1,7 +1,46 @@
 {
 	"version": 1,
 	"workspace": "/tmp/pi-golden/workspace",
-	"note": "由 scripts/check-refactor-golden.mjs --record 生成",
+	"note": "由 scripts/check-refactor-golden.mjs --record --reason \"<原因>\" 生成",
+	"history": [
+		{
+			"at": "2026-12-01T13:18:44.416Z",
+			"baseCommit": "0645e5f",
+			"reason": "972a7aa 之后 system prompt 文案变了：f24bd67 改 cred_use 审批文案（2 行）、a3c5c71 补 hub_report/hub_accept 指南（3 行）；tools/specHash/omitted 未变，属有意变更",
+			"changed": [
+				{
+					"case": "domain",
+					"key": "systemSha",
+					"from": "\"41c7efd8358dde6ec24cc16cb0444c7b755e657fef710600067f5ebb7fa28c69\"",
+					"to": "\"70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae\""
+				},
+				{
+					"case": "environment",
+					"key": "systemSha",
+					"from": "\"df4c0a73c08d4abc00717c7702c9ed6b4df6eaf3c05f3abe70f0538857bfc606\"",
+					"to": "\"0d18e24a513ffbfe8ab4e6befbd62b00bd3b63ca0e997082849a4121c0235ccb\""
+				},
+				{
+					"case": "orchestrator",
+					"key": "systemSha",
+					"from": "\"2532d4e6e9679f7c714921b0c3e4122169916509814fc70ced923bf58ced7644\"",
+					"to": "\"dea7795630a965bcf228659e9a4e73087ee98deeb7feabe76ad45d1161fa8490\""
+				},
+				{
+					"case": "preview",
+					"key": "systemSha",
+					"from": "\"41c7efd8358dde6ec24cc16cb0444c7b755e657fef710600067f5ebb7fa28c69\"",
+					"to": "\"70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae\""
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"0d3c47296a8267a3e8cbeae50cb9a1fa9dd960d67f50f2bd637fe34e27201f72\"",
+					"to": "\"3745a273953419b89a60526f0455cc278b1f8d05608af3183d8f3aeb920dc919\""
+				}
+			]
+		}
+	],
 	"cases": {
 		"environment": {
 			"tools": [
@@ -20,7 +59,7 @@
 				"web_search",
 				"write"
 			],
-			"systemSha": "df4c0a73c08d4abc00717c7702c9ed6b4df6eaf3c05f3abe70f0538857bfc606",
+			"systemSha": "0d18e24a513ffbfe8ab4e6befbd62b00bd3b63ca0e997082849a4121c0235ccb",
 			"specHash": "2a461fa902b6e5dd901bb46161f8aac010f5269bdf807f0ce7895c7d6eefeaa5",
 			"omitted": []
 		},
@@ -33,7 +72,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "41c7efd8358dde6ec24cc16cb0444c7b755e657fef710600067f5ebb7fa28c69",
+			"systemSha": "70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"no_such_tool:unknown"
@@ -49,7 +88,7 @@
 				"hub_forward",
 				"read"
 			],
-			"systemSha": "2532d4e6e9679f7c714921b0c3e4122169916509814fc70ced923bf58ced7644",
+			"systemSha": "dea7795630a965bcf228659e9a4e73087ee98deeb7feabe76ad45d1161fa8490",
 			"specHash": "06bbb04990850cb80ef23e1941f6b5f91040668b436780c7431a8dc8bcf0e6e8",
 			"omitted": [
 				"hub_report:no-task",
@@ -70,7 +109,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "0d3c47296a8267a3e8cbeae50cb9a1fa9dd960d67f50f2bd637fe34e27201f72",
+			"systemSha": "3745a273953419b89a60526f0455cc278b1f8d05608af3183d8f3aeb920dc919",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"no_such_tool:unknown"
@@ -85,7 +124,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "41c7efd8358dde6ec24cc16cb0444c7b755e657fef710600067f5ebb7fa28c69",
+			"systemSha": "70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae",
 			"sections": [],
 			"omitted": [
 				"no_such_tool:unknown"

@@ -2,7 +2,7 @@
  * 重构行为冻结基线：同一批卡在同一环境下装配出的「可观测结果」必须逐项不变。
  *
  *   node scripts/check-refactor-golden.mjs            # 与基线比对
- *   node scripts/check-refactor-golden.mjs --record   # 重新录制基线（会覆盖 fixture）
+ *   node scripts/check-refactor-golden.mjs --record --reason "为什么重录"   # 重新录制基线（必须写理由）
  *   node scripts/check-refactor-golden.mjs --self-check  # 只验证同一实现两次跑结果一致
  *
  * 为什么需要它：这次重构是「搬家 + 收口」，不是改行为。单测覆盖不到装配的整体形状，
@@ -15,17 +15,34 @@
  *
  * 没有模型运行时时**跳过并打印原因**（与 check-assembly 一致），不装作通过。
  * 运行会写临时的 runtime/、sessions/，不碰仓库里的 runtime/。
+ *
+ * 重录口径（2026-12-01 起）：`--record` 必须带 `--reason`，会先把「与上一版基线的逐项差异」
+ * 打出来并写进 fixture.history；差异里出现 `tools` / `specHash` / `omitted` 时**拒绝重录**
+ * （那是真变更，确认后加 `--allow-spec-change` 显式承认）。上一次重录的原因：
+ * `972a7aa` 之后 system prompt 文案变了（f24bd67 改 cred_use 审批文案 2 行；a3c5c71 补
+ * hub_report / hub_accept 指南 3 行），tools / specHash / omitted 未变。
  */
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
+import { goldenDiff, specChangeProblems } from './lib/golden-record.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const fixturePath = join(root, 'scripts/fixtures/assembly-golden.json');
 const record = process.argv.includes('--record');
 const selfCheck = process.argv.includes('--self-check');
+const allowSpecChange = process.argv.includes('--allow-spec-change');
+/** `--reason "..."` 或 `--reason=...`：重录的理由要写进 fixture，不能只活在提交信息里。 */
+const reasonArg = (() => {
+	const argv = process.argv.slice(2);
+	const inline = argv.find((arg) => arg.startsWith('--reason='));
+	if (inline) return inline.slice('--reason='.length);
+	const index = argv.indexOf('--reason');
+	return index >= 0 ? argv[index + 1] : undefined;
+})();
 
 // 固定路径：system prompt 会带 workspace 路径，用固定名字才能跨机器比对。
 const BASE = '/tmp/pi-golden';
@@ -222,17 +239,78 @@ if (selfCheck) {
 }
 
 if (record) {
+	const reason = String(reasonArg ?? '').trim();
+	if (!reason) {
+		const message = '--record 必须带 --reason：重录是「有意变更」，下一次的人要知道为什么（没有理由的 --record 等于洗绿）';
+		console.error(message);
+		await reportGate({
+			name: 'check-refactor-golden',
+			status: 'failed',
+			reason: message,
+			exitCode: 1,
+			details: { mode: 'record' },
+		});
+	}
+	// 重录前先把「和上一版基线的差异」逐项列出来（哪几个 key、旧值→新值）。
+	let previous;
+	try {
+		previous = JSON.parse(await readFile(fixturePath, 'utf8'));
+	} catch {
+		previous = undefined;
+	}
+	const diff = goldenDiff(previous?.cases ?? {}, observed);
+	if (diff.length) {
+		console.log(`与上一版基线的差异（${diff.length} 项）：`);
+		for (const item of diff) console.log(`  - ${item.case}.${item.key}\n      旧 ${item.from}\n      新 ${item.to}`);
+	} else {
+		console.log('与上一版基线没有差异。');
+	}
+	// tools / specHash / omitted 变了 = 真变更，不许顺手重录带过。
+	const specChanges = specChangeProblems(diff);
+	if (specChanges.length && !allowSpecChange) {
+		const message = `拒绝重录：tools / specHash / omitted 变了，这是真变更，要单独审（确认后加 --allow-spec-change）：\n${specChanges.join('\n')}`;
+		console.error(message);
+		await reportGate({
+			name: 'check-refactor-golden',
+			status: 'failed',
+			reason: '拒绝重录：tools / specHash / omitted 变了（真变更需单独审）',
+			exitCode: 1,
+			details: { mode: 'record', diff, specChanges },
+		});
+	}
+	let baseCommit = null;
+	try {
+		baseCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+	} catch {
+		/* 不是 git 仓库也能重录，只是记不下来源 commit */
+	}
+	// history 只追加：下一次的人能看到「上一次重录是有意为之、因为什么」。
+	const history = [
+		...(previous?.history ?? []),
+		{
+			at: new Date().toISOString(),
+			baseCommit,
+			reason,
+			changed: diff.map((item) => ({ case: item.case, key: item.key, from: item.from, to: item.to })),
+		},
+	];
 	await mkdir(join(root, 'scripts/fixtures'), { recursive: true });
-	const fixture = { version: 1, workspace: WORKSPACE, note: '由 scripts/check-refactor-golden.mjs --record 生成', cases: observed };
+	const fixture = {
+		version: 1,
+		workspace: WORKSPACE,
+		note: '由 scripts/check-refactor-golden.mjs --record --reason "<原因>" 生成',
+		history,
+		cases: observed,
+	};
 	await writeFile(fixturePath, `${JSON.stringify(fixture, null, '\t')}\n`, 'utf8');
-	const okLine = `已录制基线：${fixturePath}`;
+	const okLine = `已录制基线：${fixturePath}（差异 ${diff.length} 项，理由已写进 history）`;
 	console.log(okLine);
 	await reportGate({
 		name: 'check-refactor-golden',
 		status: 'passed',
 		reason: okLine,
 		exitCode: 0,
-		details: { cases: Object.keys(observed).length, mode: 'record' },
+		details: { cases: Object.keys(observed).length, mode: 'record', diff, specChanges, reason, baseCommit },
 	});
 }
 
