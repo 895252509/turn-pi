@@ -52,6 +52,7 @@ export const REGISTRY = {
 	'check-hub-cancel-cascade': {},
 	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
 	'check-hub-decisions': {},
+	'check-hub-evidence': {},
 	'check-hub-evidence-roots': {},
 	'check-hub-exhausted': {},
 	'check-hub-inbox': {},
