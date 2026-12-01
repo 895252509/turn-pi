@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const fixturePath = join(root, 'scripts/fixtures/assembly-golden.json');
@@ -83,10 +84,23 @@ try {
 	// 2026-11-21 就是这样把 `let Chat` 改名漏掉的 ReferenceError 藏了一整天。
 	if (error instanceof ReferenceError || error instanceof TypeError) {
 		console.error('检查脚本自身有错（不是环境问题）：' + (error instanceof Error ? error.stack : String(error)));
-		process.exit(1);
+		await reportGate({
+			name: 'check-refactor-golden',
+			status: 'failed',
+			reason: '检查脚本自身有错（不是环境问题）：' + (error instanceof Error ? error.message : String(error)),
+			exitCode: 1,
+			details: { stage: 'setup', errorName: error instanceof Error ? error.name : typeof error },
+		});
 	}
 	console.log(`跳过：模型运行时或工作区不可用（${error instanceof Error ? error.message : String(error)}）`);
-	process.exit(0);
+	// 环境不具备 → skipped，退出码与原来一样是 0。
+	await reportGate({
+		name: 'check-refactor-golden',
+		status: 'skipped',
+		reason: `跳过：模型运行时或工作区不可用（${error instanceof Error ? error.message : String(error)}）`,
+		exitCode: 0,
+		details: { stage: 'setup' },
+	});
 }
 
 const domainCard = {
@@ -187,19 +201,39 @@ observed.preview = previewFirst;
 if (unstable.length) {
 	console.error('基线不稳定，无法作为回归依据：');
 	for (const item of unstable) console.error(`  - ${item}`);
-	process.exit(1);
+	await reportGate({
+		name: 'check-refactor-golden',
+		status: 'failed',
+		reason: '基线不稳定，无法作为回归依据',
+		exitCode: 1,
+		details: { unstable },
+	});
 }
 if (selfCheck) {
-	console.log(`自检通过：${cases.length + 1} 个装配结果两次一致`);
-	process.exit(0);
+	const okLine = `自检通过：${cases.length + 1} 个装配结果两次一致`;
+	console.log(okLine);
+	await reportGate({
+		name: 'check-refactor-golden',
+		status: 'passed',
+		reason: okLine,
+		exitCode: 0,
+		details: { cases: cases.length + 1, mode: 'self-check' },
+	});
 }
 
 if (record) {
 	await mkdir(join(root, 'scripts/fixtures'), { recursive: true });
 	const fixture = { version: 1, workspace: WORKSPACE, note: '由 scripts/check-refactor-golden.mjs --record 生成', cases: observed };
 	await writeFile(fixturePath, `${JSON.stringify(fixture, null, '\t')}\n`, 'utf8');
-	console.log(`已录制基线：${fixturePath}`);
-	process.exit(0);
+	const okLine = `已录制基线：${fixturePath}`;
+	console.log(okLine);
+	await reportGate({
+		name: 'check-refactor-golden',
+		status: 'passed',
+		reason: okLine,
+		exitCode: 0,
+		details: { cases: Object.keys(observed).length, mode: 'record' },
+	});
 }
 
 let fixture;
@@ -207,7 +241,13 @@ try {
 	fixture = JSON.parse(await readFile(fixturePath, 'utf8'));
 } catch {
 	console.error(`没有基线文件：${fixturePath}\n先跑 node scripts/check-refactor-golden.mjs --record`);
-	process.exit(1);
+	await reportGate({
+		name: 'check-refactor-golden',
+		status: 'failed',
+		reason: `没有基线文件：${fixturePath}`,
+		exitCode: 1,
+		details: { fixturePath },
+	});
 }
 
 const problems = [];
@@ -233,6 +273,14 @@ for (const name of Object.keys(observed)) {
 if (problems.length) {
 	console.error(`行为冻结基线不一致（${problems.length} 项）：`);
 	for (const problem of problems) console.error(`  - ${problem}`);
-	process.exit(1);
 }
-console.log(`行为冻结基线一致（${Object.keys(observed).length} 个用例）`);
+const okLine = `行为冻结基线一致（${Object.keys(observed).length} 个用例）`;
+if (!problems.length) console.log(okLine);
+
+await reportGate({
+	name: 'check-refactor-golden',
+	status: problems.length ? 'failed' : 'passed',
+	reason: problems.length ? `行为冻结基线不一致（${problems.length} 项）` : okLine,
+	exitCode: problems.length ? 1 : 0,
+	details: { cases: Object.keys(observed).length, problems },
+});

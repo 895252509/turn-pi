@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Window } from 'happy-dom';
+import { reportGate } from './lib/gate.mjs';
 
 const repoDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { renderMarkdown } = await import(join(repoDir, 'web/src/lib/markdown.ts'));
@@ -178,6 +179,13 @@ check(escapedDoc.querySelectorAll('td')[0]?.textContent === 'x | y', '反引号�
 
 if (failed) {
 	console.error(`markdown check: ${failed} 项失败`);
-	process.exit(1);
 }
-console.log(`markdown check: ok (${total}/${total})`);
+
+await reportGate({
+	name: 'check-markdown',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed} 项失败` : `markdown check: ok (${total}/${total})`,
+	exitCode: failed ? 1 : 0,
+	details: { total, failed },
+	human: { stdout: failed ? '' : `markdown check: ok (${total}/${total})` },
+});

@@ -12,6 +12,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-wt-deps-'));
 const serverDir = join(resolve(fileURLToPath(new URL('..', import.meta.url))), 'server');
@@ -109,6 +110,13 @@ await worktrees.removeWorktree(wtB.id, { force: true });
 rmSync(root, { recursive: true, force: true });
 if (failed) {
 	console.error(`worktree-deps check: ${failed} 项失败`);
-	process.exit(1);
 }
-console.log('worktree-deps check: ok (15/15)');
+
+await reportGate({
+	name: 'check-worktree-deps',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed} 项失败` : 'worktree-deps check: ok (15/15)',
+	exitCode: failed ? 1 : 0,
+	details: { failed },
+	human: { stdout: failed ? '' : 'worktree-deps check: ok (15/15)' },
+});

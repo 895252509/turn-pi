@@ -19,6 +19,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -204,7 +205,14 @@ try {
 	if (/Model not available|credential|runtime|未知工作区|不可用/i.test(message)) {
 		console.log(`跳过真会话装配检查（运行时不满足：${message}）`);
 		await rm(sessionDir, { recursive: true, force: true });
-		process.exit(0);
+		// 整段跳过：status=skipped，退出码与原来一样是 0。
+		await reportGate({
+			name: 'check-assembly',
+			status: 'skipped',
+			reason: `跳过真会话装配检查（运行时不满足：${message}）`,
+			exitCode: 0,
+			details: { checks: checks.length },
+		});
 	}
 	failures.push(`真会话装配执行失败 —— ${message}`);
 }
@@ -218,7 +226,14 @@ function chatTools(chat) {
 if (failures.length) {
 	console.error(`\n${failures.length} 个问题：`);
 	for (const failure of failures) console.error(`  - ${failure}`);
-	process.exit(1);
 }
 for (const check of checks) void check;
-console.log(`真会话装配一致（${checks.length} 项）`);
+
+await reportGate({
+	name: 'check-assembly',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 个问题` : `真会话装配一致（${checks.length} 项）`,
+	exitCode: failures.length ? 1 : 0,
+	details: { checks: checks.length, failures },
+	human: { stdout: failures.length ? '' : `真会话装配一致（${checks.length} 项）` },
+});

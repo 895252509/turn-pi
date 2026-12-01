@@ -25,6 +25,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const FIXTURE = join(root, 'scripts/fixtures/chat-golden.json');
@@ -213,13 +214,16 @@ function snapshot(sink) {
 }
 
 const actual = {};
+// 场景自身抛错（不是快照不一致）也要算失败：原来靠 process.exitCode = 1 撑住退出码，
+// 现在聚到同一个出口，退出码仍然是 1。
+let crashed = 0;
 for (const [name, run] of Object.entries(scenarios)) {
 	try {
 		actual[name] = await run();
 		console.log(`ok  : ${name}`);
 	} catch (error) {
 		console.error(`FAIL: ${name} —— ${error instanceof Error ? error.message : String(error)}`);
-		process.exitCode = 1;
+		crashed += 1;
 	}
 }
 
@@ -227,7 +231,14 @@ if (UPDATE) {
 	writeFileSync(FIXTURE, `${JSON.stringify(actual, null, '\t')}\n`);
 	console.log(`已重录基线：${FIXTURE}`);
 	rmSync(dir, { recursive: true, force: true });
-	process.exit(0);
+	// 重录模式：写盘成功就是 passed，退出码 0。
+	await reportGate({
+		name: 'check-chat-golden',
+		status: 'passed',
+		reason: `已重录基线：${FIXTURE}`,
+		exitCode: 0,
+		details: { recorded: Object.keys(actual).length },
+	});
 }
 
 const expected = JSON.parse(readFileSync(FIXTURE, 'utf8'));
@@ -246,6 +257,14 @@ for (const name of Object.keys(expected)) {
 rmSync(dir, { recursive: true, force: true });
 if (failed) {
 	console.error(`chat-golden check: ${failed} 项失败（确认是有意的行为变化后，用 UPDATE_GOLDEN=1 重录）`);
-	process.exit(1);
 }
-console.log(`chat-golden check: ok (${Object.keys(expected).length} 个场景)`);
+const okLine = `chat-golden check: ok (${Object.keys(expected).length} 个场景)`;
+if (!failed && !crashed) console.log(okLine);
+
+await reportGate({
+	name: 'check-chat-golden',
+	status: failed || crashed ? 'failed' : 'passed',
+	reason: failed || crashed ? `${failed} 项快照不一致、${crashed} 个场景抛错` : okLine,
+	exitCode: failed || crashed ? 1 : 0,
+	details: { scenarios: Object.keys(expected).length, failed, crashed },
+});

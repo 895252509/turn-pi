@@ -7,6 +7,7 @@
  */
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const repoDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { parsePatch, patchPaths, diffPathKey } = await import(join(repoDir, 'web/src/lib/diff.ts'));
@@ -118,6 +119,13 @@ check(
 
 if (failed) {
 	console.error(`diff check: ${failed} 项失败`);
-	process.exit(1);
 }
-console.log(`diff check: ok (${total}/${total})`);
+
+await reportGate({
+	name: 'check-diff',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed} 项失败` : `diff check: ok (${total}/${total})`,
+	exitCode: failed ? 1 : 0,
+	details: { total, failed },
+	human: { stdout: failed ? '' : `diff check: ok (${total}/${total})` },
+});

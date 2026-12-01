@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join } from "node:path";
+import { reportGate } from './lib/gate.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const composePath = join(root, "docker-compose.yml");
@@ -104,14 +105,26 @@ function listDockerSubnets(project) {
 const desired = process.env.TURN_PI_SUBNET || defaultSubnetFromCompose();
 if (!desired) {
   console.log("网段预检：compose 里没找到显式 subnet，跳过。");
-  process.exit(0);
+  await reportGate({
+    name: 'check-network',
+    status: 'skipped',
+    reason: 'compose 里没找到显式 subnet',
+    exitCode: 0,
+    details: { composePath },
+  });
 }
 
 const project = composeProjectName();
 const subnets = listDockerSubnets(project);
 if (subnets === null) {
   console.log("网段预检：docker CLI 不可用，跳过（up 会自己报错）。");
-  process.exit(0);
+  await reportGate({
+    name: 'check-network',
+    status: 'skipped',
+    reason: 'docker CLI 不可用，跳过（up 会自己报错）',
+    exitCode: 0,
+    details: { desired },
+  });
 }
 
 let conflicts;
@@ -119,12 +132,25 @@ try {
   conflicts = subnets.filter((s) => overlaps(desired, s.subnet));
 } catch (err) {
   console.error("网段预检失败：" + err.message);
-  process.exit(1);
+  await reportGate({
+    name: 'check-network',
+    status: 'failed',
+    reason: '网段预检失败：' + err.message,
+    exitCode: 1,
+    details: { desired },
+  });
 }
 
 if (conflicts.length === 0) {
-  console.log("网段预检：OK（" + desired + " 未被占用）");
-  process.exit(0);
+  const okLine = "网段预检：OK（" + desired + " 未被占用）";
+  console.log(okLine);
+  await reportGate({
+    name: 'check-network',
+    status: 'passed',
+    reason: okLine,
+    exitCode: 0,
+    details: { desired, project, networks: subnets.length },
+  });
 }
 
 console.error("网段预检：目标网段 " + desired + " 和已有 docker 网络重叠，up 一定会失败。");
@@ -139,4 +165,10 @@ console.error("       想长期生效就把 TURN_PI_SUBNET 写进 .env");
 console.error("    2) 长期改默认值：改 docker-compose.yml 末尾 subnet 的默认网段");
 console.error("    3) 清理没人用的旧网络：docker network rm <上面列出的名字>");
 console.error("       （网络里还挂着容器就会 rm 失败，说明它仍在使用，别硬删）");
-process.exit(1);
+await reportGate({
+  name: 'check-network',
+  status: 'failed',
+  reason: "目标网段 " + desired + " 和已有 docker 网络重叠",
+  exitCode: 1,
+  details: { desired, conflicts },
+});

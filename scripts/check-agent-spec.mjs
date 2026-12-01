@@ -17,8 +17,11 @@
  */
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+// 逐字节对比跑不了（模型运行时不可用）时置 true：退出码不变，但 status 不能算 passed。
+let modelCompareSkipped = false;
 const offline = process.argv.includes('--offline');
 
 const {
@@ -381,8 +384,10 @@ if (offline) {
 	} catch (error) {
 		// 没有模型运行时不算失败，但要明确说出来：跳过 ≠ 通过。
 		const message = error instanceof Error ? error.message : String(error);
-		if (/Model not available|credential|runtime/i.test(message)) console.log(`跳过逐字节对比（模型运行时不可用：${message}）`);
-		else failures.push(`逐字节对比执行失败 —— ${message}`);
+		if (/Model not available|credential|runtime/i.test(message)) {
+			modelCompareSkipped = true;
+			console.log(`跳过逐字节对比（模型运行时不可用：${message}）`);
+		} else failures.push(`逐字节对比执行失败 —— ${message}`);
 	}
 }
 
@@ -390,4 +395,16 @@ if (offline) {
 for (const name of checks) console.log(`ok  : ${name}`);
 for (const name of failures) console.log(`FAIL: ${name}`);
 console.log(`\n${checks.length} 项通过，${failures.length} 项失败`);
-process.exit(failures.length ? 1 : 0);
+
+// 「跳过 ≠ 通过」：逐字节对比没跑起来时 status=warned，退出码保持 0。
+await reportGate({
+	name: 'check-agent-spec',
+	status: failures.length ? 'failed' : modelCompareSkipped ? 'warned' : 'passed',
+	reason: failures.length
+		? `${failures.length} 项失败`
+		: modelCompareSkipped
+			? '逐字节对比被跳过（模型运行时不可用），其余通过'
+			: `${checks.length} 项全部通过`,
+	exitCode: failures.length ? 1 : 0,
+	details: { checks: checks.length, passed: checks.length, failures, modelCompareSkipped },
+});

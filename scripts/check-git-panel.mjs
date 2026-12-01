@@ -11,6 +11,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const repoDir = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const serverDir = join(repoDir, 'server');
@@ -403,6 +404,13 @@ check(tabRepos([fakeRepos[0]], 'wt_1').repos.length === 0, '清单里没有工�
 await rm(root, { recursive: true, force: true });
 if (failed) {
 	console.error(`git-panel check: ${failed} 项失败`);
-	process.exit(1);
 }
-console.log(`git-panel check: ok (${total}/${total})`);
+
+await reportGate({
+	name: 'check-git-panel',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed} 项失败` : `git-panel check: ok (${total}/${total})`,
+	exitCode: failed ? 1 : 0,
+	details: { total, failed },
+	human: { stdout: failed ? '' : `git-panel check: ok (${total}/${total})` },
+});

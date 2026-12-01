@@ -14,6 +14,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'pi-e2e-'));
@@ -133,5 +134,13 @@ const { peekInbox } = await import(join(root, 'server/hub/inbox.ts'));
 const inbox = await peekInbox('web-main').catch(() => []);
 console.log('[e2e] 父会话收件箱', inbox.length, '条', JSON.stringify(inbox.map((e) => e.kind)));
 assert.ok(inbox.length, '结果要进父会话收件箱');
-console.log('[e2e] OK：真模型跑通了 派活 → 交卷 → 验收 → 冻结 → 合并 → 回收 → 归档');
-process.exit(0);
+const okLine = '[e2e] OK：真模型跑通了 派活 → 交卷 → 验收 → 冻结 → 合并 → 回收 → 归档';
+console.log(okLine);
+// 走到这里说明上面所有 assert 都过了；断言失败就直接抛（退出码 1，与迁移前一致）。
+await reportGate({
+	name: 'check-e2e',
+	status: 'passed',
+	reason: okLine,
+	exitCode: 0,
+	details: { taskId: task.id, worktreeId: task.worktreeId },
+});

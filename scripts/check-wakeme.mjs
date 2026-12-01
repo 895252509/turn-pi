@@ -16,6 +16,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-wakeme-'));
@@ -355,6 +356,13 @@ rmSync(sandbox, { recursive: true, force: true });
 
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);
-	process.exit(1);
 }
-console.log(`\n${passed} 项通过`);
+
+await reportGate({
+	name: 'check-wakeme',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `\n${passed} 项通过`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n${passed} 项通过` },
+});

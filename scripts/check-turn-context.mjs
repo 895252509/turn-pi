@@ -20,6 +20,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-context-'));
@@ -172,6 +173,13 @@ await ok('记忆摘要：按 agentId 取；未知岗位返回 undefined', async 
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`turn-context check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`turn-context check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-turn-context',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `turn-context check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `turn-context check: ok (${passed}/${passed})` },
+});

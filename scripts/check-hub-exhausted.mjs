@@ -24,6 +24,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-exhausted-'));
@@ -308,6 +309,13 @@ await ok('重启对账：exhausted 不算中断，activeMs 保留', async () => 
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`hub-exhausted check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`hub-exhausted check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-hub-exhausted',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `hub-exhausted check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `hub-exhausted check: ok (${passed}/${passed})` },
+});

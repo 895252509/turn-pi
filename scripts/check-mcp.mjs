@@ -16,6 +16,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const here = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const serverDir = join(here, 'server');
@@ -212,9 +213,14 @@ await rm(root, { recursive: true, force: true });
 
 if (failures.length) {
 	console.log(`\n${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log('\nMCP 接线正常');
 // 断言已经跑完，但 MCP 的 stdio 子进程 / 管道可能在 dispose 后仍握住事件循环，
 // 脚本就不退（之前 CI 里会挂到超时）。检查脚本的退出码只看断言，不靠句柄自然结束。
-process.exit(0);
+await reportGate({
+	name: 'check-mcp',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : 'MCP 接线正常',
+	exitCode: failures.length ? 1 : 0,
+	details: { failures },
+	human: { stdout: failures.length ? '' : '\nMCP 接线正常' },
+});

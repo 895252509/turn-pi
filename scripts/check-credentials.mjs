@@ -13,6 +13,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = join(fileURLToPath(new URL('.', import.meta.url)), '..');
 const { injectionFor } = await import(join(root, 'server/credentials.ts'));
@@ -70,4 +71,15 @@ ok('query → 写进 URL 参数，不动 headers', () => {
 	assert.deepEqual(headers, {});
 });
 
-console.log(`\nok: ${passed} passed, 0 failed`);
+const okLine = `\nok: ${passed} passed, 0 failed`;
+console.log(okLine);
+
+// 这里断言靠 ok() 直接抛错（没有 failures 数组）：抛了就根本走不到这一行，
+// 人读模式仍由 Node 以退出码 1 结束；带 --json 时库会把未捕获异常转成结构化失败。
+await reportGate({
+	name: 'check-credentials',
+	status: 'passed',
+	reason: `ok: ${passed} passed, 0 failed`,
+	exitCode: 0,
+	details: { passed },
+});

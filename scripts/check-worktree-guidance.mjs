@@ -13,8 +13,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gateArgs, reportGate } from './lib/gate.mjs';
 
-const serverDir = resolve(fileURLToPath(new URL('..', import.meta.url)), process.argv[2] ?? 'server');
+// --json 是门禁开关，不能被当成 server 目录吃进去（否则会检查一个叫 --json 的目录：0 个文件 → 假绿）。
+const positionals = gateArgs();
+const serverDir = resolve(fileURLToPath(new URL('..', import.meta.url)), positionals[0] ?? 'server');
 const root = mkdtempSync(join(tmpdir(), 'pi-wt-notes-'));
 const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
@@ -143,6 +146,13 @@ await worktrees.removeWorktree(wt.id, { force: true });
 rmSync(root, { recursive: true, force: true });
 if (failed) {
 	console.error(`worktree-guidance check: ${failed} 项失败`);
-	process.exit(1);
 }
-console.log(`worktree-guidance check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-worktree-guidance',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed} 项失败` : `worktree-guidance check: ok (${passed}/${passed})`,
+	exitCode: failed ? 1 : 0,
+	details: { passed, failed },
+	human: { stdout: failed ? '' : `worktree-guidance check: ok (${passed}/${passed})` },
+});

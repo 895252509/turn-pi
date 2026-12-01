@@ -12,6 +12,7 @@
  */
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -263,7 +264,14 @@ ok('环境卡不可合并', mergeRejected);
 if (failures.length) {
 	console.error(`\n${failures.length} 个问题：`);
 	for (const failure of failures) console.error(`  - ${failure}`);
-	process.exit(1);
 }
 for (const check of checks) void check;
-console.log(`工具注册表自洽（${STATIC_TOOL_META.length} 个工具，${CUSTOM_TOOL_META.length} 个自定义，${PINNED_TOOL_NAMES.length} 个固定出口）`);
+
+await reportGate({
+	name: 'check-tools',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 个问题` : `工具注册表自洽（${STATIC_TOOL_META.length} 个工具，${CUSTOM_TOOL_META.length} 个自定义，${PINNED_TOOL_NAMES.length} 个固定出口）`,
+	exitCode: failures.length ? 1 : 0,
+	details: { failures },
+	human: { stdout: failures.length ? '' : `工具注册表自洽（${STATIC_TOOL_META.length} 个工具，${CUSTOM_TOOL_META.length} 个自定义，${PINNED_TOOL_NAMES.length} 个固定出口）` },
+});

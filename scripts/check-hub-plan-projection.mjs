@@ -22,6 +22,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-plan-projection-'));
@@ -304,5 +305,12 @@ rmSync(sandbox, { recursive: true, force: true });
 console.log(`\n${passed} 项通过，${failures.length} 项失败`);
 if (failures.length) {
 	console.error('失败项：', failures.join(' | '));
-	process.exitCode = 1;
 }
+
+await reportGate({
+	name: 'check-hub-plan-projection',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `${passed} 项通过`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+});

@@ -13,6 +13,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const serverDir = join(root, 'server');
@@ -201,6 +202,13 @@ function lineOf(text, index) {
 if (failures.length) {
 	console.error(`\n架构检查失败（${failures.length} 项）：`);
 	for (const failure of failures) console.error(`  - ${failure}`);
-	process.exit(1);
 }
-console.log(`架构检查通过（${checks.length} 条规则，${files.length} 个文件）`);
+
+await reportGate({
+	name: 'check-architecture',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项架构规则不通过` : `架构检查通过（${checks.length} 条规则，${files.length} 个文件）`,
+	exitCode: failures.length ? 1 : 0,
+	details: { checks: checks.length, failures },
+	human: { stdout: failures.length ? '' : `架构检查通过（${checks.length} 条规则，${files.length} 个文件）` },
+});

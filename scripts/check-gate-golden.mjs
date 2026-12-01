@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-gate-'));
@@ -126,6 +127,13 @@ await ok('没交棒：同一份脚本能执行（对照组）', async () => {
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`gate-golden check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`gate-golden check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-gate-golden',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `gate-golden check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `gate-golden check: ok (${passed}/${passed})` },
+});

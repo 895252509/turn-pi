@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-wt-reconcile-'));
 const serverDir = join(resolve(fileURLToPath(new URL('..', import.meta.url))), 'server');
@@ -237,6 +238,13 @@ check(
 rmSync(root, { recursive: true, force: true });
 if (failed) {
 	console.error(`worktree-reconcile check: ${failed} 项失败`);
-	process.exit(1);
 }
-console.log(`worktree-reconcile check: ok (${total}/${total})`);
+
+await reportGate({
+	name: 'check-worktree-reconcile',
+	status: failed ? 'failed' : 'passed',
+	reason: failed ? `${failed} 项失败` : `worktree-reconcile check: ok (${total}/${total})`,
+	exitCode: failed ? 1 : 0,
+	details: { total, failed },
+	human: { stdout: failed ? '' : `worktree-reconcile check: ok (${total}/${total})` },
+});

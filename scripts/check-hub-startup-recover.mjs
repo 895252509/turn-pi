@@ -37,6 +37,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-startup-recover-'));
@@ -483,6 +484,13 @@ rmSync(dir, { recursive: true, force: true });
 
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败，${passed} 项通过`);
-	process.exit(1);
 }
-console.log(`\n全部通过（${passed} 项）`);
+
+await reportGate({
+	name: 'check-hub-startup-recover',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败，${passed} 项通过` : `\n全部通过（${passed} 项）`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `\n全部通过（${passed} 项）` },
+});

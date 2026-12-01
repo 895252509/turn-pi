@@ -42,6 +42,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-cascade-'));
@@ -808,6 +809,13 @@ process.stderr.write = originalStderrWrite;
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`hub-cancel-cascade check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`hub-cancel-cascade check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-hub-cancel-cascade',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `hub-cancel-cascade check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `hub-cancel-cascade check: ok (${passed}/${passed})` },
+});

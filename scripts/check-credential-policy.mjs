@@ -23,6 +23,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-cred-policy-'));
@@ -129,6 +130,13 @@ await ok('策略解析：未知值落回 ask（不会被配置里的错字放开
 
 if (failures.length) {
 	console.error(`credential-policy check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`credential-policy check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-credential-policy',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `credential-policy check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `credential-policy check: ok (${passed}/${passed})` },
+});

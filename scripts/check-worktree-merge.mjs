@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-wt-merge-'));
 const serverDir = join(resolve(fileURLToPath(new URL('..', import.meta.url))), 'server');
@@ -638,6 +639,13 @@ await ok('未知 worktree：直接报错', async () => {
 process.on('exit', () => rmSync(root, { recursive: true, force: true }));
 if (failures.length) {
 	console.error(`worktree-merge check: ${failures.length} 项失败`);
-	process.exit(1);
 }
-console.log(`worktree-merge check: ok (${passed}/${passed})`);
+
+await reportGate({
+	name: 'check-worktree-merge',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `worktree-merge check: ok (${passed}/${passed})`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures },
+	human: { stdout: failures.length ? '' : `worktree-merge check: ok (${passed}/${passed})` },
+});
