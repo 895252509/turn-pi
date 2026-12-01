@@ -10,6 +10,10 @@
  * 为什么不在 `make check` 里：要真模型、真网络、真 git，几十秒到几分钟，
  * 而且是概率性的（模型可能不调 hub_report）。默认检查用 faux provider 保证确定性；
  * 这个脚本是「上线前手跑一遍」的那根针。
+ *
+ * 没有凭据时**不沉默**：起 worker 之前先探（`lib/e2e-creds.mjs`），探不到就 ≤5s 报 failed，
+ * 报文点名缺哪个环境变量。默认是红，跳过只能由人显式决定：`PI_GATE_SKIP_E2E=1`。
+ * 回归：`scripts/check-e2e-requires-creds.mjs`。
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -20,8 +24,64 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
 import { assertMergeTiming } from './lib/merge-timing.mjs';
+import { SKIP_ENV, probeCredentials, probeTarget, probeSkipRequested } from './lib/e2e-creds.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+// ── 起 worker 之前：先看清「这次到底有没有模型凭据」──────────────────────────
+// 旧行为：没凭据也照跑，沉默等满 240s 的 deadline，最后报一句
+// `worker 应该交卷（状态 running）` —— 假红灯（不是代码坏了，是环境缺 key）。
+// 现在：探不到就立刻 failed（≤5s），报文点名变量 + 两条出路；默认行为仍是红。
+if (probeSkipRequested()) {
+	const reason = `人工显式跳过（${SKIP_ENV}=1）：人决定这次不跑真模型 e2e；不是脚本自己判定跳过。`;
+	console.log(`[e2e] 跳过：${SKIP_ENV}=1 是人工显式跳过（这条 e2e 没跑是被授权的，不是它自己不想跑）。`);
+	await reportGate({
+		name: 'check-e2e',
+		status: 'skipped',
+		reason,
+		exitCode: 0,
+		details: { skippedBy: `${SKIP_ENV}=1` },
+	});
+}
+
+const target = await probeTarget(root);
+const probe = probeCredentials(target.probeProvider, process.env);
+if (probe.unknown) {
+	// 自定义 / OAuth / 文件凭据：环境变量探针不下结论，交回 e2e 自己跑（不猜、不误报）。
+	console.log(
+		`[e2e] 凭据探针：provider "${probe.provider}" 不靠环境变量（自定义 / OAuth / 文件凭据），跳过探针。`,
+	);
+}
+if (probe.missing?.length) {
+	const vars = probe.missing.join(' / ');
+	const reason =
+		`缺模型凭据：provider "${probe.provider}"（模型 ${target.model}）需要环境变量 ${vars}，` +
+		'当前没设。这是故意的红，不是代码坏了 —— e2e 要真模型、真网络，没有 key 跑不起来，也不该装作通过。' +
+		`出路：带凭据再跑，或人工显式跳过（${SKIP_ENV}=1）。`;
+	const help = [
+		`[e2e] 缺模型凭据：provider "${probe.provider}"（模型 ${target.model}）需要环境变量 ${vars}，当前没设。`,
+		'[e2e] 这是故意的红，不是代码坏了 —— e2e 要真模型、真网络；没有 key 跑不起来，也不该装作通过。',
+		'[e2e] 两条出路：',
+		`[e2e]   1) 带凭据再跑：${vars.split(' / ')[0]}=… node scripts/check-e2e.mjs`,
+		`[e2e]   2) 人工显式跳过：${SKIP_ENV}=1 node scripts/check-e2e.mjs（reason 会记「人工显式跳过」）`,
+	].join('\n');
+	console.error(help);
+	await reportGate({
+		name: 'check-e2e',
+		status: 'failed',
+		reason,
+		exitCode: 1,
+		details: {
+			provider: probe.provider,
+			model: target.model,
+			missing: probe.missing,
+			skipEnv: SKIP_ENV,
+			probeProvider: target.probeProvider,
+			usedFallback: target.usedFallback,
+		},
+	});
+}
+
 const dir = mkdtempSync(join(tmpdir(), 'pi-e2e-'));
 const repo = join(dir, 'repo');
 const runtimeDir = join(dir, 'runtime');
