@@ -253,7 +253,14 @@ async function validateSpawnBinding(
 			`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
 		);
 	}
-	if (plan.status !== 'active') throw hubError('E_PLAN_STATE', `计划 ${plan.id} 当前是 ${plan.status}，不能派新任务`);
+	// 只拦终态（done / cancelled）；已关闭的更早一步按 `close` 拦，不在这里重复（:250）。
+	// **blocked 必须放行**：`blocked` 是「计划还活着、只是卡住」，正是最该允许往里面派解阻塞任务的状态。
+	// 步骤层本来就不拦 blocked 步（下面只拦 removed / done / skipped），计划层拦它等于多拦一层，
+	// 会造出死锁：计划 blocked → 禁派活 → 产生不了 running 步 → `derivePlanStatus` 的 `&& !running` 永远成立。
+	// 派进去后该步派生 running，计划就自动派生回 active，不需要谁去「解除 blocked」。
+	if (plan.status === 'done' || plan.status === 'cancelled') {
+		throw hubError('E_PLAN_STATE', `计划 ${plan.id} 已经是 ${plan.status}（终态），不能派新任务：要接着干请新开计划`);
+	}
 	if (plan.delivery !== facts.delivery) {
 		throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${facts.delivery}`);
 	}

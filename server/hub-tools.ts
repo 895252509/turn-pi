@@ -19,6 +19,7 @@ import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
 import { planDerivedStatus, planNeedsClose, stepTaskIds } from './hub/plan-derive.ts';
 import type { PlanDerivedStatus, StepTaskIndex } from './hub/plan-derive.ts';
+import { blockedStepHints, hintFactOf } from './hub/plan-hints.ts';
 import {
 	closePlan,
 	createPlan,
@@ -33,6 +34,7 @@ import {
 import type { HubPlan, PlanClosedBy, PlanView } from './hub/plan-store.ts';
 import { planDivergence } from './hub/reconcile.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
+import type { Task } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
 /** 工具执行需要的会话事实；`CustomToolHost` 结构上满足它。 */
@@ -783,6 +785,8 @@ function renderPlan(
 	derived: PlanDerivedStatus,
 	progress?: Map<string, { phase: string; counts: Record<string, number> }>,
 	stepIds?: StepTaskIndex,
+	// 任务事实（id → 任务）：blocked 步的「卡住原因」只能从它读，不在这里另查一次盘。
+	tasks?: Map<string, Task>,
 ): string {
 	const delivery = plan.delivery === 'git' ? 'git 五步' : 'shared 四步';
 	const planFlag = derived.status === derived.recorded ? '' : '（记录值≠派生值）';
@@ -895,6 +899,26 @@ function renderPlan(
 		if (step.verify) lines.push(`  验证命令：${step.verify}`);
 		if (step.evidence.length) lines.push(`  证据：${step.evidence.join('；')}`);
 		if (step.note) lines.push(`  备注：${step.note}`);
+		// blocked 步：不给「为什么卡住 + 现在能做什么」，读的人只能自己翻任务历史（C）。
+		// 原因与出路全部来自事实（任务状态 + 任务里的原始 error / history reason / ref + 判断记录），
+		// 动作可用性由 `plan-hints.ts` 一处负责（终态不许提示 hub_send 之类的硬约束也在那里）。
+		if (effective?.status === 'blocked') {
+			const hintFacts = bound
+				.map((id) => tasks?.get(id))
+				.filter((item): item is Task => Boolean(item))
+				.map(hintFactOf);
+			for (const line of blockedStepHints({
+				planId: plan.id,
+				stepId: step.id,
+				tasks: hintFacts,
+				judgment: judgment.state,
+				judgmentReason: judgment.last?.reason ?? null,
+				// 计划派生 blocked = 有 blocked 步且没有 running 步（`derivePlanStatus` 的 `&& !running`）。
+				planBlocked: derived.status === 'blocked',
+			})) {
+				lines.push(`  ${line}`);
+			}
+		}
 	}
 	return lines.join('\n');
 }
@@ -905,7 +929,7 @@ async function renderPlanWithReality(plan: HubPlan): Promise<string> {
 	const facts = await planTaskFacts(plan);
 	const progress = await planStepProgress(plan).catch(() => undefined);
 	const derived = planDerivedStatus(plan, facts.statuses, facts.stepIds);
-	const text = renderPlan(planView(plan, facts.tasks), derived, progress, facts.stepIds);
+	const text = renderPlan(planView(plan, facts.tasks), derived, progress, facts.stepIds, facts.tasks);
 	const diff = await planDivergence(plan, facts.stepIds).catch(() => []);
 	return diff.length ? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}` : text;
 }
