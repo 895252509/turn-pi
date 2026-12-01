@@ -1,7 +1,11 @@
 /**
- * 真模型端到端：派活 → worker 真改文件 → hub_report → 验收 → 收尾 → 合入 → 归档。
+ * 真模型端到端：派活 → worker 真改文件 → hub_report → develop 验收（不合入）→ merge 步验收（合入）→ 归档。
  *
  *   node scripts/check-e2e.mjs
+ *
+ * 合入时机是断言的一部分：`server/hub/closing.ts:511` 把 `delivery==='git' && stage==='develop'`
+ * 的 merge 步从默认收尾里过滤掉（合并是独立步骤），所以 develop 验收后 base 不能有那份改动、
+ * worktree 必须保留；只有 merge 步验收才真合入并回收 worktree（判据在 `lib/merge-timing.mjs`）。
  *
  * 为什么不在 `make check` 里：要真模型、真网络、真 git，几十秒到几分钟，
  * 而且是概率性的（模型可能不调 hub_report）。默认检查用 faux provider 保证确定性；
@@ -10,11 +14,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
+import { assertMergeTiming } from './lib/merge-timing.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'pi-e2e-'));
@@ -124,17 +129,58 @@ const done = await hubAccept.acceptTask(spawned.taskId, { sessionId: 'web-main' 
 console.log('[e2e] 终态', done.status, 'closing', JSON.stringify(done.closing));
 
 assert.equal(done.status, 'done', '验收后应该 done');
-const merged = await readFile(join(repo, 'e2e.txt'), 'utf8').catch(() => '');
-assert.ok(merged.includes('hello e2e'), '合入之后主仓库应该有 e2e.txt');
-const worktree = (await import(join(root, 'server/worktrees.ts'))).getWorktree(task.worktreeId);
-assert.equal(worktree?.state, 'removed', '合过之后 worktree 应该被回收');
-assert.deepEqual(archived, [done.sessionId], '收尾要归档会话');
+// develop 步验收**不合入** base：merge 是独立步骤（server/hub/closing.ts:511 把 git+develop
+// 的 merge 步从默认收尾里过滤掉）。这里只看主工作区里的产物，不看 closing.data。
+const developBase = await readFile(join(repo, 'e2e.txt'), 'utf8').catch(() => '');
+const worktreeAfterDevelop = (await import(join(root, 'server/worktrees.ts'))).getWorktree(task.worktreeId);
+assertMergeTiming(
+	{
+		stage: 'develop',
+		baseHas: developBase.includes('hello e2e'),
+		worktreeRemoved: worktreeAfterDevelop?.state === 'removed',
+		worktreeExists: existsSync(worktreePath),
+	},
+	'develop 步验收',
+);
+assert.equal(done.closing?.data?.remove, 'kept（未合并）', 'develop 步验收后 worktree 要保留（未合并）');
+const archivedAfterDevelop = [...archived];
+assert.deepEqual(archivedAfterDevelop, [done.sessionId], '收尾要归档会话');
+
+// merge 步：单独的任务绑同一棵 worktree；stage=merge 不再被过滤，验收时走 merge 步才真合入。
+console.log('[e2e] merge 步…');
+const mergeTask = await hubStore.createTask({
+	goal: `合并 ${task.worktreeId} 到 base`,
+	agent: 'worker',
+	parent: { sessionId: 'web-main' },
+	workspaceId: workspace.id,
+	delivery: 'git',
+	stage: 'merge',
+	worktreeId: task.worktreeId,
+});
+await hubStore.transition(mergeTask.id, 'running', { sessionId: 's-e2e-merge' });
+await hubStore.transition(mergeTask.id, 'reported', {
+	result: { outcome: 'done', did: '合并 e2e worktree', how: 'closing merge 步', pitfalls: [], tools: [], evidence: [] },
+});
+const mergedTask = await hubAccept.acceptTask(mergeTask.id, { sessionId: 'web-main' });
+assert.equal(mergedTask.status, 'done', 'merge 步验收后应该 done');
+const mergeBase = await readFile(join(repo, 'e2e.txt'), 'utf8').catch(() => '');
+const worktreeAfterMerge = (await import(join(root, 'server/worktrees.ts'))).getWorktree(task.worktreeId);
+assertMergeTiming(
+	{
+		stage: 'merge',
+		baseHas: mergeBase.includes('hello e2e'),
+		worktreeRemoved: worktreeAfterMerge?.state === 'removed',
+		worktreeExists: existsSync(worktreePath),
+	},
+	'merge 步验收',
+);
+assert.ok(archived.includes(mergedTask.sessionId), 'merge 步收尾也要归档会话');
 
 const { peekInbox } = await import(join(root, 'server/hub/inbox.ts'));
 const inbox = await peekInbox('web-main').catch(() => []);
 console.log('[e2e] 父会话收件箱', inbox.length, '条', JSON.stringify(inbox.map((e) => e.kind)));
 assert.ok(inbox.length, '结果要进父会话收件箱');
-const okLine = '[e2e] OK：真模型跑通了 派活 → 交卷 → 验收 → 冻结 → 合并 → 回收 → 归档';
+const okLine = '[e2e] OK：真模型跑通了 派活 → 交卷 → develop 验收（不合入）→ merge 步验收（合入）→ 冻结 → 回收 → 归档';
 console.log(okLine);
 // 走到这里说明上面所有 assert 都过了；断言失败就直接抛（退出码 1，与迁移前一致）。
 await reportGate({
