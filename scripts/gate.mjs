@@ -39,6 +39,7 @@ export const REGISTRY = {
 	'check-e2e': { note: '要真模型运行时，环境不具备时红' },
 	'check-gate': { note: '门禁契约自检' },
 	'check-gate-golden': {},
+	'check-gate-skip-probe': { note: 'skipped 必须先探依赖（目录/错误码），blanket skip 会被拦' },
 	'check-git-panel': {},
 	'check-history': {},
 	'check-hub': {},
@@ -101,6 +102,7 @@ export const SUITES = {
 	worktree: Object.keys(REGISTRY).filter((name) => name.startsWith('check-worktree')),
 	static: [
 		'check-gate',
+		'check-gate-skip-probe',
 		'check-architecture',
 		'check-server',
 		'check-server-undefined',
