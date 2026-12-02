@@ -19,6 +19,16 @@
  * （top 47 / bottom 34），先验证 env() 真的读到了 47/34，再量页面级 scrollWidth/
  * scrollHeight、横向溢出容器清单、画到视口外的元素清单。env() 读不到就直判失败
  * —— 上一轮就是因为在 env=0 的环境里「通过」而被假绿。
+ *
+ * 「纵向滚动条占位」为什么分两条上下文（K26，机制见 docs/hub-known-issues.md）：
+ *   ① chromium headless 默认带 `--hide-scrollbars`，经典滚动条在渲染层就被藏了，
+ *      探针盒子量出来是 0px；
+ *   ② `isMobile: true` 会强制 overlay 滚动条，`offsetWidth - clientWidth` 恒为 0。
+ * 两条叠加的结果是「100vw + 滚动条」这类溢出在这套断言里根本不存在。所以：
+ *   · 移动端 lane（isMobile: true）：保留全部几何断言，只把占位数字打出来（0 是
+ *     overlay 的预期值，不是「没问题」）；
+ *   · 经典滚动条 lane（isMobile: false + `ignoreDefaultArgs: ['--hide-scrollbars']`）：
+ *     专门量纵向滚动条的真实占位，**≤ 0 直接判失败**，并在同一上下文里重跑越界清单。
  */
 import { chromium } from 'playwright-core';
 
@@ -28,25 +38,43 @@ const TOKEN = process.env.TOKEN ?? '';
 const ENTRY = TOKEN ? `/?token=${encodeURIComponent(TOKEN)}` : '/';
 const CDP_URL = process.env.CDP_URL ?? '';
 const failures = [];
+/** 通过计数：收尾时打印「几项通过 / 几项失败」。 */
+let passed = 0;
 /** 移动端抽屉里的模块入口数；与桌面 rail 对账（模块列表是同一份数据源）。 */
 let mobileModCount = 0;
 let desktopModCount = 0;
 const check = (condition, message) => {
-	if (condition) console.log('ok  :', message);
-	else {
+	if (condition) {
+		passed += 1;
+		console.log('ok  :', message);
+	} else {
 		failures.push(message);
 		console.error('FAIL:', message);
 	}
 };
 
+/** 启动失败时说清缺什么（不许静默跳过：一律 exit 1）。 */
+const launchHint = (error) => {
+	const text = String(error);
+	if (/Executable doesn't exist|ENOENT|not found|browserType.launch/i.test(text))
+		return '本机没有 chromium 可执行文件：npx playwright-core install chromium（或用 CDP_URL 连一个已经开着的 Chrome）';
+	if (/Missing X server|Xvfb|error while loading shared libraries|host system is missing/i.test(text))
+		return 'chromium 缺系统依赖（X11 / 共享库）：npx playwright-core install --with-deps chromium';
+	return '无法启动 chromium：npx playwright-core install chromium';
+};
+
 let browser;
 try {
-	browser = CDP_URL ? await chromium.connectOverCDP(CDP_URL) : await chromium.launch();
+	browser = CDP_URL
+		? await chromium.connectOverCDP(CDP_URL)
+		: // 默认启动参数带 `--hide-scrollbars`：它把经典滚动条的占位整个抹掉（量出来 0px），
+			// 「100vw + 10px 滚动条」这类溢出于是永远不出现。摘掉它，经典滚动条 lane 才量得到真占位。
+			await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
 } catch (error) {
 	console.error(
 		CDP_URL
-			? `无法连接 CDP 端点 ${CDP_URL}，确认容器在跑且端口可达`
-			: '无法启动 chromium，先执行：npx playwright-core install chromium',
+			? `无法连接 CDP 端点 ${CDP_URL}，确认容器在跑且端口可达（这一步不会跳过）`
+			: launchHint(error),
 	);
 	console.error(String(error).split('\n')[0]);
 	process.exit(1);
@@ -172,6 +200,8 @@ const envInsets = (page) =>
  * 越界清单（断言失败时打印的就是它）：
  *   scrollers —— 自身可横向滚动、被内容撑宽的容器（allowed = 代码块 / 表格，本来就该滚）
  *   outside   —— 真的画到视口外、且没有祖先把它裁掉的元素
+ *   masked    —— 用 `overflow:hidden` 把横向溢出裁掉的元素（页面级 scrollWidth 一点不变，
+ *                于是「没有溢出」是假的；单行省略号截断是设计如此，不算掩盖）
  */
 const overflowReport = (page) =>
 	page.evaluate(() => {
@@ -229,6 +259,15 @@ const overflowReport = (page) =>
 				computed: `position:${style.position} transform:${style.transform} padding:${style.padding} margin:${style.margin} width:${style.width} height:${style.height} overflow:${style.overflowX}/${style.overflowY}`,
 			});
 		}
+		const masked = [];
+		for (const el of document.querySelectorAll('body *')) {
+			const style = getComputedStyle(el);
+			if (style.overflowX !== 'hidden' && style.overflowX !== 'clip') continue;
+			if (el.scrollWidth <= el.clientWidth + 1) continue;
+			// 单行截断（省略号 / nowrap）是有意为之，不在这条里算账。
+			if (style.textOverflow === 'ellipsis' || style.whiteSpace === 'nowrap') continue;
+			masked.push({ sel: selectorOf(el), over: el.scrollWidth - el.clientWidth, overflowX: style.overflowX });
+		}
 		const doc = document.scrollingElement;
 		return {
 			doc: { sw: doc.scrollWidth, cw: doc.clientWidth, sh: doc.scrollHeight, ch: doc.clientHeight },
@@ -240,7 +279,44 @@ const overflowReport = (page) =>
 			},
 			scrollers,
 			outside,
+			masked,
 		};
+	});
+
+/**
+ * 纵向滚动条占位的两个数字（都不猜，直接量）：
+ *   probeGutter —— 页面里临时插一个 `overflow-y: scroll` 的固定尺寸探针盒子，
+ *                  `offsetWidth - clientWidth` 就是浏览器在这个上下文里的滚动条厚度；
+ *   boxGutter   —— 真实纵向滚动容器 `#messages` 的 `offsetWidth - clientWidth`（应用级证据）；
+ *   boxScrolls  —— 它是不是真的在纵向滚。**这个字段是关键**：占位 0 有两种原因，
+ *                  「overlay 滚动条」和「根本不需要滚动条」，不带它会把两者混为一谈。
+ * 量完把注入的填充块拿掉，不影响后面的断言。
+ */
+const scrollbarGutter = (page) =>
+	page.evaluate(() => {
+		const probe = document.createElement('div');
+		probe.style.cssText =
+			'position:fixed;top:0;left:0;width:100px;height:50px;overflow-y:scroll;visibility:hidden;pointer-events:none';
+		probe.innerHTML = '<div style="height:500px"></div>';
+		document.body.appendChild(probe);
+		const probeGutter = probe.offsetWidth - probe.clientWidth;
+		probe.remove();
+
+		const box = document.getElementById('messages');
+		let filler = null;
+		if (box && box.scrollHeight <= box.clientHeight + 1) {
+			filler = document.createElement('div');
+			filler.style.height = '3000px';
+			box.appendChild(filler);
+		}
+		const out = {
+			docGutter: window.innerWidth - document.documentElement.clientWidth,
+			probeGutter,
+			boxGutter: box ? box.offsetWidth - box.clientWidth : -1,
+			boxScrolls: box ? box.scrollHeight > box.clientHeight + 1 : false,
+		};
+		if (filler) filler.remove();
+		return out;
 	});
 
 /** 往中枢里插一张「最坏情况」的计划卡：长路径 / URL / 分支名走完生产 CSS 类名。 */
@@ -287,8 +363,11 @@ const hostileHub = async (page) => {
 };
 
 // ---------- 消息内容不许把消息列撑成「纵横双向滚动」----------
-// 回归方式：往真实的 #messages 里插一段敌意内容（1400px 宽图 + 超长不换行代码行），
-// 然后看主滚动容器自己有没有被撑宽。happy-dom / 单测看不出这种几何问题，只能真浏览器量。
+// 回归方式：往真实的 #messages 里插一段敌意内容（1400px 宽图 + 超长不换行代码行 +
+// 12 列宽表格），然后看主滚动容器自己有没有被撑宽。happy-dom / 单测看不出这种几何问题，
+// 只能真浏览器量。表格与代码块是**允许**横滚的两个容器（`.msg .body table/pre` 都是
+// display:block + overflow-x:auto），所以它们不只参加「不许撑宽」，还要反向确认它们
+// 真的在自己里面横滚、而不是被 `overflow:hidden` 裁掉。
 const hostileScroll = async (page) => {
 	await page.evaluate(() => {
 		const box = document.querySelector('#messages');
@@ -298,11 +377,14 @@ const hostileScroll = async (page) => {
 			encodeURIComponent(
 				"<svg xmlns='http://www.w3.org/2000/svg' width='1400' height='320'><rect width='1400' height='320' fill='%237aa2f7'/></svg>",
 			);
+		// 24 列（≈700px 宽）: 必须比 430px 视口下的消息列更宽，否则反向断言在某些宽度上量不到横滚。
+		const cells = () => `<tr>${'<td>cell-content-12-wide</td>'.repeat(24)}</tr>`;
 		const msg = document.createElement('div');
 		msg.className = 'msg assistant';
 		msg.innerHTML =
 			`<div class="stream"><div class="body"><p><img alt="宽截图" src="${svg}"></p>` +
-			`<div class="code-block" data-lang="ts"><pre><code>${'const veryLongLine = 1; '.repeat(80)}</code></pre></div></div></div>`;
+			`<div class="code-block" data-lang="ts"><pre><code>${'const veryLongLine = 1; '.repeat(80)}</code></pre></div>` +
+			`<table><tbody>${cells()}${cells()}${cells()}${cells()}</tbody></table></div></div>`;
 		box.appendChild(msg);
 	});
 	await page.waitForTimeout(120);
@@ -310,6 +392,7 @@ const hostileScroll = async (page) => {
 		const box = document.getElementById('messages');
 		const pre = box?.querySelector('pre');
 		const img = box?.querySelector('img');
+		const table = box?.querySelector('table');
 		const rect = (el) => (el ? el.getBoundingClientRect().right : 0);
 		return {
 			boxScrollWidth: box?.scrollWidth ?? 0,
@@ -318,8 +401,40 @@ const hostileScroll = async (page) => {
 			imgRight: rect(img),
 			preScrollWidth: pre?.scrollWidth ?? 0,
 			preClientWidth: pre?.clientWidth ?? 0,
+			tableScrollWidth: table?.scrollWidth ?? 0,
+			tableClientWidth: table?.clientWidth ?? 0,
+			tableRight: rect(table),
+			tableOverflowX: table ? getComputedStyle(table).overflowX : '',
 		};
 	});
+};
+
+/**
+ * 页面级 / 容器级「没有溢出」四件套（移动端与经典滚动条两条 lane 共用同一套判据，
+ * 一个字不放宽）：
+ *   ① 页面级 document / body 的 scrollWidth/Height 与 clientWidth/Height 相等；
+ *   ② 没有被撑出横向滚动的容器（pre / table 除外，它们本来就该横滚）；
+ *   ③ 没有元素画到视口外；
+ *   ④ 没有用 `overflow:hidden` 把横向溢出裁掉（裁掉后页面级 scrollWidth 一点不变）。
+ */
+const assertClean = (prefix, label, report) => {
+	const pageLevel =
+		report.doc.sw === report.doc.cw &&
+		report.doc.sh === report.doc.ch &&
+		report.body.sw === report.body.cw &&
+		report.body.sh === report.body.ch;
+	check(
+		pageLevel,
+		`${prefix} ${label}：页面级不滚（document ${report.doc.sw}/${report.doc.cw} × ${report.doc.sh}/${report.doc.ch}，body ${report.body.sw}/${report.body.cw} × ${report.body.sh}/${report.body.ch}）`,
+	);
+	const horizontal = report.scrollers.filter((item) => !item.allowed);
+	if (horizontal.length) console.error('     横向溢出的容器：', JSON.stringify(horizontal, null, 1));
+	check(horizontal.length === 0, `${prefix} ${label}：没有容器被撑出横向滚动（${horizontal.length} 个）`);
+	if (report.outside.length) console.error('     越界元素清单：', JSON.stringify(report.outside, null, 1));
+	check(report.outside.length === 0, `${prefix} ${label}：没有元素画到视口外（${report.outside.length} 个）`);
+	if (report.masked.length)
+		console.error('     用 overflow:hidden 掩盖横向溢出的元素：', JSON.stringify(report.masked, null, 1));
+	check(report.masked.length === 0, `${prefix} ${label}：没有元素用 overflow:hidden 掩盖横向溢出（${report.masked.length} 个）`);
 };
 
 for (const [w, h] of [[375, 667], [390, 844], [430, 932]]) {
@@ -336,24 +451,20 @@ for (const [w, h] of [[375, 667], [390, 844], [430, 932]]) {
 		`${w}px env(safe-area-inset-*) = ${insets.top}/${insets.bottom}（期望 ${SAFE.top}/${SAFE.bottom}；读不到就不是真机条件）`,
 	);
 
-	const assertClean = (label, report) => {
-		const pageLevel =
-			report.doc.sw === report.doc.cw &&
-			report.doc.sh === report.doc.ch &&
-			report.body.sw === report.body.cw &&
-			report.body.sh === report.body.ch;
-		check(
-			pageLevel,
-			`${w}px ${label}：页面级不滚（document ${report.doc.sw}/${report.doc.cw} × ${report.doc.sh}/${report.doc.ch}，body ${report.body.sw}/${report.body.cw} × ${report.body.sh}/${report.body.ch}）`,
-		);
-		const horizontal = report.scrollers.filter((item) => !item.allowed);
-		if (horizontal.length) console.error('     横向溢出的容器：', JSON.stringify(horizontal, null, 1));
-		check(horizontal.length === 0, `${w}px ${label}：没有容器被撑出横向滚动（${horizontal.length} 个）`);
-		if (report.outside.length) console.error('     越界元素清单：', JSON.stringify(report.outside, null, 1));
-		check(report.outside.length === 0, `${w}px ${label}：没有元素画到视口外（${report.outside.length} 个）`);
-	};
+	const assertCleanHere = (label, report) => assertClean(`${w}px`, label, report);
 
-	assertClean('聊天页', await overflowReport(page));
+	// 移动端 lane 的滚动条占位：`isMobile: true` 强制 overlay，所以量出来是 0。
+	// 这里把数字打印出来（不是只看断言真假），同时验一下「它真的在纵滚」——
+	// 不带这个前提，0px 到底是 overlay 还是「根本不需要滚动条」就分不开。
+	// 真机那种经典滚动条占位在下面的「经典滚动条 lane」里量。
+	const lane = await scrollbarGutter(page);
+	console.log(
+		`移动端 lane（isMobile:true）${w}px 滚动条占位 = ${lane.boxGutter}px` +
+			`（消息列 offsetWidth-clientWidth；浏览器探针 ${lane.probeGutter}px，纵滚 ${lane.boxScrolls ? '是' : '否'}）`,
+	);
+	check(lane.boxScrolls, `${w}px 移动端 lane 的消息列确实在纵向滚动（0px 占位是 overlay，不是「没有滚动条」）`);
+
+	assertCleanHere('聊天页', await overflowReport(page));
 
 	// 敌意内容：1400px 宽图 + 超长不换行代码行 + 超长不可断 token
 	const m = await hostileScroll(page);
@@ -366,13 +477,22 @@ for (const [w, h] of [[375, 667], [390, 844], [430, 932]]) {
 		m.preScrollWidth > m.preClientWidth,
 		`${w}px 长代码行仍在自己容器里横滚（pre ${m.preScrollWidth} / ${m.preClientWidth}）`,
 	);
-	assertClean('聊天页 + 敌意内容', await overflowReport(page));
+	check(
+		m.tableScrollWidth > m.tableClientWidth,
+		`${w}px 宽表格仍在自己容器里横滚（table ${m.tableScrollWidth} / ${m.tableClientWidth}）`,
+	);
+	check(
+		m.tableOverflowX === 'auto' || m.tableOverflowX === 'scroll',
+		`${w}px 表格靠横滚而不是 overflow:hidden 藏溢出（overflow-x: ${m.tableOverflowX}）`,
+	);
+	check(m.tableRight <= m.boxRight + 1, `${w}px 宽表格不超过消息列（right ${m.tableRight} ≤ ${m.boxRight}）`);
+	assertCleanHere('聊天页 + 敌意内容', await overflowReport(page));
 
 	// 中枢：`.hub-view` 是 overflow:auto 的纵向滚动容器（overflow-x 因此也算 auto），
 	// 里面的文本是 server / agent 写的任意字符串。长路径 / URL / 分支名不许把它撑成双向滚动。
 	await page.goto(`${BASE}${ENTRY}#/hub`, { waitUntil: 'networkidle' });
 	await page.waitForTimeout(1200);
-	assertClean('中枢页', await overflowReport(page));
+	assertCleanHere('中枢页', await overflowReport(page));
 	const hub = await hostileHub(page);
 	check(hub.cardCount >= 1, `${w}px 中枢页有已被布局的计划卡可量（${hub.cardCount} 张）`);
 	check(
@@ -383,7 +503,7 @@ for (const [w, h] of [[375, 667], [390, 844], [430, 932]]) {
 		hub.widestCardScrollWidth <= hub.widestCardClientWidth + 1,
 		`${w}px 计划卡内部自己消化长 token，不靠 overflow 裁（${hub.widestCardScrollWidth} / ${hub.widestCardClientWidth}）`,
 	);
-	assertClean('中枢页 + 长 token', await overflowReport(page));
+	assertCleanHere('中枢页 + 长 token', await overflowReport(page));
 
 	// 地址栏 / 工具栏：可视高度和布局视口不是同一个数时，页面级仍然不许滚。
 	// ① JS 量到的可视高度比动态视口大（工具栏刚收起、或旧浏览器只有 100vh）
@@ -488,6 +608,75 @@ for (const view of ['skills', 'jobs', 'chat']) {
 	await page.close();
 }
 
+// ---------- 经典滚动条 lane：isMobile:false + 摘掉 --hide-scrollbars ----------
+// K26 的核心，也是上面那条移动端 lane 量不到的东西。同一种「纵向滚动条占位」在
+// 移动端 lane 里恒为 0（`isMobile: true` 强制 overlay），所以那里全绿不等于真机没问题。
+// 这里单独开一条「真机那种经典滚动条」的上下文，两个条件缺一不可（实测）：
+//   · `isMobile: false` —— 不强制 overlay；
+//   · 启动参数摘掉 `--hide-scrollbars` —— headless 默认带，会把经典滚动条在渲染层藏掉。
+// 占位必须打印成数字；**≤ 0 直接判失败**（维度被抹掉了 → 断言又会回到假绿）。
+// 同一上下文里重跑越界清单与 pre / table 反向断言：真实占位吃掉 10px 宽度之后，
+// 「100vw + 滚动条」这类溢出才露出来。
+{
+	const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: false });
+	await page.goto(`${BASE}${ENTRY}`, { waitUntil: 'networkidle' });
+	await page.waitForTimeout(700);
+
+	const bar = await scrollbarGutter(page);
+	console.log(
+		`经典滚动条 lane（isMobile:false + ignoreDefaultArgs:['--hide-scrollbars']）滚动条占位 = ${bar.boxGutter}px` +
+			`（消息列 offsetWidth-clientWidth；浏览器探针 ${bar.probeGutter}px，纵滚 ${bar.boxScrolls ? '是' : '否'}）`,
+	);
+	check(bar.boxScrolls, '经典滚动条 lane 的消息列确实在纵向滚动（占位这个数才有意义）');
+	check(
+		bar.boxGutter > 0,
+		`经典滚动条 lane 量到真实占位 ${bar.boxGutter}px` +
+			(bar.boxGutter > 0 ? '' : '：维度被抹掉了，说明隐藏滚动条/overlay 仍然生效'),
+	);
+
+	// 真实占位在场时（内容宽度少了 10px），页面仍然不许被撑出横向滚动。
+	assertClean('经典滚动条 lane', '聊天页', await overflowReport(page));
+
+	const classic = await hostileScroll(page);
+	console.log(
+		`经典滚动条 lane 敌意内容后：消息列 scrollWidth ${classic.boxScrollWidth} / clientWidth ${classic.boxClientWidth}` +
+			`（pre ${classic.preScrollWidth}/${classic.preClientWidth}，table ${classic.tableScrollWidth}/${classic.tableClientWidth}）`,
+	);
+	check(
+		classic.boxScrollWidth <= classic.boxClientWidth + 1,
+		`经典滚动条 lane 消息区没有横向滚动（scrollWidth ${classic.boxScrollWidth} / clientWidth ${classic.boxClientWidth}）`,
+	);
+	check(
+		classic.preScrollWidth > classic.preClientWidth,
+		`经典滚动条 lane 长代码行仍在 pre 里横滚（pre ${classic.preScrollWidth} / ${classic.preClientWidth}）`,
+	);
+	check(
+		classic.tableScrollWidth > classic.tableClientWidth,
+		`经典滚动条 lane 宽表格仍在 table 里横滚（table ${classic.tableScrollWidth} / ${classic.tableClientWidth}）`,
+	);
+	assertClean('经典滚动条 lane', '聊天页 + 敌意内容', await overflowReport(page));
+
+	// 反向用例（检测器自检）：塞一个 `overflow:hidden` + 超宽子元素的盒子，检测器必须
+	// 抓到它。抓不到就说明「不许用 overflow:hidden 掩盖溢出」那条断言是空的。
+	const selfTest = await page.evaluate(() => {
+		const box = document.getElementById('messages');
+		const mask = document.createElement('div');
+		mask.id = 'mask-selftest';
+		mask.style.cssText = 'overflow:hidden;width:120px;height:40px';
+		mask.innerHTML = '<div style="width:900px;height:10px"></div>';
+		box.appendChild(mask);
+		return { over: mask.scrollWidth - mask.clientWidth, overflowX: getComputedStyle(mask).overflowX };
+	});
+	const maskedHit = (await overflowReport(page)).masked.some((item) => item.sel.includes('mask-selftest'));
+	check(
+		maskedHit && selfTest.over > 0,
+		`反向用例：overflow:hidden 掩盖横向溢出会被抓到（超出 ${selfTest.over}px，overflow-x:${selfTest.overflowX}，命中 ${maskedHit}）`,
+	);
+	await page.evaluate(() => document.getElementById('mask-selftest')?.remove());
+	assertClean('经典滚动条 lane', '移除自检盒子后', await overflowReport(page));
+	await page.close();
+}
+
 // ---------- 桌面端回归 ----------
 const chatWidth = (page) => page.evaluate(() => document.querySelector('.chat')?.getBoundingClientRect().width ?? 0);
 const railWidth = (page) => page.evaluate(() => document.querySelector('.rail-nav')?.getBoundingClientRect().width ?? 0);
@@ -575,5 +764,6 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
 
 // 连外部浏览器时只断开，不要把人家的 Chrome 关掉
 if (!CDP_URL) await browser.close();
-console.log(failures.length ? `\n${failures.length} failure(s)` : '\nall checks passed');
+console.log(`\n${passed} 项通过 / ${failures.length} 项失败`);
+console.log(failures.length ? `${failures.length} failure(s)` : 'all checks passed');
 process.exit(failures.length ? 1 : 0);
