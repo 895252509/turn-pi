@@ -9,8 +9,10 @@
  *     一个字都不编。任务里没留原因就写「没留」，不要猜。
  *  2. **给出的动作必须在这个状态下真能用**：终态（`cancelled` / `failed` / `done`）唤不醒，
  *     提示 `hub_send` 就是撒谎（`sendToTask` 会报 `E_TERMINAL`）；`exhausted` 得先 `hub_budget`
- *     加预算，否则 `hub_send` 撞 `E_BUDGET`。文案里出现的每个 `hub_*` 都必须是真实注册的工具名
- *     （`scripts/check-hub-blocked-hints.mjs` 对着 `hub-tools.ts` 的工具清单核）。
+ *     加预算，否则 `hub_send` 撞 `E_BUDGET`；`interrupted` 里**已经交过卷**的（`result.did` 有正文）
+ *     发话会把报告清掉（续跑迁移写 `result: null`），而 `hub_accept` 又只认 `reported` / `exhausted`
+ *     （`E_STATE`）——这种只能等启动归一再验收。文案里出现的每个 `hub_*` 都必须是真实注册的
+ *     工具名（`scripts/check-hub-blocked-hints.mjs` 对着 `hub-tools.ts` 的工具清单核）。
  *
  * 这里**不做**「这个任务算不算解阻塞任务」这类推定：只按既成状态给可用动作，不替人挑路。
  */
@@ -24,6 +26,8 @@ export interface HintTaskLike {
 	error?: string | null;
 	/** 事实层：每条 = 一次状态迁移；原因只在主脑 / 人的显式动作里必填。 */
 	history?: readonly { s: string; ref?: string; reason?: string }[] | null;
+	/** 交卷正文：`result.did` 有正文 = 被重启打断前已经交过卷，只差收尾（事实，不猜）。 */
+	result?: { did?: string | null } | null;
 }
 
 /** 一条提示的事实：状态 + 原始原因（没有就是没有，不合成）。 */
@@ -32,6 +36,12 @@ export interface HintTaskFact {
 	status: string;
 	/** 任务里原文留着的卡住原因（`error` · 该状态最后一次迁移的 `reason` · `ref`）。 */
 	reason?: string;
+	/** 已经交过卷（`result.did` 有正文）：`interrupted` 时出路是验收，不是发话续跑。 */
+	reported?: boolean;
+	/** 末条 `history` 的 `ref`（跟 `autoResumable` 同口径：自动续跑只认 `process-restart`）。 */
+	lastRef?: string;
+	/** `history` 里有 `ref=auto-resume`：系统已经自动续跑过它一次。 */
+	autoResumed?: boolean;
 }
 
 /**
@@ -47,7 +57,14 @@ export function hintFactOf(task: HintTaskLike): HintTaskFact {
 		if (text && !parts.includes(text)) parts.push(text);
 	}
 	const reason = clip(parts.join(' · '), 200);
-	return reason ? { id: task.id, status: task.status, reason } : { id: task.id, status: task.status };
+	const fact: HintTaskFact = { id: task.id, status: task.status };
+	if (reason) fact.reason = reason;
+	if (String(task.result?.did ?? '').trim()) fact.reported = true;
+	// 自动续跑是否已经试过 / 还会不会再拉：只读 history 的事实，不按状态猜。
+	if (history.some((entry) => entry.ref === 'auto-resume')) fact.autoResumed = true;
+	const lastRef = history.at(-1)?.ref;
+	if (lastRef) fact.lastRef = lastRef;
+	return fact;
 }
 
 export interface BlockedHintInput {
@@ -88,7 +105,9 @@ function describeFacts(status: string, facts: readonly HintTaskFact[]): string {
 
 /**
  * 「现在能做」那一行。**每个分支都要能真跑通**：
- *  - `interrupted` / `paused` / `blocked` → `hub_send` 真的会把它拉回 running（`sendToTask`）；
+ *  - `interrupted` → 没交卷的 `hub_send` 续跑（末条 `ref=process-restart` 的还会被启动自动续跑拉起）；
+ *    已经交过卷的（`result.did` 有正文）续跑会把报告清掉，只能等启动归一回 `reported` 再验收；
+ *  - `paused` / `blocked` → `hub_send` 真的会把它拉回 running（`sendToTask`）；
  *  - `exhausted` → 先 `hub_budget`（它自己也带 message 续跑），裸 `hub_send` 会撞 `E_BUDGET`；
  *  - `cancelled` / `failed` / `done` → 终态，`hub_send` 报 `E_TERMINAL`，只能走判断 + 新步 / 软删。
  */
@@ -96,15 +115,41 @@ function actionFor(status: string, facts: readonly HintTaskFact[], input: Blocke
 	const ids = facts.map((fact) => fact.id).join(',');
 	const stepRef = `plan=${input.planId} step=${input.stepId}`;
 	switch (status) {
-		case 'interrupted':
-			return `hub_send task=${ids} text=… 续跑（也可以等系统自动续跑）`;
+		case 'interrupted': {
+			// 已交卷的那种：报告在 `result.did` 里，续跑迁移写 `result: null` 会把它扔掉；而 `hub_accept`
+			// 只认 `reported` / `exhausted`（`accept.ts` 报 `E_STATE`）——先等启动归一（只补记账、不唤醒会话）。
+			if (facts.some((fact) => fact.reported)) {
+				return (
+					`任务已经交过卷（原始记录 result.did 有正文，只是没走完收尾）：不要再给它发话——续跑会清掉这份报告；` +
+					`hub_accept 只认 reported / exhausted（现在调会报 E_STATE），等启动归一把它补成 reported（interrupted → reported，只补记账不唤醒会话）再 hub_accept task=${ids}；` +
+					`补不成（超过时效只标 stale、状态不动）就 hub_cancel task=${ids} 再用 addStep 新步承接`
+				);
+			}
+			// 自动续跑只认末条 `ref=process-restart`（`autoResumable`）：别的来路停在 interrupted 的等不到它。
+			const noAuto = facts.filter((fact) => fact.lastRef !== 'process-restart').map((fact) => fact.id);
+			const wait = noAuto.length
+				? `（${noAuto.join(',')} 的末条 history 不是 process-restart，自动续跑不会再拉它，只能 hub_send）`
+				: '（也可以等系统自动续跑）';
+			const tried = facts.some((fact) => fact.autoResumed) ? '；history 里有 ref=auto-resume：已经试过自动续跑' : '';
+			return `hub_send task=${ids} text=… 续跑${wait}${tried}`;
+		}
 		case 'paused':
 			return `hub_send task=${ids} text=… 恢复（断点摘要自动带上，不用手写前情）`;
-		case 'exhausted':
+		case 'exhausted': {
+			// 烧完预算的那一轮里可能已经交过卷（`exhausted → reported` 这条边就是为它留的）：
+			// 这种不用加预算，`hub_accept` 直接认 `exhausted`（`accept.ts`），打回则不认（只收 reported）。
+			if (facts.some((fact) => fact.reported)) {
+				return (
+					`任务已经交过卷（原始记录 result.did 有正文）但停在 exhausted（预算用尽）：不用再加预算——` +
+					`hub_accept task=${ids} decision=accept 直接验收（acceptTask 认 exhausted）；` +
+					`想让它接着改：hub_budget task=${ids} addTokens=… message=…（附言不受 token 预算拦截；打回 hub_accept decision=reject 只收 reported）`
+				);
+			}
 			return (
-				`先用 hub_budget task=${ids} addTokens=…（或 addMs=…）加预算，再 hub_send task=${ids} 续跑；` +
-				'只想让它收尾就 hub_budget wrap:true'
+				`先用 hub_budget task=${ids} addTokens=…（或 addMs=…）加预算，再 hub_send task=${ids} 续跑——` +
+				'裸 hub_send 会撞 E_BUDGET（超预算时 sendToTask 直接拒）；只想让它收尾就 hub_budget wrap:true'
 			);
+		}
 		case 'blocked':
 			return (
 				`先照原始 reason 修前提，修完 hub_send task=${ids} 续跑；` +
