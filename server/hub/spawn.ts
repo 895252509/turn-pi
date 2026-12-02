@@ -7,6 +7,7 @@
 import {
 	HUB_LIMITS,
 	activeMsOf,
+	attachSessionHooks,
 	createTask,
 	endTurn,
 	getTask,
@@ -14,6 +15,8 @@ import {
 	isTerminal,
 	listTasks,
 	markReportNudged,
+	markSessionHooked,
+	markTimerUnhooked,
 	occupiesSlot,
 	patchTask,
 	recordUsage,
@@ -458,8 +461,17 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
 /**
  * 用量与收尾兜底：spawn、串行队列提上来的任务、以及启动自动续跑（K12）重开的会话共用。
  * 导出是为了让组合根把它注入成 `HubDeps.attachTaskSession`（中枢不能 import 这里）。
+ *
+ * 同一个 chat 只挂一次（登记在 `task-store.ts` 的 `markSessionHooked`）：`hub_send` / 验收 /
+ * 加额度 也会走 `attachSessionHooks`，重复挂会把同一轮结算两次，也会把提醒发两遍。
  */
 export function attachTaskLifecycle(task: Task, chat: HubChat): void {
+	if (!markSessionHooked(chat)) return;
+	// 钩子挂不上（会话形状不对）就不算「挂上了」：标成计时未挂，别让 activeMs 静默停在 0。
+	if (typeof chat.on !== 'function') {
+		void markTimerUnhooked(task.id, '会话没有 on()，轮次钩子挂不上').catch(() => undefined);
+		return;
+	}
 	const syncUsage = () => {
 		const stats = chat.stats?.();
 		if (!stats) return;
@@ -468,14 +480,29 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 		void recordUsage(task.id, tokens, Number(stats.toolCalls));
 	};
 	// active time：turn 开始记起跑，settle 并入 activeMs（跟着用量一起落盘）。
+	// `sawTurn` 只用来分辨「这一轮到底有没有人记到」：settled 来了但 turn 一次都没见过
+	// = 计时没挂上（事件没送来 / 钩子没生效），这时不能把 activeMs 的 0 当成「没跑」。
+	let sawTurn = false;
 	chat.on?.('turn', ({ at }) => {
+		sawTurn = true;
 		void startTurn(task.id, at).catch(() => undefined);
 	});
 	// 轮次结束：先结算这一轮，再消化暂停请求（安全点 = 这一轮的边界）。
 	// 两步必须在同一个回调里串着做：分开注册时 endTurn 与 transition 会抢着写同一份快照。
 	chat.on?.('settled', () => {
 		void (async () => {
-			await endTurn(task.id).catch(() => undefined);
+			const turned = sawTurn;
+			sawTurn = false;
+			const settled = await endTurn(task.id).catch(() => undefined);
+			if (!turned && settled === false) {
+				// 这一轮结束了却没有开着的轮次（`turn` 根本没记到）。
+				// 终态 / 轮次边界冻结（`settlePause`）会在 `transition` 里先结算，那里 `endTurn`
+				// 返回 false 是正常的，所以这两类不算「没测到」。
+				const current = await getTask(task.id);
+				if (current && !isTerminal(current.status)) {
+					await markTimerUnhooked(task.id, 'settled 时 turn 一次都没记到（钩子没生效）').catch(() => undefined);
+				}
+			}
 			await settlePause(task.id, { ref: 'turn-boundary' }).catch((error) => {
 				process.stderr.write(
 					`[hub] 暂停消化失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
@@ -891,6 +918,10 @@ export async function sendToTask(
 		wire(chat);
 	}
 	if (!chat) throw hubError('E_NO_SESSION', '任务还没有班次会话');
+	// 重开 / 复用的会话都挂回同一套轮次钩子：`hub_send` 续跑（interrupted / blocked）与
+	// 暂停恢复的那一轮同样要记 activeMs；漏挂的会话会变成「在跑但没人记账」（activeMs 永远 0，
+	// 而 `budget.ts` 又拿它判时间预算）。`prompt` 之前挂：`turn` 是同步 emit 的。
+	attachSessionHooks(task, chat);
 
 	const mode = input.mode ?? (chat.busy ? 'followUp' : 'prompt');
 	let body = text;

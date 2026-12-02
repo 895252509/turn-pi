@@ -11,6 +11,7 @@ import { recordMetric } from './metrics.ts';
 // 自动续跑要重开会话，那是会话层的能力：走 `contracts.ts` 的注入点，不直接 import chat/agents
 // （那会成环）；`task-view.ts` 只做纯派生，不反向 import 这里运行期符号，所以也不成环。
 import { deps } from './contracts.ts';
+import type { HubChat } from './contracts.ts';
 import { emitTask } from './task-view.ts';
 import { clip, hubError, isTaskId, newTaskId, positiveInt } from './util.ts';
 
@@ -182,6 +183,11 @@ export interface Task {
 	activeMs: number;
 	/** 当前 turn 起跑的墙钟；null = 没在跑（settle 清零，重启对账也清零）。 */
 	turnStartedAt: number | null;
+	/**
+	 * 轮次计时有没有**真的量到**过：`true` = 至少结算过一轮；`false` = 钩子没挂上 / 这一轮没记到
+	 * （这时 `activeMs` 的 0 是「没测到」，不是真 0）；`null` = 老任务，不知道。
+	 */
+	timerAttached: boolean | null;
 	endedAt: number | null;
 	budget: TaskBudget;
 	/** 预算越界记账；null = 没越界过。 */
@@ -491,6 +497,8 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		// 旧任务没有这两个字段：按「没跑过」补，别把历史任务的墙钟时间误算成 active。
 		activeMs: Number.isFinite(raw.activeMs) && Number(raw.activeMs) > 0 ? Number(raw.activeMs) : 0,
 		turnStartedAt: Number(raw.turnStartedAt) || null,
+		// 旧任务没这个字段：读作 null（不知道），别替它断言「量到过 / 没量到」。
+		timerAttached: raw.timerAttached === true ? true : raw.timerAttached === false ? false : null,
 		// 暂停字段（P2d1）：旧任务没这四个字段，按「没暂停过」读，别在 UI 上留空白。
 		pauseRequestedAt: Number(raw.pauseRequestedAt) || null,
 		pausedAt: Number(raw.pausedAt) || null,
@@ -714,6 +722,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		startedAt: null,
 		activeMs: 0,
 		turnStartedAt: null,
+		timerAttached: null,
 		pauseRequestedAt: null,
 		pausedAt: null,
 		pausedMs: 0,
@@ -769,10 +778,29 @@ export interface TransitionMeta {
 	reason?: string;
 }
 
-let transitionQueue: Promise<unknown> = Promise.resolve();
+let mutationQueue: Promise<unknown> = Promise.resolve();
 
 /**
- * 状态迁移**整段**串行化（读 + 改 + 写）。
+ * 任务变更**整段**串行化（读 + 改 + 写），不只串行写盘。
+ *
+ * 只串行写盘不够：两个并发变更会读到同一份 current，各自改自己的字段再整份写回，
+ * 后写的把先写的盖掉。`history` 会凭空少事件；`turnStartedAt` 会被 `transition`
+ * 清回 null（真实现场：启动自动续跑先挂钩子，`prompt` 同步 emit `turn` →
+ * `startTurn` 写起跑时间，紧接着 `running` 迁移用还没看到它的快照写回，这一轮就丢了，
+ * 一轮长任务跑完 `activeMs` 仍是 0）。所以队列要在 `ensureLoaded` 之前排：
+ * 一次只让一个变更完成「读当前 → 改 → 落盘」。
+ *
+ * 注意：入队的这段里**不能**再 await 别的入队变更（会自己等自己）；`saveTask` 走的是
+ * 另一条写队列（`writeQueue`），可以嵌套。
+ */
+function serialize<T>(run: () => Promise<T>): Promise<T> {
+	const next = mutationQueue.then(run, run);
+	mutationQueue = next.catch(() => undefined);
+	return next;
+}
+
+/**
+ * 状态迁移整段串行化。
  *
  * 只串行写盘不够：两个并发 `transition` 会读到同一份 current，各自追加一条 history，
  * 后写的把先写的盖掉——事件凭空消失。所以队列要在 `ensureLoaded` 之前排：
@@ -785,12 +813,7 @@ export function transition(
 	now = Date.now(),
 	meta: TransitionMeta = {},
 ): Promise<Task> {
-	const run = transitionQueue.then(
-		() => transitionNow(id, next, patch, now, meta),
-		() => transitionNow(id, next, patch, now, meta),
-	);
-	transitionQueue = run.catch(() => undefined);
-	return run;
+	return serialize(() => transitionNow(id, next, patch, now, meta));
 }
 
 async function transitionNow(
@@ -866,10 +889,12 @@ export function activeMsOf(task: Pick<Task, 'activeMs' | 'turnStartedAt'>, now =
 
 /** 一轮开始：记起跑时间。重复调用忽略（同一轮不会有两个 turn 事件）。 */
 export async function startTurn(taskId: string, at = Date.now()): Promise<void> {
-	await ensureLoaded();
-	const task = index!.get(taskId);
-	if (!task || task.turnStartedAt) return;
-	await saveTask({ ...task, turnStartedAt: at });
+	await serialize(async () => {
+		await ensureLoaded();
+		const task = index!.get(taskId);
+		if (!task || task.turnStartedAt) return;
+		await saveTask({ ...task, turnStartedAt: at });
+	});
 }
 
 /**
@@ -886,12 +911,30 @@ export function settleTurn(
 	return { activeMs: base + elapsed, turnStartedAt: null };
 }
 
-/** 一轮结束：把这一轮的时长并进 activeMs。没在跑就什么都不做。 */
-export async function endTurn(taskId: string, at = Date.now()): Promise<void> {
-	await ensureLoaded();
-	const task = index!.get(taskId);
-	if (!task || !task.turnStartedAt) return;
-	await saveTask({ ...task, ...settleTurn(task, at) });
+/**
+ * 一轮结束：把这一轮的时长并进 `activeMs`，顺手把 `timerAttached` 记成 true（真的量到了）。
+ * 没在跑就什么都不做，返回 `false`——调用方（`settled` 处理器）据此区分「结算成功」和
+ * 「这一轮根本没记到」，后者要标成「计时未挂上」，不能让它静默变成 0。
+ */
+export async function endTurn(taskId: string, at = Date.now()): Promise<boolean> {
+	return serialize(async () => {
+		await ensureLoaded();
+		const task = index!.get(taskId);
+		if (!task || !task.turnStartedAt) return false;
+		await saveTask({ ...task, ...settleTurn(task, at), timerAttached: true });
+		return true;
+	});
+}
+
+/**
+ * 标「计时未挂上」：这个任务的 `activeMs` 不可信（0 = 没测到，不是真 0）。
+ * 幂等：已经是 false 就不再写盘，也不重复刷日志。
+ */
+export async function markTimerUnhooked(taskId: string, reason: string): Promise<void> {
+	const task = await getTask(taskId);
+	if (!task || task.timerAttached === false) return;
+	await patchTask(taskId, { timerAttached: false });
+	process.stderr.write(`[hub] 任务 ${taskId} 计时未挂上（activeMs 的 0 是没测到）：${reason}\n`);
 }
 
 /** 只改字段、不动状态；给 waitingOn 这类「不是状态迁移」的补齐用。 */
@@ -899,10 +942,12 @@ export async function patchTask(
 	id: string,
 	patch: Partial<Omit<Task, 'id' | 'status' | 'createdAt'>>,
 ): Promise<Task> {
-	await ensureLoaded();
-	const current = index!.get(id);
-	if (!current) throw hubError('E_NOT_FOUND', `任务不存在：${id}`);
-	return saveTask({ ...current, ...patch });
+	return serialize(async () => {
+		await ensureLoaded();
+		const current = index!.get(id);
+		if (!current) throw hubError('E_NOT_FOUND', `任务不存在：${id}`);
+		return saveTask({ ...current, ...patch });
+	});
 }
 
 /** 进程退出/重启后对账：在跑的和还没起跑的都变成 interrupted，不猜它们有没有跑完。 */
@@ -925,7 +970,7 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 		if (task.status === 'waiting') continue;
 		// 停机时正在跑的那一轮没法算清跑了多久：丢掉这一段，保留已经结算的 activeMs，
 		// 否则重启前的停机时间会被当成「在干活」。
-		if (task.turnStartedAt) await saveTask({ ...task, turnStartedAt: null });
+		if (task.turnStartedAt) await patchTask(task.id, { turnStartedAt: null });
 		await transition(task.id, 'interrupted', { error: 'process-restart' }, now);
 		interrupted.push(task.id);
 	}
@@ -1066,6 +1111,40 @@ function freeSlots(): number {
 }
 
 /**
+ * 给班次会话挂回轮次钩子（activeMs / 用量 / 暂停消化 / 没交卷提醒）。
+ *
+ * **所有「重开会话」的路径都走这里**（启动自动续跑、`hub_send` 续跑、暂停恢复、验收 /
+ * 加额度 / 决策投递时重开的班次会话）：漏挂 = 那一轮在跑却没人记账。
+ * 没注入 `attachTaskSession`（离线检查的假 deps）时不静默降级，把任务标成「计时未挂上」，
+ * 让下一轮的人分得清「activeMs=0 是真 0」还是「根本没测到」。
+ *
+ * 已经挂过的会话（`launchTask` 直接挂的就是同一套）不重复挂：重复会在同一轮结算两次，
+ * 也会把「没交卷」提醒发两遍。
+ */
+export function attachSessionHooks(task: Task, chat: HubChat): void {
+	if (hookedChats.has(chat)) return;
+	const attach = deps().attachTaskSession;
+	if (!attach) {
+		void markTimerUnhooked(task.id, 'HubDeps.attachTaskSession 没注入').catch(() => undefined);
+		return;
+	}
+	attach(task, chat);
+}
+
+/** 已挂过轮次钩子的会话；`WeakSet` 跟着会话对象回收，不用手工清。 */
+const hookedChats = new WeakSet<object>();
+
+/**
+ * 登记「这个 chat 的轮次钩子已经挂上」，返回 false = 早就挂过、别重复挂。
+ * 只给 `attachTaskLifecycle` 用（它是实现本体，不在 `HubDeps` 里）。
+ */
+export function markSessionHooked(chat: HubChat): boolean {
+	if (hookedChats.has(chat)) return false;
+	hookedChats.add(chat);
+	return true;
+}
+
+/**
  * 拉起来一条：按 `sessionId` 重开会话 → 注入那一句 → `interrupted → running`（`ref=auto-resume`）。
  *
  * `prompt` **不 await**：它要挂到这一轮跑完（可能几分钟），启动序列不能被它拖住。
@@ -1090,7 +1169,7 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
 		// 钩子必须挂在发话**之前**：`prompt` 同步就 emit `turn`，晚挂会漏掉这一轮的起跑时间。
 		// 它和正常派活的班次是同一套（activeMs / 用量 / 暂停消化 / 没交卷提醒），不然续跑出来的
 		// 任务会变成「在跑但没人记账」。
-		deps().attachTaskSession?.(task, chat);
+		attachSessionHooks(task, chat);
 		chat.prompt(AUTO_RESUME_PROMPT, 'prompt').catch((error) => {
 			process.stderr.write(
 				`[hub] 自动续跑发话失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
@@ -1248,10 +1327,12 @@ export async function retryDeferredResumes(now = Date.now()): Promise<string[]> 
 }
 
 export async function markReportNudged(taskId: string, now = Date.now()): Promise<void> {
-	await ensureLoaded();
-	const task = index!.get(taskId);
-	if (!task) return;
-	await saveTask({ ...task, nudgedAt: now });
+	await serialize(async () => {
+		await ensureLoaded();
+		const task = index!.get(taskId);
+		if (!task) return;
+		await saveTask({ ...task, nudgedAt: now });
+	});
 }
 
 /**
@@ -1260,13 +1341,15 @@ export async function markReportNudged(taskId: string, now = Date.now()): Promis
  */
 export async function recordUsage(taskId: string, tokens: number, calls = 0): Promise<void> {
 	if (!Number.isFinite(tokens) || tokens < 0) return;
-	await ensureLoaded();
-	const task = index!.get(taskId);
-	if (!task) return;
-	const next = {
-		tokens: Math.round(tokens),
-		calls: Math.max(0, Math.floor(Number(calls)) || task.usage.calls),
-	};
-	if (task.usage.tokens === next.tokens && task.usage.calls === next.calls) return;
-	await saveTask({ ...task, usage: next });
+	await serialize(async () => {
+		await ensureLoaded();
+		const task = index!.get(taskId);
+		if (!task) return;
+		const next = {
+			tokens: Math.round(tokens),
+			calls: Math.max(0, Math.floor(Number(calls)) || task.usage.calls),
+		};
+		if (task.usage.tokens === next.tokens && task.usage.calls === next.calls) return;
+		await saveTask({ ...task, usage: next });
+	});
 }

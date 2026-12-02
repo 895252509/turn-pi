@@ -32,6 +32,11 @@ export interface TaskView {
 	error: string | null;
 	/** 真正在跑的累计时长（P3-1）：UI 用它显示「已跑」，不是墙钟。 */
 	activeMs: number;
+	/**
+	 * 轮次计时有没有真的量到过：`false` = 没挂上 / 没记到（`activeMs` 的 0 是没测到）；
+	 * `null` = 老任务不知道。新增字段，老前端忽略它不影响。
+	 */
+	timerAttached: boolean | null;
 	/** 累计冻结毫秒（P2d1）：UI 用它把暂停那段从墙钟里扣掉；旧后端没有这个字段。 */
 	pausedMs: number;
 	/** 待消化的暂停请求时间戳（K5）：null = 没什么在等消化；原值，不是时长。 */
@@ -69,6 +74,7 @@ export function taskView(task: Task): TaskView {
 		outcome: task.result?.outcome ?? null,
 		error: task.error,
 		activeMs: task.activeMs ?? 0,
+		timerAttached: task.timerAttached ?? null,
 		pausedMs: task.pausedMs ?? 0,
 		pauseRequestedAt: task.pauseRequestedAt ?? null,
 		pausedAt: task.pausedAt ?? null,

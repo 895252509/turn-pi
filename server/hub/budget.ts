@@ -14,7 +14,7 @@ import type { HubChat } from './contracts.ts';
 import { askBatch, batchRequests, closeBatch } from './decisions.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask } from './task-view.ts';
-import { activeMsOf, getTask, patchTask, transition } from './task-store.ts';
+import { activeMsOf, attachSessionHooks, getTask, patchTask, transition } from './task-store.ts';
 import type { Task, TaskBudget, TaskStatus } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -267,6 +267,8 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 			);
 			return undefined;
 		}
+		// 重开的班次会话也要记账：加额度后的那一轮不能变成「在跑但没人记账」。
+		attachSessionHooks(task, chat);
 	}
 	return chat;
 }
