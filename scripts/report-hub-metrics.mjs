@@ -137,7 +137,8 @@ function printRecent(rows) {
 		return;
 	}
 	const recent = [...rows].sort((a, b) => (b.endedAt ?? b.createdAt ?? 0) - (a.endedAt ?? a.createdAt ?? 0)).slice(0, 10);
-	const header = ['结束', '任务', '岗位', '阶段', '状态', 'tokens', 'calls', 'active', 'rejects'];
+	// `主脑` 是单独一列（K3）：与班次 tokens 并列，**不相加**；取不到就是 `—`，不是 0。
+	const header = ['结束', '任务', '岗位', '阶段', '状态', 'tokens', '主脑', 'calls', 'active', 'rejects'];
 	const body = recent.map((row) => [
 		fmtTime(row.endedAt ?? row.createdAt),
 		row.taskId,
@@ -145,6 +146,7 @@ function printRecent(rows) {
 		row.stage || '-',
 		row.status,
 		fmtK(row.tokens),
+		fmtK(row.parentUsage?.total ?? null),
 		fmtInt(row.calls),
 		fmtMinutes(row.activeMs),
 		fmtInt(row.rejects),
@@ -205,4 +207,8 @@ printTable('按阶段（stage）', summary.stage);
 printTable('按步骤（stepId）', summary.stepId);
 printTable('按计划（planId）', summary.planId);
 printTable('按根计划（rootPlanId）', summary.rootPlanId);
+// 主脑开销（K3）：单独一行，与上面五张表的班次 tokens 并列，**不混加**。
+console.log(
+	`\n主脑（派活者）开销：${fmtK(summary.parent.tokens)}${summary.parent.tokens == null ? '' : ' tokens'}（与班次并列、不混加；${summary.parent.unknown} 单没取到或旧行未记）`,
+);
 printRecent(filtered);
