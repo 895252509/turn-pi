@@ -19,7 +19,7 @@ import { appendInbox } from './inbox.ts';
 import { runClosing, setClosingDelegate } from './closing.ts';
 import { setStepAcceptance } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
-import { HUB_LIMITS, getTask, patchTask, transition } from './task-store.ts';
+import { HUB_LIMITS, attachSessionHooks, getTask, patchTask, transition } from './task-store.ts';
 import { spawnTask } from './spawn.ts';
 import type { SpawnBinding } from './spawn.ts';
 import { isTaskOverBudget } from './spawn.ts';
@@ -46,6 +46,8 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 			);
 			return undefined;
 		}
+		// 重开的班次会话也要记账（activeMs / 用量）：验收后续跑的那一轮不能变成没人记账。
+		attachSessionHooks(task, chat);
 	}
 	return chat;
 }

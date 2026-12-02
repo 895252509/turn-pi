@@ -5,7 +5,7 @@
  * 所以它依赖 spawn 的 `wakeSession` 与 task-store，而不反过来。
  */
 import type { Task, TaskOutcome } from './task-store.ts';
-import { HUB_LIMITS, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
+import { HUB_LIMITS, attachSessionHooks, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
@@ -157,6 +157,8 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 			);
 			return undefined;
 		}
+		// 重开的班次会话也要记账（activeMs / 用量）：决策投递后跑的那一轮不能变成没人记账。
+		attachSessionHooks(task, chat);
 	}
 	return chat;
 }
@@ -580,10 +582,14 @@ export function renderStatus(
 			// closing（等子任务/决策）、running+approval（等人点审批）都是「停着但没人知道在等谁」。
 			if (task.waitingOn) parts.push(`等${waitingWho(task.waitingOn)}`);
 			// activeMs 才是「真在跑」的时长；墙钟会把等人、等审批一起算进去（上次那个 108 分钟就是墙钟）。
-			if (task.activeMs) parts.push(`活动 ${Math.round(task.activeMs / 60000)}m`);
+			// 但 0 有两种：真的没跑、和「计时没挂上」（钩子没挂 / turn 没记到）。后者必须显式说出来，
+			// 不然下一轮的人会把「没测到」当成「没花时间」（`budget.ts` 就是拿它判时间预算的）。
+			if (task.timerAttached === false) parts.push('计时未挂上（activeMs 不可信）');
+			else if (task.activeMs) parts.push(`活动 ${Math.round(task.activeMs / 60000)}m`);
 			if (task.usage.tokens != null) parts.push(`${task.usage.tokens} tokens`);
 			if (task.rejects) parts.push(`打回 ${task.rejects} 次`);
 			// 暂停的两个时间戳：detail 模式一律给（null 就是 null），列表模式只在真有值时提示。
+			if (detail) parts.push(`计时=${task.timerAttached === null ? '未知' : task.timerAttached ? '已挂上' : '未挂上'}`);
 			if (detail || task.pauseRequestedAt || task.pausedAt) {
 				if (detail) {
 					parts.push(`pauseRequestedAt=${task.pauseRequestedAt ?? 'null'}`, `pausedAt=${task.pausedAt ?? 'null'}`);
