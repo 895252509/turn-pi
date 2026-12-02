@@ -13,7 +13,10 @@
  *   - 环境卡 / domain 卡 / orchestrator 卡 / 班次会话 / 预览
  *   - tools[]（生效工具）、systemPrompt sha256、specHash、omitted[{name,reason}]
  *
- * 没有模型运行时时**跳过并打印原因**（与 check-assembly 一致），不装作通过。
+ * 不要凭据、不调模型（只装配），所以没有「跳过」这条路（2026-12 收口）。模型目录是
+ * pi-ai 里的静态表，唯一的 `Model not available: <provider>/<model>` 来自 `PI_PROVIDER` /
+ * `PI_MODEL` 指到没注册的模型 —— 那是配置错，按 failed 报。旧实现在 setup 段把
+ * 「导入失败 / 临时工作区登记失败」当 `skipped`，已删。
  * 运行会写临时的 runtime/、sessions/，不碰仓库里的 runtime/。
  *
  * 重录口径（2026-12-01 起）：`--record` 必须带 `--reason`，会先把「与上一版基线的逐项差异」
@@ -84,41 +87,18 @@ function sorted(values) {
 	return [...values].sort();
 }
 
-let Session;
-let previewAgent;
-let ensureWorkspaceForCwd;
-let workspaceId;
-try {
-	({ Session } = await import(join(root, 'server/engine/session.ts')));
-	({ previewAgent } = await import(join(root, 'server/agents.ts')));
-	({ ensureWorkspaceForCwd } = await import(join(root, 'server/workspaces.ts')));
-	const workspace = await ensureWorkspaceForCwd(WORKSPACE);
-	workspaceId = workspace?.id;
-	if (!workspaceId) throw new Error('临时工作区登记失败');
-} catch (error) {
-	// 跳过只覆盖「环境不具备」：模型运行时/工作区不可用。
-	// 脚本自身的 bug（未定义标识符、类型错误）必须红，不能被当成 skip ——
-	// 2026-11-21 就是这样把 `let Chat` 改名漏掉的 ReferenceError 藏了一整天。
-	if (error instanceof ReferenceError || error instanceof TypeError) {
-		console.error('检查脚本自身有错（不是环境问题）：' + (error instanceof Error ? error.stack : String(error)));
-		await reportGate({
-			name: 'check-refactor-golden',
-			status: 'failed',
-			reason: '检查脚本自身有错（不是环境问题）：' + (error instanceof Error ? error.message : String(error)),
-			exitCode: 1,
-			details: { stage: 'setup', errorName: error instanceof Error ? error.name : typeof error },
-		});
-	}
-	console.log(`跳过：模型运行时或工作区不可用（${error instanceof Error ? error.message : String(error)}）`);
-	// 环境不具备 → skipped，退出码与原来一样是 0。
-	await reportGate({
-		name: 'check-refactor-golden',
-		status: 'skipped',
-		reason: `跳过：模型运行时或工作区不可用（${error instanceof Error ? error.message : String(error)}）`,
-		exitCode: 0,
-		details: { stage: 'setup' },
-	});
-}
+// 这里不要 try/catch → skipped（2026-12 收口）。这一段只会因为两种事失败：
+//   1. 本树代码坏了（server/** 导入失败、`ensureWorkspaceForCwd` 登记不了 /tmp 下的工作区）；
+//   2. `PI_PROVIDER` / `PI_MODEL` 指到没注册的模型 —— 那是配置错，`Session.create` 会抛
+//      `Model not available: <provider>/<model>`。
+// 两种都是「坏」，按 failed 报（没有凭据也能跑：装配不调模型）。旧实现把它们当「环境不具备」
+// skipped，还把 ReferenceError/TypeError 之外的一切都吞了。
+const { Session } = await import(join(root, 'server/engine/session.ts'));
+const { previewAgent } = await import(join(root, 'server/agents.ts'));
+const { ensureWorkspaceForCwd } = await import(join(root, 'server/workspaces.ts'));
+const workspace = await ensureWorkspaceForCwd(WORKSPACE);
+if (!workspace?.id) throw new Error(`临时工作区登记失败：${WORKSPACE}`);
+const workspaceId = workspace.id;
 
 const domainCard = {
 	id: 'golden-domain',

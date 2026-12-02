@@ -66,14 +66,15 @@ node scripts/gate.mjs --all --json        # 聚合 JSON
 | 脚本 | 依赖什么 | 缺席时现状 | 结论 |
 | --- | --- | --- | --- |
 | `check-e2e` | 真模型凭据（变量名由 CARD 模型的 provider 决定，本部署是 `OPENCODE_API_KEY`）+ 网络 + `git` | 旧：沉默跑满 240s 后报「worker 应该交卷（状态 running）」= 假红灯 | **本次已修**：起 worker 前探凭据，探不到 ≤5s `failed` 并点名变量；跳过只认 `PI_GATE_SKIP_E2E=1` |
-| `check-assembly` | 模型运行时 / 凭据（只注册工具，不调模型） | `catch` 里按错误文案匹配 → `skipped`（退出码 0） | 已知问题（留给以后）：skipped 由错误文案触发，不是显式人工决定 |
-| `check-refactor-golden` | 模型运行时 / 工作区 | 同上 → `skipped`（打印原因） | 已知问题：与 `check-assembly` 同源 |
-| `check-network` | `docker` CLI + `docker network inspect` | `skipped`（显式探测 docker 不可用） | 已有：显式探测，符合契约 |
+| `check-assembly` | 无：只注册工具、不调模型（`env -i`、零凭据下 ~0.5s `passed`） | 旧：`catch` 里按错误文案匹配（`/Model not available\|credential\|runtime\|未知工作区\|不可用/i`）→ `skipped`（退出码 0） | **本次已修（不需要那个依赖）**：`catch` 删掉，没有跳过这条路。唯一会红的是 `PI_PROVIDER` / `PI_MODEL` 指到没注册的模型（`Model not available: <provider>/<model>`）——那是配置错，按 `failed` 报 |
+| `check-refactor-golden` | 本树代码 + 可写的 `/tmp/pi-golden`（不调模型、不要凭据/网络） | 旧：setup 的 `catch` 把「导入失败 / 临时工作区登记失败」当 `skipped`（只有 `ReferenceError`/`TypeError` 才红） | **本次已修（不需要那个依赖）**：`catch` 删掉。那两种都是「坏」（坏代码 / `/tmp` 写不了），按 `failed` 报；模型名写错直接崩，`--json` 下是 `未捕获异常：Model not available…` |
+| `check-network` | `docker` CLI + `docker network inspect`；compose 里的显式 subnet | 两处 `skipped` 都是运行时探测（compose 里没显式 subnet / docker CLI 不可用），退出码 0 | 探测是在场的，但 `reason` 没写探针值，暂留在 `check-gate-skip-probe` 的 `LEGACY_BLANKET_SKIP` |
 | `check-hub-clean` | `git ls-remote`（远端 + git 凭据） | 默认 REGISTRY 带 `--no-network`；查不到 → `unknown`，不算失败 | 已有 |
-| `check-agent-card` | 盘上的 `runtime/`（`PI_RUNTIME_DIR` / `PI_AGENTS_DIR` / `PI_MAIN_AGENT_DIR`） | 在干净 worktree 里通过的其实是 worktree 自己的 runtime/ | 设计如此（部署态体检）；看部署态要 `PI_RUNTIME_DIR=/runtime` |
+| `check-agent-card` | 盘上的 `runtime/`（`PI_RUNTIME_DIR` / `PI_AGENTS_DIR` / `PI_MAIN_AGENT_DIR`） | **两个卡目录都不存在（ENOENT）→ `skipped`，`reason` 点名 `agentsDir` 与 `mainAgent` 两个路径，`details.probes` 留探针记录；目录在但读不了（`ENOTDIR` / `EACCES` / `CARD.md` 是目录）→ `failed`** | 已有（探针触发，符合契约）；看部署态要 `PI_RUNTIME_DIR=/runtime`（干净 worktree 跑的是它自己的 `runtime/`） |
 | `check-agent-spec` | `PI_PROVIDER` / `PI_MODEL`（环境默认模型） | 参与断言输入 | 设计如此 |
 | 约 30 个脚本（`check-e2e-merge-timing`、`check-git-panel`、`check-hub-*`、`check-worktree-*` 等） | `PATH` 里的 `git`（临时仓库 init/commit/merge） | git 缺席 → 抛错 `failed` | 硬依赖，按真红处理 |
 | `check-credential-policy` / `check-credentials` | 绑定 `127.0.0.1` 临时端口（不连外网） | 端口绑不上 → `failed` | 硬依赖，按真红处理 |
 | `check-chat-golden` / `check-gate-golden` / `check-session-claim` / `check-turn-context` | 无（pi-ai faux provider） | — | 无环境依赖 |
 
-清单是 2026-12 的一次扫描快照；**只修了 `check-e2e`**，其余按「已知问题 / 设计如此」登记。
+清单是 2026-12 的一次扫描快照。**结清情况**：`check-e2e`（凭据 fail-fast）、`check-assembly` 与 `check-refactor-golden`（删掉 `catch → skipped`，它们根本不需要那个依赖）；其余按「设计如此 / 硬依赖按真红」登记。
+只剩 `check-network` 的 `skipped` 还没写探针值（`LEGACY_BLANKET_SKIP`，名单只许变短，见 `scripts/check-gate-skip-probe.mjs` 的 ⑨）。

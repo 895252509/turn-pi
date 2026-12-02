@@ -293,7 +293,7 @@ interface AssemblyResult {
 
 - live 的六项必须**逐项相等**；不相等就是行为变了，必须解释。
 - preview 在 S2 会**故意**变（修分叉），所以 golden 里给 preview 单独一份 `expected-diff`，人工 review 后更新，不能默默覆盖。
-- 没有模型运行时时按 `check-assembly` 的惯例**打印跳过**，不装作通过。
+- 不需要凭据/模型调用（只装配），所以**没有「跳过」这条路**（2026-12：旧 `catch → skipped` 已删，模型名写错按 `failed` 报）。
 - 已实现：`scripts/check-refactor-golden.mjs`（`--record` / `--self-check`），固定 `/tmp/pi-golden/workspace` 以消除路径差异，并在录制前先验证两次装配结果一致。
 
 **grant / filter 对偶用例已经录进 golden**（评审要求）：
