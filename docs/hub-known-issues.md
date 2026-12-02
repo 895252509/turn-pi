@@ -3,6 +3,7 @@
 本文是「该做什么、什么还没验过、什么别信」的一张勾选表。流程语义不在这里重复：
 派活模板与坑见 `docs/hub-workflow-playbook.md`，清理命令见 `docs/hub-clean.md`，
 状态机见 `docs/hub.md`，三层状态见 `docs/hub-plan-status-model.md`。
+**去哪、什么顺序看 [`docs/roadmap.md`](./roadmap.md)**：本文只说「哪里有问题」，路线只说「去哪儿」，两边不互相复制。
 
 ## 怎么用这张表
 
