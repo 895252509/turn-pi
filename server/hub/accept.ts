@@ -26,6 +26,8 @@ import { isTaskOverBudget } from './spawn.ts';
 import { budgetEnforceEnabled } from './budget.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
+// 计量统一入口（K20）：报文里的用量也走同一个函数，不自己读 `task.usage.tokens`。
+import { renderUsage, usageSnapshot } from './usage.ts';
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	const { registry, wire } = deps();
@@ -183,7 +185,7 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
 		throw hubError(
 			'E_BUDGET',
-			`任务 ${task.id} 已超出 token 预算（${task.usage.tokens ?? '?'}/${task.budget.maxTokens}）：打回会再烧一轮。先加预算或 hub_cancel 后把目标写清重派。`,
+			`任务 ${task.id} 已超出 token 预算（${renderUsage(usageSnapshot({ task }), { detail: true })}，上限 ${task.budget.maxTokens}）：打回会再烧一轮。先加预算或 hub_cancel 后把目标写清重派。`,
 		);
 	}
 	const rejects = (task.rejects ?? 0) + 1;

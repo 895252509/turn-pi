@@ -227,11 +227,16 @@ interrupted|blocked ──hub_send / resume──▶ running
 | `agent` / `workspaceId` / `delivery` / `stage` / `planId` / `stepId` | 岗位（CARD）、工作区、交付方式、阶段、计划、步骤 |
 | `status` | 终态：`done` / `failed` / `cancelled` |
 | `tokens` / `calls` | 会话累计 token / 工具调用数；没有可信 token 时是 `null`（不是 0） |
+| `input` / `output` / `cacheRead` / `cacheWrite` | 四项明细（K20）：四个都在时加起来**必等于** `tokens`；缺项 / 对不上就整组是 `null`（「没测到」，不补 0）。旧行没有这些字段，读作 `null`，不重写历史行 |
+| `usageKey` | 记账键：现在一律 `task:<taskId>`；按卡 roll-up 时改用 `card:<agent>`，聚合侧按前缀分组即可（`server/hub/usage.ts` 的 `usageKeyOf`） |
+| `parentUsage` / `parentSessionId` | **主脑（派活者）开销**（K3）：`{ total, input…, at, source }` + 派活者会话 id，与上面的班次 `tokens` **并列、不混加**；取不到时 `source: 'unknown'` + `note`（会话不在内存 / 旧任务没记 parent），不写 0。聚合按 `parentSessionId` 去重（同一颗主脑带多单只算一次） |
 | `activeMs` / `wallMs` | 模型真在跑的毫秒 / 墙钟（`createdAt → endedAt`） |
 | `rejects` | 被打回次数（记录的是终态那一刻的累计值） |
 | `createdAt` / `endedAt` | 起止时间 |
 | `budgetFlags` | 只记账模式下的越界记录（`overTokens` / `overTimes` / `firstSeenAt`） |
 | `closingSteps?` | 收尾各步耗时；`task.closing.data` 里有 `{ step, ms }` 轨迹才带，取不到就省 |
+
+主脑那一半单独给：`summarize(rows).parent = { tokens, unknown }`（按派活者会话去重后相加；取不到的只计数、不当 0），报表末尾一行 + 明细表「主脑」列；它**不并进**任何 bucket 的 `tokens`。
 
 四维聚合（`summarize(rows)`，API 与报表共用）：按 **agent(CARD) / stage / stepId / planId** 分组，每组给任务数、完成 / 失败 / 取消、成功率（`done / tasks`）、tokens 总和与均值、calls 均值、activeMs 均值、tokens/分钟、rejects 总数。**缺值不当 0 混进均值**：`tokens` 为 `null` 的行不进 token 总和与均值，也不进 tokens/分钟的分母；一个可信数字都没有时给 `null` 而不是 `0`；`activeMs` 为 0 / 缺失同样不进 activeMs 均值（那种行等于没测到）。没有 `planId` / `stepId` 的行归到「（未填）」，不丢。
 

@@ -77,6 +77,7 @@ export const REGISTRY = {
 	'check-hub-plan-tree': {},
 	'check-hub-startup-recover': {},
 	'check-hub-ticker': {},
+	'check-hub-usage': { note: '计量统一入口（K20）+ 主脑开销（K3）：同一时刻两处逐位相同 / 四项和等于 total / 没测到不写成 0' },
 	'check-markdown': {},
 	'check-mcp': {},
 	'check-network': { note: 'docker 不可用时声明 skipped' },
