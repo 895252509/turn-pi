@@ -58,6 +58,9 @@ import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
 import { randomBytes } from 'node:crypto';
 import { SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
+// 计量统一入口（K20）：`hub_status` / 越界报文 / 交卷快照都从这里取数，不再各自读 `task.usage`。
+import { renderUsage, usageBreakdownOf, usageSnapshot } from './usage.ts';
+import type { UsageSnapshot, UsageStatsLike } from './usage.ts';
 import { commitTask } from './lifecycle.ts';
 import { appendInbox, normalizeEvidence, upsertInboxEntry } from './inbox.ts';
 import type { InboxEntry } from './inbox.ts';
@@ -473,11 +476,7 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 		return;
 	}
 	const syncUsage = () => {
-		const stats = chat.stats?.();
-		if (!stats) return;
-		const tokens = usageTotal(stats.usage);
-		if (tokens == null) return;
-		void recordUsage(task.id, tokens, Number(stats.toolCalls));
+		void recordSessionUsage(task.id, chat.stats?.()).catch(() => undefined);
 	};
 	// active time：turn 开始记起跑，settle 并入 activeMs（跟着用量一起落盘）。
 	// `sawTurn` 只用来分辨「这一轮到底有没有人记到」：settled 来了但 turn 一次都没见过
@@ -902,7 +901,7 @@ export async function sendToTask(
 	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
 		throw hubError(
 			'E_BUDGET',
-			`任务 ${task.id} 已超出 token 预算（${task.usage.tokens ?? '?'}/${task.budget.maxTokens}），不能再发话：先用 hub_budget 加额度（或 wrap:true 只给收尾余量），然后再发话。`,
+			`任务 ${task.id} 已超出 token 预算（${renderUsage(usageSnapshot({ task }), { detail: true })}，上限 ${task.budget.maxTokens}），不能再发话：先用 hub_budget 加额度（或 wrap:true 只给收尾余量），然后再发话。`,
 		);
 	}
 	const text = String(input.text ?? '').trim();
@@ -1397,7 +1396,9 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 			continue;
 		}
 		if (overTokens && !overTime) {
-			process.stderr.write(`[hub] 任务 ${current.id} 超出 token 预算（${current.usage.tokens}/${current.budget.maxTokens}），停成 exhausted\n`);
+			process.stderr.write(
+				`[hub] 任务 ${current.id} 超出 token 预算（${renderUsage(usageSnapshot({ task: current }, now), { detail: true })} / 上限 ${current.budget.maxTokens}），停成 exhausted\n`,
+			);
 		}
 		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
 		const exhausted = await exhaustTask(current, now).catch(() => null);
@@ -1427,7 +1428,11 @@ async function noteBudgetOverrun(
 		},
 	});
 	if (alreadyNoticed) return;
-	const used = task.usage.tokens == null ? '?' : String(task.usage.tokens);
+	// 用量走统一入口（K20）：数字、四项明细、读取时刻一起给。
+	// 这条报文只发一次（`firstSeenAt` 守卫，重复提示就是刷屏），所以它**天生是快照**：
+	// 明写「首次越界那一刻」+ 指向 hub_status 看当前值，而不是让读的人把旧数字当现值。
+	const snapshot = usageSnapshot({ task }, now);
+	const used = snapshot.total == null ? '?' : String(Math.round(snapshot.total));
 	const details = [
 		over.overTokens ? `${used}/${task.budget.maxTokens} tokens` : '',
 		over.overTime ? `${Math.round(activeMsOf(task, now) / 60_000)}/${Math.round(task.budget.maxMs / 60_000)} 分钟` : '',
@@ -1441,7 +1446,7 @@ async function noteBudgetOverrun(
 		seq: 0,
 		at: now,
 		taskId: task.id,
-		text: `任务「${clip(task.title || task.goal || task.id, 60)}」预算越界（${details}）：默认只记账、没停任务（PI_HUB_BUDGET_ENFORCE=1 才硬停）。要加额度用 hub_budget，要收尾用 hub_accept / hub_cancel。`,
+		text: `任务「${clip(task.title || task.goal || task.id, 60)}」预算越界（${details}）：默认只记账、没停任务（PI_HUB_BUDGET_ENFORCE=1 才硬停）。要加额度用 hub_budget，要收尾用 hub_accept / hub_cancel。\n用量快照（首次越界那一刻，at=${snapshot.at}）：${renderUsage(snapshot, { detail: true })}。之后 token 还会涨，当前值以 hub_status 为准（同一个计量入口，带读取时刻）。`,
 	}).catch(() => undefined);
 }
 
@@ -1461,15 +1466,28 @@ async function syncApprovalWait(task: Task, pending: boolean): Promise<Task> {
 }
 
 /**
+ * 把会话实时 stats 落进任务（K20）：**一次读、一次解释**，四项明细跟着总领一起写。
+ * 没有可信数字就不写盘（返回的快照里 `total` 是 null，调用方自己决定要不要提示）。
+ */
+async function recordSessionUsage(
+	taskId: string,
+	stats: UsageStatsLike | null | undefined,
+	now = Date.now(),
+): Promise<UsageSnapshot> {
+	const snapshot = usageSnapshot({ stats }, now);
+	if (snapshot.total == null) return snapshot;
+	await recordUsage(taskId, snapshot.total, Number(stats?.toolCalls), usageBreakdownOf(snapshot));
+	return snapshot;
+}
+
+/**
  * 用量对账：`chat.stats()` 随时可调（不用等 settled），所以跑的过程中也能记账。
  * 写盘由 `recordUsage` 去重：数字没变就不落盘。
  */
 async function syncUsage(task: Task, chat?: HubChat): Promise<Task> {
 	if (task.status !== 'running' || !chat) return task;
-	const stats = chat.stats?.();
-	const tokens = usageTotal(stats?.usage);
-	if (tokens == null) return task;
-	await recordUsage(task.id, tokens, Number(stats?.toolCalls)).catch(() => undefined);
+	const snapshot = await recordSessionUsage(task.id, chat.stats?.()).catch(() => null);
+	if (!snapshot || snapshot.total == null) return task;
 	return (await getTask(task.id)) ?? task;
 }
 
@@ -1736,13 +1754,6 @@ function reportText(task: Task): string {
 	return lines.join('\n').slice(0, 800);
 }
 
-/** SDK 的 `getSessionStats().tokens` 是 totals 对象；这里统一成一个数字。 */
-function usageTotal(usage: number | { total?: number } | undefined): number | undefined {
-	if (typeof usage === 'number') return Number.isFinite(usage) ? usage : undefined;
-	const total = Number(usage?.total);
-	return Number.isFinite(total) ? total : undefined;
-}
-
 /** 记一次「已提醒收尾」；不改状态。 */
 /**
  * 收尾：写记忆 → 改任务 → 进收件箱 → 解锁班次。
@@ -1795,10 +1806,19 @@ export async function reportTask(
 	await endTurn(task.id, now).catch(() => undefined);
 	const settled = (await getTask(task.id)) ?? task;
 	const stats = chat?.stats?.();
-	const tokens = usageTotal(stats?.usage);
-	const usage =
-		tokens != null
-			? { tokens: Math.round(tokens), calls: Number(stats?.toolCalls) || settled.usage.calls }
+	// 交卷快照也走统一入口（K20）：会话实时 stats 优先，没有就回退到盘上的任务用量。
+	const snapshot = usageSnapshot({ stats, task: settled }, now);
+	const breakdown = usageBreakdownOf(snapshot);
+	const usage: TaskUsage =
+		snapshot.total != null
+			? {
+					tokens: Math.round(snapshot.total),
+					calls: Number(stats?.toolCalls) || settled.usage.calls,
+					input: breakdown?.input ?? null,
+					output: breakdown?.output ?? null,
+					cacheRead: breakdown?.cacheRead ?? null,
+					cacheWrite: breakdown?.cacheWrite ?? null,
+				}
 			: settled.usage;
 	// 成本由平台自己填：worker 不传也有数，岗位记忆的 cost 字段才不会永远是空的。
 	if (!result.cost && (usage.tokens != null || settled.activeMs > 0)) {

@@ -8,6 +8,9 @@ import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { TASKS_DIR } from '../paths.ts';
 import { recordMetric } from './metrics.ts';
+// 计量统一入口（K20）：任务 / 会话 / metrics 的用量只在这一个模块里解释。
+import { unknownUsage, usageSnapshotFromStats } from './usage.ts';
+import type { UsageSnapshot } from './usage.ts';
 // 自动续跑要重开会话，那是会话层的能力：走 `contracts.ts` 的注入点，不直接 import chat/agents
 // （那会成环）；`task-view.ts` 只做纯派生，不反向 import 这里运行期符号，所以也不成环。
 import { deps } from './contracts.ts';
@@ -70,6 +73,14 @@ export interface TaskUsage {
 	/** 累计 token；null = 还没有可信数字（不要拿上下文占用冒充）。 */
 	tokens: number | null;
 	calls: number;
+	/**
+	 * 四项明细（K20）：只有会话 stats 给出时才写，缺一项就是 null（不拿 0 冒充）。
+	 * 写入口径见 `usage.ts`：四个都在时，它们的和一定等于 `tokens`；对不上就整组不写。
+	 */
+	input?: number | null;
+	output?: number | null;
+	cacheRead?: number | null;
+	cacheWrite?: number | null;
 }
 
 /**
@@ -520,6 +531,11 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		usage: {
 			tokens: Number.isFinite(raw.usage?.tokens) ? Number(raw.usage.tokens) : null,
 			calls: Number(raw.usage?.calls) || 0,
+			// 旧任务没有四项明细：读作 null（「没测到」），不要补 0。
+			input: Number.isFinite(raw.usage?.input) ? Number(raw.usage.input) : null,
+			output: Number.isFinite(raw.usage?.output) ? Number(raw.usage.output) : null,
+			cacheRead: Number.isFinite(raw.usage?.cacheRead) ? Number(raw.usage.cacheRead) : null,
+			cacheWrite: Number.isFinite(raw.usage?.cacheWrite) ? Number(raw.usage.cacheWrite) : null,
 		},
 		rejects: Number(raw.rejects) || 0,
 		closing:
@@ -733,7 +749,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 			maxTokens: positiveInt(input.budget?.maxTokens, HUB_LIMITS.taskMaxTokens),
 		},
 		budgetFlags: null,
-		usage: { tokens: null, calls: 0 },
+		usage: { tokens: null, calls: 0, input: null, output: null, cacheRead: null, cacheWrite: null },
 		rejects: 0,
 		closing: null,
 		result: null,
@@ -877,8 +893,29 @@ async function transitionNow(
 	};
 	const saved = await saveTask(task);
 	// 终态写一行效率统计（`metrics.ts` 按 taskId 幂等）；统计写不进去不能挡住状态机。
-	if (isTerminal(next)) await recordMetric(saved, now).catch((error) => warnOnce('写入效率统计失败', error));
+	if (isTerminal(next))
+		await recordMetric(saved, now, { parentUsage: parentUsageOf(saved, now) }).catch((error) =>
+			warnOnce('写入效率统计失败', error),
+		);
 	return saved;
+}
+
+/**
+ * 主脑（派活者）会话的用量（K3）：与 worker 班次**并列的单独一列**，不并进班次用量。
+ * 取不到就显式 unknown + 原因（"没测到"不许写成 0）：派活者会话可能早就被回收、进程重启过、
+ * 或者这是老任务（没记 parent.sessionId）。
+ */
+function parentUsageOf(task: Task, now: number): UsageSnapshot {
+	const sessionId = task.parent.sessionId;
+	if (!sessionId) return unknownUsage(now, '任务没记派活者会话（旧任务），取不到主脑用量');
+	let chat: HubChat | undefined;
+	try {
+		chat = deps().registry.find(sessionId);
+	} catch {
+		return unknownUsage(now, '中枢未注入 registry（离线场景），取不到主脑用量');
+	}
+	if (!chat) return unknownUsage(now, '派活者会话不在内存（进程重启 / 已回收），stats 取不到');
+	return usageSnapshotFromStats(chat.stats?.(), now);
 }
 
 /** 当前累计 active 时间：已结算 + 这一轮正在跑的部分。 */
@@ -1338,18 +1375,55 @@ export async function markReportNudged(taskId: string, now = Date.now()): Promis
 /**
  * 更新任务用量；不改状态，不校验状态机（它只是事实，不是生命周期）。
  * 终态也更新：`settled` 往往在 `hub_report` 之后才到，用量不能因此丢掉。
+ *
+ * `breakdown` 是四项明细（K20）：**只有四个都给了、且加起来等于 total 才写**，
+ * 否则四个一起写 null（「没测到」）。不拿 0 填缺项，也不让总和与明细互相矛盾。
  */
-export async function recordUsage(taskId: string, tokens: number, calls = 0): Promise<void> {
+export async function recordUsage(
+	taskId: string,
+	tokens: number,
+	calls = 0,
+	breakdown?: { input?: number | null; output?: number | null; cacheRead?: number | null; cacheWrite?: number | null } | null,
+): Promise<void> {
 	if (!Number.isFinite(tokens) || tokens < 0) return;
+	const total = Math.round(tokens);
+	const parts = normalizedBreakdown(breakdown, total);
 	await serialize(async () => {
 		await ensureLoaded();
 		const task = index!.get(taskId);
 		if (!task) return;
 		const next = {
-			tokens: Math.round(tokens),
+			tokens: total,
 			calls: Math.max(0, Math.floor(Number(calls)) || task.usage.calls),
+			input: parts?.input ?? null,
+			output: parts?.output ?? null,
+			cacheRead: parts?.cacheRead ?? null,
+			cacheWrite: parts?.cacheWrite ?? null,
 		};
-		if (task.usage.tokens === next.tokens && task.usage.calls === next.calls) return;
+		if (
+			task.usage.tokens === next.tokens &&
+			task.usage.calls === next.calls &&
+			(task.usage.input ?? null) === next.input &&
+			(task.usage.output ?? null) === next.output &&
+			(task.usage.cacheRead ?? null) === next.cacheRead &&
+			(task.usage.cacheWrite ?? null) === next.cacheWrite
+		)
+			return;
 		await saveTask({ ...task, usage: next });
 	});
+}
+
+/** 四项明细自洽才收：缺项 / 非数字 / 加起来不等于 total 一律 null。 */
+function normalizedBreakdown(
+	breakdown: { input?: number | null; output?: number | null; cacheRead?: number | null; cacheWrite?: number | null } | null | undefined,
+	total: number,
+): { input: number; output: number; cacheRead: number; cacheWrite: number } | null {
+	if (!breakdown) return null;
+	const input = Number(breakdown.input);
+	const output = Number(breakdown.output);
+	const cacheRead = Number(breakdown.cacheRead);
+	const cacheWrite = Number(breakdown.cacheWrite);
+	if (![input, output, cacheRead, cacheWrite].every((value) => Number.isFinite(value) && value >= 0)) return null;
+	if (input + output + cacheRead + cacheWrite !== total) return null;
+	return { input, output, cacheRead, cacheWrite };
 }

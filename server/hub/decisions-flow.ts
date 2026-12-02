@@ -7,6 +7,8 @@
 import type { Task, TaskOutcome } from './task-store.ts';
 import { HUB_LIMITS, attachSessionHooks, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
 import { clip, hubError } from './util.ts';
+// 计量统一入口（K20）：`hub_status` 不再自己读 `task.usage.tokens`。
+import { renderUsage, renderUsageGroup, usageSnapshot } from './usage.ts';
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { readMemoryEntries } from './memory.ts';
@@ -561,15 +563,28 @@ function waitingWho(waiting: Task['waitingOn']): string {
  * 没有就是 `null`：调用方要能直接判断「请求了没 / 冻了没」，不用拿 `pausedMs` 汇总去猜（K5）。
  * `notes`（按任务 id）= 额外多渲染一行，目前只有孤儿提示（K11）：**只是展示**，
  * 不据此改状态、也不加字段。
+ *
+ * 一组任务（K20 接线）：传一个列表就一次读完。`at` = 这一组的读取时刻，所有行共用；
+ * 超过一条时末尾多一行合计（单项时不变）。帮 fork 卡 roll-up 留的口就在这里。
  */
 export function renderStatus(
 	tasks: readonly Task[],
-	options: { detail?: boolean; notes?: ReadonlyMap<string, string> } = {},
+	options: {
+		detail?: boolean;
+		notes?: ReadonlyMap<string, string>;
+		/** 这一组的读取时刻（毫秒）；不给就是现在。一次列表只读一次。 */
+		at?: number;
+		/** 多任务时是否给合计行；默认「多于一个就给」，单项保持老行为。 */
+		rollup?: boolean;
+	} = {},
 ): string {
 	if (!tasks.length) return '还没有任务。';
 	// 默认行为照旧（列表）；单个任务查询才展开时间戳原值，20 行列表不被撑肿。
 	const detail = options.detail ?? tasks.length === 1;
-	return tasks
+	// 计量快照一批读完：同一时刻对同一任务，两处输出逐位相同（K20）。
+	const at = options.at ?? Date.now();
+	const usages = new Map(tasks.map((task) => [task.id, usageSnapshot({ task }, at)]));
+	const lines = tasks
 		.slice(0, 20)
 		.map((task) => {
 			const parts = [`${task.id} · ${task.status} · ${task.agent}`];
@@ -586,7 +601,10 @@ export function renderStatus(
 			// 不然下一轮的人会把「没测到」当成「没花时间」（`budget.ts` 就是拿它判时间预算的）。
 			if (task.timerAttached === false) parts.push('计时未挂上（activeMs 不可信）');
 			else if (task.activeMs) parts.push(`活动 ${Math.round(task.activeMs / 60000)}m`);
-			if (task.usage.tokens != null) parts.push(`${task.usage.tokens} tokens`);
+			const snapshot = usages.get(task.id) ?? usageSnapshot({ task }, at);
+			// 列表模式只说总领（老样子）；detail 模式给四项明细 + 读取时刻 + 来源，
+			// 没测到时明写「用量未知」而不是默默不显示（静默的 0 就是上一轮踩过的坑）。
+			if (detail || snapshot.total != null) parts.push(renderUsage(snapshot, { detail }));
 			if (task.rejects) parts.push(`打回 ${task.rejects} 次`);
 			// 暂停的两个时间戳：detail 模式一律给（null 就是 null），列表模式只在真有值时提示。
 			if (detail) parts.push(`计时=${task.timerAttached === null ? '未知' : task.timerAttached ? '已挂上' : '未挂上'}`);
@@ -610,6 +628,10 @@ export function renderStatus(
 			return `${line}${note}\n  结论：${clip(task.result.did, 120)}${warning}`;
 		})
 		.join('\n');
+	// 一组任务的合计（K20 接线）：单项时不给，保持 `hub_status <id>` 的老输出。
+	const rollup = options.rollup ?? tasks.length > 1;
+	if (!rollup) return lines;
+	return `${lines}\n- ${renderUsageGroup([...usages.values()], at, `本页 ${tasks.length} 单合计`)}`;
 }
 
 export function renderRoster(entries: readonly RosterEntry[]): string {
