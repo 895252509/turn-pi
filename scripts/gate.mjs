@@ -47,6 +47,7 @@ export const REGISTRY = {
 	'check-history': {},
 	'check-hub': {},
 	'check-hub-accept': {},
+	'check-hub-active-ms': { note: '轮次计时（activeMs）在自动续跑 / hub_send 续跑 / 暂停恢复上都要记账；0 与「没测到」分开' },
 	'check-hub-adhoc': {},
 	'check-hub-aging': {},
 	'check-hub-auto-sync': {},
