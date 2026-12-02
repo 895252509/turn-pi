@@ -16,7 +16,11 @@
  *  ② 派进去之后该步派生 `running`、计划派生回 `active`（记录值没人改：不用谁去「解除 blocked」）；
  *  ③ `done` / `cancelled` / 已关闭的计划**仍然**被拦（不许把闸门全拆了）；
  *  ④ 六种任务状态（interrupted / paused / exhausted / blocked / cancelled / failed）各自给出正确提示；
- *  ⑤ 反向断言：`cancelled` / `failed` 的提示里**不得出现 `hub_send`**（终态唤不醒）；
+ *     其中 interrupted 分三种形态：普通（可续跑，末条 `process-restart` 的还能等自动续跑）、
+ *     已经自动续跑过一次（history 里有 `ref=auto-resume`）、已经交过卷（`result.did` 有正文 → 验收）；
+ *     exhausted 必须同时写 `hub_budget` 与 `E_BUDGET`（裸 `hub_send` 会被 `sendToTask` 拒）；
+ *  ⑤ 反向断言：`cancelled` / `failed` / `done` 的提示里**不得出现 `hub_send`**（终态唤不醒），
+ *     已经交过卷的 `interrupted` / `exhausted` 也不得出现（发话会清掉 / 白烧预算，出路是验收）；
  *  ⑥ 提示里出现的每个 `hub_*` 都是 `hub-tools.ts` 里真实注册的工具名；
  *  ⑦ `hub_plan read` 真的把「卡住原因 + 现在能做」渲染出来（含计划级「直接派新任务」那条）；
  *  ⑧ 判断 `rejected` 同样给出路（只能再判一次），`done` / 任务记录查不到的事实也不许提示 `hub_send`。
@@ -142,6 +146,9 @@ async function taskAt(planId, stepId, status, reason) {
 		await taskStore.transition(task.id, status, { error: reason }, Date.now(), { reason: undefined });
 	} else if (status === 'cancelled' || status === 'failed') {
 		await taskStore.transition(task.id, status, { error: reason }, Date.now(), { reason });
+	} else if (status === 'interrupted') {
+		// 重启打断：`ref=process-restart` 就是 `autoResumable` 认的那个口径。
+		await taskStore.transition(task.id, 'interrupted', { error: 'process-restart' }, Date.now(), { by: 'system', ref: 'process-restart' });
 	} else if (status === 'done') {
 		await taskStore.transition(task.id, 'done', {});
 	}
@@ -166,9 +173,10 @@ const reasonOf = {
 	done: undefined,
 };
 
-function hintTextFor(status, extra = {}) {
-	const task = { id: 't-hint', status, error: reasonOf[status] };
-	if (status === 'interrupted') task.history = [{ s: 'running' }, { s: 'interrupted', ref: 'process-restart' }];
+function hintTextFor(status, { task: patch = {}, ...extra } = {}) {
+	const task = { id: 't-hint', status, error: reasonOf[status], ...patch };
+	if (patch.history) task.history = patch.history;
+	else if (status === 'interrupted') task.history = [{ s: 'running' }, { s: 'interrupted', ref: 'process-restart' }];
 	return hints
 		.blockedStepHints({
 			planId: 'p-hint',
@@ -280,7 +288,42 @@ await ok('④ interrupted：hub_send 续跑，原因带原文', async () => {
 	const text = hintTextFor('interrupted');
 	assert.match(text, /卡住原因：任务 t-hint 处于 interrupted（原始记录：process-restart）/, text);
 	assert.match(text, /现在能做：hub_send task=t-hint text=… 续跑/, text);
-	assert.match(text, /等系统自动续跑/, text);
+	// 末条 `ref=process-restart` 才是 `autoResumable` 认的口径：这种才能等自动续跑。
+	assert.match(text, /也可以等系统自动续跑/, text);
+});
+
+await ok('④ interrupted（已经自动续跑过一次）：提示要能从 history 看出「试过了」', async () => {
+	// 事实来源：history 里有一条 `ref=auto-resume`（`resumeInterrupted` 写的那条），不是猜状态。
+	const text = hintTextFor('interrupted', {
+		task: {
+			history: [
+				{ s: 'running' },
+				{ s: 'interrupted', ref: 'process-restart' },
+				{ s: 'running', ref: 'auto-resume' },
+				{ s: 'interrupted', ref: 'process-restart' },
+			],
+		},
+	});
+	assert.match(text, /history 里有 ref=auto-resume：已经试过自动续跑/, text);
+	assert.match(text, /现在能做：hub_send task=t-hint text=… 续跑/, text);
+	// 没这条记录就不许写「已试过」（否则是凭状态编的）。
+	assert.doesNotMatch(hintTextFor('interrupted'), /已经试过自动续跑/);
+});
+
+await ok('④ interrupted（末条不是 process-restart）：别让人干等自动续跑', async () => {
+	const text = hintTextFor('interrupted', { task: { history: [{ s: 'running' }, { s: 'interrupted', ref: 'hub-cancel' }] } });
+	assert.match(text, /末条 history 不是 process-restart，自动续跑不会再拉它，只能 hub_send/, text);
+	assert.doesNotMatch(text, /也可以等系统自动续跑/, text);
+});
+
+await ok('④ interrupted（已交卷）：不许再发话，出路是等启动归一再 hub_accept', async () => {
+	// 事实：`result.did` 有正文。续跑迁移写 `result: null`（spawn.ts 的 interrupted 分支）会扔掉这份报告；
+	// `hub_accept` 只认 reported / exhausted（accept.ts 报 E_STATE），所以先等启动归一。
+	const text = hintTextFor('interrupted', { task: { result: { did: '交付了什么：改了 plan-hints 的 interrupted 分支' } } });
+	assert.match(text, /任务已经交过卷（原始记录 result.did 有正文/, text);
+	assert.match(text, /hub_accept 只认 reported \/ exhausted（现在调会报 E_STATE）/, text);
+	assert.match(text, /再 hub_accept task=t-hint/, text);
+	assert.doesNotMatch(text, /hub_send/, `已交卷的不许让人去 hub_send（续跑会清掉报告）：\n${text}`);
 });
 
 await ok('④ paused：hub_send 恢复（断点摘要自动带上）', async () => {
@@ -295,6 +338,19 @@ await ok('④ exhausted：先 hub_budget 加预算，再 hub_send（裸 hub_send
 	assert.match(text, /处于 exhausted（原始记录：token 预算用尽/, text);
 	assert.match(text, /现在能做：先用 hub_budget task=t-hint addTokens=…/, text);
 	assert.match(text, /再 hub_send task=t-hint 续跑/, text);
+	// 两条缺一不可：加预算的动作 + 为什么不能直接发话（sendToTask 的 E_BUDGET 分支）。
+	assert.match(text, /hub_budget task=t-hint addTokens=…（或 addMs=…）加预算/, text);
+	assert.match(text, /裸 hub_send 会撞 E_BUDGET/, text);
+	assert.match(text, /hub_budget wrap:true/, text);
+});
+
+await ok('④ exhausted（已交卷）：不用再加预算，hub_accept 直接收（acceptTask 认 exhausted）', async () => {
+	const text = hintTextFor('exhausted', { task: { result: { did: '交付了什么：烧完预算那轮已经交了卷' } } });
+	assert.match(text, /任务已经交过卷（原始记录 result.did 有正文）但停在 exhausted/, text);
+	assert.match(text, /hub_accept task=t-hint decision=accept 直接验收（acceptTask 认 exhausted）/, text);
+	assert.match(text, /不用再加预算/, text);
+	// 出路是验收 / 加预算带话，不是直接发话（直接发话先撞 E_BUDGET）。
+	assert.doesNotMatch(text, /hub_send/, `已交卷的 exhausted 不许让人直接 hub_send：\n${text}`);
 });
 
 await ok('④ blocked（worker 报的）：先看 reason 修前提，修完续跑，或 waived + 新步承接', async () => {
@@ -319,11 +375,16 @@ await ok('④ failed：同上（终态）', async () => {
 	assert.match(text, /acceptance=waived reason=… 再用 addStep 新步承接/, text);
 });
 
-await ok('⑤ 反向断言：cancelled / failed 的提示里不许出现 hub_send（终态唤不醒）', async () => {
-	for (const status of ['cancelled', 'failed']) {
+await ok('⑤ 反向断言：终态 / 已交卷的提示里不许出现 hub_send', async () => {
+	for (const status of ['cancelled', 'failed', 'done']) {
 		const text = hintTextFor(status);
 		assert.ok(text.length > 0, `${status} 必须有提示`);
 		assert.ok(!text.includes('hub_send'), `${status} 的提示里出现了 hub_send（假出路）：\n${text}`);
+	}
+	// 已交卷的停住状态：发话不是出路（interrupted 会清掉报告，exhausted 先撞 E_BUDGET）。
+	for (const status of ['interrupted', 'exhausted']) {
+		const text = hintTextFor(status, { task: { result: { did: '交付了什么：成果已经有了' } } });
+		assert.ok(!text.includes('hub_send'), `${status}（已交卷）的提示里出现了 hub_send：\n${text}`);
 	}
 	// 终态 + 计划级出路：可以「派新任务进这一步」，但仍然不许对**这个任务**说 hub_send。
 	const withPlan = hintTextFor('cancelled', { planBlocked: true });
@@ -337,9 +398,11 @@ await ok('⑤ 反向断言：cancelled / failed 的提示里不许出现 hub_sen
 
 await ok('⑥ 提示里的动作名都是真实工具名（对着 hub-tools.ts 的清单核）', async () => {
 	const names = new Set(tools.map((item) => item.name));
-	// 覆盖所有分支：六种任务状态 + done / 查不到 + 判断 rejected + 计划级出路。
+	// 覆盖所有分支：七种任务状态（含 interrupted / exhausted 的已交卷形态）+ done / 查不到 + 判断 rejected + 计划级出路。
 	const texts = [
 		...['interrupted', 'paused', 'exhausted', 'blocked', 'cancelled', 'failed', 'done'].map((status) => hintTextFor(status)),
+		hintTextFor('interrupted', { task: { result: { did: '交付了什么：已交卷' } } }),
+		hintTextFor('exhausted', { task: { result: { did: '交付了什么：已交卷' } } }),
 		hintTextFor('missing', { tasks: [hints.hintFactOf({ id: 't-hint', status: 'missing' })] }),
 		hintTextFor('paused', { judgment: 'rejected', judgmentReason: '验收没通过：缺证据', planBlocked: true }),
 	];
@@ -348,7 +411,7 @@ await ok('⑥ 提示里的动作名都是真实工具名（对着 hub-tools.ts �
 		for (const token of text.match(/hub_[a-z_]+/g) ?? []) mentioned.add(token);
 	}
 	// 每条出路的核心动作都得提到（否则「一个都不提」也能过）。
-	for (const action of ['hub_send', 'hub_budget', 'hub_plan', 'hub_spawn', 'hub_status']) {
+	for (const action of ['hub_send', 'hub_budget', 'hub_plan', 'hub_spawn', 'hub_status', 'hub_accept', 'hub_cancel']) {
 		assert.ok(mentioned.has(action), `提示里缺动作 ${action}：${[...mentioned].join(',')}`);
 	}
 	for (const token of mentioned) assert.ok(names.has(token), `提示里提到了不存在的工具：${token}（真实：${[...names].join(', ')}）`);
@@ -381,6 +444,22 @@ await ok('⑧ 判断 rejected：只能再判一次（accepted / waived）', asyn
 	assert.match(hintTextFor('done'), /任务已经 done，卡在判断/, hintTextFor('done'));
 	// 任务记录查不到：不猜状态，先核对。
 	assert.match(hintTextFor('missing', { tasks: [{ id: 't-gone', status: 'missing' }] }), /任务记录查不到/, '查不到也要给出路');
+});
+
+await ok('⑨ hub_plan read：interrupted 已交卷的真实任务，出路指向 hub_accept（不提示 hub_send）', async () => {
+	// 真实任务记录（不是纯函数夹具）：`hintFactOf` 必须从任务的 `result.did` / `history` 读出这两件事。
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '重启打断但已经交卷', delivery: 'shared' });
+	const task = await taskAt(plan.id, 'develop', 'interrupted', 'process-restart');
+	await taskStore.patchTask(task.id, {
+		result: { outcome: 'done', did: '交付了什么：改了读侧提示', how: '先读被调方', pitfalls: [], tools: ['edit'], evidence: [] },
+	});
+	const text = await readText(plan.id);
+	assert.match(text, /派生 blocked/, text);
+	assert.match(text, /卡住原因：任务 t-[\w-]+ 处于 interrupted（原始记录：process-restart）/, text);
+	assert.match(text, /已经交过卷/, text);
+	assert.match(text, /hub_accept task=t-[\w-]+/, text);
+	assert.ok(!text.includes('hub_send'), `已交卷的 interrupted 不许提示 hub_send：\n${text}`);
+	cleanup(task.id);
 });
 
 rmSync(sandbox, { recursive: true, force: true });
