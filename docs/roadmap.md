@@ -47,7 +47,7 @@
 ```
 今天（2026-12-02）
 ✅ 底座（已在跑）        单卡恒 1 · 一任务一 worktree · 共享目录串行写锁 · inbox v2 · 计量统一入口
-🔄 中期① 授权 + 运行时边界  设计定稿：①A 授权（can）+ ①B 沙箱（非 root / per-colleague user / 合并入口）；代码 0 改动
+🔄 中期① 授权 + 运行时边界  设计定稿：①A 授权（can）+ ①B 沙箱（非 root / 三条路径待用户拍板 / 合并入口）；代码 0 改动
                             ← 下一班从 ①A-1 开工，①B 在它之后（判据各自独立）
 ⏳ 中期② fork/merge card 等 ①A 的单树归属 + ②-0a 合并队列 + hub-clean 单树粒度
 ⏳ 中期③ workdog        等 ② 的合并生命周期（L2 要用）；L3 再等评测集
@@ -205,7 +205,8 @@
   2. **绝大多数读写根本不过 `can()`**：worktree / 会话 / 记忆的读取没有路径参数校验（`server/tools.ts:25-27`），
      ①A 只改「派活 / 取消 / 验收 / 预算 / 计划 / 写槽」这几条判定。
   3. **①A 不改变「谁跑进程」**：多用户的物理含义是「A 的进程不是 B 的进程」，那是 ①B-1 才做的事。
-- 所以 ① 的验收分两段：**①A 全线绿 = 逻辑层就绪**，可以开始做 ② 的单树归属；**多用户开关要等 ①B-4 的两条都过**。
+- 所以 ① 的验收分两段：**①A 全线绿 = 逻辑层就绪**，可以开始做 ② 的单树归属；**多用户开关要等 ①B-4 的两条都过**，
+  而且先要把 ①B-1 的路径（A / B / D）拍板——路径没定，①B-4 的后半句做不到。
 
 ### ①B 运行时边界（沙箱）
 
@@ -236,17 +237,44 @@
 - **另一个未验证项**：`/runtime` 是 `drwx------+`（末尾 `+` = 有 POSIX ACL），但镜像没装 `getfacl`，
   ACL 到底授给了谁没查（附录 A-10）；它直接决定 ①B-1 的起点不是「重设 mode」而是「先看 ACL」。
 
-#### ①B-1 per-colleague user + 目录 700
+#### ①B-1 per-colleague user + 目录 700：**原方案今天做不出来**
 
-- **隔离粒度 = 一个同事，不是每任务。** 理由：每任务一个 user，每次派活都要 chown 新树 + 处理
-  `node_modules`（symlink 到主树的共享依赖，不能每树一份）+ `~/.m2` 缓存冷启动 + 服务持有 `CAP_CHOWN` /
-  sudo 规则；收益只有「同一个人的两个任务互相误伤」，而同一个人的任务本来就是他自己授权的——
-  威胁 1/2 说的是**跨人**，粒度到人就把三条威胁都堵住了。每任务隔离是给不存在的问题付成本。
-- 【完成判据】每个同事一个 unix user（一个共享组，例如 `colleagues`）；`$HOME` 700；私有的 worktree 目录 700、
-  owner = 该同事；共享目录（①B-2 的表）`0770` + 组；服务能对新树 `chown`（需要的能力见附录 A-10）。
-- 【前置依赖】①B-0。
-- **未验证**：服务的 `chown` 能力今天没有配置（假设：给服务一个 `CAP_CHOWN` 或一条精确 sudo 规则；
-  A-10）；以及 `hub-clean` / `worktree-gc` 以服务身份删别人的树会不会因属主被拒（A-10）。
+- 「粒度 = 一个同事而不是每任务」这条**仍然成立**：每任务一个 user → 每次派活都要 chown 新树 +
+  处理 `node_modules`（symlink 到主树的共享依赖）+ `~/.m2` 缓存冷启动 + 服务持有 `CAP_CHOWN` / sudo 规则；
+  收益只有「同一个人的两个任务互相误伤」，而威胁 1/2 说的是**跨人**。
+- 但「per-colleague unix user」本身不是配置问题，是**进程模型问题**（①B-1a），所以本节不再给单一判据，
+  只给三条路径（①B-1b）。
+
+##### ①B-1a 为什么 unix user 不能按会话做
+
+- **所有会话在同一个 Node 进程里**：`server/engine/registry.ts:15-17` 的 `ChatRegistry` 就是一个
+  `private chats = new Map<string, Session>()`；新会话由同一个进程的 `start()`（`:24`）建出来、
+  登记进同一张表（`:106` / `:108`）。实测这个进程就是容器 pid 1（`ps -o pid,user,comm -p 1` = `1 root node`）。
+- **同进程 = 同 uid**：进程的 uid 在 `exec` 时定死，是**进程**属性，不能按会话 / 线程切换；仓库里也没有
+  setuid / unshare / landlock / seccomp 这类机制——`grep -rniE 'setuid|unshare|landlock|seccomp' server/ scripts/`
+  0 命中。所以「A 的会话以 user_a 跑、B 的会话以 user_b 跑」在同一进程里**没有任何可实现的形态**。
+- **700 挡的是「别的 uid 的进程」，不是「同一进程里的另一个会话」**：A 的 `bash` 和 B 的 `bash` 都是
+  pid 1 的子进程，uid 相同，对 700 目录照样读写；把 B 的树 chown 给 user_b 也改变不了这一点——只要跑
+  B 会话的还是那个 root 进程，chown 只是换了个主人，不是换了个执行者。
+- **结论**：要做到「按人隔离」，必须先把会话搬出主进程：要么**一同事一实例**（路径 A），要么
+  **会话拆进 sandboxed worker**（路径 D）。否则 ①B-1 的 700 与 chown 只是装饰。
+
+##### ①B-1b 三条可选路径（改造量与代价）
+
+| 路径 | 形态 | 能挡住什么 | 改造量 | 代价 / 风险 | 代码落点（今天） |
+| --- | --- | --- | --- | --- | --- |
+| **A 一同事一实例** | 每同事各自容器 / 进程 + 各自 runtime；base 通过**同一个 git remote** 共享（push + PR + 合并步骤） | 三条威胁全部（不同进程 / 不同卷 / 不同端口） | **最小**：不动进程模型；每实例一份 env，独立 `PI_RUNTIME_DIR` / `PI_SESSION_DIR` / `PORT` | **不再是「共用一个服务」**：计划 / 任务 / 决策 / 收件箱视图各自独立；base 不能本地直达，只能过 remote 的 PR 流程；运维 N 份日志 + N 份凭据 | `server/paths.ts:16`（`PI_RUNTIME_DIR`）、`:18`（`PI_SESSION_DIR`）、`server/auth.ts:22`（`PORT`）、`docker-compose.yml:67` / `:69`（runtime / sessions 挂载） |
+| **B 单实例 + 工具级约束** | 保留单进程：`can()` 授权 + `read` / `edit` / `write` / `bash` 的路径白名单 + Linux **landlock** 对含 `bash` 在内的子进程做 FS 限制 | **误伤**（改错树）；**挡不住**同 uid 的刻意读取 | **中等**：工具层包一层 + 一个 landlock launcher | 「隐私」只到「不故意」，不是硬边界；landlock 必须在子进程 `exec` 前施加，而 `bash` 是 SDK 内建工具、`spawn` 发生在 SDK 里（`node_modules/@earendil-works/pi-coding-agent/dist/core/tools/bash.js:63`），要么换 PATH 上的 shell 包装，要么自己包一层 bash 工具；可信同事前提下「可能够用」，但它是**约定级**而不是**内核级**边界 | `server/tools.ts:25-27`（三个工具默认开、无路径参数）、`server/agent-assembly.ts:103` / `:109`（`createAgentSession` 只按**名字**给 allowlist，没有路径策略）、`server/custom-tools.ts:275`（自定义工具入口） |
+| **D 单实例 + 会话拆进 worker** | 主进程只做 hub 协调与 IPC；每同事 uid 的 sandboxed worker 进程跑 `Session` | 三条威胁全部，且**保留共享视图** | **最大**：会话事件、`stats()`、`prompt()`、工具执行、生命周期全要跨进程 | 会牵动刚修好的计量（K20/K3）与计时（activeMs）：`attachTaskLifecycle` / `attachSessionHooks` 现在直接挂内存对象；IPC 后错误语义、流式输出、取消 / 暂停都要重新设计；IPC 层本身也要防越权 | `server/engine/registry.ts:15-17`（`Map<string, Session>`）、`server/engine/session.ts:367-369`（进程内事件总线 `on`）、`:850`（SDK `subscribe` 前进）、`server/hub/spawn.ts:471`（`attachTaskLifecycle`）/ `:638`（按 chat 挂钩子）、`server/hub/task-store.ts:1161`（`attachSessionHooks`，调用点 `server/hub/spawn.ts:923`） |
+
+- **选哪条路径需要用户拍板，本文档不替他选。** 三条都成立、代价差一个量级；本文只给三个判据：
+  ① 是否必须「共用一个服务」（选 A 就放弃它，选 B/D 保留）；② 隐私要「不故意」还是「读不到」（B vs D）；
+  ③ 愿不愿意为 ①B-4 的两条硬判据付 D 的改造量。
+- 无论选哪条，**①B-0（服务非 root）都是前提**；Windows 宿主还多一条 ①B-5（bind mount 的 700 不可靠）。
+- 原方案的判据（每个同事一个 unix user、`$HOME` 700、私有 worktree 700、共享目录 `0770` + 组）
+  **只在 A 或 D 下有意义**；选 B 时这一整套不适用，只剩 ①B-4 的后半句（跨 principal 的 `E_FORBIDDEN`）。
+- **未验证**：landlock 能否覆盖 SDK 起的所有子进程（`bash` 之外还有 git / node / 脚本工具）没有实测（A-13）；
+  worker 拆分的实际改动面（多少处直接摸 `chat.*`）没有统计（A-13）；服务对新树 `chown` 的能力（A-10）。
 
 #### ①B-2 共享 / 私有边界表
 
@@ -261,6 +289,7 @@
 | 凭据使用权 | `runtime/credentials.json` / `.key`（`server/credentials.ts:24-26`，实测 `600 root`） | **私有**；**存在性可共享** | 同事能知道「有 github 凭据」，但用它是本人的授权 |
 
 - 读写口径：共享目录 `0770` + 同组；私有目录 `700` + owner = 同事；服务以服务身份读写两侧（保留最小特权）。
+  这张口径表**只在 ①B-1 选 A / D 时成立**（选 B 时没有「按人」这一维）；Windows 宿主上 700 不可靠（①B-5）。
 - 今天的 mode（实测）：`/runtime` 700、`/runtime/sessions` 755、`/runtime/worktrees/turn-pi` 775、
   `/workspace/turn-pi` 775，owner 全是 root——共享目录没有「同组可写」、私有目录也不是按人分的，
   上表的边界今天一条都不成立。
@@ -305,6 +334,24 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 - **判定层今天的缺口**：`hub_plan update` 只查 `assertOrchestrator`（`server/hub-tools.ts:1027`），没有计划归属判断；
   `hub_cancel` 按 `parent.sessionId` + `orphanOf`（`server/hub/spawn.ts:1328`），跨**人**没有任何维度。
 - 这条判据就是 ①B 的**总验收**：两句都过才算多用户开关可开。它是 ①A-5「①A 完成 ≠ 多用户」的补集。
+
+#### ①B-5 Windows 部署事实（影响 ①B-1 的每一条路径）
+
+- **私有数据不能落在宿主 bind mount 上**：`docker-compose.yml:61` 把宿主目录挂成 `/workspace`，`:67` 挂
+  `./runtime:/runtime`，`:69` 挂 `./runtime/sessions:/sessions`——今天的**私有**数据（会话、worktree、凭据）
+  全在这三个 bind mount 里。Windows 后端（Docker Desktop 的 WSL2 + virtiofs，或 Hyper-V）上，挂载点的
+  chmod / 属主语义是**模拟的**，**目录 700 不可靠**（**未验证**：本仓没有 Windows 宿主可测，A-12）。
+  要真隔离，私有数据必须放**容器内 volume**（named volume / 镜像层），不能落在 `:61` / `:67` / `:69`
+  这类 bind mount 上。
+- **原生 Windows（不通过 Docker）今天跑不起来**，都是可复核的 Linux-only 依赖：
+  - `/proc/<pid>/stat`（K10 的 pid 三值 / 重启判定）：`scripts/pull-when-idle.mjs:92`，操作流程在
+    `docs/hub-known-issues.md:133`（P12）；
+  - `ss -lptnH 'sport = :44100'`（取服务 pid）：`docs/hub-known-issues.md:133`；
+  - `env -i`（零环境复现门禁）：`docs/gate.md:69`、`scripts/check-assembly.mjs:7`；
+  - POSIX 形式的 git credential helper `!node scripts/git-credential-pi.mjs`：`scripts/git-credential-pi.mjs:7`
+    （路径常量在 `server/paths.ts:53`）。
+- 所以 Windows 只能是「Docker / WSL2 里跑 Linux 容器」，并且还要接受上面 bind mount 的 mode 不可靠这一条；
+  它不会因为选 A / B / D 而消失，是三条路径的**共同前提**。
 
 ## 3. 中期② fork/merge card → 并行与嵌套
 
@@ -608,7 +655,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 ② fork/merge 生命周期 ──> ③-3 L2（workdog 干完要能并回自己的卡）
 ①A-2 can() ──> ③-3 L2 的授权（谁能自动合并）
 ①A-2 can() ──> ④0 统一 inbox（principal）
-①B-1 per-colleague user ──> 多用户开关（①A 全绿也不能替代它，见 ①A-5 / ①B-4）
+①B-1 路径（A / B / D，待用户拍板）──> 多用户开关（①A 全绿也不能替代它，见 ①A-5 / ①B-4）
 ④0 ──> ④A 消息通道
 ④0 ──> ④B-1 出站 ──> ④B-2 入站
 评测集（今天不存在）──> ③-4 L3
@@ -665,7 +712,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 | 版本 | 日期 | 改了什么 | 依据 |
 | --- | --- | --- | --- |
 | v0.1 | 2026-12-02 | 首次落盘：四阶段（①/②/③/④0+④A+④B）、依赖图、明确不做、红线 | 用户 2026-12-02 02:07 的口述（`/runtime/sessions/2026-11-27T05-48-58-116Z_01a21b8c-bd83-725a-b59e-0583ad469312.jsonl:2204`）+ 代码基线 `4d49fc1` 逐条核实 |
-| v0.2 | 2026-12-03 | ① 拆成 ①A 授权 / ①B 运行时边界（①B-0 非 root、①B-1 per-colleague user、①B-2 共享 / 私有边界、①B-3 合并写入口、①B-4 可执行判据）；新增【信任模型】、①A-4 principal 粒度、①A-5「①A 完成 ≠ 多用户」、②-0a 合并队列；明确不做加「每任务容器」与「分布式合并协调」 | 用户 2026-12-03 的目标口述（四阶段仍不变，只拆 ①）+ 本文件逐条 `file:line` 复核（附录 B）+ 真实合并实例 `t-mx48nmpi-0dbf` / `p-mx41s3ws-cb9f` + 代码基线 `c186cbb` |
+| v0.2 | 2026-12-03 | ① 拆成 ①A 授权 / ①B 运行时边界（①B-0 非 root、①B-1 三路径 A/B/D + ①B-1a 进程模型约束、①B-2 共享 / 私有边界、①B-3 合并写入口、①B-4 可执行判据、①B-5 Windows 部署事实）；新增【信任模型】、①A-4 principal 粒度、①A-5「①A 完成 ≠ 多用户」、②-0a 合并队列；明确不做加「每任务容器」与「分布式合并协调」 | 用户 2026-12-03 的目标口述与应用修正（三条路径 + Windows 事实）+ 本文件逐条 `file:line` 复核（附录 B）+ 真实合并实例 `t-mx48nmpi-0dbf` / `p-mx41s3ws-cb9f` + 代码基线 `c186cbb` |
 
 本文档自己的演进规则：
 
@@ -689,6 +736,8 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 | A-9 | ①B-0 的三项影响面：worktree 里 `npm install` 会因 node_modules 属主失败、`/root/.m2` 只验证了 mode（非 root 能否写入未知）、git 凭据 helper 能否以非 root 执行 | 没查：本 checkout 明确拒绝安装（`node_modules` 是指向主树的 symlink），且今天还没有非 root 的用户可以实测 | `su -s /bin/sh -c 'touch /workspace/turn-pi/node_modules/.probe' <非 root user>` → 期望 EACCES；`su -s /bin/sh -c 'touch /root/.m2/repository/.probe' <非 root user>` → 期望 EACCES；以非 root 跑 `node scripts/git-credential-pi.mjs get` → 看是否读到 `runtime/credentials.json` |
 | A-10 | ①B-1 的两个前提：`/runtime` 上 `+` 标的 POSIX ACL 具体授给了谁；服务对新树 `chown` 需要什么能力（`CAP_CHOWN` / sudo 规则）；`hub-clean` / `worktree-gc` 以服务身份删别人拥有的树会不会被拒 | 没查：镜像没装 `getfacl`（`command -v getfacl` 无输出），且还没有第二个用户 / 非 root 服务可测 | 装 `acl` 后 `getfacl -p /runtime /runtime/sessions`；建一个测试 user，以服务身份 `chown` 一棵测试树；以服务身份 `node scripts/hub-clean.mjs --worktree <别人拥有的树> --dry-run` |
 | A-11 | 「PR #159 合并时 base 已前进」这个旧口径 | 按 git 图核对**不成立**：`git merge-base 0645e5f^1 0645e5f^2` = `0645e5f^1`（没有老化）；真正的老化实例是 `t-mx48nmpi-0dbf`（已写进 ②-0a） | `git merge-base 0645e5f^1 0645e5f^2; git rev-parse 0645e5f^1` 两行相同即证 |
+| A-12 | ①B-5「Windows 后端（WSL2/virtiofs、Hyper-V）上 bind mount 的 chmod / 属主是模拟的，700 不可靠」 | 平台事实，本仓没有 Windows 宿主可测；引用的是 Docker Desktop 的挂载语义，没有实测样本 | 在 Windows 11 + Docker Desktop 上分别用 WSL2 / Hyper-V 后端跑同一份 compose，`stat -c '%a %U' /workspace /runtime` + 在容器内 `chmod 700` 后到宿主看 ACL / 另一个容器能否读 |
+| A-13 | ①B-1b 路径 B / D 的两个前提：landlock 能否覆盖 SDK 起的**所有**子进程（bash 之外还有 git / node / 脚本工具）；worker 拆分的实际改动面 | 没有实现，也没有方案验证；landlock 作用于子进程链而不只是 bash 这一点只凭机制推断 | 写一个探针：在 landlock 限制下跑 `bash` → `git` → `node` 三层子进程，看每一层能否越界读；worker 拆分先 `grep -rn 'chat\.' server/hub/ server/index.ts | wc -l` 估改动面 |
 
 ## 附录 B：复核本文的命令
 
@@ -747,6 +796,27 @@ sed -n '409p;430,432p' server/hub/closing.ts        # mergeStep / 调 mergeWorkt
 ls -ld /runtime /runtime/sessions /runtime/worktrees/turn-pi /workspace/turn-pi /root/.pi /root/.m2
 test -r /runtime/access-token && echo readable      # 今天：readable
 git -C /workspace/turn-pi rev-parse --short HEAD    # 今天：c186cbb
+
+# 会话进程模型（①B-1a）：所有会话在同一个 Node 进程里
+sed -n '15,17p;24p;106,108p' server/engine/registry.ts
+grep -rniE 'setuid|unshare|landlock|seccomp' server/ scripts/   # 0 命中
+ps -o pid,user,comm -p 1
+
+# ①B-1b 三条路径的落点与代价
+sed -n '16p;18p' server/paths.ts                       # PI_RUNTIME_DIR / PI_SESSION_DIR
+sed -n '22p' server/auth.ts                            # PORT
+sed -n '103p;109p' server/agent-assembly.ts            # 只按名字给 allowlist
+sed -n '63p' node_modules/@earendil-works/pi-coding-agent/dist/core/tools/bash.js  # SDK 里的 spawn
+sed -n '367,369p;850p' server/engine/session.ts        # 进程内事件总线 / SDK subscribe
+sed -n '471p;638p;923p' server/hub/spawn.ts            # 生命周期 / 会话钩子
+sed -n '1161p' server/hub/task-store.ts                # attachSessionHooks
+
+# ①B-5 Windows：bind mount 与 Linux-only 依赖
+sed -n '61p;67p;69p' docker-compose.yml                # /workspace、/runtime、/sessions 三个 bind mount
+sed -n '92p' scripts/pull-when-idle.mjs                # /proc/<pid>/stat
+sed -n '69p' docs/gate.md                              # env -i
+sed -n '133p' docs/hub-known-issues.md                 # ss -lptnH（P12 的 pid 三值）
+sed -n '7p' scripts/git-credential-pi.mjs              # !node …（POSIX helper）
 
 # 合并队列的真实实例与口径修正
 sed -n '75p;118p' /runtime/hub/tasks/t-mx48nmpi-0dbf.json
