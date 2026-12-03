@@ -4,16 +4,52 @@
 > **本文不说「哪里有问题」**：现象、根因、现场证据在 [`docs/hub-known-issues.md`](./hub-known-issues.md)；
 > 两边不互相复制，本文只引用条目号（K11 / K16 / K17 / K18 …）。
 >
-> 状态：v0.1（2026-12-02 定稿）。代码基线 `public/main` @ `4d49fc1`。
+> 状态：v0.2（2026-12-03）。代码基线 `public/main` @ `c186cbb`（代码与 v0.1 的 `4d49fc1` 相同，中间只有文档提交）。
 > 行号会漂：引用前用 `sed -n '<行>p'` 复核，定位以函数名 / 命令输出为准（复核命令见附录 B）。
+
+## 【信任模型】（先读这一节；不占阶段编号）
+
+**目标**：多个**可信同事**共用一个服务，各自有自己的主脑对话，各自都能跑计划、并行 worktree、合并。
+不跑外部不可信代码（外部入站是长期 ④B-2，届时要重开下面这条判断）。
+
+**威胁模型只有三条**，每条都对应一个今天真实存在的洞：
+
+| # | 威胁 | 今天的形态 | 由谁堵 |
+| --- | --- | --- | --- |
+| 1 | 误伤 | A 的 agent 在 B 的树上改错文件 / 删错目录（worktree 只是**默认工作目录**，不是边界） | ①B-1 / ①B-2 |
+| 2 | 隐私 | A 的 agent 读 B 的会话 `sessions/*.jsonl`、B 的记忆 | ①B-1 / ①B-2 |
+| 3 | 越权代理 | A 的主脑替 B 派活 / 取消 / 改计划 / 合并 | ①A（逻辑层）+ ①B-3（合并入口） |
+
+**明确不在威胁模型内**：提权成 root、恶意代码执行。理由：同事是可信的，容器本身就画了「服务员 vs 外人」
+那条边界；在同事之间再上每任务容器，付的是镜像 / node_modules / git 凭据注入 / 启动延迟的成本，
+而上面三条威胁一条也换不到额外收益。这条判断直接决定第 7 节「每任务容器：不做」及其重开条件
+（真要跑外部不可信代码 = ④B-2）。
+
+**今天的三条硬事实**（决定了 ① 必须拆成 A/B 两层）：
+
+- **容器里全部进程都是 root**：`docker-compose.yml` 没有 `user:` 指令（`grep -n '^\s*user:' docker-compose.yml`
+  0 命中），`:36` `PI_AGENT_DIR: /root/.pi/agent`、`:57` `M2_REPO: /root/.m2/repository`、
+  `:84` 挂载 `/data/maven-repo:/root/.m2/repository`。实测：`ps -o pid,user,comm -p 1` = `1 root node
+  --watch-path=./server server/index.ts`，`whoami` = `root`。
+- **server 里没有任何路径沙箱**：`grep -rnE 'sandbox|chroot|allowedPaths|withinRoot' server/ --include='*.ts'`
+  0 命中。注意别把 `allowlist` 算进来——它有 12 行 / 14 处命中，但都是 SDK 的**工具名**白名单
+  （`server/tools.ts:218`），不是路径白名单。
+- **工具没有路径限制**：`server/tools.ts:25-27` 的 `bash` / `edit` / `write` 都是 `defaultOn: true`，
+  没有路径参数白名单。于是 **worktree 只是「默认工作目录」，不是边界**：一个 worker 会话在自己树里就能
+  `cat /runtime/access-token`、`git -C /workspace/turn-pi rev-parse --short HEAD`、读别的任务的 JSON
+  （三条本轮实测通过，命令见 ①B-4）。这些是**干活必需**，不是越权——所以边界不能靠约定，只能靠 ①B。
+
+**结论**：① 拆成两层，判据各自独立——**①A 回答「谁该被允许」，①B 回答「进程真去读了什么」**。
+①A 做完不等于可以多用户（①A-5 末段）。
 
 ## 0. 一眼看现在在哪
 
 ```
 今天（2026-12-02）
 ✅ 底座（已在跑）        单卡恒 1 · 一任务一 worktree · 共享目录串行写锁 · inbox v2 · 计量统一入口
-🔄 中期① principal 收口  设计定稿（本文），代码 0 改动  ← 下一班从这里开工
-⏳ 中期② fork/merge card 等 ① 的单树归属 + hub-clean 单树粒度
+🔄 中期① 授权 + 运行时边界  设计定稿：①A 授权（can）+ ①B 沙箱（非 root / per-colleague user / 合并入口）；代码 0 改动
+                            ← 下一班从 ①A-1 开工，①B 在它之后（判据各自独立）
+⏳ 中期② fork/merge card 等 ①A 的单树归属 + ②-0a 合并队列 + hub-clean 单树粒度
 ⏳ 中期③ workdog        等 ② 的合并生命周期（L2 要用）；L3 再等评测集
 ⏳ 长期④ 外部集成        ④0 统一 inbox（前置）→ ④A 消息通道 / ④B 工作项系统
 ```
@@ -33,18 +69,26 @@
 ## 1. 编号与引用约定
 
 - 本文**不用 `P**` 编号**。旧 `P0`–`P5` 是 `docs/hub-rollout-plan.md` 的落地批次（`:44` 起），已实现；
-  今天流传的 `P0a` 在仓库里**没有落点**（`docs/hub-known-issues.md:147`）。要在对话里指路，说本文章节号。
-- 本文章节号是稳定编号：`①-1`、`②-0b-2`、`③-3`、`④B-2`。改内容可以，**不改编号**。
-- `file:line` 是当前基线（`4d49fc1`）的位置；改代码后行号会漂，**以函数名为准**。
+  今天流传的 `P0a` 在仓库里**没有落点**（`docs/hub-known-issues.md:148`）。要在对话里指路，说本文章节号。
+- 本文章节号是稳定编号：`①A-1`、`②-0b-2`、`③-3`、`④B-2`。改内容可以，**不改编号**；
+  v0.1 的 `①-1` / `①-2` / `①-3` = v0.2 的 `①A-1` / `①A-2` / `①A-3`（只改名，内容不变）。
+  文首的【信任模型】与 `②-0a` 是新加的两节，前者不占编号。
+- `file:line` 是当前基线（`c186cbb`，代码同 `4d49fc1`）的位置；改代码后行号会漂，**以函数名为准**。
 - 没有事实支撑的断言一律写 **未验证**，并给验证方式；汇总在附录 A。
 
-## 2. 中期① 目录隔离 → principal 收口（为多用户权限打底）
+## 2. 中期① 授权 + 运行时边界（拆成 ①A / ①B）
 
-一句话：**今天没有「用户」，只有「会话」和「主脑角色」；先把这两种身份收进一个纯函数，行为不变。**
+一句话：**今天没有「用户」，只有「会话」和「主脑角色」。多同事共用一个服务要两条独立能力——
+①A 授权回答「谁该被允许」（逻辑层），①B 运行时边界回答「进程真去读了什么」（物理层）。
+两条各有判据；①A 做完不代表能多用户。**
 
-### ①-0 现状事实
+### ①A 授权（`can(principal, action, resource)`）
 
-- worktree 一任务一棵：开发任务走 `worktree` 模式（`server/hub/spawn.ts:800`），新会话在
+一句话：把今天散在四处的守卫收进一个纯函数，**行为不变**。它只回答「该不该允许」。
+
+#### ①A-0 现状事实
+
+- worktree 一任务一棵：开发任务走 `worktree` 模式（`server/hub/spawn.ts:799-801`），新会话在
   `server/engine/session.ts:278` 建树；一棵树只能绑一个会话（`server/worktrees.ts:590`）。
   例外是复用（`intoWorktree`，`server/hub/spawn.ts:178` / `:786`），同一棵树可以给「解冲突」任务。
 - 工作区注册表是 `runtime/workspaces.json`（`server/workspaces.ts:46`）；部署态的同一份文件在
@@ -52,7 +96,7 @@
 - 每个 workspace 一条串行写锁：`server/hub/spawn.ts:379` 的 `workspaceGates` + `:385` 的
   `withWorkspaceGate`；谁占槽由 `holdsSerialSlot`（`:358`）判，找写者由 `serialWriter`（`:362`）/
   `serialHolder`（`:411`）做。
-- **今天没有「用户」概念**：访问控制是单枚 `pi_access` token（`server/auth.ts:20` / `:26`）；
+- **今天没有「用户」概念**：访问控制是单枚 `pi_access` token（`server/auth.ts:19` 的 `TOKEN_FILE` / `:20` 的 cookie 名）；
   `Workspace` 记录没有 owner 字段（`server/workspaces.ts:27`），`Worktree` 只记 `sessionId`
   （`server/worktrees.ts:39`）。
 - **权限判定散在四处**：
@@ -64,7 +108,18 @@
   | 3 | `assertOrchestrator` | `server/hub-tools.ts:747`，9 个调用点（`:952` / `:1027` / `:1228` / `:1247` / `:1274` / `:1290` / `:1348` / `:1367` / `:1386`） | 这张卡是不是主脑（`cardKind` 见 `:43`） |
   | 4 | `holdsSerialSlot` | `server/hub/spawn.ts:358`（用在 `serialWriter:362`、`serialHolder:411`、恢复分支 `:934`） | 谁占着工作区写权 |
 
-### ①-1 单树归属：worktree 记录带上 principal
+- **今天没有任何地方记「人」**：`Workspace` 记录没有 owner 字段（`server/workspaces.ts:27`），`Worktree` 只有
+  `sessionId`（`server/worktrees.ts:39`），`HubPlan.parentSessionId` 存的是**会话 id**（`server/hub/plan-store.ts:251`）。
+  所以 ①A 的第一个动作是「先把人这一维记下来」，而不是先改判定。
+- **`hub_plan update` 今天没有归属判定**：`server/hub-tools.ts:1027` 只查 `assertOrchestrator`（`:747`），
+  `updatePlan` 函数体里没有 `parentSessionId` 比较 → 任何 main 会话能改任何计划。这就是
+  【信任模型】威胁 3 的现态。
+- **`closePlan` 有「归属」但比的是会话**：`server/hub/plan-store.ts:1838`
+  （`current.parentSessionId !== actor` → `E_PLAN_FORBIDDEN`）。同一同事的第二个主脑会话会被当成「别人」，
+  「同事」这一维本身不存在——这就是 ①A-4 要补的 principal 粒度。
+- **`can()` 还不存在**：`ls server/authz.ts` → 不存在；①A-2 里的签名与 action 表是设计，不是现状。
+
+#### ①A-1 单树归属：worktree 记录带上 principal
 
 - 【现状事实支撑】`server/worktrees.ts:39` 只有 `sessionId?: string`，`server/workspaces.ts:27-37` 没有
   任何 owner / principal 字段；一棵树一个会话的约束在 `server/worktrees.ts:590`。
@@ -72,9 +127,9 @@
   - `Worktree` 记录多一个 `principal`（缺省 `null`，读旧记录不迁移、回填成 `null`）；
   - 新建树时由派活会话写入，`bindWorktreeSession`（`server/worktrees.ts:580`）不再能换掉 principal；
   - 断言：旧 `worktrees.json` 原样可读，`listWorktrees()` 输出多一个 `null` 字段，不报错。
-- 【前置依赖】无（与 ①-2 同一批；它是 ②-0b 的前置）。
+- 【前置依赖】无（与 ①A-2 同一批；它是 ②-0b 的前置）。
 
-### ①-2 四处判定 → `can(principal, action, resource)`
+#### ①A-2 四处判定 → `can(principal, action, resource)`
 
 - 【现状事实支撑】上表四处；它们各自直接比较字段，没有共同入口（`grep -rn 'parent\.sessionId !=' server/`
   = 5 处，见上表）。
@@ -85,10 +140,14 @@
     type Principal = { kind: 'session'; sessionId: string } | { kind: 'role'; role: 'main' };
     type Action =
       | 'send' | 'pause' | 'cancel' | 'accept' | 'budget'
-      | 'spawn' | 'close-plan' | 'write-workspace';
+      | 'spawn' | 'close-plan' | 'write-workspace'
+      | 'plan-update' | 'merge';
     type Resource = { task?: Task; planId?: string; workspaceId?: string | null };
     function can(principal: Principal, action: Action, resource: Resource): boolean;
     ```
+
+    v0.2 补：`plan-update` 与 `merge` 是新增 action（分别给 ①B-3 / §③-3 用）；
+    `Principal` 多一个 `{ kind: 'user'; userId }`（①A-4）。但 **①A-2 这一批不改行为**，先只搬判定。
 
   - 上面 5 处 `parent.sessionId !==`、`orphanOf`、`assertOrchestrator`、`holdsSerialSlot` 的判定
     **全部**走 `can()`；源码断言：`grep -rn 'parent\.sessionId !=' server/` 只剩 `can()` 实现里的那一处
@@ -97,11 +156,11 @@
     `check-hub-pause.mjs`、`check-hub-budget*.mjs` 改前改后逐条同结果；
   - 新增 `scripts/check-hub-permissions.mjs`：把今天的守卫矩阵（5 个派活者判定 + K11 九条 +
     主脑/执行岗位两条）做成表，同一张表在 `can()` 和旧守卫上输出一致。
-- 【前置依赖】①-1（`can()` 的 `Resource` 要能拿到树 / 工作区的归属）。
+- 【前置依赖】①A-1（`can()` 的 `Resource` 要能拿到树 / 工作区的归属）。
 - 说明：今天 principal 只有两个来源——**会话**（`caller.sessionId`）与**主脑角色**（`cardKind ===
   'orchestrator'`，`server/hub-tools.ts:748`）。将来加用户只是多一个解析来源，不改判定点。
 
-### ①-3 源码断言：新身份来源不需要改判定点
+### ①A-3 源码断言：新身份来源不需要改判定点
 
 - 【现状事实支撑】仓库已有「把规则写成静态断言」的先例：`scripts/check-architecture.mjs` 的
   R1/R5/R6（`:67` / `:132` / `:149`），用 `readFile` + 行号定位守边界。
@@ -110,8 +169,142 @@
   - 新增一个身份来源（测试里加一个 `kind: 'user'` 的 principal）后，
     `grep -rn 'can(' server/ | wc -l` 的判定点数量不变，只有解析处 +1；
   - 断言脚本能在**删掉解析处**时变红（反向验证不是假绿）。
-- 【前置依赖】①-2。
+- 【前置依赖】①A-2。
 - **未验证**：本条是设计判据，代码还没有；实现前不能声称「加身份来源零改动」（见附录 A-7）。
+
+#### ①A-4 principal 粒度：人是 principal，会话是「手」
+
+- **定义**：principal = **人**（同事）。一个 principal 可以有多个主脑会话——会话是「手」，不是「人」。
+  今天没有任何字段记「人」：`Worktree.sessionId`（`server/worktrees.ts:39`）、
+  `HubPlan.parentSessionId`（`server/hub/plan-store.ts:251`）都是**会话 id**。
+- **今天的 K11 第三形态是单用户假设**：`orphanOf`（`server/hub/spawn.ts:1276`；`ORCHESTRATOR_AGENT` 在 `:1239`；
+  判定在 `:1281-1290`）把「同一编排角色、不同会话」判为**可收尸的孤儿**。它的依据写在 K11 条目里：
+  「同一角色的会话边界不跨人」（`docs/hub-known-issues.md:70`，不复制正文）。
+  这条依据在多用户下直接失效：**A 的第二个主脑会话会被 B 当成「可收尸的孤儿」→ B 可以 `hub_cancel` A 的班次**，
+  这正是【信任模型】威胁 3 的现成入口。
+- **别顺手依赖 `parent.agent`**：P14（`docs/hub-known-issues.md:135`）实测 153 个任务里 `parent.agent` 记
+  `main` 的只有 39 个（其余是 `web-*`），所以「同角色」这条判据本身不可靠；加 principal 时用记录而不是推断。
+- 【完成判据】
+  - principal 落盘：一个 `users.json`（或等价）把 userId ↔ 会话 / 卡绑起来，旧记录缺 principal 读作 `null`、不迁移；
+  - `orphanOf` 的第三形态加「同 principal」条件；回归 `scripts/check-hub-cancel-cascade.mjs` 的 K11 ⑦ 照旧
+    （**同一 principal** 的两个会话仍可收尸），新增「不同 principal 的两个 main 会话 → `E_FORBIDDEN`」；
+  - `hub_plan update` / `hub_spawn` 的归属判定按 principal 比，不再按 `parent.sessionId`（今天 `update` 连会话都不比，见 ①A-0）。
+- 【前置依赖】①A-1（树归属带 principal）、①A-2（判定入口）。
+
+#### ①A-5 ①A 的判据（并且：①A 完成 ≠ 可以多用户）
+
+- 【完成判据】
+  - 上面四处 + `orphanOf` + `assertOrchestrator` 全部走 `can()`；`grep -rn 'parent\.sessionId !=' server/`
+    只剩 `can()` 实现里的那一处（或 0 处）；
+  - `scripts/check-hub-cancel-cascade.mjs` / `check-hub-plan-binding.mjs` / `check-hub-pause.mjs` /
+    `check-hub-budget*.mjs` 改前改后逐条同结果；新增 `scripts/check-hub-permissions.mjs`（守卫矩阵表）；
+  - ①A-4 的 principal 维度做完，且 `hub_plan update` 的「别人的计划」判据有断言（今天没有，见下）。
+- **写死这一句：①A 完成 ≠ 可以多用户。** 三条理由，每条都是今天的事实：
+  1. **`can()` 在应用层，绕开应用层就没有第二道门**：进程全是 root（【信任模型】三条硬事实），
+     `can()` 允许 A 只读自己的树，A 的 `bash` 照样能 `cat` B 的 `sessions/*.jsonl`。
+  2. **绝大多数读写根本不过 `can()`**：worktree / 会话 / 记忆的读取没有路径参数校验（`server/tools.ts:25-27`），
+     ①A 只改「派活 / 取消 / 验收 / 预算 / 计划 / 写槽」这几条判定。
+  3. **①A 不改变「谁跑进程」**：多用户的物理含义是「A 的进程不是 B 的进程」，那是 ①B-1 才做的事。
+- 所以 ① 的验收分两段：**①A 全线绿 = 逻辑层就绪**，可以开始做 ② 的单树归属；**多用户开关要等 ①B-4 的两条都过**。
+
+### ①B 运行时边界（沙箱）
+
+一句话：**把「默认工作目录」变成「物理读不到」。四步有顺序：不做 ①B-0，后面三步等于没做。**
+
+#### ①B-0 服务非 root（先做这个）
+
+- 【现状事实（已核）】容器里一切都是 root：compose 没有 `user:` 指令（`grep -n '^\s*user:' docker-compose.yml`
+  0 命中），`docker-compose.yml:36` 的 `PI_AGENT_DIR: /root/.pi/agent`、`:57` 的 `M2_REPO: /root/.m2/repository`、
+  `:84` 挂载 `/data/maven-repo:/root/.m2/repository`；`Dockerfile:27` 的 `FROM node:22-bookworm-slim` 之后
+  也没有 `USER`（`grep -n '^USER' Dockerfile` 0 命中）。实测：`ps -o pid,user,comm -p 1` = `1 root node`，
+  `whoami` = `root`。
+- **为什么 root 下 per-colleague user 形同虚设**：root 无视 mode 位（DAC_OVERRIDE），所以只要服务或任何一个
+  agent 还是 root，700 的目录对它们就等于 755；把目录改成 700 只能拦住**已经不当 root 的进程**。
+- 【影响面（逐项；标了假设的要按附录 A-9 验）】
+
+  | 项 | 今天的实测值 | 换成非 root 会怎样 | 性质 |
+  | --- | --- | --- | --- |
+  | `/root/.pi`（`PI_AGENT_DIR`） | `drwx------ root root` | 非 root 服务读不到 Agent 目录 | 已核实（mode） |
+  | `/root/.m2`（`M2_REPO`） | `drwxr-xr-x root root`，`repository` 同 | 读可以，**下载依赖写不进去** → java 任务失败 | 读已覆，写未验（A-9） |
+  | `node_modules` | worktree 里是 symlink → `/workspace/turn-pi/node_modules`（root） | 非 root 同事在树里 `npm install` 会失败 | 假设（本 checkout 明确拒装，A-9） |
+  | git 凭据 | `scripts/git-credential-pi.mjs` + `runtime/credentials.json` / `.key`（实测 `600 root`） | helper 以服务身份跑 → 服务必须能读 | 已核实（mode），可执行性未验（A-9） |
+  | worktree 属主 | `/runtime/worktrees/turn-pi` 是 `775 root root` | 新树由服务进程创建 → 属主跟着服务 user，per-colleague user 需要 chown（①B-1） | 已核实 |
+
+- 【完成判据】pid1 的 user 不是 root；一个普通用户身份的 `bash` 里 `id -u` ≠ 0；服务仍能建树 / 起 git /
+  读写 `runtime/` 与 `sessions/`；`node scripts/gate.mjs --all --json` 不因属主 / 权限变红。
+- 【前置依赖】无（①B 的第一步）。
+- **另一个未验证项**：`/runtime` 是 `drwx------+`（末尾 `+` = 有 POSIX ACL），但镜像没装 `getfacl`，
+  ACL 到底授给了谁没查（附录 A-10）；它直接决定 ①B-1 的起点不是「重设 mode」而是「先看 ACL」。
+
+#### ①B-1 per-colleague user + 目录 700
+
+- **隔离粒度 = 一个同事，不是每任务。** 理由：每任务一个 user，每次派活都要 chown 新树 + 处理
+  `node_modules`（symlink 到主树的共享依赖，不能每树一份）+ `~/.m2` 缓存冷启动 + 服务持有 `CAP_CHOWN` /
+  sudo 规则；收益只有「同一个人的两个任务互相误伤」，而同一个人的任务本来就是他自己授权的——
+  威胁 1/2 说的是**跨人**，粒度到人就把三条威胁都堵住了。每任务隔离是给不存在的问题付成本。
+- 【完成判据】每个同事一个 unix user（一个共享组，例如 `colleagues`）；`$HOME` 700；私有的 worktree 目录 700、
+  owner = 该同事；共享目录（①B-2 的表）`0770` + 组；服务能对新树 `chown`（需要的能力见附录 A-10）。
+- 【前置依赖】①B-0。
+- **未验证**：服务的 `chown` 能力今天没有配置（假设：给服务一个 `CAP_CHOWN` 或一条精确 sudo 规则；
+  A-10）；以及 `hub-clean` / `worktree-gc` 以服务身份删别人的树会不会因属主被拒（A-10）。
+
+#### ①B-2 共享 / 私有边界表
+
+| 资源 | 今天在哪 | 边界 | 为什么 |
+| --- | --- | --- | --- |
+| 计划 / 任务 / 决策 / 收件箱 | `runtime/hub/**`（`server/paths.ts:29-33`） | **共享** | 同事要看同一张板；写入口是 hub 工具，不该靠文件权限控制 |
+| base 工作区 | `/workspace/turn-pi`（`docker-compose.yml:35` 的 `PI_WORKSPACE`，`:61` 挂载） | **共享，同事只读**（合并执行者除外，①B-3） | 所有分支的共同祖先；能写 base = 能绕开合并 |
+| 卡与卡记忆 | `runtime/agents/<id>/CARD.md` + `memory/journal.jsonl`（`server/hub/memory.ts:42`） | **共享** | 卡是团队资产；shift 之间靠 journal 传知识 |
+| 会话内容 | `/sessions/*.jsonl`（`docker-compose.yml:69`、`server/paths.ts:18`） | **私有**（本人） | 对话里有本人的目标、口述、夹带的信息 |
+| worktree | `runtime/worktrees/<workspace>/<wt>`（`server/worktrees.ts:63` 的 `WORKTREE_ROOT`，根在 `server/paths.ts:16` 的 `RUNTIME_DIR` 下） | **私有**（派活的同事） | 半成品代码 + 未提交改动 |
+| 各自记忆 | 今天只有岗位级 `MEMORY.md`（`server/hub/memory.ts:150`，按 agentId 分目录） | **私有（今天缺这一维）** | 「各自」要按 principal 分目录，否则同事共用一份岗位记忆 |
+| 凭据使用权 | `runtime/credentials.json` / `.key`（`server/credentials.ts:24-26`，实测 `600 root`） | **私有**；**存在性可共享** | 同事能知道「有 github 凭据」，但用它是本人的授权 |
+
+- 读写口径：共享目录 `0770` + 同组；私有目录 `700` + owner = 同事；服务以服务身份读写两侧（保留最小特权）。
+- 今天的 mode（实测）：`/runtime` 700、`/runtime/sessions` 755、`/runtime/worktrees/turn-pi` 775、
+  `/workspace/turn-pi` 775，owner 全是 root——共享目录没有「同组可写」、私有目录也不是按人分的，
+  上表的边界今天一条都不成立。
+- `runtime/hub/**` 是「共享但**写入要过工具**」：文件权限只保证同事能读，写入顺序 / 冲突靠
+  `server/hub/task-store.ts` 的写队列与 K19 的 `rev`（`docs/hub-known-issues.md:78`，不复制正文）。
+
+#### ①B-3 合并是唯一的「跨人写入口」
+
+- 【现状事实】开发任务以同事身份跑（worktree 模式，`server/hub/spawn.ts:608`）；**base 今天没有防写**：
+  base 是 `775 root`，工具没有路径限制（`server/tools.ts:25-27`），一个同事的 `bash` 可以直接在 base 里 commit。
+- 【目标形态】开发任务以同事 user 跑、base 只读；**合并执行者以服务身份（或专用 merge user）在 base 跑**——
+  今天的合成本来就是 base 主干上的 `git merge --no-ff`（`server/worktrees.ts:689`，由 `mergeStep`
+  `server/hub/closing.ts:409` / `:430` 调）。
+- 【三条好处】
+  1. **所有 base 变更必经 merge 流程**：可审计（`server/hub/closing.ts:432` 记 `mergeCommit`）、可排队（②-0a）、可拒绝；
+  2. **天然解决多人同时合 base 的竞争**：base 只有一个写者，串行是结构保证，不靠抢锁；
+  3. **同事的 agent 只能「提」不能「推」**：想把活放进 base，只能走「树 → 合并步骤」，绕不过门禁。
+- 【完成判据】以同事身份在 base 里 `touch x` / `git commit` → `EACCES`；只有 merge 执行者能让 base 的 `HEAD` 前进；
+  同事的 `git push` 无处可推（base 是工作区，不是远端）。
+- 【前置依赖】①B-1（per-colleague user）、①B-0（服务非 root；否则 chown + 只读都是假的）。
+
+#### ①B-4 隔离判据：一条能跑的命令
+
+**用同事 B 的身份跑 `bash`：读不到 A 的 worktree / `sessions/` / `memory`（permission denied）；
+且 A 的主脑对 B 的计划调 `hub_spawn` / `hub_cancel` / `hub_plan update` 全部 `E_FORBIDDEN`。**
+
+```bash
+# 前提：A / B 两个同事 user 已建（①B-1）；A 有活着的 worktree 与会话
+su -s /bin/sh -c 'cat /runtime/worktrees/turn-pi/wt_<A>/docs/roadmap.md' b_colleague  # 期望 Permission denied
+su -s /bin/sh -c 'cat /sessions/<A 的会话>.jsonl' b_colleague                          # 期望 Permission denied
+su -s /bin/sh -c 'cat /runtime/agents/<A 岗位>/memory/MEMORY.md' b_colleague           # 期望 Permission denied
+# 再以 A 的主脑会话（不是 B 的派活者、也不是 B 的 principal）调：
+hub_spawn(card B / plan B)      # 期望 E_FORBIDDEN
+hub_cancel(task B)             # 期望 E_FORBIDDEN
+hub_plan update(plan B)        # 期望 E_FORBIDDEN
+```
+
+- **今天的基线全部相反（实测）**：本条所在会话是 worker，仍能
+  `cat /runtime/access-token`（成功）、`git -C /workspace/turn-pi rev-parse --short HEAD`（成功，输出 `c186cbb`）、
+  读别的任务的 JSON（成功：`runtime/hub/tasks/t-mx48nmpi-0dbf.json`）。工具层也没有拦：`bash` / `edit` / `write`
+  无路径白名单（`server/tools.ts:25-27`）。
+- **判定层今天的缺口**：`hub_plan update` 只查 `assertOrchestrator`（`server/hub-tools.ts:1027`），没有计划归属判断；
+  `hub_cancel` 按 `parent.sessionId` + `orphanOf`（`server/hub/spawn.ts:1328`），跨**人**没有任何维度。
+- 这条判据就是 ①B 的**总验收**：两句都过才算多用户开关可开。它是 ①A-5「①A 完成 ≠ 多用户」的补集。
 
 ## 3. 中期② fork/merge card → 并行与嵌套
 
@@ -141,22 +334,70 @@
 - 一处精度修正：worktree 是「一任务一棵」的**默认**，不是绝对——`intoWorktree` 会让解冲突任务复用原树
   （`server/hub/spawn.ts:178` / `:786`）。fork 的树必须按任务 / 计划归属记账，否则又多一个孤儿来源。
 
+### ②-0a 合并队列（多人共用一个 base 的前置）
+
+一句话：**多人共用一个 base，分支老化与冲突从「偶发」变成「常态」；今天的合并是「一步一把梭」——
+进程内有锁，但没有 base 前进检测，也没有能读的排队状态。** 不先把这条补上，② 的 fork 只会让分支更多、老化更快。
+
+- 【现状事实】
+  - 合并是收尾步骤之一：`mergeStep`（`server/hub/closing.ts:409`），真正动 base 的一行在
+    `server/worktrees.ts:689`（`git merge --no-ff --no-edit <branch>`，在 `workspace.root` 里执行）。
+  - **进程内已经串行**：`mergeWorktree`（`server/worktrees.ts:668`）整个包在 `withLock`（`:70`，模块级
+    `serial` 在 `:68`）里 → 同一服务进程里两个合并不会同时跑。缺的不是锁，是下面三件：
+  - **没有 base 前进检测**：树创建时记了 `baseCommit`（`server/worktrees.ts:38`，写于 `:468` / `:486`），
+    但 `mergeWorktree` 里从不比对它；`grep -rn 'baseCommit' server/` 的命中只有创建 / 展示（`:785` / `:787`）
+    与计划上下文快照（`server/hub/plan-store.ts:73`）。
+  - **冲突回退已有**：文本冲突 → `git merge --abort`（`server/worktrees.ts:699`）→ `blocked` 且保留树
+    （`server/hub/closing.ts:428`）；「已经合过」幂等（`server/worktrees.ts:679`）。这条不用新做，只用说清。
+- 【今天的实例（不是理论）】
+  - 2026-12-01，计划 `p-mx41s3ws-cb9f` 的 `merge-2` 任务 `t-mx48nmpi-0dbf`（PR #157 的门禁契约迁移）报 `blocked`
+    （`runtime/hub/tasks/t-mx48nmpi-0dbf.json:75`）：分支点 `eb62062`（#155）之后 base 新增了
+    `scripts/check-hub-evidence.mjs`（`ba3720f`，231 行，随 #156 进 base），开发分支没迁它 → 合并后
+    「完整性断言」红、`check-gate` rc=1。**它不是文本冲突**：`git merge-tree --write-tree` rc=0，冲突在**门禁语义**上。
+    证据：任务 JSON 的 evidence `runtime/hub/tasks/t-mx48nmpi-0dbf.json:118`、计划的 structureLog
+    `runtime/hub/plans/p-mx41s3ws-cb9f.json:446`（`git merge-base --is-ancestor ba3720f c4ce00e` = 真）。
+  - 同一天 #165（`74113a0`）走的是另一条路：先在开发树 `Merge branch 'public/main' into pi/turn-pi/11e9addb`
+    （`180cd7a`）再开 PR → 合并时 merge-base 就等于 base 当时的 HEAD。代价是开发会话自己拉了一次 base，
+    **门禁要重跑，base 也可能再动**。
+  - 口径修正：这一例曾被记成「PR #159 合并时 base 已前进」。按 git 图核对，#159（`0645e5f`）的
+    merge-base 就是它的第一父 `05e622b`，没有老化（附录 A-11）。
+- 【要写清的三件事】
+  1. **合并串行化**：今天靠 `withLock`（进程内）。多用户后要一条**显式**队列（谁在等、等谁、为什么被拒），
+     而不是「碰巧有锁」。轻量做法：复用 `server/hub/spawn.ts:379` 的 `workspaceGates` / `:385` 的
+     `withWorkspaceGate` 形状按 workspace 串行；排队状态就用已有的 `task.closing.step`，不新加状态机。
+  2. **base 前进检测**：合并前把 `worktree.baseCommit` 与 base 当前 `HEAD` 比一次；不等就**不合**，
+     返回 `blocked` 并给两条路（在原树 `merge public/main` 后重跑门禁 / 等下一轮队列）。
+     判据**不是**「merge-base 是祖先」——分支就是从 base 长出来的，祖先关系永远成立；要的是「分支点之后 base 有没有动」。
+  3. **冲突回退路径**：文本冲突沿用今天（`--abort` + blocked + 保留树）；语义冲突（门禁红）走同一个 `blocked`
+     但理由不同，报文必须点名**是哪个断言红的**，否则人会去解一个不存在的冲突（上面那个实例就是）。
+- 【完成判据】
+  - 同一 workspace 两个合并请求：第二个排队，base 每次只前进一次（断言脚本：两个树、两次 merge，HEAD 线性 +2）；
+  - base 前进检测：人为让 base 在分支点后加一个文件 → 合并返 `blocked`，报文点名「base 从 X 前进到 Y」；
+    反向：base 没动 → 不误拦；
+  - 冲突回退：造一个文本冲突 → base 工作区 `git status` 干净（`--abort` 生效）、树保留、任务 `blocked`；
+  - 审计：每次成功合并都能在任务 JSON 的 `closing` data 里找到 `mergeCommit`（`server/hub/closing.ts:432`）。
+- 【明确不做（可信同事前提下能做多轻）】分布式锁 / 多副本选主 / 每人一个 merge 窗口 / 合并优先级调度。
+  今天只有一个进程（`ps` 里 pid 1 就是它），一把进程内队列 + base 前进检测就够；做重了是给不存在的问题付维护费
+  ——与第 7 节「每任务容器」同一条推理：先按威胁模型划线，再决定上多重。
+- 【前置依赖】①A-2（「谁能合并」是一条 action）、①B-3（合并执行者是服务身份）。
+  它是 ② 的前置；也是 ③-3 L2 的前置（workdog 自动合并时这个队列就是它的闸门）。
+
 ### ②-0b 前置（不是 ② 的目标，是开工条件）
 
 #### ②-0b-1 单树归属
 
-- 【现状事实支撑】同 ①-1（`server/worktrees.ts:39` 只有 `sessionId`）。
+- 【现状事实支撑】同 ①A-1（`server/worktrees.ts:39` 只有 `sessionId`）。
 - 【完成判据】每棵 fork 出来的树都能反查到它属于哪个 principal / 计划 / 任务（`bindWorktreeSession`
   已记 planId / stepId / taskId，`server/hub/spawn.ts:627`；缺的是 principal）。
-- 【前置依赖】①-1。
+- 【前置依赖】①A-1。
 
 #### ②-0b-2 `hub-clean` 单树粒度
 
 - 【现状事实支撑】`hub-clean` 只有 `--plan` 与 `--workspace` 两种模式（`scripts/hub-clean.mjs:63-68`），
-  没有「只清这一棵树」；known issues 的 `hub-clean 单树粒度` 行写的是同一件事（`docs/hub-known-issues.md:149`）。
+  没有「只清这一棵树」；known issues 的 `hub-clean 单树粒度` 行写的是同一件事（`docs/hub-known-issues.md:150`）。
 - 【完成判据】`node scripts/hub-clean.mjs --worktree <wt_id> --dry-run` 只报这一棵树 / 它的分支 / 远端；
   别人的树不许被碰到（反向断言进 `check-hub-clean`）；「未并入 base / 脏树」照旧拒绝。
-- 【前置依赖】①-1（单树归属给了才能按树清理）。
+- 【前置依赖】①A-1（单树归属给了才能按树清理）。
 - 理由（K16 的教训）：fork 会**加速产树**；没有单树粒度，fork 出来的树就是新的「没人看全集账」
   （**推断，未验证**：今天还没有 fork 树样本，验证方式见附录 A-1）。
 
@@ -195,7 +436,7 @@
     `running` 区间**重叠 > 0**（脚本从任务 history 现算；0 例是改造前的对照基线）；
   - 两棵树 id 不同、`worktree.taskId` 各指各的任务；
   - 计划收尾时两棵树的清账都能走 `--worktree` 单树模式（②-0b-2）。
-- 【前置依赖】②-1、②-2、②-0b-1、②-0b-2。
+- 【前置依赖】②-1、②-2、②-0b-1、②-0b-2、②-0a（两人并行后合并变成常态，要先有队列）。
 - 何时做：**第一次真需要在同一个 plan 里并行两个 `develop`**（设计稿 `docs/hub-card-fork-merge.md:202`
   的判据不变）。
 
@@ -231,7 +472,7 @@
 
 ### ③-2 L1 开 PR，不合并
 
-- 【现状事实支撑】今天的收尾 / 合并是任务步骤（`server/hub/closing.ts:511` 会过滤 merge 步），
+- 【现状事实支撑】今天的收尾 / 合并是任务步骤（`server/hub/closing.ts:511-512` 会过滤 merge 步），
   没有「自动开 PR」代码：`grep -rn 'createPullRequest\|pull request' server/` 0 命中。
 - 【完成判据】
   - workdog 起的班次只能 push 分支 + 开 PR，**不能**写 base；断言：base ref 的 commit 不变；
@@ -249,7 +490,7 @@
   - 只含 `scripts/**` / `docs/**` 时：门禁全通过才合并，合并后 base 的 `HEAD` 前移且无冲突；
   - 断言：① 越界拒绝；② 门禁红 → 不合并；③ 合并不是 fast-forward 时停手报告。
 - 【前置依赖】③-2；② 的 fork/merge 生命周期（workdog 干完要能并回自己的卡，否则每次都是新卡）；
-  ① 的 `can()`（「谁能自动合并」是一条权限）。
+  ①A-2 的 `can()`（「谁能自动合并」是一条权限）；②-0a 的合并队列（自动合并的闸门）。
 - 时点：③-2 跑稳之后；**先 dry-run 一段时间**，再开真合并。
 
 ### ③-4 L3 改 prompt（必须先有评测集）
@@ -296,7 +537,7 @@
   | 缺什么 | 今天的落点 | 缺了会怎样 | 加在哪 |
   | --- | --- | --- | --- |
   | 方向（外部 → 中枢） | 只有 `appendInbox(sessionId)`（`server/hub/inbox.ts:125`） | 外部消息只能靠人转述，没有入口 | `InboxEntry.direction: 'in' / 'out'` + 外部入口路由 |
-  | `principal` | `InboxEntry` 无此字段（`:29-44`） | 分不清是谁的消息，配额 / 权限无从下手 | `InboxEntry.principal`（与 ① 的 principal 同一套） |
+  | `principal` | `InboxEntry` 无此字段（`:29-44`） | 分不清是谁的消息，配额 / 权限无从下手 | `InboxEntry.principal`（与 ①A-4 的 principal 同一套） |
   | `dedupeKey`（外部事件 id） | `id` 是内部拼的（`:32`、`server/hub/spawn.ts:1855`） | 外部重投 = 重复注入 / 重复烧钱 | `dedupeKey` 独立于 `id`，落盘前去重 |
   | 投递状态（`attempts` / `lastError` / `ackedAt`） | 读完即删（`:162` / `:167`） | 进程在注入前崩了，消息就没了（at-most-once） | 需要 **outbox**：先记「待投」，ack 后再删 |
   | `threadId`（issue 评论串 / 群聊） | 无（`:29-44`） | 回复不知道回到哪个串 | `InboxEntry.threadId` |
@@ -305,7 +546,7 @@
   - 同一 `dedupeKey` 重投 3 次只落 1 行（脚本断言）；
   - outbox：drain 后投递失败可重试；重试不重复注入；`ackedAt` 之后不再投；
   - 断言：「外部事件 → 注入一次 → 人为让注入失败 → 重试一次成功 → 收件箱空」。
-- 【前置依赖】① 的 principal（否则 `principal` 字段没有来源）。
+- 【前置依赖】①A-4 的 principal（否则 `principal` 字段没有来源）。
 
 ### ④A 消息通道：飞书 / 企微 / QQ
 
@@ -359,12 +600,15 @@
 ## 6. 依赖关系图（谁阻塞谁）
 
 ```
-①-1 单树归属 ──> ②-0b-1（② 的开工条件）
-①-1 ──────────> ②-0b-2 hub-clean --worktree
-②-0b-1 + ②-0b-2 ──> ② 并行 / 嵌套
+①A-1 单树归属 ──> ②-0b-1（② 的开工条件）
+①A-1 ──────────> ②-0b-2 hub-clean --worktree
+①A-2 can() ─────> ②-0a 的「谁能合并」；①B-3 合并写入口 ──> ②-0a 的执行者身份
+②-0a 合并队列 ──> ② 并行 / 嵌套（多人共用 base 后分支老化更快）
+②-0b-1 + ②-0b-2 + ②-0a ──> ② 并行 / 嵌套
 ② fork/merge 生命周期 ──> ③-3 L2（workdog 干完要能并回自己的卡）
-①-2 can() ──> ③-3 L2 的授权（谁能自动合并）
-①-2 can() ──> ④0 统一 inbox（principal）
+①A-2 can() ──> ③-3 L2 的授权（谁能自动合并）
+①A-2 can() ──> ④0 统一 inbox（principal）
+①B-1 per-colleague user ──> 多用户开关（①A 全绿也不能替代它，见 ①A-5 / ①B-4）
 ④0 ──> ④A 消息通道
 ④0 ──> ④B-1 出站 ──> ④B-2 入站
 评测集（今天不存在）──> ③-4 L3
@@ -372,27 +616,33 @@
 
 逐条：
 
-1. **① → ②**：没有单树归属 + 单树清理，fork 出来的树就是新的孤儿来源（K16 的教训：没人看全集账）。
-2. **① → ③-3**：「谁能自动合并」是一条权限，必须先有 `can()`，否则又是散落判定。
-3. **① → ④0**：inbox 要记 `principal`，principal 得先有唯一来源。
-4. **② → ③-3**：workdog 干完要么并回自己的卡，要么每次一个新卡（roster 只增不减）。
-5. **④0 → ④A / ④B**：没有 `dedupeKey` / outbox，外部重投会重复注入、重复烧钱。
-6. **④B-1 → ④B-2**：出站先跑通，才知道评论串（`threadId`）长什么样；入站贵在状态机同步与不可信输入。
-7. **③-4 的硬前置是评测集**，不是别的阶段。
+1. **①A → ②**：没有单树归属 + 单树清理，fork 出来的树就是新的孤儿来源（K16 的教训：没人看全集账）。
+2. **①A-2 + ①B-3 → ②-0a**：合并队列要有「谁能合并」的 action 和「以谁的身份写 base」；缺任一个，
+   队列只会把越权代理串行化。
+3. **②-0a → ②**：多人共用 base 后分支老化变常态；不先有队列，fork 越多，合并越容易变成「反复 blocked」。
+4. **① → ③-3**：「谁能自动合并」是一条权限，必须先有 `can()`，否则又是散落判定。
+5. **①A-2 → ④0**：inbox 要记 `principal`，principal 得先有唯一来源。
+6. **② → ③-3**：workdog 干完要么并回自己的卡，要么每次一个新卡（roster 只增不减）。
+7. **④0 → ④A / ④B**：没有 `dedupeKey` / outbox，外部重投会重复注入、重复烧钱。
+8. **④B-1 → ④B-2**：出站先跑通，才知道评论串（`threadId`）长什么样；入站贵在状态机同步与不可信输入。
+9. **③-4 的硬前置是评测集**，不是别的阶段。
+10. **①A 全绿 ≠ 多用户开关**：开关在 ①B-4（进程身份 + 目录权限），不在 `can()`。
 
 ## 7. 明确不做（附理由与时点）
 
 | 事项 | 理由 | 时点 / 重开条件 |
 | --- | --- | --- |
-| 多用户账号 / 登录 / 计费 / 租户隔离 | ① 只做 principal 收口，行为不变；账号体系是另一件事 | ① 落地并有第二个真实身份来源之后 |
-| 每主体配额（per-principal maxLive） | 没有 principal 就没有「每主体」 | ① 完成后（④A 之前） |
+| 多用户账号 / 登录 / 计费 / 租户隔离 | ①A 只做 principal 收口（逻辑层），①B 才动进程身份；账号体系是另一件事 | ①A 落地并有第二个真实身份来源之后 |
+| 每主体配额（per-principal maxLive） | 没有 principal 就没有「每主体」 | ①A 完成后（④A 之前） |
+| **每任务容器**（one container per task） | **可信同事前提下不必要**：镜像 / node_modules / git 凭据注入 / 启动延迟都是真成本，而威胁模型三条（误伤 / 隐私 / 越权代理）用 per-colleague user 就能堵（【信任模型】） | **重开条件：真要跑外部不可信代码**（对应长期 ④B-2 入站 issue） |
+| 合并队列上分布式锁 / 多副本选主 | 今天只有一个服务进程（`ps` 里 pid 1 就是它），进程内队列 + base 前进检测就够；可信同事前提下不需要分布式协调 | 真出现多副本部署时 |
 | 给 inbox 加状态字段（进度百分比 / 任务状态快照） | 红线：inbox 只承载通知 / 事件，不承载状态；要引用状态就带 `at` 现查 | 永不做；除非改成「事件 + 读时查状态」 |
 | fork 深度 > 1 / 卡永不 `retired` | 嵌套树会先长出没人认识的卡；② 先把深度 1 跑稳 | ② 落地 + 真实嵌套需求出现 |
-| worktree 自动 merge | `server/worktrees.ts:8` 写死「永不自动 merge」；合并是独立步骤（`server/hub/closing.ts:511` 会过滤 merge 步） | 保持；要改先改这条设计约定 |
+| worktree 自动 merge | `server/worktrees.ts:8` 写死「永不自动 merge」；合并是独立步骤（`server/hub/closing.ts:511-512` 会过滤 merge 步） | 保持；要改先改这条设计约定 |
 | L2 自动合并 `server/**` | 改 `server/**` 触发 `node --watch` 重启，且可能静默失效（K10），自动合并会打断所有会话 | 直到有免重启的部署方式 |
 | 在评测集之前改 card skill prompt（L3） | 没有判据就能说「改好了」，不可验收 | 评测集就绪后 |
 | 入站 issue → 派活 先于 ④0 | 没有幂等 / principal，webhook 重投 = 重复派活 / 重复烧钱 | ④0 + ④B-1 跑稳后 |
-| 给 `P0a` 补一个定义 / 改编号 | 仓库里没有落点，**不猜**（`docs/hub-known-issues.md:147`） | 有人给出定义，或正式宣布废弃 |
+| 给 `P0a` 补一个定义 / 改编号 | 仓库里没有落点，**不猜**（`docs/hub-known-issues.md:148`） | 有人给出定义，或正式宣布废弃 |
 
 ## 8. 红线（写进每一班的自查）
 
@@ -404,14 +654,18 @@
    不是「未挂上」（`server/hub/task-store.ts:201`、`server/hub/decisions-flow.ts:610`）。
 3. **不要为了「并行」把工作区写锁拆掉。** 卡忙能靠 fork 解决，写锁忙是物理约束；两类排队必须分开
    （`docs/hub-card-fork-merge.md` 第 3 节，今天代码在 `server/hub/spawn.ts:126` / `:411`）。
-4. **`file:line` 必须当场复核。** 本文件所有行号都是 `4d49fc1` 的；改代码的班次顺手更新本文件对应行，
+4. **`file:line` 必须当场复核。** 本文件行号基线是 `c186cbb`（代码与 `4d49fc1` 相同）；改代码的班次顺手更新本文件对应行，
    别让下一个人拿旧行号去 `sed`。
+5. **不要把 ①A 的 `can()` 当成多用户门禁。** 它只回答「谁该被允许」；能不能开多用户看 ①B-4 的两条实测
+   （另一 user 读不到对方私有目录 + 跨 principal 的 `hub_spawn` / `hub_cancel` / `hub_plan update` 全部 `E_FORBIDDEN`）。
+   今天全进程 root（【信任模型】），`can()` 变成绿也不会让 `bash` 多一道门。
 
 ## 9. 变更记录
 
 | 版本 | 日期 | 改了什么 | 依据 |
 | --- | --- | --- | --- |
 | v0.1 | 2026-12-02 | 首次落盘：四阶段（①/②/③/④0+④A+④B）、依赖图、明确不做、红线 | 用户 2026-12-02 02:07 的口述（`/runtime/sessions/2026-11-27T05-48-58-116Z_01a21b8c-bd83-725a-b59e-0583ad469312.jsonl:2204`）+ 代码基线 `4d49fc1` 逐条核实 |
+| v0.2 | 2026-12-03 | ① 拆成 ①A 授权 / ①B 运行时边界（①B-0 非 root、①B-1 per-colleague user、①B-2 共享 / 私有边界、①B-3 合并写入口、①B-4 可执行判据）；新增【信任模型】、①A-4 principal 粒度、①A-5「①A 完成 ≠ 多用户」、②-0a 合并队列；明确不做加「每任务容器」与「分布式合并协调」 | 用户 2026-12-03 的目标口述（四阶段仍不变，只拆 ①）+ 本文件逐条 `file:line` 复核（附录 B）+ 真实合并实例 `t-mx48nmpi-0dbf` / `p-mx41s3ws-cb9f` + 代码基线 `c186cbb` |
 
 本文档自己的演进规则：
 
@@ -430,8 +684,11 @@
 | A-4 | workdog 的并发额度方案（是否保留一个 `maxLive` 槽） | 没有设计；`maxLive = 2` 是全局（`server/hub/task-store.ts:240`） | 先写一张表：workdog 起会话 vs 用户班次的占槽矩阵，再定值 |
 | A-5 | ④A 的成本 / 工期 | 没有代码，只有方向 | 先打通一个通道（飞书）再估；用实际改动行数 / 时间回填本节 |
 | A-6 | ④B-2 的提示词注入实际风险面 | 机制存在（`server/hub/prompts.ts:27` 原样拼 goal），但没有实测样本 | 用一条带「忽略上文」的假 issue 正文跑一次入站，看 worker 是否越界；先在沙箱里做 |
-| A-7 | ①-3「新增身份来源不改判定点」 | 设计判据，代码未实现 | 实现后加一个 `kind: 'user'` 的 principal，断言 `grep -rn 'can(' server/` 数量不变 |
+| A-7 | ①A-3「新增身份来源不改判定点」 | 设计判据，代码未实现 | 实现后加一个 `kind: 'user'` 的 principal，断言 `grep -rn 'can(' server/` 数量不变 |
 | A-8 | ④B-1「出站比入站便宜」 | 成本判断，没有工时数据 | 出站实现后记录 PR 规模 / 时间，与入站对比回填 |
+| A-9 | ①B-0 的三项影响面：worktree 里 `npm install` 会因 node_modules 属主失败、`/root/.m2` 只验证了 mode（非 root 能否写入未知）、git 凭据 helper 能否以非 root 执行 | 没查：本 checkout 明确拒绝安装（`node_modules` 是指向主树的 symlink），且今天还没有非 root 的用户可以实测 | `su -s /bin/sh -c 'touch /workspace/turn-pi/node_modules/.probe' <非 root user>` → 期望 EACCES；`su -s /bin/sh -c 'touch /root/.m2/repository/.probe' <非 root user>` → 期望 EACCES；以非 root 跑 `node scripts/git-credential-pi.mjs get` → 看是否读到 `runtime/credentials.json` |
+| A-10 | ①B-1 的两个前提：`/runtime` 上 `+` 标的 POSIX ACL 具体授给了谁；服务对新树 `chown` 需要什么能力（`CAP_CHOWN` / sudo 规则）；`hub-clean` / `worktree-gc` 以服务身份删别人拥有的树会不会被拒 | 没查：镜像没装 `getfacl`（`command -v getfacl` 无输出），且还没有第二个用户 / 非 root 服务可测 | 装 `acl` 后 `getfacl -p /runtime /runtime/sessions`；建一个测试 user，以服务身份 `chown` 一棵测试树；以服务身份 `node scripts/hub-clean.mjs --worktree <别人拥有的树> --dry-run` |
+| A-11 | 「PR #159 合并时 base 已前进」这个旧口径 | 按 git 图核对**不成立**：`git merge-base 0645e5f^1 0645e5f^2` = `0645e5f^1`（没有老化）；真正的老化实例是 `t-mx48nmpi-0dbf`（已写进 ②-0a） | `git merge-base 0645e5f^1 0645e5f^2; git rev-parse 0645e5f^1` 两行相同即证 |
 
 ## 附录 B：复核本文的命令
 
@@ -466,4 +723,34 @@ sed -n '63,68p' scripts/hub-clean.mjs
 
 # 实测：单卡拒绝 + 排队原文
 sed -n '2200p;2202p' /runtime/sessions/2026-11-27T05-48-58-116Z_01a21b8c-bd83-725a-b59e-0583ad469312.jsonl
+
+# 全 root / 无路径沙箱 / 工具无路径限制
+grep -n '^\s*user:' docker-compose.yml              # 0 命中
+sed -n '36p;57p;84p' docker-compose.yml             # PI_AGENT_DIR / M2_REPO / /root/.m2 挂载
+grep -n '^USER' Dockerfile                          # 0 命中
+ps -o pid,user,comm -p 1                            # 1 root node
+grep -rnE 'sandbox|chroot|allowedPaths|withinRoot' server/ --include='*.ts'   # 0 命中
+sed -n '25,27p' server/tools.ts                     # bash / edit / write 都 defaultOn
+
+# principal 粒度与今天的归属缺口
+sed -n '251p;1838p' server/hub/plan-store.ts        # HubPlan.parentSessionId（会话 id）/ closePlan 的会话级归属
+sed -n '1027p' server/hub-tools.ts                  # plan update 只查 assertOrchestrator
+sed -n '1239p;1276p;1281,1290p' server/hub/spawn.ts # ORCHESTRATOR_AGENT / orphanOf / 第三形态
+
+# 合并：进程内锁、无 base 前进检测、冲突回退
+sed -n '68,74p' server/worktrees.ts                 # withLock（进程内串行）
+sed -n '668,706p' server/worktrees.ts               # mergeWorktree：--no-ff / --abort / 幂等
+grep -n 'baseCommit' server/worktrees.ts            # 只有创建与展示，merge 路径不比对
+sed -n '409p;430,432p' server/hub/closing.ts        # mergeStep / 调 mergeWorktree / 记 mergeCommit
+
+# 今天的实测（只读，不碰文件）
+ls -ld /runtime /runtime/sessions /runtime/worktrees/turn-pi /workspace/turn-pi /root/.pi /root/.m2
+test -r /runtime/access-token && echo readable      # 今天：readable
+git -C /workspace/turn-pi rev-parse --short HEAD    # 今天：c186cbb
+
+# 合并队列的真实实例与口径修正
+sed -n '75p;118p' /runtime/hub/tasks/t-mx48nmpi-0dbf.json
+sed -n '446p' /runtime/hub/plans/p-mx41s3ws-cb9f.json
+git log --oneline -1 180cd7a                        # #165 先在开发树合 public/main
+git merge-base 0645e5f^1 0645e5f^2                  # = 0645e5f^1：#159 没有老化（A-11）
 ```
