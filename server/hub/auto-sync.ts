@@ -44,13 +44,24 @@ export interface AutoSyncLocalInput {
 
 /** 完整守卫输入：本地守卫 + fetch 之后才知道的事实。 */
 export interface AutoSyncGuardInput extends AutoSyncLocalInput {
-	/** HEAD 是上游的祖先（ff 可行）。 */
-	ancestor: boolean;
-	/** 落后上游多少个 commit。 */
-	behind: number;
+	/** HEAD 是上游的祖先（ff 可行）；`null` = **没测到**（git 出错，不是「已分叉」）。 */
+	ancestor: boolean | null;
+	/** 落后上游多少个 commit；`null` = **没测到**（`rev-list` 失败，不是 0）。 */
+	behind: number | null;
+	/** `behind` 为 `null` 时的原始错误（报文要带出来，不然日志里只剩「未知」）。 */
+	behindError?: string | null;
 }
 
-export type AutoSyncDecision = { action: 'merge'; reason: string } | { action: 'skip'; reason: string };
+/**
+ * `error` = 没测到，不敢下结论（清单 #17）。
+ *
+ * 为什么单独一档：以前 `rev-list` 失败被写成 `behind = 0` → 判成「未落后上游，无需同步」，
+ * 自动同步静默停摆时和「上游确实没动」一模一样。没测到就写没测到，别写成 0。
+ */
+export type AutoSyncDecision =
+	| { action: 'merge'; reason: string }
+	| { action: 'skip'; reason: string }
+	| { action: 'error'; reason: string };
 
 /** 本地守卫：返回 null = 可以继续（去 fetch）看远端。 */
 export function autoSyncLocalSkip(input: AutoSyncLocalInput): string | null {
@@ -66,6 +77,19 @@ export function autoSyncLocalSkip(input: AutoSyncLocalInput): string | null {
 export function autoSyncDecision(input: AutoSyncGuardInput): AutoSyncDecision {
 	const local = autoSyncLocalSkip(input);
 	if (local) return { action: 'skip', reason: local };
+	// 没测到先报没测到：这两条以前分别被写成「已分叉」和「未落后」，都是把缺席当结论。
+	if (input.behind === null) {
+		return {
+			action: 'error',
+			reason: `取不到落后数（rev-list 失败：${String(input.behindError ?? '没有错误信息').trim() || '没有错误信息'}）——不知道落后多少，这轮不动`,
+		};
+	}
+	if (input.ancestor === null) {
+		return {
+			action: 'error',
+			reason: '测不出 HEAD 与上游的关系（merge-base --is-ancestor 出错）：这轮不动，等下一跳再量',
+		};
+	}
 	if (!input.ancestor) return { action: 'skip', reason: 'HEAD 不是上游的祖先（已经分叉，不是快进），交给主脑' };
 	if (input.behind <= 0) return { action: 'skip', reason: '未落后上游，无需同步' };
 	return { action: 'merge', reason: `干净且落后 ${input.behind} 个 commit，可以 ff` };
@@ -93,6 +117,41 @@ async function git(cwd: string, args: string[]): Promise<string> {
 		env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
 	});
 	return String(stdout).trim();
+}
+
+/**
+ * `rev-list --count` 的读数：成功是数字，失败是 `null` + 原因（清单 #17）。
+ *
+ * 以前是 `.catch(() => '0')`——git 报错（超时 / 仓库损坏 / 权限）就变成「领先 0 个 commit」，
+ * 与「上游确实没动」长得一模一样，自动同步静默停摆时没有任何人会发现。
+ * 数字不像数字（NaN）也算没测到：那是 git 输出了预期之外的东西。
+ */
+async function readBehind(root: string, upstream: string): Promise<{ behind: number | null; error: string | null }> {
+	try {
+		const raw = await git(root, ['rev-list', '--count', `HEAD..${upstream}`]);
+		const count = Number(raw);
+		if (!Number.isFinite(count)) {
+			return { behind: null, error: `rev-list 返回的不是数字：${raw.slice(0, 120)}` };
+		}
+		return { behind: count, error: null };
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		return { behind: null, error: message.split('\n').filter(Boolean).slice(0, 2).join(' ') };
+	}
+}
+
+/**
+ * `merge-base --is-ancestor` 用退出码回答：0 = 是祖先，1 = 不是（真分叉），其它 = git 出错（未知）。
+ * 以前 `.catch(() => false)` 把出错也写成「已分叉」——同一个「缺席当结论」的毛病（清单 #17）。
+ */
+async function readAncestor(root: string, upstream: string): Promise<boolean | null> {
+	try {
+		await git(root, ['merge-base', '--is-ancestor', 'HEAD', upstream]);
+		return true;
+	} catch (error) {
+		// execFile 的 `code` 是非零退出码；`code === 1` 是「不是祖先」这个**事实**。
+		return (error as { code?: number })?.code === 1 ? false : null;
+	}
 }
 
 /** 中间态：问 git 要路径（worktree / 子模块里 `.git` 可能是文件，别自己拼）。 */
@@ -162,11 +221,9 @@ export async function autoSyncWorkspaces(): Promise<AutoSyncResult[]> {
 				continue;
 			}
 			await git(root, ['fetch', '--quiet', remote]);
-			const behind = Number(await git(root, ['rev-list', '--count', `HEAD..${upstream}`]).catch(() => '0')) || 0;
-			// `--is-ancestor` 用退出码回答：0 = 是祖先，1 = 不是。失败（1）当分叉处理。
-			const ancestor = await git(root, ['merge-base', '--is-ancestor', 'HEAD', upstream])
-				.then(() => true)
-				.catch(() => false);
+			// 两个读数都可能是「没测到」（null）：交给守卫单独成一条 error，不写成 0 / 已分叉。
+			const { behind, error: behindError } = await readBehind(root, upstream);
+			const ancestor = await readAncestor(root, upstream);
 			const decision = autoSyncDecision({
 				enabled,
 				readonly: false,
@@ -175,7 +232,14 @@ export async function autoSyncWorkspaces(): Promise<AutoSyncResult[]> {
 				hasUpstream: true,
 				ancestor,
 				behind,
+				behindError,
 			});
+			if (decision.action === 'error') {
+				// 没测到按「失败」记：不建决策卡、不改任务状态，但不能写成「跳过」骗人。
+				results.push({ workspaceId: workspace.id, root, action: 'error', reason: decision.reason });
+				logError(`${workspace.id} 未测到，这轮不动：${decision.reason}`);
+				continue;
+			}
 			if (decision.action === 'skip') {
 				skip(decision.reason);
 				continue;
