@@ -161,15 +161,16 @@ export function canCancelTask(status: string | null | undefined): boolean {
  * 队列里有没有插话**只有服务端知道**（列表快照不带队列），那一条点了会拿到 409，
  * `store.archiveSession` 会把服务端那句中文原样弹成 toast，不会静默失败。
  *
- * 出路（取消 / 验收）由服务端 `archiveBlock.hint` 下发，前端只渲染按钮、用户点了才动作。
+ * **只拦，不给一键出路**（用户决定）：本地也不渲染「取消任务 / 验收后归档」按钮，
+ * 用户自己回任务卡处理完再来归档。
  */
 export const ARCHIVE_BLOCKING_TASK_STATUSES: readonly string[] = ['running', 'waiting', 'paused', 'reported'];
 
 /**
  * 禁归档的原因（null = 本地看没有拦路的事实，交给服务端最终判）。
  *
- * 文案要与服务端的 `archiveBlock.error` 同口径：**说清出路**（取消 / 验收），
- * 不是只说「不能归档」。真正的按钮由服务端 `hint` 下发。
+ * 文案要与服务端的 `archiveBlock.error` 同口径：**说清下一步**（回任务卡取消 / 验收），
+ * 不是只说「不能归档」；但只是一个说明，**不带按钮 / 不自动重试**。
  */
 export function archiveBlockedHint(input: {
 	busy?: boolean | null;

@@ -58,7 +58,6 @@ export function SessionList({
 	const openSession = useStore((s) => s.openSession);
 	const newChatInWorkspace = useStore((s) => s.newChatInWorkspace);
 	const archiveSession = useStore((s) => s.archiveSession);
-	const runArchiveOutlet = useStore((s) => s.runArchiveOutlet);
 
 	const [showArchived, setShowArchived] = useState(false);
 	const [pending, setPending] = useState<string | null>(null);
@@ -106,17 +105,6 @@ export function SessionList({
 		}
 	}
 
-	/** 归档被拦时的出路：用户点才动作（取消 / 验收），成功后 store 里自动重试归档。 */
-	async function runOutlet(sessionIdToToggle: string, hint: { action: 'cancel' | 'accept'; taskId: string; label: string; then: 'archive' }) {
-		if (pending) return;
-		setPending(sessionIdToToggle);
-		try {
-			await runArchiveOutlet(sessionIdToToggle, hint);
-		} finally {
-			setPending(null);
-		}
-	}
-
 	function toggleGroup(groupId: string) {
 		setCollapsed((previous) => {
 			const next = new Set(previous);
@@ -131,12 +119,12 @@ export function SessionList({
 		const approvalPending =
 			Boolean(item.approvalPending) || (item.id === sessionId && credentialRequests.length > 0);
 		/**
-		 * 归档保护命中时的原因与出路。服务端在每条会话上直接给 `archiveBlock`（含可点出路）；
+		 * 归档保护命中时的原因。服务端在每条会话上直接给 `archiveBlock`；
 		 * 拿不到（旧服务 / 列表还没刷新）时用本地那份 `archiveBlockedHint` 兼容。
-		 * 队列里有没有插话只有服务端知道，那一条靠 409 弹原因。
+		 * 只显示原因（按钮置灰 + 文案就是服务端 `error`）：不给一键取消 / 验收的出路，
+		 * 用户自己回任务卡处理完再来归档。队列里有没有插话只有服务端知道，那一条靠 409 弹原因。
 		 */
 		const block = archived ? null : (item.archiveBlock ?? null);
-		const outlet = block?.hint ?? null;
 		const blockedHint = block?.error ?? (archived ? null : archiveBlockedHint(item));
 		const actionLabel = archived
 			? pending === item.id
@@ -190,6 +178,7 @@ export function SessionList({
 						) : null}
 					</span>
 				</button>
+				{/* 被拦时按钮已置灰、title 是服务端的原因；没有「取消任务 / 验收后归档」这类出路按钮。 */}
 				<button
 					type="button"
 					className="session-action"
@@ -203,20 +192,6 @@ export function SessionList({
 				>
 					{archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
 				</button>
-				{outlet ? (
-					<button
-						type="button"
-						className="session-outlet"
-						title={`${outlet.label}（完成后自动重试归档）`}
-						disabled={pending !== null}
-						onClick={(event) => {
-							event.stopPropagation();
-							void runOutlet(item.id, outlet);
-						}}
-					>
-						{outlet.label}
-					</button>
-				) : null}
 			</div>
 		);
 	}

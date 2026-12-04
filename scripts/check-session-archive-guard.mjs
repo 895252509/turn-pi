@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 回归检查：归档保护（会话不能一边被归档、一边还能自己动起来）+ 「先取消/完成再归档」的完整链路。
+ * 回归检查：归档保护（会话不能一边被归档、一边还能自己动起来）。
  *
  *   node scripts/check-session-archive-guard.mjs
  *
@@ -13,19 +13,21 @@
  *   ③ 有会自行续跑 / 还没落地的任务：running / waiting（等决策，答了就续跑）/ paused（可恢复）
  *      / reported（已交卷待验收）。
  *
- * 光拦不够：命中任务那一档时 409 要带**可执行出路**（`hint.action`），用户点了才动作、
- * 成功后自动重试归档。本脚本把这条链路端到端锁住：paused → 409(cancel) → /api/hub/cancel
- * → cancelled → 归档 200 + marker；reported → 409(accept) → /api/hub/accept → done → 200。
+ * **只拦，不给一键出路**（用户 2026-12 的决定）：409 body 里没有 `hint`，前端也不渲染
+ * 「取消任务 / 验收后归档」按钮（按钮置灰、文案就是服务端的 `error`）。本脚本把这条决定钉死：
+ * 任务档各状态**一律不带 `hint`**、HTTP 409 body **不含 `hint`**、前端源码里**不再出现**
+ * `runArchiveOutlet` / `hint.action` / `session-outlet` 这类出路驱动。
  *
  * 断言分三层，缺一层就会「假绿」：
- *   A. 判定纯函数 `server/chat/archive-guard.ts` 的 `archiveBlock`（各状态用例 + 出路 + 顺序）；
+ *   A. 判定纯函数 `server/chat/archive-guard.ts` 的 `archiveBlock`（各状态用例 + 无 hint + 顺序）；
  *   B. HTTP 分支 `applySessionArchive`：命中 409 且 `save` **一次都不调**（先判后写，
  *      不允许「写完再回滚」），放行才 200 且真的写出 marker；
  *   C. 真起一个隔离实例（非 44100 端口、临时 runtime/session/hub），用盘上的
  *      paused / waiting / reported / done / cancelled / failed / 无任务 夹具走真实 HTTP：
  *      禁止的**不返回 200**且 archive 目录里**没有** marker；对照组 200 且真有 marker。
  *
- * 改前是「无条件 200 + 无条件写 marker」，A/B/C 全红（`archiveBlock` 不存在，红在断言上）。
+ * 改前是「无条件 200 + 无条件写 marker」，A/B/C 全红（`archiveBlock` 不存在，红在断言上）；
+ * 收紧成「只拦」时，上面三条反向断言在带 `hint` 的旧代码上红。
  *
  * 退出码：断言失败 → 1。
  */
@@ -132,24 +134,13 @@ await ok('⑤ 队列空但任务 paused / running / reported → reason=task；�
 	}
 });
 
-await ok('⑤b 出路（hint）：paused/waiting/running → cancel，reported → accept；终态无 hint', () => {
-	const outlets = {
-		paused: { action: 'cancel', label: '取消任务' },
-		waiting: { action: 'cancel', label: '取消任务' },
-		running: { action: 'cancel', label: '取消任务' },
-		reported: { action: 'accept', label: '验收后归档' },
-	};
-	for (const [status, expected] of Object.entries(outlets)) {
+await ok('⑤b 只有拦截，没有出路：任务档一律不带 hint（用户决定：拦住就拦住了）', () => {
+	for (const status of ['running', 'waiting', 'paused', 'reported']) {
 		const block = guard.archiveBlock({ task: { id: `t-${status}-9`, status } });
-		assert.ok(block?.hint, `${status} 必须带可执行出路（只报错不够）`);
-		assert.equal(block.hint.action, expected.action, `${status} 的 action`);
-		assert.equal(block.hint.taskId, `t-${status}-9`, 'hint 要指明对哪个任务动手');
-		assert.equal(block.hint.label, expected.label);
-		assert.equal(block.hint.then, 'archive', '动作成功后要重试归档');
+		assert.ok(block, `${status} 必须拦`);
+		assert.equal('hint' in block, false, `${status} 的 409 body 不许带可执行出路（hint）`);
+		assert.equal(block.hint, undefined, `${status} 不许下发取消 / 验收按钮`);
 	}
-	// busy / queued 不是任务层面的拦截，没有 hint（只说明）。
-	assert.equal(guard.archiveBlock({ busy: true }).hint, undefined);
-	assert.equal(guard.archiveBlock({ queue: { steering: ['a'], followUp: [] } }).hint, undefined);
 });
 
 await ok('⑥ 对照：不忙、队列空、无任务/done → 不拦', () => {
@@ -171,13 +162,13 @@ function spySave(result = { sessionId: 's', sessionPath: '/tmp/s.jsonl', archive
 	return fn;
 }
 
-await ok('⑦ 命中 409：不是 200，且 save 一次都没调（先判后写）', async () => {
+await ok('⑦ 命中 409：不是 200，且 save 一次都没调（先判后写）；body 不含 hint', async () => {
 	const cases = [
-		{ name: 'busy', input: { busy: true, queue: { steering: [], followUp: [] }, task: null }, reason: 'busy', action: null },
-		{ name: 'queued', input: { busy: false, queue: { steering: [], followUp: ['x'] }, task: null }, reason: 'queued', action: null },
-		{ name: 'waiting', input: { busy: false, queue: { steering: [], followUp: [] }, task: { id: 't-w', status: 'waiting' } }, reason: 'task', action: 'cancel' },
-		{ name: 'paused', input: { busy: false, queue: { steering: [], followUp: [] }, task: { id: 't-p', status: 'paused' } }, reason: 'task', action: 'cancel' },
-		{ name: 'reported', input: { busy: false, queue: { steering: [], followUp: [] }, task: { id: 't-r', status: 'reported' } }, reason: 'task', action: 'accept' },
+		{ name: 'busy', input: { busy: true, queue: { steering: [], followUp: [] }, task: null }, reason: 'busy' },
+		{ name: 'queued', input: { busy: false, queue: { steering: [], followUp: ['x'] }, task: null }, reason: 'queued' },
+		{ name: 'waiting', input: { busy: false, queue: { steering: [], followUp: [] }, task: { id: 't-w', status: 'waiting' } }, reason: 'task' },
+		{ name: 'paused', input: { busy: false, queue: { steering: [], followUp: [] }, task: { id: 't-p', status: 'paused' } }, reason: 'task' },
+		{ name: 'reported', input: { busy: false, queue: { steering: [], followUp: [] }, task: { id: 't-r', status: 'reported' } }, reason: 'task' },
 	];
 	for (const item of cases) {
 		const save = spySave();
@@ -186,7 +177,8 @@ await ok('⑦ 命中 409：不是 200，且 save 一次都没调（先判后写�
 		assert.equal(out.body.reason, item.reason, `${item.name} 的 reason`);
 		assert.equal(typeof out.body.error, 'string');
 		assert.match(out.body.error, chinese);
-		assert.equal(out.body.hint?.action ?? null, item.action, `${item.name} 的出路 action`);
+		// 用户决定：只拦，不给一键出路 —— 409 body 里没有 hint。
+		assert.equal('hint' in out.body, false, `${item.name} 的 409 body 不许带 hint`);
 		assert.equal(save.calls.length, 0, `${item.name} 命中时不许调用写盘（marker 一次都不写）`);
 	}
 });
@@ -234,30 +226,34 @@ await ok('⑩ 前端本地半边：busy / running / waiting / paused / reported 
 	);
 });
 
-await ok('⑪ 前端真的消费了它（列表置灰 + 出路按钮 + /archive 命令 + toast）', () => {
+await ok('⑪ 前端只显示原因：源码里不再有出路驱动（runArchiveOutlet / hint.action / session-outlet）', () => {
 	const list = read('web/src/components/SessionList.tsx');
-	assert.match(list, /archiveBlockedHint\(item\)/, '会话列表要按归档保护置灰');
+	assert.match(list, /archiveBlockedHint\(item\)/, '会话列表要按归档保护置灰（本地兜底还在用）');
 	assert.match(list, /disabled=\{pending !== null \|\| Boolean\(blockedHint\)\}/, '置灰要真的进 disabled');
 	assert.match(list, /title=\{actionLabel\}/, '置灰时要有 title 说明（不能静默）');
-	// 出路按钮：拿服务端的 hint 渲染，点了才动作。
-	assert.match(list, /className="session-outlet"/, '被拦时要渲染出路按钮（不是只报错）');
-	assert.match(list, /void runOutlet\(item\.id, outlet\)/, '按钮点击才执行动作');
 	const builtins = read('web/src/lib/commands/builtins.ts');
 	assert.match(builtins, /archiveBlockedHint\(currentSession\(state\)\)/, '/archive 命令也要先判');
 	const store = read('web/src/lib/store.ts');
-	assert.match(store, /actionLabel: hint\.label/, '409 的 hint 要在 toast 上渲染成按钮');
-	assert.match(store, /action: \(\) => void get\(\)\.runArchiveOutlet/, 'toast 按钮要接出路流程');
-	assert.match(store, /\/api\/hub\/cancel'/, 'cancel 出路调现有取消接口');
-	assert.match(store, /\/api\/hub\/accept'/, 'accept 出路调验收接口');
-	assert.match(store, /await get\(\)\.archiveSession\(sessionId, true\)/, '动作成功后自动重试归档');
 	assert.match(
 		store,
 		/get\(\)\.showToast\(`\$\{archived \? '归档' : '恢复'\}失败：\$\{\(error as Error\)\.message\}`\)/,
-		'没有 hint 时仍要把 409 的原因弹成 toast（不能静默）',
+		'被拦时把服务端的 error 原样弹成 toast（不能静默）',
 	);
-	// 结构化 body 得真的传到调用方：api() 要把 409 的 JSON 挂到 error.body 上。
-	const apiSource = read('web/src/lib/api.ts');
-	assert.match(apiSource, /error\.body = parsed\.value/, 'api() 要把非 2xx 的结构化 body 挂到 error.body');
+	// 反向断言：这条决定（不要一键出路）必须由源码文本钉死；改回按钮就红。
+	const sources = [
+		['web/src/components/SessionList.tsx', list],
+		['web/src/lib/store.ts', store],
+		['web/src/lib/types.ts', read('web/src/lib/types.ts')],
+		['web/src/lib/hub-status.ts', read('web/src/lib/hub-status.ts')],
+		['web/src/lib/api.ts', read('web/src/lib/api.ts')],
+	];
+	for (const [name, source] of sources) {
+		assert.doesNotMatch(source, /runArchiveOutlet/, `${name} 不许再有「先动作再重试归档」的出入口`);
+		assert.doesNotMatch(source, /hint\.action/, `${name} 不许再按 hint.action 执行动作`);
+	}
+	assert.doesNotMatch(list, /session-outlet/, '会话列表不许再渲染出路按钮');
+	assert.doesNotMatch(list, /\/api\/hub\/(cancel|accept)'/, '会话列表不许自己调任务动作接口');
+	assert.doesNotMatch(read('web/src/lib/types.ts'), /ArchiveHintInfo/, '前端类型里不许再有 ArchiveHintInfo');
 });
 
 /* ------------------------- C. 真实例：禁止时不落盘 ------------------------- */
@@ -322,11 +318,6 @@ writeTask('t-fixture-reported', 'reported', fixture.reported);
 writeTask('t-fixture-cancelled', 'cancelled', fixture.cancelled);
 writeTask('t-fixture-failed', 'failed', fixture.failed);
 
-/** 盘上的任务状态（服务端写回同一个 tasks 目录；读文件就是读事实）。 */
-function taskStatusOnDisk(taskId) {
-	return JSON.parse(readFileSync(join(HUB, 'tasks', `${taskId}.json`), 'utf8')).status;
-}
-
 let child;
 let port;
 
@@ -388,24 +379,7 @@ async function archive(sessionId, archived = true) {
 	return { status: res.status, body, text };
 }
 
-/** 中枢用户侧动作（取消 / 验收）：就是前端出路按钮调的那两个接口。 */
-async function hubPost(path, payload) {
-	const res = await fetch(`http://127.0.0.1:${port}${path}`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json', cookie: 'pi_access=archive-guard-test-token' },
-		body: JSON.stringify(payload),
-	});
-	const text = await res.text();
-	let body = null;
-	try {
-		body = JSON.parse(text);
-	} catch {
-		/* 断言里会带上原文 */
-	}
-	return { status: res.status, body, text };
-}
-
-/** 会话列表：归档保护的「出路」也耍下发在这里（列表行直接渲染按钮）。 */
+/** 会话列表：归档保护的原因也下发在这里（只有原因，没有出路按钮）。 */
 async function sessionRows() {
 	const res = await fetch(`http://127.0.0.1:${port}/api/sessions`, {
 		headers: { cookie: 'pi_access=archive-guard-test-token' },
@@ -421,7 +395,7 @@ try {
 		assert.match(log, /turn-pi listening/, '要等到 listen 才算起来');
 	});
 
-	await ok('⑬ e2e：paused 任务 → 409 + hint.action=cancel（可恢复不是终态）', async () => {
+	await ok('⑬ e2e：paused 任务 → 409 + reason=task，且 body 没有 hint（只拦不给出路）', async () => {
 		assert.equal(existsSync(marker(fixture.paused)), false, '前置：起点没有 marker');
 		const out = await archive(fixture.paused);
 		assert.notEqual(out.status, 200, `必须不是 200：${out.text}`);
@@ -429,71 +403,42 @@ try {
 		assert.equal(out.body.reason, 'task', out.text);
 		assert.deepEqual(out.body.task, { id: 't-fixture-paused', status: 'paused' }, out.text);
 		assert.match(out.body.error, /已暂停/, `409 的原因要说明任务状态：${out.text}`);
-		assert.deepEqual(
-			out.body.hint,
-			{ action: 'cancel', taskId: 't-fixture-paused', label: '取消任务', then: 'archive' },
-			'paused 必须给出可执行出路（取消任务）',
-		);
+		assert.match(out.body.error, /取消或验收/, `error 可以指路（文字），但不带按钮：${out.text}`);
+		assert.equal('hint' in out.body, false, `409 body 不许带 hint：${out.text}`);
 		assert.equal(existsSync(marker(fixture.paused)), false, '命中时 marker 一次都不许写');
 		assert.deepEqual(archivedOnDisk().filter((name) => name.includes(fixture.paused)), [], 'archive 目录里没有该会话');
 	});
 
-	await ok('⑭ e2e：会话列表直接下发 archiveBlock + 出路（列表行不用点了才知道）', async () => {
+	await ok('⑭ e2e：会话列表下发 archiveBlock（只有原因，没有 hint）', async () => {
 		const rows = await sessionRows();
 		const row = rows.find((item) => item.id === fixture.paused);
 		assert.ok(row, '列表里要有 paused 夹具会话');
 		assert.equal(row.archiveBlock?.reason, 'task', JSON.stringify(row.archiveBlock));
-		assert.equal(row.archiveBlock?.hint?.action, 'cancel');
-		assert.equal(row.archiveBlock?.hint?.taskId, 't-fixture-paused');
+		assert.deepEqual(row.archiveBlock?.task, { id: 't-fixture-paused', status: 'paused' });
+		assert.equal('hint' in (row.archiveBlock ?? {}), false, '列表行不许下发出路');
 		const free = rows.find((item) => item.id === fixture.free);
 		assert.equal(free?.archiveBlock ?? null, null, '可归档的会话不该带拦截信息');
 	});
 
-	await ok('⑮ e2e：waiting 任务 → 409 + reason=task + hint=cancel，且没有写 marker', async () => {
+	await ok('⑮ e2e：waiting 任务 → 409 + reason=task，没有 hint，且没有写 marker', async () => {
 		const out = await archive(fixture.waiting);
 		assert.equal(out.status, 409, out.text);
 		assert.equal(out.body.reason, 'task', out.text);
 		assert.deepEqual(out.body.task, { id: 't-fixture-waiting', status: 'waiting' }, out.text);
-		assert.equal(out.body.hint?.action, 'cancel', 'waiting 的出路也是取消');
+		assert.equal('hint' in out.body, false, `409 body 不许带 hint：${out.text}`);
 		assert.equal(existsSync(marker(fixture.waiting)), false, '命中时 marker 一次都不许写');
 	});
 
-	await ok('⑯ e2e 完整链路：paused → 409(cancel) → 取消 → cancelled → 归档 200 + marker 真的写出', async () => {
-		const blocked = await archive(fixture.paused);
-		assert.equal(blocked.status, 409, blocked.text);
-		assert.equal(blocked.body.hint.action, 'cancel');
-		// 用户点「取消任务」：前端按 hint 调的就是这个接口。
-		const cancelled = await hubPost('/api/hub/cancel', { id: blocked.body.hint.taskId });
-		assert.equal(cancelled.status, 200, `取消要成功：${cancelled.text}`);
-		assert.equal(taskStatusOnDisk('t-fixture-paused'), 'cancelled', '任务真的变成终态（不是只换了 UI）');
-		// 然后自动重试归档：拦截没有把路堆死。
-		const retried = await archive(fixture.paused);
-		assert.equal(retried.status, 200, `取消后归档必须放行：${retried.text}`);
-		assert.equal(retried.body.archived, true, retried.text);
-		assert.equal(existsSync(marker(fixture.paused)), true, '放行后 marker 必须真的写出来');
-	});
-
-	await ok('⑰ e2e：reported → 409 + hint.action=accept；验收后归档 200 + marker', async () => {
+	await ok('⑯ e2e：reported 任务 → 409 + reason=task，没有 hint，且不写 marker', async () => {
 		const blocked = await archive(fixture.reported);
 		assert.equal(blocked.status, 409, blocked.text);
 		assert.equal(blocked.body.reason, 'task', blocked.text);
 		assert.deepEqual(blocked.body.task, { id: 't-fixture-reported', status: 'reported' }, blocked.text);
-		assert.deepEqual(
-			blocked.body.hint,
-			{ action: 'accept', taskId: 't-fixture-reported', label: '验收后归档', then: 'archive' },
-			'reported 的出路是验收（用户说的「完成」）',
-		);
+		assert.equal('hint' in blocked.body, false, `reported 也不给验收按钮：${blocked.text}`);
 		assert.equal(existsSync(marker(fixture.reported)), false, '被拦时不写 marker');
-		// 用户点「验收后归档」：前端调验收接口。
-		const accepted = await hubPost('/api/hub/accept', { id: blocked.body.hint.taskId });
-		assert.equal(accepted.status, 200, `验收要成功：${accepted.text}`);
-		assert.equal(taskStatusOnDisk('t-fixture-reported'), 'done', '验收走完收尾，任务落到终态');
-		const retried = await archive(fixture.reported);
-		assert.equal(retried.status, 200, `验收后归档必须放行：${retried.text}`);
-		assert.equal(existsSync(marker(fixture.reported)), true, '放行后 marker 必须真的写出来');
 	});
 
-	await ok('⑱ e2e：对照 done / cancelled / failed 真终态 → 直接 200，不需要任何前置动作', async () => {
+	await ok('⑰ e2e：对照 done / cancelled / failed 真终态 → 直接 200，不需要任何前置动作', async () => {
 		for (const [name, sessionId] of [['done', fixture.done], ['cancelled', fixture.cancelled], ['failed', fixture.failed]]) {
 			const out = await archive(sessionId);
 			assert.equal(out.status, 200, `${name} 是真终态，不该被拦：${out.text}`);
@@ -502,7 +447,7 @@ try {
 		}
 	});
 
-	await ok('⑲ e2e：对照无任务 → 200 且 marker 写出来；撤销归档能删掉 marker', async () => {
+	await ok('⑱ e2e：对照无任务 → 200 且 marker 写出来；撤销归档能删掉 marker', async () => {
 		const out = await archive(fixture.free);
 		assert.equal(out.status, 200, out.text);
 		assert.equal(existsSync(marker(fixture.free)), true);
@@ -511,7 +456,7 @@ try {
 		assert.equal(existsSync(marker(fixture.free)), false, '恢复归档要真的删掉 marker');
 	});
 
-	await ok('⑳ e2e：waiting 始终没被自动归档（拦截没有偷偷写盘）', () => {
+	await ok('⑲ e2e：waiting 始终没被自动归档（拦截没有偷偷写盘）', () => {
 		const names = archivedOnDisk();
 		assert.equal(names.includes(`${encodeURIComponent(fixture.waiting)}.json`), false);
 	});

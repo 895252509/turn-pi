@@ -81,8 +81,8 @@ function serverMessage(parsed: ParsedBody): string | null {
 /**
  * 非 2xx 的 Error：除了人话，还把**结构化 body** 挂上去（`error.body`）。
  *
- * 为什么要挂：有些拒绝不是纯报错，而是带出路（归档保护的 `hint.action`）。
- * 只传 message 的话，调用方只能把中文扔进 toast，用户还得自己去找任务卡。
+ * 为什么要挂：拒绝的 body 里可能带机器可判的字段（归档保护的 `reason` / `task`），
+ * 调用方不一定只读 `message`。
  */
 export interface ApiError extends Error {
 	status?: number;
