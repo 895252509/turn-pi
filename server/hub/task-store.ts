@@ -16,7 +16,14 @@ import type { UsageSnapshot } from './usage.ts';
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { emitTask } from './task-view.ts';
+// 计时口径的唯一入口（清单 #2/#3/#12）：纯函数模块，metrics.ts 也 import 它，不成环。
+import { formatActiveMs } from './timer.ts';
 import { clip, hubError, isTaskId, newTaskId, positiveInt } from './util.ts';
+
+// 兼容旧的 import 面（spawn / budget / plan-tree / decisions-flow 都从这里取），
+// 实现只有 `timer.ts` 一份。
+export { activeMsOf, formatActiveMs, pausedMsOf, TIMER_STATE_LABELS, timerStateOf } from './timer.ts';
+export type { TimerState } from './timer.ts';
 
 export type TaskStatus =
 	| 'queued'
@@ -199,6 +206,11 @@ export interface Task {
 	 * （这时 `activeMs` 的 0 是「没测到」，不是真 0）；`null` = 老任务，不知道。
 	 */
 	timerAttached: boolean | null;
+	/**
+	 * 盘上这条记录里**有没有** `timerAttached` 字段：`false` = 老任务（读到 null 不等于「没挂上」）。
+	 * 新建任务显式写 `null`，所以 `timerTracked: true` 才算「知道这一单的计时状态」。
+	 */
+	timerTracked: boolean;
 	endedAt: number | null;
 	budget: TaskBudget;
 	/** 预算越界记账；null = 没越界过。 */
@@ -510,6 +522,8 @@ function normalizeTask(raw: any, expectedId: string): Task | undefined {
 		turnStartedAt: Number(raw.turnStartedAt) || null,
 		// 旧任务没这个字段：读作 null（不知道），别替它断言「量到过 / 没量到」。
 		timerAttached: raw.timerAttached === true ? true : raw.timerAttached === false ? false : null,
+		// 字段在不在本身是事实：老任务没有它，读作 null 不能当成「新建任务还没跑」。
+		timerTracked: Object.hasOwn(raw, 'timerAttached'),
 		// 暂停字段（P2d1）：旧任务没这四个字段，按「没暂停过」读，别在 UI 上留空白。
 		pauseRequestedAt: Number(raw.pauseRequestedAt) || null,
 		pausedAt: Number(raw.pausedAt) || null,
@@ -739,6 +753,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		activeMs: 0,
 		turnStartedAt: null,
 		timerAttached: null,
+		timerTracked: true,
 		pauseRequestedAt: null,
 		pausedAt: null,
 		pausedMs: 0,
@@ -918,12 +933,6 @@ function parentUsageOf(task: Task, now: number): UsageSnapshot {
 	return usageSnapshotFromStats(chat.stats?.(), now);
 }
 
-/** 当前累计 active 时间：已结算 + 这一轮正在跑的部分。 */
-export function activeMsOf(task: Pick<Task, 'activeMs' | 'turnStartedAt'>, now = Date.now()): number {
-	const inFlight = task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0;
-	return Math.max(0, task.activeMs ?? 0) + inFlight;
-}
-
 /** 一轮开始：记起跑时间。重复调用忽略（同一轮不会有两个 turn 事件）。 */
 export async function startTurn(taskId: string, at = Date.now()): Promise<void> {
 	await serialize(async () => {
@@ -1007,8 +1016,22 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 		if (task.status === 'waiting') continue;
 		// 停机时正在跑的那一轮没法算清跑了多久：丢掉这一段，保留已经结算的 activeMs，
 		// 否则重启前的停机时间会被当成「在干活」。
-		if (task.turnStartedAt) await patchTask(task.id, { turnStartedAt: null });
-		await transition(task.id, 'interrupted', { error: 'process-restart' }, now);
+		// 但同时要标 `timerAttached=false`：这一段真的丢了，展示侧不能继续写「已量到」
+		// （清单 #5）。丢掉多少写进事实层 + stderr，让「每重启丢一段」可被看见。
+		let lostNote = '';
+		if (task.turnStartedAt) {
+			const lostMs = Math.max(0, now - task.turnStartedAt);
+			await patchTask(task.id, { turnStartedAt: null, timerAttached: false });
+			lostNote = `；丢掉一段未结算计时 ${formatActiveMs(lostMs)}（这段没算进 activeMs）`;
+			process.stderr.write(`[hub] 任务 ${task.id} 重启对账${lostNote}，已标「计时未挂上」\n`);
+		}
+		await transition(
+			task.id,
+			'interrupted',
+			{ error: 'process-restart' },
+			now,
+			lostNote ? { reason: `重启打断：${lostNote.replace(/^；/, '')}` } : {},
+		);
 		interrupted.push(task.id);
 	}
 	return { interrupted, closing };

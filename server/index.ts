@@ -4,7 +4,7 @@
  * 没有 WebSocket 依赖：服务端 → 浏览器走 SSE，浏览器 → 服务端走普通 POST。
  */
 
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize, resolve } from 'node:path';
@@ -146,18 +146,9 @@ const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 
 import { createEngine } from './engine/index.ts';
 import { wireSessionContext } from './engine/wire.ts';
 import { initWakeme, stopWakeme } from './engine/wakeme.ts';
-import { PACKAGE_JSON, WEB_DIR } from './paths.ts';
-/** Turn Pi 自己的版本：读仓库根的 package.json，改版本号重启即生效；读不到就当未知。 */
-const APP_VERSION = readAppVersion();
-function readAppVersion(): string | null {
-	try {
-		const raw = readFileSync(PACKAGE_JSON, 'utf8');
-		const version = (JSON.parse(raw) as { version?: unknown }).version;
-		return typeof version === 'string' && version ? version : null;
-	} catch {
-		return null;
-	}
-}
+import { WEB_DIR } from './paths.ts';
+// 版本号唯一真相（清单 #20）：`/api/health` 与 MCP 客户端名字都从 package.json 派生。
+import { APP_VERSION } from './app-version.ts';
 
 // 会话引擎：路由与 hub 共用同一个实例（S7-4d 起 registry 已搬进 engine）。
 const chats = createEngine();

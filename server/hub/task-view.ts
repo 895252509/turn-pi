@@ -6,6 +6,8 @@
  * 视图是纯派生，放这里两边都能用。
  */
 import { deps } from './contracts.ts';
+// 计时口径从纯函数模块取：不反向 import task-store 的运行期符号（那会成环）。
+import { activeMsOf } from './timer.ts';
 import type { Task, TaskDelivery, TaskIsolation, TaskOutcome, TaskStage, TaskStatus, TaskUsage, TaskWaitingOn } from './task-store.ts';
 
 export interface TaskView {
@@ -30,7 +32,10 @@ export interface TaskView {
 	usage: TaskUsage;
 	outcome: TaskOutcome | null;
 	error: string | null;
-	/** 真正在跑的累计时长（P3-1）：UI 用它显示「已跑」，不是墙钟。 */
+	/**
+	 * 真正在跑的累计时长（P3-1）：UI 用它显示「已跑」，不是墙钟。
+	 * 口径是 `activeMsOf`（已结算 + 当前在飞这一轮），与预算判定同源（清单 #3）。
+	 */
 	activeMs: number;
 	/**
 	 * 轮次计时有没有真的量到过：`false` = 没挂上 / 没记到（`activeMs` 的 0 是没测到）；
@@ -50,7 +55,8 @@ export interface TaskView {
 	closing: { step: string; retries: number } | null;
 }
 
-export function taskView(task: Task): TaskView {
+/** `now` 只在「当前在飞这一轮」进入 `activeMs` 时需要；不传就是现在（同一批视图共用一个时刻）。 */
+export function taskView(task: Task, now = Date.now()): TaskView {
 	return {
 		id: task.id,
 		title: task.title,
@@ -73,7 +79,7 @@ export function taskView(task: Task): TaskView {
 		usage: { ...task.usage },
 		outcome: task.result?.outcome ?? null,
 		error: task.error,
-		activeMs: task.activeMs ?? 0,
+		activeMs: activeMsOf(task, now),
 		timerAttached: task.timerAttached ?? null,
 		pausedMs: task.pausedMs ?? 0,
 		pauseRequestedAt: task.pauseRequestedAt ?? null,

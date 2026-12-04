@@ -16,6 +16,8 @@ import { HUB_DIR } from '../paths.ts';
 import type { Task, TaskBudgetFlags, TaskDelivery, TaskStage, TaskStatus } from './task-store.ts';
 // 计量统一入口（K20）：这里不自己解释 `task.usage`，四项明细 / 总领都从快照取。
 import { usageKeyOf, usageSnapshotFromTask } from './usage.ts';
+// 计时 / 冻结口径的唯一入口（清单 #3/#12）：纯函数模块，不反向 import 本文件。
+import { activeMsOf, pausedMsOf } from './timer.ts';
 import type { UsageKey, UsageSnapshot } from './usage.ts';
 
 export const METRICS_FILE = join(HUB_DIR, 'metrics.jsonl');
@@ -105,9 +107,8 @@ export function rowFromTask(
 	parentUsage: UsageSnapshot | null = null,
 ): MetricRow {
 	const endedAt = task.endedAt ?? now;
-	const activeMs =
-		Math.max(0, task.activeMs ?? 0) + (task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0);
-	const pausedMs = Math.max(0, Number(task.pausedMs) || 0);
+	const activeMs = activeMsOf(task, now);
+	const pausedMs = pausedMsOf(task, now);
 	// 暂停不该被算成「在干活」：墙钟（startedAt → endedAt）里扣掉冻结那段。
 	const startedAt = task.startedAt ?? task.createdAt;
 	const closingSteps = closingStepsOf(task);

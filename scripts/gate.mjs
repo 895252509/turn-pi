@@ -76,6 +76,7 @@ export const REGISTRY = {
 	'check-hub-plan-structure': {},
 	'check-hub-plan-tree': {},
 	'check-hub-startup-recover': {},
+	'check-hub-state-truth': { note: '同一事实一套算法：计时四态 / 活动=activeMsOf / 重启丢段标未挂上 / 冻结含 pausedAt / 版本唯一真相' },
 	'check-hub-ticker': {},
 	'check-hub-usage': { note: '计量统一入口（K20）+ 主脑开销（K3）：同一时刻两处逐位相同 / 四项和等于 total / 没测到不写成 0' },
 	'check-markdown': {},

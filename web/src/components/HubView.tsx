@@ -5,6 +5,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { api } from '@/lib/api';
+import { elapsed, formatDuration } from '@/lib/hub-time';
 import { useStore } from '@/lib/store';
 
 /** `/api/hub` 的形状；字段与 server/hub.ts 的 TaskView / RosterEntry 对齐。 */
@@ -24,10 +25,15 @@ interface HubTask {
 	error: string | null;
 	busy: boolean;
 	approvalPending: boolean;
-	/** 真正在跑的累计时长（P3-1）；0/缺省 = 还没跑过。 */
+	/**
+	 * 真正在跑的累计时长（P3-1）：服务端 `activeMsOf` 的口径（已结算 + 当前在飞这一轮），
+	 * 与预算判定同源；0/缺省 = 还没跑过。
+	 */
 	activeMs?: number;
 	/** 累计冻结毫秒（P2d1）；旧后端没有这个字段，按 0 读。 */
 	pausedMs?: number;
+	/** 正在冻结的墙钟（K5）：null = 没在冻结；elapsed() 要把这一段一起扣掉（清单 #12）。 */
+	pausedAt?: number | null;
 	budget?: { maxMs: number; maxTokens: number };
 	/** 被打回重做的次数（P4-2）。 */
 	rejects?: number;
@@ -334,16 +340,6 @@ const OUTCOME_LABELS: Record<string, string> = {
 	blocked: '等决定',
 	failed: '失败',
 };
-
-function elapsed(task: HubTask): string {
-	const started = task.startedAt ?? task.createdAt;
-	const ended = task.endedAt ?? Date.now();
-	// 冻结那段不该算进「耗时」：暂停期间任务没在推进，扣掉它（P2d1）。
-	const ms = Math.max(0, ended - started - (task.pausedMs ?? 0));
-	if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
-	if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`;
-	return `${(ms / 3_600_000).toFixed(1)}h`;
-}
 
 function when(at: number): string {
 	const ms = Date.now() - at;
@@ -1064,7 +1060,7 @@ export function HubView() {
 										{task.approvalPending ? ' · 等审批' : ''}
 										{task.isolation?.mode === 'shared' ? ' · 共享目录' : ''}
 										{task.delivery ? ` · ${task.delivery === 'git' ? 'git' : 'shared'}/${PLAN_STEP_KIND_LABELS[task.stage ?? ''] ?? task.stage}` : ''}
-										{task.activeMs ? ` · 已跑 ${Math.max(1, Math.round(task.activeMs / 60_000))} 分钟` : ''}
+										{task.activeMs ? ` · 已跑 ${formatDuration(task.activeMs)}` : ''}
 										{task.rejects ? ` · 打回 ${task.rejects} 次` : ''}
 									</span>
 									{task.status === 'closing' && task.closing ? (

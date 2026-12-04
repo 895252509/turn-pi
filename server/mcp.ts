@@ -16,6 +16,8 @@ import { dirname, join, resolve } from 'node:path';
 import type { LoadedMcpConfig, McpServerConfig, McpServerEntry } from '@earendil-works/pi-coding-agent';
 
 import { RUNTIME_DIR } from './paths.ts';
+// 版本号唯一真相（清单 #20）：与 `/api/health` 的 `appVersion` 同一次读取，别写字面量。
+import { APP_VERSION } from './app-version.ts';
 
 /** 平台托管的 MCP 配置文件。 */
 export const MCP_FILE = resolve(process.env.PI_MCP_FILE ?? join(RUNTIME_DIR, 'mcp.json'));
@@ -434,7 +436,8 @@ export async function probeMcpServer(
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const { McpClient, StdioTransport, StreamableHttpTransport } = await import('@earendil-works/pi-mcp');
-		client = new McpClient({ name: 'turn-pi', version: '0.2.0', requestTimeoutMs: timeoutMs });
+		// 发版只改 package.json：这里跟着走。读不到（文件坏了）就报 unknown，不猜一个版本号。
+		client = new McpClient({ name: 'turn-pi', version: APP_VERSION ?? 'unknown', requestTimeoutMs: timeoutMs });
 		const transport =
 			transportKind === 'http'
 				? new StreamableHttpTransport({
