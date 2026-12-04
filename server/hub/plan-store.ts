@@ -1348,6 +1348,20 @@ export async function listPlans(options: ListPlansOptions = {}): Promise<HubPlan
 		.slice(0, limit);
 }
 
+/**
+ * 全体计数（与 `listPlans` 同过滤口径，但**不截断**）：`/api/hub` 的「一共多少」用它（清单 #9）。
+ * 计划列表默认只给最近 20 个，读侧拿 `plans.length` 当总数会把 89 个计划写成 20 个。
+ */
+export async function countPlans(options: Omit<ListPlansOptions, 'limit'> = {}): Promise<number> {
+	await ensurePlansLoaded();
+	let count = 0;
+	for (const plan of index!.values()) {
+		if (options.parentSessionId && plan.parentSessionId !== options.parentSessionId) continue;
+		count += 1;
+	}
+	return count;
+}
+
 function recomputeStatus(plan: HubPlan): PlanStatus {
 	if (plan.status === 'cancelled') return 'cancelled';
 	const open = plan.steps.filter((step) => step.status !== 'done' && step.status !== 'skipped');
@@ -1580,7 +1594,13 @@ export async function setStepAcceptance(
 	const current = index!.get(planId);
 	if (!current) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${planId}`);
 	if (isPlanClosed(current)) {
-		throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读`);
+		// 不只说「只读」：主脑得知道接着干该走哪条路（清单 #15）。判断日志在已关闭的计划上不能再追加，
+		// 但旧记录全留着（read 看得到 close / 判断 / 证据）——新计划用 supersedesPlanId 指过来。
+		throw hubError(
+			'E_PLAN_CLOSED',
+			`计划 ${planId} 已关闭；关闭后一律只读（判断不能再追加）：要接着干请新开计划并用 supersedesPlanId 指过来；` +
+				`要回看当时的结论用 hub_plan read plan=${planId}（close 里有 derivedAtClose 与 cleanup 快照）`,
+		);
 	}
 	const now = input.now ?? Date.now();
 	const plan: HubPlan = {

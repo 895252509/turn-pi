@@ -192,6 +192,13 @@ function evidenceCandidates(task: Task): EvidenceRoot[] {
 /** 一次探测的两种结果：找到了可读的普通文件，或者为什么没找到（报文要照抄这句）。 */
 type Probe = { abs: string } | { state: string };
 
+/**
+ * `stat` 失败的两种性质：ENOENT 是真的没有（缺席）；其它（EACCES / ENOTDIR / ELOOP…）是**读不了**。
+ *
+ * 清单 #16：以前 `catch { return { state: '不存在' } }` 把两者合成一句——与 `docs/gate.md:27` 的规矩 2
+ * （「探到了但不能读仍算 failed」）相反；报文里四个字「文件不存在」还让主脑花了一整轮去猜是哪个根错了。
+ * 只认 ENOENT 为缺席，其它如实报「读不了（errno）」。
+ */
 async function probeEvidenceFile(abs: string): Promise<Probe> {
 	try {
 		const info = await stat(abs);
@@ -199,8 +206,11 @@ async function probeEvidenceFile(abs: string): Promise<Probe> {
 		if (!info.isFile()) return { state: '不是普通文件' };
 		if (info.size > 2 * 1024 * 1024) return { state: '超过 2MB' };
 		return { abs };
-	} catch {
-		return { state: '不存在' };
+	} catch (error) {
+		const code = String((error as NodeJS.ErrnoException)?.code ?? '').trim();
+		if (code === 'ENOENT') return { state: '不存在' };
+		// 没拿到 errno 也是「不知道」，不能当成「不存在」（没测到 ≠ 测到了）。
+		return { state: code ? `读不了（${code}）` : `读不了（${(error as Error)?.message ?? '未知错误'}）` };
 	}
 }
 
@@ -282,11 +292,15 @@ export const evidenceStep: ClosingStep = {
 			if (!abs) {
 				// 报文要能自证：只写「文件不存在」会逼着人猜是哪个根拼错了（2026-11-30 就花了一轮）。
 				const where = tried.map((each) => `${each.label} ${each.abs}（${each.state}）`).join('、');
+				// 「读不了」排第一档：这种不是路径拼错，是权限 / 路径中间段不是目录——四个字「不存在」会把方向带反。
+				const unreadable = tried.find((each) => each.state.startsWith('读不了'));
 				const unusable = tried.find((each) => each.state !== '不存在' && each.state !== '命中');
 				problems.push(
-					unusable
-						? `${item.ref}：${unusable.state}，不适合作为行级证据；试过：${where}`
-						: `${item.ref}：文件不存在；试过：${where}`,
+					unreadable
+						? `${item.ref}：${unreadable.state}（探到了但读不了，不是不存在；命中位置 ${unreadable.abs}）；试过：${where}`
+						: unusable
+							? `${item.ref}：${unusable.state}，不适合作为行级证据；试过：${where}`
+							: `${item.ref}：文件不存在；试过：${where}`,
 				);
 				continue;
 			}

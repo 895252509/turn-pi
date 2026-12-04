@@ -223,6 +223,20 @@ await ok('没有 worktree 的任务：base 与工作区两个根照样能解析'
 	assert.equal(ws.data.evidence, '1 条通过', `没有 worktree 时该落到工作区根：${JSON.stringify(ws.data)}`);
 });
 
+await ok('⑦ 读不了 ≠ 不存在：stat 报 ENOTDIR 不能当成「文件不存在」', async () => {
+	// 清单 #16：`probeEvidenceFile` 以前把**任何** stat 失败都写成「不存在」。
+	// `order.txt` 是普通文件，`order.txt/inside.ts` 的失败码是 ENOTDIR（读不了），不是 ENOENT（真没有）。
+	const out = await runEvidence([{ kind: 'file', ref: 'order.txt/inside.ts:1', line: 1 }]);
+	const warning = String(out.data.warning ?? '');
+	assert.match(warning, /证据核对失败（1\/1）/, `读不了仍然要判失败：${JSON.stringify(out.data)}`);
+	assert.match(warning, /读不了（ENOTDIR）/, `要如实报「读不了」并带 errno：${warning}`);
+	assert.doesNotMatch(warning, /：文件不存在/, `读不了不许写成「不存在」（docs/gate.md 规矩 2）：${warning}`);
+	// 对照：真不存在的仍是「不存在」——上一档没被反过来放宽。
+	const missing = await runEvidence([{ kind: 'file', ref: 'no-such-file-enoent.ts:1', line: 1 }]);
+	assert.match(String(missing.data.warning ?? ''), /：文件不存在；/, `ENOENT 该保持原样：${missing.data.warning}`);
+	assert.doesNotMatch(String(missing.data.warning ?? ''), /读不了/, '真没有的文件不该报「读不了」');
+});
+
 rmSync(dir, { recursive: true, force: true });
 
 if (failures.length) {

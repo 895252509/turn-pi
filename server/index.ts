@@ -73,15 +73,16 @@ import { ensureGitSafeDirectories } from './git-preflight.ts';
 import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, updateJob } from './scheduler.ts';
 import { initHub } from './hub/contracts.ts';
 import { createAutoSyncJob } from './hub/auto-sync.ts';
-import { listPlanViews, nudgeClosablePlans } from './hub/plan-store.ts';
+import { countPlans, listPlanViews, nudgeClosablePlans } from './hub/plan-store.ts';
 import { readPlanTree } from './hub/plan-tree.ts';
 import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import { runClosing } from './hub/closing.ts';
-import { HUB_LIMITS, autoResumeInterrupted, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim } from './hub/task-store.ts';
+import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim } from './hub/task-store.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
+import { listPage } from './hub/util.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
@@ -149,6 +150,7 @@ import { initWakeme, stopWakeme } from './engine/wakeme.ts';
 import { WEB_DIR } from './paths.ts';
 // 版本号唯一真相（清单 #20）：`/api/health` 与 MCP 客户端名字都从 package.json 派生。
 import { APP_VERSION } from './app-version.ts';
+import { healthPayload } from './health.ts';
 
 // 会话引擎：路由与 hub 共用同一个实例（S7-4d 起 registry 已搬进 engine）。
 const chats = createEngine();
@@ -401,14 +403,19 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 		}
 
 		if (req.method === 'GET' && path === '/api/health') {
-			return json(res, 200, {
-				ok: true,
-				port: PORT,
-				appVersion: APP_VERSION,
-				piVersion: PI_VERSION,
-				workspaces: listWorkspaces().length,
-				worktrees: listWorktrees().length,
-			});
+			// 清单 #18：除了探活字段，还要能回答「新代码在跑吗」——启动时刻 + pid + 启动时的代码身份。
+			// 取值全部由 `server/health.ts` 一处算（测试与运维看的是同一个对象）。
+			return json(
+				res,
+				200,
+				healthPayload({
+					port: PORT,
+					appVersion: APP_VERSION,
+					piVersion: PI_VERSION,
+					workspaces: listWorkspaces().length,
+					worktrees: listWorktrees().length,
+				}),
+			);
 		}
 
 		if (req.method === 'GET' && path === '/api/worktrees') {
@@ -1279,6 +1286,13 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		if (req.method === 'GET' && path === '/api/hub') {
 			const tasks = await listTasks({ limit: 50 });
+			const plans = await listPlanViews({ limit: 20 });
+			// 清单 #9：只给最近 50 单 / 20 个计划时，读侧会把 `length` 当总数（部署态真实 224 / 89）。
+			// 总数与截断标记一起下发，前后端用同一份口径；默认 limit **不动**（一次吐 224 单是另一个问题）。
+			const totals = {
+				tasks: listPage(tasks.length, await countTasks()),
+				plans: listPage(plans.length, await countPlans()),
+			};
 			const live = new Map(chats.all().map((chat) => [chat.sessionId, chat]));
 			const approvals: unknown[] = [];
 			for (const task of tasks) {
@@ -1298,7 +1312,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				// 任务行上的小角标：消息是按父会话排空的，所以按会话给。
 				unreadBySession: await inboxCounts(),
 				decisions: await listDecisionViews({ status: 'pending', limit: 50 }),
-				plans: await listPlanViews({ limit: 20 }),
+				totals,
+				plans,
 				approvals,
 				limits: HUB_LIMITS,
 			});

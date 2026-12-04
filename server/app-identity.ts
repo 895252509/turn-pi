@@ -1,0 +1,68 @@
+/**
+ * 进程身份：启动时刻 / pid / 启动时读到的代码身份（清单 #18）。
+ *
+ * 为什么需要：K10（`node --watch` 丢 inotify watch，改过几次的文件静默失去监听）没有便宜的根治办法，
+ * 但**判断成本**可以降下来。以前要回答「新代码在跑吗」必须 `ss -lptnH 'sport = :44100'` + `ps -o lstart -p <pid>`，
+ * 而「合并了 + `/api/health` 200」会被当成「新代码在跑」——这两件事根本不是一回事。
+ *
+ * 取值全部在**模块加载时读一次**（进程启动的那一刻）：`/api/health` 每次请求现读就成了「现状」，
+ * 那就证明不了「这个进程是什么时候起来的、起来时是哪份代码」。
+ *
+ * 硬约束（与清单 #17 同一条红线）：**没测到写 `null` + `error`，不写空串、不猜**。
+ * 不是 git 仓库 / git 不可用 / 命令超时，都只是「读不到」，不是「没有 commit」。
+ */
+import { execFileSync } from 'node:child_process';
+import { REPO_ROOT } from './paths.ts';
+
+/** 代码身份：哪一份源码在跑。`dirty` 有值 = 工作树当时有未提交改动（commit 不足以唯一标识）。 */
+export interface CodeIdentity {
+	/** 启动时 `HEAD` 的短 sha；读不到就是 `null`（不是空串）。 */
+	commit: string | null;
+	/** 启动时 `HEAD` 在哪个分支（游离头时是 `HEAD`）。 */
+	branch: string | null;
+	/** 启动时工作树是否脏；读不到就是 `null`。 */
+	dirty: boolean | null;
+	/** 读不到时带上原因（日志 / 排查都要）；读到了就不出现。 */
+	error?: string;
+}
+
+/** `git -C <root> …`：失败抛出去，由调用方决定「读不到」怎么表示。 */
+function gitSync(root: string, args: string[]): string {
+	return execFileSync('git', ['-C', root, ...args], {
+		encoding: 'utf8',
+		timeout: 5000,
+		stdio: ['ignore', 'pipe', 'pipe'],
+		env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+	}).trim();
+}
+
+/**
+ * 读一份代码身份。**读不到就是读不到**：三项全 `null` + `error` 原文，
+ * 不返回 `'unknown'` 之类的假值（那会让人以为测到了）。
+ */
+export function readCodeIdentity(root: string = REPO_ROOT): CodeIdentity {
+	try {
+		return {
+			commit: gitSync(root, ['rev-parse', '--short', 'HEAD']),
+			branch: gitSync(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
+			dirty: gitSync(root, ['status', '--porcelain']).length > 0,
+		};
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		const firstLine = message.split('\n').map((line) => line.trim()).filter(Boolean)[0] ?? '未知错误';
+		return { commit: null, branch: null, dirty: null, error: firstLine };
+	}
+}
+
+/** 进程启动的墙钟时刻（毫秒时间戳）：`now - uptime`，比「import 那一刻」更接近真实启动。 */
+export function processStartMs(now = Date.now(), uptimeSec = process.uptime()): number {
+	const uptimeMs = Number.isFinite(uptimeSec) && uptimeSec >= 0 ? uptimeSec * 1000 : 0;
+	return Math.round(now - uptimeMs);
+}
+
+/** 启动时刻（模块加载时定一次，之后是常量）：与 `pid` 一起判「进程换过没有」。 */
+export const STARTED_AT = processStartMs();
+/** 本进程 pid（health 里带上，方便与 `ps` / `ss` 对账）。 */
+export const PROCESS_PID = process.pid;
+/** 启动时读到的代码身份：之后不再重读（重读就成了「现在」，证明不了跑的是哪份代码）。 */
+export const CODE_IDENTITY = readCodeIdentity();

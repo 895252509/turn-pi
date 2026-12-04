@@ -17,7 +17,7 @@ import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
-import { planDerivedStatus, planNeedsClose, stepTaskIds } from './hub/plan-derive.ts';
+import { isStoppedStatus, planDerivedStatus, planNeedsClose, stepTaskIds } from './hub/plan-derive.ts';
 import type { PlanDerivedStatus, StepTaskIndex } from './hub/plan-derive.ts';
 import { blockedStepHints, hintFactOf } from './hub/plan-hints.ts';
 import {
@@ -902,21 +902,32 @@ function renderPlan(
 		// blocked 步：不给「为什么卡住 + 现在能做什么」，读的人只能自己翻任务历史（C）。
 		// 原因与出路全部来自事实（任务状态 + 任务里的原始 error / history reason / ref + 判断记录），
 		// 动作可用性由 `plan-hints.ts` 一处负责（终态不许提示 hub_send 之类的硬约束也在那里）。
+		const hintFacts = bound
+			.map((id) => tasks?.get(id))
+			.filter((item): item is Task => Boolean(item))
+			.map(hintFactOf);
+		const hintInput = {
+			planId: plan.id,
+			stepId: step.id,
+			judgment: judgment.state,
+			judgmentReason: judgment.last?.reason ?? null,
+			// 计划派生 blocked = 有 blocked 步且没有 running 步（`derivePlanStatus` 的 `&& !running`）。
+			planBlocked: derived.status === 'blocked',
+		};
 		if (effective?.status === 'blocked') {
-			const hintFacts = bound
-				.map((id) => tasks?.get(id))
-				.filter((item): item is Task => Boolean(item))
-				.map(hintFactOf);
-			for (const line of blockedStepHints({
-				planId: plan.id,
-				stepId: step.id,
-				tasks: hintFacts,
-				judgment: judgment.state,
-				judgmentReason: judgment.last?.reason ?? null,
-				// 计划派生 blocked = 有 blocked 步且没有 running 步（`derivePlanStatus` 的 `&& !running`）。
-				planBlocked: derived.status === 'blocked',
-			})) {
+			for (const line of blockedStepHints({ ...hintInput, tasks: hintFacts })) {
 				lines.push(`  ${line}`);
+			}
+		} else {
+			// 清单 #6：同一步里既有 running 又有 exhausted / interrupted 时，`deriveStepStatus` 先判 running，
+			// 于是派生值不是 blocked、上面那一支不会走——停住的那个任务一条出路都没有。
+			// 这里**不看派生状态**，直接按任务状态扫：只把「停住」的任务交给同一套话术（`plan-hints.ts`）。
+			const stopped = hintFacts.filter((fact) => isStoppedStatus(fact.status));
+			if (stopped.length) {
+				lines.push(`  停住的任务（这一步派生 ${effective?.status ?? step.status}，不是 blocked）：`);
+				for (const line of blockedStepHints({ ...hintInput, tasks: stopped })) {
+					lines.push(`  ${line}`);
+				}
 			}
 		}
 	}

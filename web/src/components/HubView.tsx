@@ -275,6 +275,14 @@ interface HubSnapshot {
 	unreadBySession?: Record<string, number>;
 	approvals: HubApproval[];
 	limits: Record<string, number>;
+	/**
+	 * 列表被截断时的读数（清单 #9）：`/api/hub` 只给最近 50 单 / 20 个计划，
+	 * 拿 `tasks.length` 当总数会把 224 单写成 50。旧后端没这个字段 → 回落到旧写法。
+	 */
+	totals?: {
+		tasks: { listed: number; total: number; truncated: boolean };
+		plans: { listed: number; total: number; truncated: boolean };
+	};
 }
 
 const PLAN_STATUS_LABELS: Record<string, string> = {
@@ -517,6 +525,13 @@ export function HubView() {
 	const pendingHint = loading ? HUB_LOADING_TEXT : '读取失败，见上方错误';
 	const decisions = snapshot?.decisions ?? [];
 	const plans = snapshot?.plans ?? [];
+	const totals = snapshot?.totals;
+	/** 列表标题旁的读数：被截断了就写「50 / 224 条（最近 50）」，没截断就写总数。 */
+	const listBadge = (page: { listed: number; total: number; truncated: boolean } | undefined, unit: string, fallback: string) => {
+		if (!page) return fallback;
+		if (!page.truncated) return `${page.total} ${unit}`;
+		return `${page.listed} / ${page.total} ${unit}（最近 ${page.listed}）`;
+	};
 	const planGroups = plans.reduce<Record<string, HubPlan[]>>((groups, plan) => {
 		(groups[plan.parentSessionId] ??= []).push(plan);
 		return groups;
@@ -812,7 +827,14 @@ export function HubView() {
 				>
 					<div className="hub-section-head">
 						<h2 id="hub-plans-title">计划</h2>
-						<span className="hub-muted">{!settled ? pendingHint : plans.length ? `${plans.length} 个计划` : '主脑还没建计划'}</span>
+						{/* 读没读到（清单 #8）优先于读数：没读到就不许报个数。读到过再走 #9 的总数 / 截断口径。 */}
+						<span className="hub-muted">
+							{!settled
+								? pendingHint
+								: plans.length || totals?.plans.truncated
+									? listBadge(totals?.plans, '个计划', `${plans.length} 个计划`)
+									: '主脑还没建计划'}
+						</span>
 					</div>
 					{plans.length ? (
 						Object.entries(planGroups).map(([sessionId, sessionPlans]) => (
@@ -1082,7 +1104,8 @@ export function HubView() {
 				<section className="hub-section" aria-labelledby="hub-tasks-title" style={{ display: tab === 'tasks' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-tasks-title">任务</h2>
-						<span className="hub-muted">{!settled ? pendingHint : `${tasks.length} 条`}</span>
+						{/* 同上：先分「读到没有」，再谈「一共多少 / 有没有截断」。 */}
+						<span className="hub-muted">{!settled ? pendingHint : listBadge(totals?.tasks, '条', `${tasks.length} 条`)}</span>
 					</div>
 					{tasks.length ? (
 						tasks.map((task) => {
