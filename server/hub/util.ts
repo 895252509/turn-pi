@@ -55,13 +55,72 @@ export interface ListPage {
 	listed: number;
 	/** 全体一共有多少条（不是这一页）。 */
 	total: number;
-	/** 还有没给的（`total > listed`）。 */
+	/** 还有没给的（`offset + listed < total`）；给了 offset 之后这就是「还有下一页」。 */
 	truncated: boolean;
+	/** 这一页从第几条开始（清单 #9 后半）：前端据此知道自己在第几页。 */
+	offset: number;
 }
 
-export function listPage(listed: number, total: number): ListPage {
+/**
+ * 一页的读数。`offset` 缺省 0，与「只给最近 N 条」的旧口径完全一致。
+ *
+ * `truncated` 必须按 `offset + listed < total` 算，不能只看 `listed < total`：
+ * 第 2 页（offset=50, listed=50, total=60）已经到底了，按旧写法会一直说「还有更多」。
+ */
+export function listPage(listed: number, total: number, offset = 0): ListPage {
 	const shown = Math.max(0, Math.floor(Number(listed) || 0));
+	const from = Math.max(0, Math.floor(Number(offset) || 0));
 	// 总数不可能比已经列出来的还少：口径打起来时按已列出的算，不虚报一个更小的「总数」。
 	const all = Math.max(shown, Math.floor(Number(total) || 0));
-	return { listed: shown, total: all, truncated: all > shown };
+	return { listed: shown, total: all, truncated: from + shown < all, offset: from };
+}
+
+/**
+ * 分页的默认页大小（`/api/hub` 首屏开销的唯一真相，清单 #9 后半）。
+ * 与旧实现一致：任务 50 / 计划 20——**默认值不动**，翻页靠显式参数。
+ */
+export const HUB_PAGE_DEFAULT = { tasks: 50, plans: 20 } as const;
+
+/**
+ * 单页硬上限（`?taskLimit=` / `?planLimit=` 超过就夹到这里）。
+ *
+ * 为什么是这个数：一页 200 单的响应体已经是几百 KB 量级（`taskView` 每单几十个字段），
+ * 再大就不是「分页」而是把整库塞进一个 HTTP 响应——浏览器和反代都吃不消。
+ * 计划更重（`planView` 带 steps / judgments / structureLog），所以计划的上限更低（100）。
+ * 要看得更多请用 `offset` 翻页，别把上限调大。
+ */
+export const HUB_PAGE_MAX = { tasks: 200, plans: 100 } as const;
+
+/**
+ * 读一个 HTTP 分页参数（`?taskLimit=` 等）。**收敛，不抛**：非法值不许变成 500。
+ *
+ *   - 缺省 / 空串 / 非数字（`abc` / `1.5.2`）/ 负值 / `Infinity` → `fallback`
+ *   - 超上限 → 夹到 `max`（要 500 就给 200，别悄悄退回 50——那会让人以为参数没生效）
+ *   - 小数 → 向下取整；`0` 是合法值（「只要计数，不要行」），原样返回
+ */
+export function pageParam(raw: string | null | undefined, fallback: number, max: number): number {
+	if (raw === null || raw === undefined) return fallback;
+	const text = raw.trim();
+	// 空串是 `?taskLimit=`：参数在、值没写，按缺省处理（不按 0）。
+	if (!text) return fallback;
+	const number = Number(text);
+	if (!Number.isFinite(number) || number < 0) return fallback;
+	return Math.min(Math.floor(number), max);
+}
+
+/**
+ * 存储层的 limit：缺省走 `fallback`；`0` 合法（返回空页，只要计数）；负值 / 非数字按 `fallback`。
+ * HTTP 那一层已经收敛过一次，这里是存储层自己的兜底（别的调用点也可能传脏值）。
+ */
+export function pageLimit(value: number | undefined, fallback: number): number {
+	if (value === undefined) return fallback;
+	const number = Math.floor(Number(value));
+	if (!Number.isFinite(number) || number < 0) return fallback;
+	return number;
+}
+
+/** 存储层的 offset：缺省 / 负值 / 非数字一律按 0（翻页读侧不许因为脏参数抛错）。 */
+export function pageOffset(value: number | undefined): number {
+	const number = Math.floor(Number(value));
+	return Number.isFinite(number) && number > 0 ? number : 0;
 }

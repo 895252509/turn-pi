@@ -18,7 +18,7 @@ import type { HubChat } from './contracts.ts';
 import { emitTask } from './task-view.ts';
 // 计时口径的唯一入口（清单 #2/#3/#12）：纯函数模块，metrics.ts 也 import 它，不成环。
 import { formatActiveMs } from './timer.ts';
-import { clip, hubError, isTaskId, newTaskId, positiveInt } from './util.ts';
+import { HUB_PAGE_DEFAULT, clip, hubError, isTaskId, newTaskId, pageLimit, pageOffset, positiveInt } from './util.ts';
 
 // 兼容旧的 import 面（spawn / budget / plan-tree / decisions-flow 都从这里取），
 // 实现只有 `timer.ts` 一份。
@@ -783,17 +783,25 @@ export async function getTask(id: string): Promise<Task | undefined> {
 
 export interface ListTasksOptions {
 	limit?: number;
+	/** 跳过前多少条（清单 #9 后半的翻页）：缺省 0；负值 / 非数字按 0 读，不抛。 */
+	offset?: number;
 	status?: TaskStatus;
 }
 
-/** 新的在前；`/api/hub` 默认只取最近 50 条。 */
+/**
+ * 新的在前；`/api/hub` 默认只取最近 50 条（`HUB_PAGE_DEFAULT.tasks`），翻页走 `offset`。
+ *
+ * 分页在**存储层**做（排序后 `slice(offset, offset + limit)`）：不让 HTTP 层拿
+ * `listTasks({limit: 100000})` 再自己切——那只是把「一次读全库」搬到内存里，翻页就白做了。
+ */
 export async function listTasks(options: ListTasksOptions = {}): Promise<Task[]> {
 	await ensureLoaded();
-	const limit = positiveInt(options.limit, 50);
+	const limit = pageLimit(options.limit, HUB_PAGE_DEFAULT.tasks);
+	const offset = pageOffset(options.offset);
 	return [...index!.values()]
 		.filter((task) => !options.status || task.status === options.status)
 		.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
-		.slice(0, limit);
+		.slice(offset, offset + limit);
 }
 
 /**
@@ -802,7 +810,7 @@ export async function listTasks(options: ListTasksOptions = {}): Promise<Task[]>
  * 为什么要单独一个函数：`listTasks` 默认只给最近 50 条，读侧拿 `tasks.length` 当总数就是假的
  * （部署态 224 单会写成 50）。计数与分页共用同一个过滤条件，但不共用 limit。
  */
-export async function countTasks(options: Omit<ListTasksOptions, 'limit'> = {}): Promise<number> {
+export async function countTasks(options: Omit<ListTasksOptions, 'limit' | 'offset'> = {}): Promise<number> {
 	await ensureLoaded();
 	let count = 0;
 	for (const task of index!.values()) {
