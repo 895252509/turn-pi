@@ -15,18 +15,19 @@
 - **重启**：`是` = 改了 `server/**`，合并后必须验进程启动时刻（见 `docs/hub-known-issues.md` 的 P12）；
   `否` = 只改 `web/src` 或文档，但前端改完仍要在 base 里 `npm run build:web`（P11）。
 - **归属**：`0.3.0` = 发布前该做；`roadmap:②` = 等到中期②（fork/merge、合并队列、hub-clean 单树粒度）；
+  `待定（预算线）` = 预算整条线，用户已明确「预算只提醒、不做阻塞」，相关决策全部等定口径（见下面「预算线（待定）」一节）；
   `不做` = 需要人先定口径或没有现场样本，这一版明确不碰。
-- **排序**：按「影响 × 频率 ÷ 成本」从高到低；`0.3.0` 的在前，`roadmap` / `不做` 的在后。
-- 上限 25 条，这里 23 条。凡是「理论上可能」但没在现场出现过的一律没写。
+- **排序**：按「影响 × 频率 ÷ 成本」从高到低；`0.3.0` 的在前，`待定` / `roadmap` / `不做` 的在后。
+- 上限 25 条，这里 23 条：`0.3.0` 18 条、`roadmap:②` 2 条、`待定（预算线）` 3 条（#1、#4、#23）。凡是「理论上可能」但没在现场出现过的一律没写。
 
 ## 总表
 
 | # | 维度 | 位置(file:line) | 问题 | 影响 | 成本 | 重启 | 归属 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 6 静默兜底 | `server/hub/spawn.ts:149`、`server/hub/budget.ts:73` | 计时 / 用量没测到时，两个预算维度都恒为「没超」：`usage.tokens ?? 0` 把「没测到」当 0，`activeMsOf` 也只加已结算的那一段 | 钩子没挂上（`timerAttached=false`）或会话从没给过 usage 的任务，硬预算开着也永远不会被停，而 `hub_status` 只是一行「计时未挂上」，没人被叫醒 | S | 是 | 0.3.0 |
+| 1 | 6 静默兜底 | `server/hub/spawn.ts:149`、`server/hub/budget.ts:71` | 「没测到」在两个预算维度上都不宣称越界：`usage.tokens ?? 0` 把「没测到」当 0（`server/hub/spawn.ts:149`），提醒路径却用 `tokens != null` 挡了一道（`server/hub/budget.ts:71`）；`activeMsOf` 也只加已结算 + 当前轮 | 钩子没挂上（`timerAttached=false`）或会话从没给过 usage 的任务，硬预算开着也不会被停，`hub_status` 只有一行「计时未挂上」；两条路径对「不知道」的答案不同，统一成哪种语义待定 | S | 是 | 待定（预算线） |
 | 2 | 1 状态语义 | `server/hub/decisions-flow.ts:610` | `计时=` 只有三档（未知 / 已挂上 / 未挂上），把「还没起跑」「第一轮正在跑、还没结算」「老任务没这个字段」「钩子没挂上」压进同一个「未知」 | 正在跑第一轮的任务被读成故障，读者会去查一个不存在的 bug；四态（未开始 / 计时中 / 已量到 / 未挂上）分不开 | S | 是 | 0.3.0 |
-| 3 | 1 状态语义 | `server/hub/decisions-flow.ts:603`、`server/hub/task-view.ts:76` | 「活动 / 已跑」只用盘上已结算的 `activeMs`，不含当前这一轮；而预算判定用的是 `activeMsOf`（含在飞） | 同一单两个数字：跑到 40 分钟的任务显示 0m / 上一轮的旧值，预算却按 40 分钟算；`web/src/components/HubView.tsx:1067` 同病 | S | 是 | 0.3.0 |
-| 4 | 2 known issues | `server/hub/budget.ts:299` | K2 未修：`hub_budget` 只认 `running` / `exhausted`，`blocked` 报 `E_STATE` 且不给出路 | 硬预算开着时 blocked 任务既不能加时也不能续跑，只能人工改盘；默认只记账所以平时看不出来 | S | 是 | 0.3.0 |
+| 3 | 1 状态语义 | `server/hub/decisions-flow.ts:603`、`server/hub/task-view.ts:76` | 「活动 / 已跑」只用盘上已结算的 `activeMs`，不含当前这一轮（当前这一轮记在 `turnStartedAt`，`server/hub/task-store.ts:196`） | 同一单两个数字：跑到 40 分钟的任务显示 0m / 上一轮的旧值，实际已跑 40 分钟；`web/src/components/HubView.tsx:1067` 同病 | S | 是 | 0.3.0 |
+| 4 | 2 known issues | `server/hub/budget.ts:299` | K2：`hub_budget` 只认 `running` / `exhausted`，`blocked` 报 `E_STATE`（`server/hub/budget.ts:298-299`），提高预算的通道对 blocked 没开 | 硬停模式（`PI_HUB_BUDGET_ENFORCE=1`）下 blocked 任务既不能加时也不能续跑，只能人工改盘；默认只记账，所以平时看不出来。通道怎么开待定 | S | 是 | 待定（预算线） |
 | 5 | 6 静默兜底 | `server/hub/task-store.ts:1010` | 重启对账把在飞的那一轮 `turnStartedAt` 直接清成 null，不标 `timerAttached=false`，也不留任何记录 | 每重启一次，`activeMs` 就少一段，界面上却仍写「已量到」；预算按时间判的任务被静默低估 | S | 是 | 0.3.0 |
 | 6 | 2 known issues | `server/hub-tools.ts:905`、`server/hub/plan-derive.ts:163` | 「今天明确没做」里的读侧缺口：`blockedStepHints` 只在步骤派生 `blocked` 时调用，同一步里既有 running 又有 exhausted / interrupted 时，running 优先 | 混合步里停住的任务一条出路都不显示；`plan-hints.ts` 里 exhausted / interrupted 的话术已经写好（`:118`、`:138`），只是没被调到 | M | 是 | 0.3.0 |
 | 7 | 6 静默兜底 | `web/src/lib/api.ts:10` | `res.json().catch(() => ({}))`：解析失败当成空对象，`res.ok` 为真就照常返回 | 200 但内容坏了（代理错误页 / 被截断）时页面拿到 `{}`，中枢整页变成「还没有任务」，没有任何错误提示 | S | 否 | 0.3.0 |
@@ -45,20 +46,43 @@
 | 20 | 3 契约漂移 | `server/mcp.ts:437`、`package.json:3` | 版本号两处真相：`package.json` 是 `0.2.0`，MCP 客户端名字里硬编码 `'0.2.0'`，`/api/health` 的 `appVersion` 取自前者 | 发版改一处不会同步另一处；用 `appVersion` 判断「部署的是不是新版」也不可靠 | S | 是 | 0.3.0 |
 | 21 | 2 known issues | `server/hub/spawn.ts:77`、`server/hub/spawn.ts:685` | K17 / K18 仍未实现：单卡恒 1（`PER_CARD_CAP = 1`）、`fork.from` 只允许 `base`，没有 fork 深度限制、没有 `retired`、没有合并回父卡 | 需要真并行时只有「换卡」或 `queue:true` 两条路；第三条出路（fork 临时卡）是设计上有、实现上没有 | L | 是 | roadmap:② |
 | 22 | 2 known issues | `scripts/hub-clean.mjs:140`、`server/index.ts:1743` | P6 巡检与「单树粒度」都没做：ticker 只有四个 job + 独立的 `worktree-gc`（默认 `dryRun`），`hub-clean` 只有 `--plan` / `--workspace` 两种模式 | 计划 done 之后还挂着的树没人扫、没人提醒；L1 那种「既无 planId 也无 taskId」的树两头都不在射程里 | M | 是 | roadmap:② |
-| 23 | 2 known issues | `server/hub/metrics.ts:130` | K1（班次没有轮次上限）与 K4（暂停 / 恢复没有上限）都还没修，`grep -rn resumeCount server/hub` 0 命中 | K1 是成本最大的一条，但阈值（「同类失败 ≥2 次或调用 >N 次」）要人先定；K4 至今没有现场样本 | L | 是 | 不做 |
+| 23 | 2 known issues | `server/hub/metrics.ts:130` | K1（班次没有轮次上限）与 K4（暂停 / 恢复没有上限）都没有阈值，`grep -rn resumeCount server/hub` 0 命中 | 阈值（「同类失败 ≥2 次或调用 >N 次」）是产品口径，要人定；K4 连「按什么量」都还没有现场样本 | L | 是 | 待定（预算线） |
+
+## 预算线（待定）
+
+用户 2026-12 的决定（原话）：「预算只提醒，不做阻塞，关于这条线上的问题都待定，包括超预算阻塞，以及预算申请的决策，以及提高预算的方法，这些全都待定。」
+
+所以这一版**不动**预算线：不改默认行为、不提修法、不排期。今天的行为是**设计意图，不是漏修**：`budgetEnforceEnabled()`（`server/hub/budget.ts:27-30`）每次现读 `PI_HUB_BUDGET_ENFORCE`，没设就是 `false`；sweep 里走到 `if (!budgetEnforceEnabled())` 只调 `noteBudgetOverrun` 记账并写一条 inbox，然后 `continue`——不动状态机、不 abort、不建卡（`server/hub/spawn.ts:1394-1396`，函数注释在 `:1413`）。
+
+待定的是五个决策。每个都写清「要定什么」和「今天是什么样」：
+
+| # | 待定决策 | 今天的现状 |
+| --- | --- | --- |
+| ① | **是否阻塞** | 默认只记账（`server/hub/spawn.ts:1394-1396`）；`PI_HUB_BUDGET_ENFORCE=1` / `true` 才硬停（`server/hub/budget.ts:27-30`）。 |
+| ② | **越界后做什么** | 硬停模式下 `exhaustTask` 把 `running` 推成 `exhausted`（`server/hub/budget.ts:152`、`:160`），随后 `ensureExhaustedDecision` 建一张决策卡（`server/hub/budget.ts:166`），选项是「加时 30 分钟 / 立刻收尾 / 放弃这个任务」（`server/hub/budget.ts:40-44`）；调用点在 `server/hub/spawn.ts:1403-1405`。这套要不要保留待定。 |
+| ③ | **提高预算的方法** | `budgetTask` 只认 `running` / `exhausted`，`blocked` 抛 `E_STATE`（`server/hub/budget.ts:298-299`）；也就是说 blocked 的任务今天没有加额度通道。通道怎么开待定。 |
+| ④ | **「没测到」怎么算** | 两条路径不一致：提醒路径 `budgetOverrun` 用 `tokens != null` 先挡一道（不知道就不宣称越界，`server/hub/budget.ts:71`）；强制路径 `isTaskOverBudget` 用 `usage.tokens ?? 0`（不知道就当 0，于是永远不超，`server/hub/spawn.ts:149`）。统一成哪种语义待定。 |
+| ⑤ | **轮次与恢复上限** | K1（班次没有轮次上限）/ K4（暂停 / 恢复没有上限）都还没有阈值：`grep -rn "resumeCount" server/hub` 0 命中，轮数唯一可量的字段是 `calls`（`server/hub/metrics.ts:130`）。阈值取多少、超了是拒绝恢复还是转 `blocked`，要人定。 |
+
+因此 #1 / #4 / #23 三条从 0.3.0 移出、归到这条线：逐条详述里保留现场事实与 `file:line`，但**不给修法**（用户要的是待定，不是方案）。
 
 ## 逐条详述
 
-### 1. 预算在「没测到」时静默放行（维度 6）
+### 1. 预算在「没测到」时的语义（维度 6）
 
-`isTaskOverBudget`（`server/hub/spawn.ts:149`）写的是 `(task.usage.tokens ?? 0) + extraTokens > maxTokens`：`tokens` 为 `null`（这一单没有可信数字）时按 0 算，于是「没测到」被读成「一 token 没花」。
-时间维度同一形态：`budgetOverrun` 的 `activeMs` 来自 `activeMsOf`（`server/hub/budget.ts:72`），而 `activeMsOf` 只加「已结算 + 当前轮」，钩子没挂上时两者都是 0。
+**状态：待定（预算线）。** 用户已明确「预算只提醒、不做阻塞」，本条不作为 0.3.0 修复项；待定内容是「没测到」到底算 0、算不可评估、还是按墙钟兜底。
 
-为什么算毛刺而不是设计：同一份代码在别的维度上已经明确不许这样——`usage.ts:76` 的 `unknownUsage` 注释就是「**不要**在这里填 0」，`metrics.ts:355` 也写了「`activeMs = 0` 是没测到，不进均值」。偏偏**判定侧**把它当 0 用了，于是「记账不可信」这件事只影响展示，不影响刹车。
+今天的三条事实（是待定的落点，不是漏修）：
 
-建议：把 `timerAttached === false` 或 `usage.tokens == null` 当成「预算不可评估」的显式状态——要么按墙钟兜底，要么落一条 `blocked` / 收件箱提示（机器可读的 `code`），别让任务在无预算状态下无限跑。
+- 强制路径 `isTaskOverBudget`（`server/hub/spawn.ts:149`）写的是 `(task.usage.tokens ?? 0) + extraTokens > maxTokens`：`tokens` 为 `null`（这一单没有可信数字）时按 0 算。
+- 提醒路径 `budgetOverrun`（`server/hub/budget.ts:71`）先挡一道 `maxTokens > 0 && tokens != null`：不知道就不宣称越界。
+- 时间维度：`budgetOverrun` 的 `activeMs` 来自 `activeMsOf`（`server/hub/budget.ts:72`），而 `activeMsOf` 只加「已结算 + 当前轮」（`server/hub/task-store.ts:922`），钩子没挂上时两者都是 0。
 
-证据：`server/hub/spawn.ts:149`、`server/hub/budget.ts:72`、`server/hub/budget.ts:73`、`server/hub/task-store.ts:970`（`markTimerUnhooked`）、`server/hub/usage.ts:76`。
+两条路径对同一个「没测到」给了不同答案（当作 0 vs 不宣称越界），这就是「预算线（待定）」里的决策 ④。今天默认只记账，所以这个分歧只影响 `hub_status` 里的一句话，不改变任何任务的去向（`server/hub/spawn.ts:1394-1396`）。
+
+顺带一条展示侧的口径（同一类「没测到 ≠ 0」的规矩，不属于本条的待定范围）：`server/hub/usage.ts:76` 的 `unknownUsage` 注释写着「**不要**在这里填 0」，`server/hub/metrics.ts:355` 也写着「`activeMs = 0` 是没测到，不进均值」——展示侧守着这条规矩，判定侧没有。
+
+证据：`server/hub/spawn.ts:149`、`server/hub/budget.ts:71`、`server/hub/budget.ts:72`、`server/hub/budget.ts:73`、`server/hub/task-store.ts:922`、`server/hub/spawn.ts:1394`、`server/hub/usage.ts:76`、`server/hub/metrics.ts:355`。
 
 ### 2. `计时=` 把四态压成三档（维度 1）
 
@@ -78,21 +102,23 @@
 
 ### 3. 「活动 / 已跑」只算已结算的那一段（维度 1）
 
-`renderStatus`（`server/hub/decisions-flow.ts:603`）用 `task.activeMs`，`TaskView`（`server/hub/task-view.ts:76`）也直接下发 `task.activeMs ?? 0`。而 `activeMs` 的定义是**已结算**累计（`task-store.ts:194` 的注释，`settleTurn` 才并入），当前这一轮记在 `turnStartedAt` 里。
+`renderStatus`（`server/hub/decisions-flow.ts:603`）用 `task.activeMs`，`TaskView`（`server/hub/task-view.ts:76`）也直接下发 `task.activeMs ?? 0`。而 `activeMs` 的定义是**已结算**累计（`server/hub/task-store.ts:193` 的注释；`settleTurn`（`server/hub/task-store.ts:942`）才把这一轮并进去），当前这一轮记在 `turnStartedAt` 里（`server/hub/task-store.ts:196`）。
 
-同一单的两个数字因此对不上：预算判定用 `activeMsOf`（`server/hub/budget.ts:72`、`server/hub/spawn.ts:143`，含在飞），展示用 `activeMs`（不含在飞）。一个任务跑到第 40 分钟、还没结算过，展示侧就是 0 或上一轮的旧值，而 60 分钟会真的触发 `exhausted`。前端 `web/src/components/HubView.tsx:1061` 的 `task.activeMs ?` 同病（0 时干脆不显示）。
+同一单的两个数字因此对不上：展示侧只有已结算的那一段，实际已跑的时长还要多出当前这一轮。一个任务跑到第 40 分钟、还没结算过，展示侧就是 0 或上一轮的旧值。前端 `web/src/components/HubView.tsx:1067` 的 `task.activeMs ?` 同病（0 时干脆不显示）。
 
 建议：展示侧也走 `activeMsOf(task, now)`（一处派生，两个视图共用），并把「<1m」显示成秒而不是四舍五入成 `0m`。
 
-证据：`server/hub/decisions-flow.ts:603`、`server/hub/task-view.ts:76`、`server/hub/budget.ts:72`、`server/hub/task-store.ts:922`（`activeMsOf`）。
+证据：`server/hub/decisions-flow.ts:603`、`server/hub/task-view.ts:76`、`server/hub/task-store.ts:193`、`server/hub/task-store.ts:196`、`server/hub/task-store.ts:942`（`settleTurn`）、`server/hub/task-store.ts:922`（`activeMsOf`）、`web/src/components/HubView.tsx:1067`。
 
-### 4. K2：`blocked` 任务没有加预算的通道（维度 2，known issues 未修）
+### 4. K2：`blocked` 任务的加预算通道（维度 2）
 
-`server/hub/budget.ts:299` 抛的是 `E_STATE 任务在 blocked，只有 running / exhausted 能调预算`。而 blocked 恰恰是「停下了、要继续得先有额度」的那一档：开着 `PI_HUB_BUDGET_ENFORCE` 时，`hub_send` 会被 `E_BUDGET` 拦住，`hub_budget` 又被上面这条拦，于是只剩人工改盘。
+**状态：待定（预算线）。** 用户已明确「预算只提醒、不做阻塞」，本条不作为 0.3.0 修复项；待定内容是「加预算的通道要不要对 `blocked` 开、开了之后任务回哪一档」。
 
-判：**0.3.0 该修**（成本 S）。范围只到「让 `hub_budget` 接受 blocked，并在回执里写清它把任务拉回了 running」，不动预算语义本体。注意默认 `PI_HUB_BUDGET_ENFORCE` 未开，所以这条只记账不改行为，回归里要显式打开开关造现场。
+事实：`server/hub/budget.ts:298-299` 是 `if (task.status !== 'running' && task.status !== 'exhausted') throw hubError('E_STATE', …只有 running / exhausted 能调预算)`。而 `blocked` 恰恰是「停下了、要继续得先有额度」的那一档：开着 `PI_HUB_BUDGET_ENFORCE` 时，`hub_send` 会被 `isTaskOverBudget`（`server/hub/spawn.ts:149`）的守卫拦成 `E_BUDGET`（`server/hub/spawn.ts:901`、`:903`），`hub_budget` 又被上面这条拦，于是只剩人工改盘。
 
-证据：`server/hub/budget.ts:299`、`server/hub/spawn.ts:149`（软预算拦 `hub_send`）、`docs/hub-known-issues.md:61`（K2 原文）。
+今天默认没开 `PI_HUB_BUDGET_ENFORCE`（`server/hub/budget.ts:27-30`），走的是「只记账」那条路（`server/hub/spawn.ts:1394-1396`），所以 `blocked` 任务不会因为缺这条通道而卡住——它也因此不阻塞 0.3.0。
+
+证据：`server/hub/budget.ts:298`、`server/hub/budget.ts:299`、`server/hub/budget.ts:27`、`server/hub/spawn.ts:149`、`server/hub/spawn.ts:901`、`server/hub/spawn.ts:903`、`docs/hub-known-issues.md:61`（K2 原文）。
 
 ### 5. 重启那一刀丢了时长，却仍写「已量到」（维度 6）
 
@@ -277,11 +303,11 @@ ticker 现在固定四个 job：决策过期、决策 aging、任务 aging、工
 
 证据：`scripts/hub-clean.mjs:140`、`server/index.ts:1743`、`server/index.ts:1754`、`server/worktree-gc.ts:106`。
 
-### 23. K1 / K4：需要人先定阈值（维度 2 → 不做）
+### 23. K1 / K4：轮次与恢复上限要人先定阈值（维度 2）
 
-K1（班次没有轮次上限）是 known issues 里「影响最大的一条」，但它的修法（「同类失败 ≥2 次或调用 >N 次就停下来报」）本质是**产品阈值**，而且要改引擎侧；轮数唯一可量的字段是 `MetricRow.calls`（`server/hub/metrics.ts:130`）。K4（暂停 / 恢复反复打转没有熔断）至今 `grep -rn "resumeCount" server/hub` 0 命中、也没有现场样本，属于「未验证」。
+**状态：待定（预算线）。** 用户已明确「预算只提醒、不做阻塞」，本条不作为 0.3.0 修复项；待定内容是阈值取多少（「同类失败 ≥2 次或调用 >N 次」），以及超了之后是拒绝恢复还是转 `blocked`。
 
-判：**0.3.0 不做**。理由不是「不重要」，而是这两条都要人先给口径（阈值取多少、超了是拒绝恢复还是转 blocked），代码侧再动只是把猜测写死。真要低成本缓解，可以在 `hub_status` 里把 `usage.calls` 一起显示出来（现在只显示 tokens），让主脑自己看得见轮数——那是一条 S 的读侧改动，不属于这条。
+事实：K1（班次没有轮次上限）要定的是一个**产品阈值**，不只是一个开关；轮数唯一可量的字段是 `MetricRow.calls`（`server/hub/metrics.ts:130`）。K4（暂停 / 恢复反复打转没有熔断）至今 `grep -rn "resumeCount" server/hub` 0 命中、也没有现场样本，连「按什么量」都还没定。
 
 证据：`server/hub/metrics.ts:130`、`docs/hub-known-issues.md:60`（K1）、`docs/hub-known-issues.md:63`（K4）。
 
@@ -291,7 +317,7 @@ K1（班次没有轮次上限）是 known issues 里「影响最大的一条」�
 
 ### 计量口径（`server/hub/usage.ts` 全文 + 三个数据源）
 
-`usageSnapshot()` / `unknownUsage()` / `breakdownSnapshot()` / `aggregateUsage()` 逐个读过：`total` 为 null 时四项一律 null，明细四项之和不等于 `total` 时整组降级为 null，聚合只加同一来源（`:204` 的 `known` 过滤掉了没测到的），`renderUsageGroup` 还把「未测到几单」写出来。K20 那套规矩在**展示侧**是守住的；第 1 条是唯一漏到判定侧的缺口（`isTaskOverBudget` 与 `usage.ts` 不共享判据）。
+`usageSnapshot()` / `unknownUsage()` / `breakdownSnapshot()` / `aggregateUsage()` 逐个读过：`total` 为 null 时四项一律 null，明细四项之和不等于 `total` 时整组降级为 null，聚合只加同一来源（`:204` 的 `known` 过滤掉了没测到的），`renderUsageGroup` 还把「未测到几单」写出来。K20 那套规矩在**展示侧**是守住的；判定侧（`isTaskOverBudget`）没有共享 `usage.ts` 的这条判据，那正是第 1 条待定的语义分歧。
 
 ### 状态机与迁移（`server/hub/task-store.ts`）
 
@@ -346,4 +372,11 @@ grep -rn "ignoreDefaultArgs" web/scripts
 
 # 第 23 条：K4 仍然没有计数
 grep -rn "resumeCount" server/hub
+
+# 「预算线（待定）」一节：五个决策的今日现状
+sed -n '27,30p' server/hub/budget.ts      # budgetEnforceEnabled：默认 false
+sed -n '71p' server/hub/budget.ts         # 提醒路径：tokens != null
+sed -n '40,44p' server/hub/budget.ts      # 「加时 / 收尾 / 放弃」三选项
+sed -n '298,299p' server/hub/budget.ts    # blocked 报 E_STATE
+sed -n '1394,1396p' server/hub/spawn.ts   # 只记账分支
 ```
