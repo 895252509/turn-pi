@@ -12,9 +12,13 @@
  *      答了就续跑）/ paused（安全点冻结，可恢复）/ reported（已交卷待验收：归档会把它藏起来）。
  *
  * **只拦，不给一键出路**（用户 2026-12 的决定）：归档只是一个 UI 标记，一次误点会把同事正在跑的活
- * 藏起来甚至中止；拦截就是结论 —— 用户自己回任务卡去取消 / 验收，处理完再来归档。
+ * 藏起来甚至中止；拦截就是结论。两种会话的归属不同：
+ *   - 手动会话（没有 hub 任务）：设什么可处理的东西，等它跑完 / 队列空了就行；
+ *   - 班次会话（挂着 hub 任务）：会话状态由中枢的任务状态决定，责任在主脑——
+ *     它先用 `hub_accept` / `hub_cancel` 处理任务，任务落地后归档自然 200。
  * 所以 409 body 里**没有 `hint`**，前端也不渲染「取消任务 / 验收后归档」按钮：
- * 被拦时按钮置灰、文案就是这里的 `error`（一句指路说明，不带可执行动作）。
+ * 被拦时按钮置灰、文案就是这里的 `error`（说清原因与责任，不带可执行动作）。
+ * 归档入口永远**不**替用户或主脑改任务状态（只读任务状态）。
  *
  * 放在 `chat/` 而不是 `hub/`：判定只吃「忙不忙 / 队列几条 / 任务 id + 状态」这三个事实，
  * 不 import hub 的状态机（那会绕出 chat ⇄ hub 的环）；`status` 保持 string，
@@ -92,9 +96,9 @@ export function archiveBlock(input: {
 	const task = input.task;
 	if (task && (ARCHIVE_BLOCKING_TASK_STATUSES as readonly string[]).includes(task.status)) {
 		const statusHint = TASK_STATUS_HINTS[task.status] ?? task.status;
-		// 只给指路说明（回任务卡去取消 / 验收），不含任何可执行动作：按钮已按用户决定取消。
+		// 班次会话：点明归属（责任在主脑），归档入口不替任何人改任务状态。
 		return {
-			error: `会话还挂着任务 ${task.id}（${statusHint}），先取消或验收后再归档`,
+			error: `这是班次会话（任务 ${task.id}，${statusHint}），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档`,
 			reason: 'task',
 			task: { id: task.id, status: task.status },
 		};

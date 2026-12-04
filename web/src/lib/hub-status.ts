@@ -169,7 +169,7 @@ export const ARCHIVE_BLOCKING_TASK_STATUSES: readonly string[] = ['running', 'wa
 /**
  * 禁归档的原因（null = 本地看没有拦路的事实，交给服务端最终判）。
  *
- * 文案要与服务端的 `archiveBlock.error` 同口径：**说清下一步**（回任务卡取消 / 验收），
+ * 文案要与服务端的 `archiveBlock.error` 同口径：**说清原因与归属**（班次会话由中枢的任务状态决定），
  * 不是只说「不能归档」；但只是一个说明，**不带按钮 / 不自动重试**。
  */
 export function archiveBlockedHint(input: {
@@ -180,7 +180,7 @@ export function archiveBlockedHint(input: {
 	if (input.busy) return '这一轮还在运行，结束或取消任务后再归档';
 	const status = String(input.taskStatus ?? '');
 	if (!ARCHIVE_BLOCKING_TASK_STATUSES.includes(status)) return null;
-	if (status === 'paused') return '会话有已暂停的任务（可恢复），先取消任务再归档';
-	if (status === 'reported') return '会话有已交卷的任务，先验收（或取消）再归档';
-	return `会话还挂着${statusLabel(status)}任务，结束或取消任务后再归档`;
+	if (status === 'paused') return '这是班次会话（任务已暂停，可恢复），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档';
+	if (status === 'reported') return '这是班次会话（任务已交卷待验收），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档';
+	return `这是班次会话（任务${statusLabel(status)}），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档`;
 }

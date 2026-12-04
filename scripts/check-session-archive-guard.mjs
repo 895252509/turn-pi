@@ -17,6 +17,8 @@
  * 「取消任务 / 验收后归档」按钮（按钮置灰、文案就是服务端的 `error`）。本脚本把这条决定钉死：
  * 任务档各状态**一律不带 `hint`**、HTTP 409 body **不含 `hint`**、前端源码里**不再出现**
  * `runArchiveOutlet` / `hint.action` / `session-outlet` 这类出路驱动。
+ * 两种会话归属不同：班次会话（有 taskId）的文案要点名任务 id + 「中枢 / 主脑」，
+ * 手动会话（与 busy / 队列两档）只说原因，不得出现中枢 / 主脑 / 任务 id（⑤c 反向对照）。
  *
  * 断言分三层，缺一层就会「假绿」：
  *   A. 判定纯函数 `server/chat/archive-guard.ts` 的 `archiveBlock`（各状态用例 + 无 hint + 顺序）；
@@ -140,6 +142,31 @@ await ok('⑤b 只有拦截，没有出路：任务档一律不带 hint（用户
 		assert.ok(block, `${status} 必须拦`);
 		assert.equal('hint' in block, false, `${status} 的 409 body 不许带可执行出路（hint）`);
 		assert.equal(block.hint, undefined, `${status} 不许下发取消 / 验收按钮`);
+	}
+});
+
+await ok('⑤c 归属不同：有 task 的 409 说「中枢 / 主脑 + 任务 id」；busy / 队列不说', () => {
+	// 班次会话：责任在主脑，文案必须点明归属与具体任务。
+	for (const status of ['running', 'waiting', 'paused', 'reported']) {
+		const id = `t-owner-${status}`;
+		const block = guard.archiveBlock({ task: { id, status } });
+		assert.ok(block, `${status} 必须拦`);
+		assert.ok(block.error.includes(id), `${status} 的文案要点名是哪个任务：${block.error}`);
+		assert.match(block.error, /中枢/, `班次会话要说状态由中枢的任务状态决定：${block.error}`);
+		assert.match(block.error, /主脑/, `班次会话要说处理责任在主脑：${block.error}`);
+	}
+	// 手动会话（以及 busy / 队列这两档）不走任务归属：不能出现中枢 / 主脑 / 任务 id。
+	const manual = [
+		{ busy: true },
+		{ busy: true, task: { id: 't-busy-0', status: 'running' } },
+		{ queue: { steering: ['a'], followUp: ['b'] } },
+		{ queue: { steering: ['a'], followUp: [] }, task: { id: 't-queue-0', status: 'paused' } },
+	];
+	for (const input of manual) {
+		const block = guard.archiveBlock(input);
+		assert.ok(block, `${JSON.stringify(input)} 必须拦`);
+		assert.doesNotMatch(block.error, /中枢|主脑/, `这一档不说归属、只说原因：${block.error}`);
+		assert.doesNotMatch(block.error, /t-[a-z0-9]/, `这一档不提任务 id：${block.error}`);
 	}
 });
 
@@ -403,7 +430,8 @@ try {
 		assert.equal(out.body.reason, 'task', out.text);
 		assert.deepEqual(out.body.task, { id: 't-fixture-paused', status: 'paused' }, out.text);
 		assert.match(out.body.error, /已暂停/, `409 的原因要说明任务状态：${out.text}`);
-		assert.match(out.body.error, /取消或验收/, `error 可以指路（文字），但不带按钮：${out.text}`);
+		assert.match(out.body.error, /中枢/, `班次会话要说状态由中枢决定：${out.text}`);
+		assert.ok(out.body.error.includes('t-fixture-paused'), `文案要点名任务 id：${out.text}`);
 		assert.equal('hint' in out.body, false, `409 body 不许带 hint：${out.text}`);
 		assert.equal(existsSync(marker(fixture.paused)), false, '命中时 marker 一次都不许写');
 		assert.deepEqual(archivedOnDisk().filter((name) => name.includes(fixture.paused)), [], 'archive 目录里没有该会话');
@@ -415,6 +443,8 @@ try {
 		assert.ok(row, '列表里要有 paused 夹具会话');
 		assert.equal(row.archiveBlock?.reason, 'task', JSON.stringify(row.archiveBlock));
 		assert.deepEqual(row.archiveBlock?.task, { id: 't-fixture-paused', status: 'paused' });
+		assert.match(row.archiveBlock?.error ?? '', /中枢/, '列表行也要点明归属（班次会话由中枢决定）');
+		assert.ok((row.archiveBlock?.error ?? '').includes('t-fixture-paused'), '列表行要点名任务 id');
 		assert.equal('hint' in (row.archiveBlock ?? {}), false, '列表行不许下发出路');
 		const free = rows.find((item) => item.id === fixture.free);
 		assert.equal(free?.archiveBlock ?? null, null, '可归档的会话不该带拦截信息');
@@ -425,6 +455,7 @@ try {
 		assert.equal(out.status, 409, out.text);
 		assert.equal(out.body.reason, 'task', out.text);
 		assert.deepEqual(out.body.task, { id: 't-fixture-waiting', status: 'waiting' }, out.text);
+		assert.match(out.body.error, /中枢/, `waiting 也要说归属：${out.text}`);
 		assert.equal('hint' in out.body, false, `409 body 不许带 hint：${out.text}`);
 		assert.equal(existsSync(marker(fixture.waiting)), false, '命中时 marker 一次都不许写');
 	});
