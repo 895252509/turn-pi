@@ -43,6 +43,16 @@ export type TaskStatusLookup = Map<string, string>;
 const RUNNING = new Set(['queued', 'running', 'waiting', 'closing']);
 /** 停住了：等决策 / 等加时 / 被重启打断 / 被暂停冻结。都算 blocked，不是 done。 */
 const STOPPED = new Set(['blocked', 'exhausted', 'interrupted', 'paused']);
+/**
+ * 「停住」的唯一口径（派生 `blocked` 的来源）。
+ *
+ * 导出的理由：读侧提示（`hub-tools.ts` 的 `hub_plan read`）要在**派生不是 blocked** 的步里
+ * 也认出停住的任务（清单 #6：同一步里既有 running 又有 exhausted / interrupted 时，
+ * `deriveStepStatus` 先判 running，提示就一条都出不来）。两处各写一份 Set 迟早对不上。
+ */
+export function isStoppedStatus(status: string): boolean {
+	return STOPPED.has(status);
+}
 /** 终态且没做成。 */
 const FAILED = new Set(['cancelled', 'failed']);
 

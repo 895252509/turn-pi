@@ -241,7 +241,14 @@ await ok('② 派进去后 read 也一致：该步派生 running、计划派生 
 	);
 	const text = await readText(plan.id);
 	assert.match(text, /- \[记录 pending \/ 派生 running[^\]]*\] develop /, text);
-	assert.doesNotMatch(text, /卡住原因/, '步不在 blocked 上了，就不该再出「卡住原因」');
+	// #6 起语义变了：这一步派生 running，但里面那个 blocked 任务**仍然停着** —— 读侧照样给它出路，
+	// 所以「有没有卡住原因」不再是判据。要守的是「别把这一步说成 blocked」这一层：
+	// 步头不许出现「派生 blocked」，计划级那条「派新任务解锁」也不许出现。
+	assert.doesNotMatch(text, /派生 blocked/, '步不在 blocked 上了，就不该再说这一步派生 blocked');
+	assert.doesNotMatch(text, /计划派生 blocked 且没有 running 步/, '计划已经不 blocked，就不该给「派新任务解锁」那条');
+	// 混合步（清单 #6）：停住的那个任务必须看得到原因 + 出路。
+	assert.match(text, /停住的任务（这一步派生 running，不是 blocked）/, `混合步里的 blocked 任务仍要有出路：\n${text}`);
+	assert.match(text, /卡住原因：任务 t-[\w-]+ 处于 blocked/, '停住的那个任务原因照旧从事实里读');
 	// 出去的路真的写在这里：这一步现在在跑，计划就不该再显示阻塞结局。
 	assert.match(text, /计划 .*· 记录 blocked \/ 派生 active/, text);
 	cleanup(stuck.id);
@@ -460,6 +467,55 @@ await ok('⑨ hub_plan read：interrupted 已交卷的真实任务，出路指�
 	assert.match(text, /hub_accept task=t-[\w-]+/, text);
 	assert.ok(!text.includes('hub_send'), `已交卷的 interrupted 不许提示 hub_send：\n${text}`);
 	cleanup(task.id);
+});
+
+await ok('⑩ 混合步（running + exhausted/interrupted）：派生 running 时也要给停住的任务出路', async () => {
+	// 清单 #6：`deriveStepStatus` 先判 running，于是「同一步里一个还在跑、另一个已经 exhausted / interrupted」
+	// 派生 running，提示一条都不出。话术早就在 `plan-hints.ts` 里，缺的是入口。
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '混合步也要给出路', delivery: 'shared' });
+	const running = await taskAt(plan.id, 'develop', 'running');
+	const burned = await taskAt(plan.id, 'develop', 'exhausted', 'token 预算用尽（200000/200000）');
+	const broken = await taskAt(plan.id, 'develop', 'interrupted', 'process-restart');
+	const before = await planStore.getPlan(plan.id);
+	const facts = await planStore.planTaskFacts(before);
+	const derived = derive.planDerivedStatus(before, facts.statuses, facts.stepIds);
+	assert.equal(derived.steps.get('develop').status, 'running', '夹具：同一步里 running 优先');
+	assert.equal(
+		[...derived.steps.values()].some((item) => item.status === 'blocked'),
+		false,
+		'夹具：这一步派生 running，所以一个 blocked 步都没有（修前提示全被跳过）',
+	);
+	const text = await readText(plan.id);
+	// 修前：`blockedStepHints` 只在派生 blocked 时调用 → 下面每一条都不出现。
+	assert.match(text, /停住的任务（这一步派生 running，不是 blocked）/, text);
+	assert.match(text, new RegExp(`卡住原因：任务 ${burned.id} 处于 exhausted（原始记录：token 预算用尽`), text);
+	assert.match(text, new RegExp(`先用 hub_budget task=${burned.id} addTokens=…`), text);
+	assert.match(text, new RegExp(`卡住原因：任务 ${broken.id} 处于 interrupted（原始记录：process-restart）`), text);
+	assert.match(text, new RegExp(`hub_send task=${broken.id} text=… 续跑`), text);
+	// 还活着的任务不是「停住」：running 的那一条不许出现在提示里（提示只跟停住的任务走）。
+	assert.doesNotMatch(text, new RegExp(`${running.id} 处于 running`), `在跑的任务不该进「停住」提示：\n${text}`);
+	// 计划没派生 blocked，计划级「直接派新任务」那条不该出现（它的前提是「没有 running 步」）。
+	assert.doesNotMatch(text, /计划派生 blocked 且没有 running 步/, text);
+	await cleanup(running.id);
+	await cleanup(burned.id);
+	await cleanup(broken.id);
+});
+
+await ok('⑩ 混合步（running + 已交卷的 interrupted）：出路是验收，不是发话', async () => {
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '混合步里的已交卷任务', delivery: 'shared' });
+	const running = await taskAt(plan.id, 'develop', 'running');
+	const broken = await taskAt(plan.id, 'develop', 'interrupted', 'process-restart');
+	await taskStore.patchTask(broken.id, {
+		result: { outcome: 'done', did: '交付了什么：报告已经在手上', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	const text = await readText(plan.id);
+	assert.match(text, /停住的任务（这一步派生 running，不是 blocked）/, text);
+	assert.match(text, /已经交过卷/, text);
+	assert.match(text, new RegExp(`hub_accept task=${broken.id}`), text);
+	// 反向：已交卷的 interrupted 不许提示 hub_send（续跑会清掉报告）。
+	assert.doesNotMatch(text, /hub_send/, `已交卷的混合步不许提示 hub_send：\n${text}`);
+	await cleanup(running.id);
+	await cleanup(broken.id);
 });
 
 rmSync(sandbox, { recursive: true, force: true });
