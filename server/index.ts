@@ -82,7 +82,7 @@ import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, startHubTicker, 
 import { runClosing } from './hub/closing.ts';
 import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim } from './hub/task-store.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
-import { listPage } from './hub/util.ts';
+import { HUB_PAGE_DEFAULT, HUB_PAGE_MAX, listPage, pageParam } from './hub/util.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
@@ -1285,13 +1285,21 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 		}
 
 		if (req.method === 'GET' && path === '/api/hub') {
-			const tasks = await listTasks({ limit: 50 });
-			const plans = await listPlanViews({ limit: 20 });
 			// 清单 #9：只给最近 50 单 / 20 个计划时，读侧会把 `length` 当总数（部署态真实 224 / 89）。
 			// 总数与截断标记一起下发，前后端用同一份口径；默认 limit **不动**（一次吐 224 单是另一个问题）。
+			// 后端翻页（#9 后半）：`?taskLimit=&taskOffset=&planLimit=&planOffset=`，默认仍是 50 / 20。
+			// 非法值（NaN / 负 / 空串）收敛到默认，超上限夹到 `HUB_PAGE_MAX`：**不许 500**，也不许
+			// 悄悄退成 0（那在界面上就是「一单都没有」）。
+			const taskLimit = pageParam(url.searchParams.get('taskLimit'), HUB_PAGE_DEFAULT.tasks, HUB_PAGE_MAX.tasks);
+			const taskOffset = pageParam(url.searchParams.get('taskOffset'), 0, Number.MAX_SAFE_INTEGER);
+			const planLimit = pageParam(url.searchParams.get('planLimit'), HUB_PAGE_DEFAULT.plans, HUB_PAGE_MAX.plans);
+			const planOffset = pageParam(url.searchParams.get('planOffset'), 0, Number.MAX_SAFE_INTEGER);
+			const tasks = await listTasks({ limit: taskLimit, offset: taskOffset });
+			const plans = await listPlanViews({ limit: planLimit, offset: planOffset });
+			// `listed` 是**这一页**给了多少（不是总数）；`offset` 一起下发，前端才知道自己在第几页。
 			const totals = {
-				tasks: listPage(tasks.length, await countTasks()),
-				plans: listPage(plans.length, await countPlans()),
+				tasks: listPage(tasks.length, await countTasks(), taskOffset),
+				plans: listPage(plans.length, await countPlans(), planOffset),
 			};
 			const live = new Map(chats.all().map((chat) => [chat.sessionId, chat]));
 			const approvals: unknown[] = [];

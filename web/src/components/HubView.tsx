@@ -7,6 +7,16 @@ import { Input } from '@/components/ui/input';
 import { api } from '@/lib/api';
 import { elapsed, formatDuration } from '@/lib/hub-time';
 import {
+	HUB_PAGE_DEFAULT,
+	HUB_PAGE_MAX,
+	hasMore,
+	loadedBadge,
+	mergeById,
+	nextLoaded,
+	pageWindows,
+} from '@/lib/hub-paging';
+import type { HubListPage } from '@/lib/hub-paging';
+import {
 	HUB_LOADING_TEXT,
 	canCancelTask,
 	canResumeTask,
@@ -276,12 +286,12 @@ interface HubSnapshot {
 	approvals: HubApproval[];
 	limits: Record<string, number>;
 	/**
-	 * 列表被截断时的读数（清单 #9）：`/api/hub` 只给最近 50 单 / 20 个计划，
-	 * 拿 `tasks.length` 当总数会把 224 单写成 50。旧后端没这个字段 → 回落到旧写法。
+	 * 列表读数（清单 #9）：`listed` = 这一页给了多少、`total` = 一共多少、`offset` = 从第几条开始。
+	 * 旧后端没这个字段 → 读数写「共 —」，**不写 0**。
 	 */
 	totals?: {
-		tasks: { listed: number; total: number; truncated: boolean };
-		plans: { listed: number; total: number; truncated: boolean };
+		tasks: HubListPage;
+		plans: HubListPage;
 	};
 }
 
@@ -440,6 +450,57 @@ function acceptanceMeta(acceptance: HubStepAcceptance | undefined): string | nul
 	return at ? `${by} · ${at}` : by;
 }
 
+/** `/api/hub` 的分页查询串：一个页窗 = 一次请求。 */
+function hubWindowUrl(tasks: { offset: number; limit: number }, plans: { offset: number; limit: number }): string {
+	return `/api/hub?taskLimit=${tasks.limit}&taskOffset=${tasks.offset}&planLimit=${plans.limit}&planOffset=${plans.offset}`;
+}
+
+/**
+ * 合并多页之后的读数：`listed` 必须是**界面上真有的行数**（不是某一页的条数），
+ * `offset` 归 0（合并后的窗口从第 0 条开始），`truncated` = 合并完还有更多。
+ * 服务端没给 `total`（旧后端 / 字段缺失）时整段返回 undefined：标题写「共 —」，不编 0。
+ */
+function mergedTotals(
+	totals: HubSnapshot['totals'],
+	tasks: number,
+	plans: number,
+): HubSnapshot['totals'] {
+	const merge = (page: HubListPage | undefined, listed: number): HubListPage | null => {
+		if (!page) return null;
+		const total = Number(page.total);
+		if (!Number.isFinite(total) || total < 0) return null;
+		return { listed, total: Math.max(listed, total), truncated: listed < total, offset: 0 };
+	};
+	const mergedTasks = merge(totals?.tasks, tasks);
+	const mergedPlans = merge(totals?.plans, plans);
+	return mergedTasks && mergedPlans ? { tasks: mergedTasks, plans: mergedPlans } : undefined;
+}
+
+/**
+ * 按「已加载多少行」拉一份快照（清单 #9 后半）。
+ *
+ * 为什么不一次要 `?taskLimit=<已加载>`：服务端单页有硬上限（任务 200 / 计划 100），
+ * 超出的部分会被夹掉——翻到底就永远差那几行，必须按 `offset` 分窗取。
+ * `tasks` / `plans` 一律走 `mergeById`：页窗之间会因为新插入的行而重叠，`concat` 会出重影。
+ * 首屏（50 / 20）只发一个请求，开销与改动前一样。
+ */
+async function fetchHub(wanted: { tasks: number; plans: number }): Promise<HubSnapshot> {
+	const empty = { offset: 0, limit: 0 };
+	const taskWindows = pageWindows(wanted.tasks, HUB_PAGE_MAX.tasks);
+	const planWindows = pageWindows(wanted.plans, HUB_PAGE_MAX.plans);
+	const rounds = Math.max(taskWindows.length, planWindows.length);
+	// 第一个页窗的那份快照提供 agents / decisions / unread 等「与分页无关」的字段。
+	const first = await api<HubSnapshot>(hubWindowUrl(taskWindows[0] ?? empty, planWindows[0] ?? empty));
+	let tasks = mergeById([], first.tasks ?? []);
+	let plans = mergeById([], first.plans ?? []);
+	for (let index = 1; index < rounds; index += 1) {
+		const page = await api<HubSnapshot>(hubWindowUrl(taskWindows[index] ?? empty, planWindows[index] ?? empty));
+		tasks = mergeById(tasks, page.tasks ?? []);
+		plans = mergeById(plans, page.plans ?? []);
+	}
+	return { ...first, tasks, plans, totals: mergedTotals(first.totals, tasks.length, plans.length) };
+}
+
 /**
  * 中枢面板：团队 / 任务 / 收件箱。
  *
@@ -456,20 +517,47 @@ export function HubView() {
 	/** 任务 / 计划 / 团队 / 决策 / 收件箱分 tab，别把五块内容堆成一列。 */
 	const [tab, setTab] = useState<'tasks' | 'plans' | 'team' | 'decisions' | 'inbox'>('tasks');
 	const mounted = useRef(true);
+	/**
+	 * 已加载条数（清单 #9 后半）：`/api/hub` 是整包快照，每 10 秒轮询 + SSE 都会整套替换。
+	 * 所以「翻到第几页」不能只存在快照里（下次刷新就掉回 50）——放在 ref 里，
+	 * 每次 refresh 都按它**重新请求**整个已加载窗口；那些行也就跟着一起刷新，不会是陈旧副本。
+	 */
+	const loadedRef = useRef({ tasks: HUB_PAGE_DEFAULT.tasks, plans: HUB_PAGE_DEFAULT.plans });
+	/** 请求序号：晚到的旧请求不许把已经翻到的页盖回第一页（"已加载"只增不减）。 */
+	const requestSeq = useRef(0);
 	const showToast = useStore((s) => s.showToast);
 	const openSession = useStore((s) => s.openSession);
 	const setView = useStore((s) => s.setView);
 
 	const refresh = useCallback(async () => {
+		const seq = ++requestSeq.current;
 		try {
-			const next = await api<HubSnapshot>('/api/hub');
-			if (!mounted.current) return;
+			const next = await fetchHub(loadedRef.current);
+			if (!mounted.current || seq !== requestSeq.current) return;
 			setSnapshot(next);
 			setError(null);
 		} catch (failure) {
 			if (mounted.current) setError(failure instanceof Error ? failure.message : String(failure));
 		}
 	}, []);
+
+	/**
+	 * 「加载更多」：把本地已加载条数加一页，然后整包重拉。
+	 * 不拼接两次响应里的行（重拉已经把整段窗口带回来了），因此不会因为两次请求重叠而出重影；
+	 * 多页窗口的合并去重在 `fetchHub` + `mergeById` 里做。
+	 * 已加载条数是 ref，轮询 / SSE 刷新都按它取，**不会被冲回 50 / 20**。
+	 */
+	const loadMore = async (kind: 'tasks' | 'plans') => {
+		const target = nextLoaded(loadedRef.current[kind], snapshot?.totals?.[kind], HUB_PAGE_DEFAULT[kind]);
+		if (target <= loadedRef.current[kind]) return;
+		setBusyId(`more-${kind}`);
+		loadedRef.current = { ...loadedRef.current, [kind]: target };
+		try {
+			await refresh();
+		} finally {
+			setBusyId(null);
+		}
+	};
 
 	useEffect(() => {
 		mounted.current = true;
@@ -526,12 +614,6 @@ export function HubView() {
 	const decisions = snapshot?.decisions ?? [];
 	const plans = snapshot?.plans ?? [];
 	const totals = snapshot?.totals;
-	/** 列表标题旁的读数：被截断了就写「50 / 224 条（最近 50）」，没截断就写总数。 */
-	const listBadge = (page: { listed: number; total: number; truncated: boolean } | undefined, unit: string, fallback: string) => {
-		if (!page) return fallback;
-		if (!page.truncated) return `${page.total} ${unit}`;
-		return `${page.listed} / ${page.total} ${unit}（最近 ${page.listed}）`;
-	};
 	const planGroups = plans.reduce<Record<string, HubPlan[]>>((groups, plan) => {
 		(groups[plan.parentSessionId] ??= []).push(plan);
 		return groups;
@@ -832,7 +914,7 @@ export function HubView() {
 							{!settled
 								? pendingHint
 								: plans.length || totals?.plans.truncated
-									? listBadge(totals?.plans, '个计划', `${plans.length} 个计划`)
+									? loadedBadge(totals?.plans, plans.length, '个计划')
 									: '主脑还没建计划'}
 						</span>
 					</div>
@@ -1099,13 +1181,26 @@ export function HubView() {
 					) : settled ? (
 						<div className="hub-empty">还没有计划。主脑派活前会建一张，之后每个步骤的进展都回写到这里。</div>
 					) : null}
+					{/* 清单 #9 后半：还有没加载的就给一个入口；到底了（listed + offset >= total）按钮自己消失。 */}
+					{settled && hasMore(totals?.plans, plans.length) ? (
+						<div className="hub-actions">
+							<Button
+								variant="unstyled"
+								className="ghost"
+								disabled={busyId === 'more-plans'}
+								onClick={() => void loadMore('plans')}
+							>
+								{busyId === 'more-plans' ? '加载中…' : '加载更多计划'}
+							</Button>
+						</div>
+					) : null}
 				</section>
 
 				<section className="hub-section" aria-labelledby="hub-tasks-title" style={{ display: tab === 'tasks' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-tasks-title">任务</h2>
 						{/* 同上：先分「读到没有」，再谈「一共多少 / 有没有截断」。 */}
-						<span className="hub-muted">{!settled ? pendingHint : listBadge(totals?.tasks, '条', `${tasks.length} 条`)}</span>
+						<span className="hub-muted">{!settled ? pendingHint : loadedBadge(totals?.tasks, tasks.length, '条')}</span>
 					</div>
 					{tasks.length ? (
 						tasks.map((task) => {
@@ -1182,6 +1277,19 @@ export function HubView() {
 						})
 					) : settled ? (
 						<div className="hub-empty">还没有任务。在主脑对话里让它派活，这里就会出现。</div>
+					) : null}
+					{/* 同上：翻到底就不再显示（不用置灰——置灰的按钮让人一直想点）。 */}
+					{settled && hasMore(totals?.tasks, tasks.length) ? (
+						<div className="hub-actions">
+							<Button
+								variant="unstyled"
+								className="ghost"
+								disabled={busyId === 'more-tasks'}
+								onClick={() => void loadMore('tasks')}
+							>
+								{busyId === 'more-tasks' ? '加载中…' : '加载更多任务'}
+							</Button>
+						</div>
 					) : null}
 				</section>
 

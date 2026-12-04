@@ -33,7 +33,7 @@ import {
 	resourceErrorText,
 } from './plan-resources.ts';
 import type { PlanCleanupSnapshot } from './plan-resources.ts';
-import { clip, hubError, isPlanId, isTaskId, newPlanId, positiveInt } from './util.ts';
+import { HUB_PAGE_DEFAULT, clip, hubError, isPlanId, isTaskId, newPlanId, pageLimit, pageOffset, positiveInt } from './util.ts';
 
 export type PlanDelivery = 'git' | 'shared';
 export type PlanStatus = 'active' | 'done' | 'blocked' | 'cancelled';
@@ -1336,23 +1336,29 @@ export async function getPlan(id: string): Promise<HubPlan | undefined> {
 export interface ListPlansOptions {
 	parentSessionId?: string;
 	limit?: number;
+	/** 跳过前多少个计划（清单 #9 后半的翻页）：缺省 0；负值 / 非数字按 0 读，不抛。 */
+	offset?: number;
 }
 
-/** 新的在前；计划多的时候 Hub 只取最近 20 个。 */
+/**
+ * 新的在前；计划多的时候 Hub 只取最近 20 个（`HUB_PAGE_DEFAULT.plans`），翻页走 `offset`。
+ * 分页与 `listTasks` 一样放在存储层：排序后直接 `slice`，不把全量交给调用方再切。
+ */
 export async function listPlans(options: ListPlansOptions = {}): Promise<HubPlan[]> {
 	await ensurePlansLoaded();
-	const limit = positiveInt(options.limit, 20);
+	const limit = pageLimit(options.limit, HUB_PAGE_DEFAULT.plans);
+	const offset = pageOffset(options.offset);
 	return [...index!.values()]
 		.filter((plan) => !options.parentSessionId || plan.parentSessionId === options.parentSessionId)
 		.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || b.id.localeCompare(a.id))
-		.slice(0, limit);
+		.slice(offset, offset + limit);
 }
 
 /**
  * 全体计数（与 `listPlans` 同过滤口径，但**不截断**）：`/api/hub` 的「一共多少」用它（清单 #9）。
  * 计划列表默认只给最近 20 个，读侧拿 `plans.length` 当总数会把 89 个计划写成 20 个。
  */
-export async function countPlans(options: Omit<ListPlansOptions, 'limit'> = {}): Promise<number> {
+export async function countPlans(options: Omit<ListPlansOptions, 'limit' | 'offset'> = {}): Promise<number> {
 	await ensurePlansLoaded();
 	let count = 0;
 	for (const plan of index!.values()) {
