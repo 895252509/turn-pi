@@ -6,6 +6,19 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { api } from '@/lib/api';
 import { elapsed, formatDuration } from '@/lib/hub-time';
+import {
+	HUB_LOADING_TEXT,
+	canCancelTask,
+	canResumeTask,
+	decisionBatchCounts,
+	decisionBatchHeadline,
+	decisionBatchPartialNote,
+	hubLoadState,
+	inboxEntryCount,
+	statusHint,
+	statusLabel,
+	waitingLabel,
+} from '@/lib/hub-status';
 import { useStore } from '@/lib/store';
 
 /** `/api/hub` 的形状；字段与 server/hub.ts 的 TaskView / RosterEntry 对齐。 */
@@ -25,6 +38,11 @@ interface HubTask {
 	error: string | null;
 	busy: boolean;
 	approvalPending: boolean;
+	/**
+	 * 停在哪、为什么停、该谁动（0.3.0 清单 #10）：服务端 `TaskView.waitingOn` 早就下发了，
+	 * 前端以前从不消费。旧后端没有这个字段 → 缺省 `undefined`（不渲染，而不是渲染成「没在等」）。
+	 */
+	waitingOn?: { kind: string; ref?: string | null; owner?: string | null; since?: number | null } | null;
 	/**
 	 * 真正在跑的累计时长（P3-1）：服务端 `activeMsOf` 的口径（已结算 + 当前在飞这一轮），
 	 * 与预算判定同源；0/缺省 = 还没跑过。
@@ -259,21 +277,6 @@ interface HubSnapshot {
 	limits: Record<string, number>;
 }
 
-const STATUS_LABELS: Record<string, string> = {
-	queued: '排队',
-	running: '在跑',
-	waiting: '等决策',
-	blocked: '等决定',
-	// 预算用尽：等人选「加时 / 收尾 / 放弃」，不是失败。
-	exhausted: '预算用尽',
-	reported: '待验收',
-	closing: '收尾中',
-	done: '完成',
-	failed: '失败',
-	cancelled: '已取消',
-	interrupted: '已中断',
-};
-
 const PLAN_STATUS_LABELS: Record<string, string> = {
 	active: '进行中',
 	done: '完成',
@@ -347,6 +350,20 @@ function when(at: number): string {
 	if (ms < 3_600_000) return `${Math.round(ms / 60_000)} 分钟前`;
 	if (ms < 86_400_000) return `${Math.round(ms / 3_600_000)} 小时前`;
 	return new Date(at).toISOString().slice(0, 10);
+}
+
+/**
+ * 任务行上的「在等谁、等了多久」（清单 #10）：`waitingOn` 由服务端下发，以前前端从不消费。
+ * 旧后端没有这个字段（`undefined`）或没在等（`null`）→ 返回 null，整行不渲染。
+ */
+function waitingLine(waiting: HubTask['waitingOn'], now = Date.now()): string | null {
+	const label = waitingLabel(waiting);
+	if (!label) return null;
+	const since = waiting?.since ?? null;
+	const waitedMs = since ? Math.max(0, now - since) : 0;
+	// 不足 1 分钟不说：这行每 10 秒刷一次，写「已等 3s」只是噪声。
+	const waited = waitedMs >= 60_000 ? ` · 已等 ${formatDuration(waitedMs)}` : '';
+	return `等${label}${waited}`;
 }
 
 /** 事实层一行：如「已结算 · 完成 1 / 取消 1」；没有投影（旧后端）返回 null。 */
@@ -487,7 +504,17 @@ export function HubView() {
 	const agents = snapshot?.agents ?? [];
 	const approvals = snapshot?.approvals ?? [];
 	const reported = tasks.filter((task) => task.outcome);
-	const unread = snapshot?.unread ?? 0;
+	/** `null` = 还没读到（不是 0）：首屏 / 请求失败时不把「不知道」画成「没有」。 */
+	const unread = snapshot?.unread ?? null;
+	/** 收件箱徽标 = 列表里真有的行数（清单 #13）。`unread` 是消息条数，不进这个数。 */
+	const inboxEntries = inboxEntryCount({ approvals, tasks: reported });
+	// 首屏三态（清单 #8）：`snapshot === null && !error` 是「还在读」，不是「没有任务」。
+	const loadState = hubLoadState(snapshot, error);
+	const loading = loadState === 'loading';
+	/** 拿到过快照才算「有结论」；首屏失败时不许把「不知道」画成「没有」。 */
+	const settled = snapshot !== null;
+	/** 还没结论时的头注：正在读 / 读取失败（错误条在顶部）。 */
+	const pendingHint = loading ? HUB_LOADING_TEXT : '读取失败，见上方错误';
 	const decisions = snapshot?.decisions ?? [];
 	const plans = snapshot?.plans ?? [];
 	const planGroups = plans.reduce<Record<string, HubPlan[]>>((groups, plan) => {
@@ -516,6 +543,8 @@ export function HubView() {
 				</header>
 
 				{error ? <div className="hub-error">{error}</div> : null}
+				{/* 首屏 / 刷新：快照还没到 ≠ 没有任务（清单 #8）；文案不与空状态共用。 */}
+				{loading ? <div className="hub-loading">{HUB_LOADING_TEXT}</div> : null}
 
 				<nav className="hub-tabs" role="tablist" aria-label="中枢分区">
 					{(
@@ -524,7 +553,8 @@ export function HubView() {
 							['plans', '计划', plans.length],
 							['team', '团队', agents.length],
 							['decisions', '决策', decisions.filter((item) => item.status === 'pending').length],
-							['inbox', '收件箱', unread],
+							// 与收件箱列表同一个口径（清单 #13）：数列表里的行，不数父会话里的未读消息。
+							['inbox', '收件箱', inboxEntries],
 						] as const
 					).map(([key, label, count]) => (
 						<button
@@ -544,12 +574,20 @@ export function HubView() {
 				<section className="hub-section" aria-labelledby="hub-inbox-title" style={{ display: tab === 'inbox' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-inbox-title">收件箱</h2>
-						{unread || approvals.length ? (
-							<span className="hub-badge">{unread + approvals.length}</span>
+						{!settled ? (
+							<span className="hub-muted">{pendingHint}</span>
+						) : inboxEntries ? (
+							<span className="hub-badge">{inboxEntries}</span>
 						) : (
 							<span className="hub-muted">没有待处理</span>
 						)}
 					</div>
+					{/* 未读消息不在这个列表里（它们属于父会话）：单独一句说清楚，不进徽标（清单 #13）。 */}
+					{unread ? (
+						<span className="hub-muted" title="这些是父会话里还没读的消息，不在下面这个列表里">
+							父会话还有 {unread} 条未读消息（在父会话里读）
+						</span>
+					) : null}
 					{approvals.map((approval) => (
 						<div className="hub-row hub-approval" key={approval.requestId}>
 							<div className="hub-row-main">
@@ -615,7 +653,7 @@ export function HubView() {
 								</div>
 							</div>
 						))
-					) : !approvals.length ? (
+					) : !approvals.length && settled ? (
 						<div className="hub-empty">子任务的结果会先落在这里；父会话下次发话时会自动带上。</div>
 					) : null}
 				</section>
@@ -623,7 +661,9 @@ export function HubView() {
 				<section className="hub-section" aria-labelledby="hub-decide-title" style={{ display: tab === 'decisions' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-decide-title">等你决定</h2>
-						{decisions.length ? (
+						{!settled ? (
+							<span className="hub-muted">{pendingHint}</span>
+						) : decisions.length ? (
 							<span className="hub-badge">{decisions.length}</span>
 						) : (
 							<span className="hub-muted">没有待答的决策</span>
@@ -631,7 +671,11 @@ export function HubView() {
 					</div>
 					{Object.entries(decisionBatches).map(([batchId, batch]) => {
 						const pending = batch.filter((item) => item.status === 'pending');
-						const answeredCount = batch.length - pending.length;
+						// 清单 #14：`/api/hub` 只给 pending，所以不许写「已答 x/N」（它恒为 0，还会随分母缩水）。
+						// 能算的只有「这次响应里还在等几题」：全部 pending 就直说「全部待答」。
+						const counts = decisionBatchCounts(batch);
+						const headline = decisionBatchHeadline(counts);
+						const partialNote = decisionBatchPartialNote(counts);
 						const target = batch[0].to === 'user' ? '等你拍板' : '等派活者';
 						const waited = pending.length ? Math.round((pending[0].waitedMs ?? 0) / 60_000) : 0;
 						const waitedLabel = pending.length && waited >= 1 ? ` · 已等 ${waited} 分钟` : '';
@@ -641,7 +685,7 @@ export function HubView() {
 									<div className="hub-decision-title">
 										<strong>{batch[0].from.agent || '执行者'}</strong>
 										<span className="hub-muted">
-											{batch.length > 1 ? `${batch.length} 题 · ${answeredCount}/${batch.length} 已答` : '1 题'} · {target}
+											{headline} · {target}
 										{waitedLabel}
 										</span>
 									</div>
@@ -710,7 +754,7 @@ export function HubView() {
 								<footer className="hub-decision-foot">
 									<span className="hub-muted">
 										{pending.length ? `${pending.length} 题待答` : '已全部答完'}
-										{answeredCount && batch[0].to === 'user' ? ' · 已提交的部分不会被重复发送' : ''}
+										{partialNote && batch[0].to === 'user' ? ` · ${partialNote}` : ''}
 									</span>
 									<div className="hub-actions">
 										<Button
@@ -768,7 +812,7 @@ export function HubView() {
 				>
 					<div className="hub-section-head">
 						<h2 id="hub-plans-title">计划</h2>
-						<span className="hub-muted">{plans.length ? `${plans.length} 个计划` : '主脑还没建计划'}</span>
+						<span className="hub-muted">{!settled ? pendingHint : plans.length ? `${plans.length} 个计划` : '主脑还没建计划'}</span>
 					</div>
 					{plans.length ? (
 						Object.entries(planGroups).map(([sessionId, sessionPlans]) => (
@@ -967,7 +1011,7 @@ export function HubView() {
 																				<code className="hub-decision-task">{id}</code>
 																				{linked ? (
 																					<span className="hub-muted">
-																						（{STATUS_LABELS[linked.status] ?? linked.status}）
+																						（{statusLabel(linked.status)}）
 																					</span>
 																				) : null}
 																				{linked?.sessionId ? (
@@ -1030,88 +1074,92 @@ export function HubView() {
 								})}
 							</div>
 						))
-					) : (
+					) : settled ? (
 						<div className="hub-empty">还没有计划。主脑派活前会建一张，之后每个步骤的进展都回写到这里。</div>
-					)}
+					) : null}
 				</section>
 
 				<section className="hub-section" aria-labelledby="hub-tasks-title" style={{ display: tab === 'tasks' ? undefined : 'none' }}>
 					<div className="hub-section-head">
 						<h2 id="hub-tasks-title">任务</h2>
-						<span className="hub-muted">{tasks.length} 条</span>
+						<span className="hub-muted">{!settled ? pendingHint : `${tasks.length} 条`}</span>
 					</div>
 					{tasks.length ? (
-						tasks.map((task) => (
-							<div className={`hub-row hub-task status-${task.status}`} key={task.id}>
-								<div className="hub-row-main">
-									<strong>
-										{task.title}
-										{unreadBySession[task.parent.sessionId] ? (
-											<span className="hub-badge" title="父会话还没读的消息">
-												{unreadBySession[task.parent.sessionId]}
+						tasks.map((task) => {
+							const waiting = waitingLine(task.waitingOn);
+							return (
+								<div className={`hub-row hub-task status-${task.status}`} key={task.id}>
+									<div className="hub-row-main">
+										<strong>
+											{task.title}
+											{unreadBySession[task.parent.sessionId] ? (
+												<span className="hub-badge" title="父会话还没读的消息">
+													{unreadBySession[task.parent.sessionId]}
+												</span>
+											) : null}
+										</strong>
+										<span className="hub-muted">
+											<span className={`hub-status status-${task.status}`} title={statusHint(task.status)}>
+												{statusLabel(task.status)}
+											</span>
+											{task.agent} · {elapsed(task)}
+											{task.usage.tokens != null ? ` · ${task.usage.tokens} tokens` : ''}
+											{task.busy ? ' · 生成中' : ''}
+											{task.approvalPending ? ' · 等审批' : ''}
+											{task.isolation?.mode === 'shared' ? ' · 共享目录' : ''}
+											{task.delivery ? ` · ${task.delivery === 'git' ? 'git' : 'shared'}/${PLAN_STEP_KIND_LABELS[task.stage ?? ''] ?? task.stage}` : ''}
+											{task.activeMs ? ` · 已跑 ${formatDuration(task.activeMs)}` : ''}
+											{task.rejects ? ` · 打回 ${task.rejects} 次` : ''}
+										</span>
+										{/* 清单 #10：服务端下发的「在等谁、为什么停」得真的出现在这一行上。 */}
+										{waiting ? <span className="hub-muted">{waiting}</span> : null}
+										{task.status === 'closing' && task.closing ? (
+											<span className="hub-muted">
+												收尾：{task.closing.step}
+												{task.closing.retries ? `（重试 ${task.closing.retries} 次）` : ''}
 											</span>
 										) : null}
-									</strong>
-									<span className="hub-muted">
-										<span className={`hub-status status-${task.status}`}>{STATUS_LABELS[task.status] ?? task.status}</span>
-										{task.agent} · {elapsed(task)}
-										{task.usage.tokens != null ? ` · ${task.usage.tokens} tokens` : ''}
-										{task.busy ? ' · 生成中' : ''}
-										{task.approvalPending ? ' · 等审批' : ''}
-										{task.isolation?.mode === 'shared' ? ' · 共享目录' : ''}
-										{task.delivery ? ` · ${task.delivery === 'git' ? 'git' : 'shared'}/${PLAN_STEP_KIND_LABELS[task.stage ?? ''] ?? task.stage}` : ''}
-										{task.activeMs ? ` · 已跑 ${formatDuration(task.activeMs)}` : ''}
-										{task.rejects ? ` · 打回 ${task.rejects} 次` : ''}
-									</span>
-									{task.status === 'closing' && task.closing ? (
-										<span className="hub-muted">
-											收尾：{task.closing.step}
-											{task.closing.retries ? `（重试 ${task.closing.retries} 次）` : ''}
-										</span>
-									) : null}
-									{task.status === 'queued' && task.isolation?.blockedBy ? (
-										<span className="hub-muted">排队：等 {task.isolation.blockedBy} 收尾</span>
-									) : null}
-									{task.isolation?.mode === 'shared' ? (
-										<span className="hub-muted">非 git 工作区：写任务一次一个（{task.isolation.reason}）</span>
-									) : null}
-									{task.error ? <span className="hub-error-text">{task.error}</span> : null}
+										{task.status === 'queued' && task.isolation?.blockedBy ? (
+											<span className="hub-muted">排队：等 {task.isolation.blockedBy} 收尾</span>
+										) : null}
+										{task.isolation?.mode === 'shared' ? (
+											<span className="hub-muted">非 git 工作区：写任务一次一个（{task.isolation.reason}）</span>
+										) : null}
+										{task.error ? <span className="hub-error-text">{task.error}</span> : null}
+									</div>
+									<div className="hub-actions">
+										{task.sessionId ? (
+											<Button variant="unstyled" className="ghost" onClick={() => void openSession(task.sessionId!)}>
+												打开会话
+											</Button>
+										) : null}
+										{canResumeTask(task) ? (
+											<Button
+												variant="unstyled"
+												className="primary"
+												disabled={busyId === task.id}
+												onClick={() => void act(task.id, () => api('/api/hub/resume', { id: task.id }), '已续跑')}
+											>
+												续跑
+											</Button>
+										) : null}
+										{canCancelTask(task.status) ? (
+											<Button
+												variant="unstyled"
+												className="ghost danger"
+												disabled={busyId === task.id}
+												onClick={() => void act(task.id, () => api('/api/hub/cancel', { id: task.id }), '已取消')}
+											>
+												取消
+											</Button>
+										) : null}
+									</div>
 								</div>
-								<div className="hub-actions">
-									{task.sessionId ? (
-										<Button variant="unstyled" className="ghost" onClick={() => void openSession(task.sessionId!)}>
-											打开会话
-										</Button>
-									) : null}
-									{(task.status === 'interrupted' || task.status === 'blocked') && task.sessionId ? (
-										<Button
-											variant="unstyled"
-											className="primary"
-											disabled={busyId === task.id}
-											onClick={() => void act(task.id, () => api('/api/hub/resume', { id: task.id }), '已续跑')}
-										>
-											续跑
-										</Button>
-									) : null}
-									{task.status === 'queued' ||
-									task.status === 'running' ||
-									task.status === 'waiting' ||
-									task.status === 'blocked' ? (
-										<Button
-											variant="unstyled"
-											className="ghost danger"
-											disabled={busyId === task.id}
-											onClick={() => void act(task.id, () => api('/api/hub/cancel', { id: task.id }), '已取消')}
-										>
-											取消
-										</Button>
-									) : null}
-								</div>
-							</div>
-						))
-					) : (
+							);
+						})
+					) : settled ? (
 						<div className="hub-empty">还没有任务。在主脑对话里让它派活，这里就会出现。</div>
-					)}
+					) : null}
 				</section>
 
 				<section className="hub-section" aria-labelledby="hub-team-title" style={{ display: tab === 'team' ? undefined : 'none' }}>
@@ -1139,9 +1187,9 @@ export function HubView() {
 								</div>
 							</div>
 						))
-					) : (
+					) : settled ? (
 						<div className="hub-empty">还没有岗位。先从 base fork 一个。</div>
-					)}
+					) : null}
 				</section>
 			</div>
 		</main>
