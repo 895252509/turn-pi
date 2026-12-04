@@ -26,13 +26,14 @@ import {
 	hubLoadState,
 	inboxEntryCount,
 	statusHint,
-	statusLabel,
 	waitingLabel,
 } from '@/lib/hub-status';
+import { debtLabel, debtTooltip } from '@/lib/hub-debt';
 import {
 	acceptanceTone,
 	planStatusTone,
 	stepProgressTone,
+	taskTone,
 	withTone,
 } from '@/lib/hub-tone';
 import { useStore } from '@/lib/store';
@@ -1195,13 +1196,22 @@ export function HubView() {
 																	任务：
 																	{taskIds.map((id, index) => {
 																		const linked = taskById.get(id);
+																		// 计划步骤上的任务：列表行可以只写 word，但 title 必须带全（等谁 + 下一步）。
+																		const linkedDebt = linked
+																			? debtLabel({
+																				status: linked.status,
+																				debt: linked.debt,
+																				exec: linked.exec,
+																				outcome: linked.final,
+																			})
+																			: null;
 																		return (
 																			<span className="hub-plan-step-task" key={`${id}-${index}`}>
 																				{index ? '、' : ''}
 																				<code className="hub-decision-task">{id}</code>
-																				{linked ? (
-																					<span className="hub-muted">
-																						（{statusLabel(linked.status)}）
+																				{linkedDebt ? (
+																					<span className="hub-muted" title={debtTooltip(linkedDebt)}>
+																						（{linkedDebt.word}{linkedDebt.who ? ` · ${linkedDebt.who}` : ''}）
 																					</span>
 																				) : null}
 																				{linked?.sessionId ? (
@@ -1291,6 +1301,15 @@ export function HubView() {
 					{tasks.length ? (
 						tasks.map((task) => {
 							const waiting = waitingLine(task.waitingOn);
+							// 「等谁」来自 fold 的 debt.owedBy（不是状态词）：缺字段时 label 就是未知，不猜。
+							const label = debtLabel({
+								status: task.status,
+								debt: task.debt,
+								exec: task.exec,
+								outcome: task.final,
+							});
+							// 列表行空间紧：徽标只写 word · who；title 里带全（含下一步）。
+							const labelTitle = [debtTooltip(label), statusHint(task.status)].filter(Boolean).join('；');
 							return (
 								<div className={`hub-row hub-task status-${task.status}`} key={task.id}>
 									<div className="hub-row-main">
@@ -1303,9 +1322,14 @@ export function HubView() {
 											) : null}
 										</strong>
 										<span className="hub-muted">
-											<span className={`hub-status status-${task.status}`} title={statusHint(task.status)}>
-												{statusLabel(task.status)}
+											<span className={withTone('hub-status', taskTone({ exec: task.exec, debt: task.debt, outcome: task.final }))} title={labelTitle}>
+												{label.word}
 											</span>
+											{label.who ? (
+												<span className="hub-status-who" title={labelTitle}>
+													· {label.who}
+												</span>
+											) : null}
 											{task.agent} · {elapsed(task)}
 											{task.usage.tokens != null ? ` · ${task.usage.tokens} tokens` : ''}
 											{task.busy ? ' · 生成中' : ''}

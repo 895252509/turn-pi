@@ -1226,6 +1226,10 @@ globalThis.fetch = async (url, options = {}) => {
 					endedAt: null,
 					usage: { tokens: 1234, calls: 3 },
 					outcome: null,
+					// fold 的投影：「在跑」的欠账是 executor 的 execute。
+					exec: 'running',
+					debt: { owedBy: 'executor', actions: ['execute'], since: now - 60_000 },
+					final: null,
 					error: null,
 					busy: true,
 					approvalPending: true,
@@ -1244,6 +1248,10 @@ globalThis.fetch = async (url, options = {}) => {
 					endedAt: null,
 					usage: { tokens: 42, calls: 1 },
 					outcome: null,
+					// 冻结：欠主脑一个 hub_send（徽标写「已暂停 · 等主脑恢复」）。
+					exec: 'frozen',
+					debt: { owedBy: 'main', actions: ['send'], since: now - 300_000 },
+					final: null,
 					error: null,
 					busy: false,
 					approvalPending: false,
@@ -1265,6 +1273,27 @@ globalThis.fetch = async (url, options = {}) => {
 					endedAt: now - 120_000,
 					usage: { tokens: 99, calls: 2 },
 					outcome: 'done',
+					exec: 'none',
+					debt: null,
+					final: 'done',
+					error: null,
+					busy: false,
+					approvalPending: false,
+				},
+				{
+					// 旧服务（没有 exec / debt / final）：状态词说 paused，但页面不许猜成「已暂停 · 等主脑恢复」。
+					id: 't-mock-legacy',
+					title: '旧服务留下的班次',
+					status: 'paused',
+					agent: 'agent-ci',
+					sessionId: 'sess-legacy',
+					parent: { sessionId: 'web-main', taskId: null },
+					depth: 1,
+					createdAt: now - 7_200_000,
+					startedAt: now - 7_200_000,
+					endedAt: null,
+					usage: { tokens: null, calls: 0 },
+					outcome: null,
 					error: null,
 					busy: false,
 					approvalPending: false,
@@ -3223,6 +3252,15 @@ assert(pausedRow !== null, '冻结中的班次单独一行');
 assert(pausedRow.textContent.includes('已暂停'), 'paused 显示中文「已暂停」（清单 #11）');
 assert(!/\bpaused\b/.test(pausedRow.textContent), '任务行不出现生英文 paused');
 assert(pausedRow.textContent.includes('等派活者决策'), 'waitingOn 说出在等谁（清单 #10）');
+assert(pausedRow.textContent.includes('等主脑恢复'), '「等谁」由 debt.owedBy 驱动（已暂停 · 等主脑恢复）');
+// 未知就显示未知：旧服务没有 exec / debt / final，状态词说 paused 也不许猜成「等主脑恢复」。
+const legacyRow = [...document.querySelectorAll('#module-hub .hub-task')].find((row) =>
+	row.textContent.includes('旧服务留下的班次'),
+);
+assert(legacyRow !== undefined, '没有 exec / debt / final 的任务也要渲染出一行');
+assert(legacyRow.textContent.includes('未知（无状态依据）'), '缺依据时显示未知（无状态依据）');
+assert(!legacyRow.textContent.includes('等主脑恢复'), '缺依据时不许猜「等主脑恢复」');
+assert(!legacyRow.textContent.includes('已暂停'), '缺依据时不许回落到状态词「已暂停」');
 assert(pausedRow.textContent.includes('已等 5m'), 'waitingOn 说出等了多久');
 assert(
 	[...pausedRow.querySelectorAll('button')].some((button) => button.textContent.includes('续跑')),

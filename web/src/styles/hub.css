@@ -143,46 +143,21 @@
 	padding: 2px 6px;
 }
 
-.hub-status.status-queued {
-	background: var(--panel-2);
+/*
+ * 「等谁」后缀（`debt.owedBy`）：状态词说了「停在哪」，这里说「该谁动手」。
+ * 只上文字色、不加底色——不是第三种语义，只是把 `who` 与状态词分开读；
+ * 颜色只是第二信号，文字本身（「等主脑恢复」/「等你答」）就能独立识别。
+ */
+.hub-status-who {
 	color: var(--muted);
-}
-
-.hub-status.status-waiting {
-	background: rgba(224, 175, 104, 0.16);
-	color: var(--warn);
-}
-
-.hub-status.status-running {
-	background: rgba(122, 162, 247, 0.16);
-	color: var(--accent);
-}
-
-.hub-status.status-blocked {
-	background: rgba(224, 175, 104, 0.16);
-	color: var(--warn);
-}
-
-/* 安全点冻结（清单 #11）：冻结不是失败，也不是在跑；只用手上已有的令牌。 */
-.hub-status.status-paused {
-	background: var(--panel-2);
-	color: var(--warn);
-}
-
-.hub-status.status-failed,
-.hub-status.status-interrupted {
-	background: rgba(247, 118, 142, 0.14);
-	color: var(--err);
-}
-
-.hub-status.status-done {
-	background: rgba(99, 214, 155, 0.16);
-	color: var(--ok);
+	font-size: 11px;
+	margin-right: 6px;
 }
 
 /*
  * 语义色类别（0.3.0 C）：状态 → 类别 → 令牌。映射只有一份，在 `web/src/lib/hub-tone.ts`
- * （纯函数 + 单测）；这里只负责把类别翻译成颜色。
+ * （纯函数 + 单测）；这里只负责把类别翻译成颜色。任务徽标读 `taskTone(exec / debt / outcome)`，
+ * 不再挂 `status-*` 的按词上色（未知状态就不会被类名染色）。
  *
  * 三条约束：
  *  1. 颜色不是唯一信号：标签文字 / 计数始终在，颜色只是第二层；

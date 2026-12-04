@@ -4,25 +4,45 @@
  * 为什么单独一个文件：这些判断要能被 `scripts/check-web-hub-ui.mjs` 直接 import 对数，
  * 而不是只能靠读 JSX 文本猜。**零依赖**：不 import 任何模块（node 22 剥类型后直接可跑）。
  *
- * 真相在服务端：`TaskStatus` 是 `server/hub/task-store.ts` 的那个联合类型。
- * 这里少一个值，页面上就会出现生英文的状态 —— 回归脚本会拿源码里的联合类型逐值比对。
+ * 真相在服务端：这 12 个名字是 fold 的**投影标签**（`server/hub/task-fold.ts` 的
+ * `TaskSituation`，`task-store.ts` 仍以旧名 `TaskStatus` 再导出一份），**不落盘**。
+ * 同一个词背后的语义可能在两个字段里不同：`debt`（欠谁什么）/ `exec`（执行态）/ `outcome`（落地）。
+ * 所以：
+ *  - **状态词只说「停在哪」，不说「该谁动手」**；「等谁」由 `debt.owedBy` 算
+ *    （`web/src/lib/hub-debt.ts` 的 `debtLabel`，任务徽标读它）；
+ *  - 页面不许按这里的词猜归属，也不许拿词当分支键（`scripts/check-web-hub-debt.mjs` 有反向断言）。
+ *
+ * 这里少一个值，页面上就会出现生英文的状态 —— 回归脚本会拿服务端的情形值域逐值比对。
  */
 
-/** 任务状态 → 中文标签：必须覆盖服务端 `TaskStatus` 的**全部**值。 */
+/**
+ * 情形（= 投影标签）→ 中文状态词：必须覆盖服务端 `TASK_SITUATIONS` 的**全部**值。
+ *
+ * 每个词**上面那一行**是它在 fold 里的形状（`server/hub/task-fold.ts` 的 `TASK_SITUATION_SHAPE`）；
+ * 那才是判断「谁该动手 / 下一步」的依据，状态词本身不是。
+ */
 export const TASK_STATUS_LABELS: Record<string, string> = {
+	// 等系统起会话：没有欠账（debt=null），也没人在跑（exec=none）。
 	queued: '排队',
+	// 干活的那班该动手：exec=running，debt.owedBy='executor'。
 	running: '在跑',
-	// 安全点冻结（P2d1）：会话与模型上下文都还在，等主脑 `hub_send` 恢复（清单 #11）。
+	// 安全点冻结（P2d1）：会话与上下文都还在，debt.owedBy='main' / actions=['send']，等 `hub_send`。
 	paused: '已暂停',
+	// 交棒中：debt.actions=['answer']；欠谁由事件定（计划/主脑 → main，用户决策 → user）。
 	waiting: '等决策',
+	// 挂住等外部：debt.owedBy 默认 'user'（actions 含 decide / fix），主脑侧问题时是 'main'。
 	blocked: '等决定',
-	// 预算用尽：等人选「加时 / 收尾 / 放弃」，不是失败。
+	// 预算烧完：exec=frozen，debt.owedBy='budget'，等人选「加时 / 收尾 / 放弃」，不是失败。
 	exhausted: '预算用尽',
+	// 已交卷待验收：debt.owedBy='main' / actions=['accept']（也不许归档，见 archiveBlockingTask）。
 	reported: '待验收',
+	// 验收通过、收尾流水线在跑：debt.owedBy='system' / actions=['merge'|'cleanup']。
 	closing: '收尾中',
+	// 落地：outcome 有值，debt=null（不欠任何人）。
 	done: '完成',
 	failed: '失败',
 	cancelled: '已取消',
+	// 会话丢了：debt.owedBy='system' / actions=['resume']，等系统自动续跑或补记账。
 	interrupted: '已中断',
 };
 
@@ -54,6 +74,9 @@ export interface HubWaitingOn {
 /**
  * `waitingOn` 的一句中文（清单 #10）：口径照 `server/hub/decisions-flow.ts` 的 `waitingWho`，
  * 但未知 kind 有兜底 —— 不能让「在等谁」这一格变成空白或生英文。
+ *
+ * 与 `hub-debt.ts` 的分工：`waitingOn` 是「为什么停」的细节（审批 / 队列 / 预算…），
+ * `debt.owedBy` 是「该谁动手」的归属（主脑 / 你 / 系统…）。两者都由服务端下发，不互相推导。
  */
 export function waitingLabel(waiting: HubWaitingOn | null | undefined): string | null {
 	if (!waiting) return null;
