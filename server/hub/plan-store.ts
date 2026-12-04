@@ -1348,6 +1348,20 @@ export async function listPlans(options: ListPlansOptions = {}): Promise<HubPlan
 		.slice(0, limit);
 }
 
+/**
+ * 全体计数（与 `listPlans` 同过滤口径，但**不截断**）：`/api/hub` 的「一共多少」用它（清单 #9）。
+ * 计划列表默认只给最近 20 个，读侧拿 `plans.length` 当总数会把 89 个计划写成 20 个。
+ */
+export async function countPlans(options: Omit<ListPlansOptions, 'limit'> = {}): Promise<number> {
+	await ensurePlansLoaded();
+	let count = 0;
+	for (const plan of index!.values()) {
+		if (options.parentSessionId && plan.parentSessionId !== options.parentSessionId) continue;
+		count += 1;
+	}
+	return count;
+}
+
 function recomputeStatus(plan: HubPlan): PlanStatus {
 	if (plan.status === 'cancelled') return 'cancelled';
 	const open = plan.steps.filter((step) => step.status !== 'done' && step.status !== 'skipped');

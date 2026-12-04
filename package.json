@@ -79,6 +79,7 @@
 		"check:hub-budget-negotiate": "node scripts/check-hub-budget-negotiate.mjs",
 		"check:hub-budget-account": "node scripts/check-hub-budget-account.mjs",
 		"check:hub-metrics": "node scripts/check-hub-metrics.mjs",
+		"check:hub-list-totals": "node scripts/check-hub-list-totals.mjs",
 		"check:hub-usage": "node scripts/check-hub-usage.mjs",
 		"check:closing-driver": "node scripts/check-closing-driver.mjs",
 		"check:worktree-merge": "node scripts/check-worktree-merge.mjs",

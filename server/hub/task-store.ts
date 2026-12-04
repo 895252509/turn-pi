@@ -797,6 +797,22 @@ export async function listTasks(options: ListTasksOptions = {}): Promise<Task[]>
 }
 
 /**
+ * 全体计数（与 `listTasks` 同过滤口径，但**不截断**）：`/api/hub` 的「一共多少」用它（清单 #9）。
+ *
+ * 为什么要单独一个函数：`listTasks` 默认只给最近 50 条，读侧拿 `tasks.length` 当总数就是假的
+ * （部署态 224 单会写成 50）。计数与分页共用同一个过滤条件，但不共用 limit。
+ */
+export async function countTasks(options: Omit<ListTasksOptions, 'limit'> = {}): Promise<number> {
+	await ensureLoaded();
+	let count = 0;
+	for (const task of index!.values()) {
+		if (options.status && task.status !== options.status) continue;
+		count += 1;
+	}
+	return count;
+}
+
+/**
  * 改状态。`patch` 不能覆盖 id / status / createdAt —— 那几个字段由状态机说了算。
  * 终态写 `endedAt`；回到 running（续跑）清掉 `endedAt`，任务重新算时间。
  *

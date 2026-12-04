@@ -42,3 +42,26 @@ export function positiveInt(value: unknown, fallback: number): number {
 	const number = Number(value);
 	return Number.isFinite(number) && number > 0 ? Math.floor(number) : fallback;
 }
+
+/**
+ * 一页列表的读数：给了多少 / 一共多少 / 是不是被截断了（清单 #9）。
+ *
+ * 为什么要有它：`listTasks` / `listPlans` 默认只给最近 N 条，读侧把 `length` 当总数就会写成
+ * 「50 条 / 20 个计划」（部署态真实是 224 / 89）。截断标记与总数走这一处，
+ * 服务端响应与前端标题用同一份算法——两边各算一次迟早对不上。
+ */
+export interface ListPage {
+	/** 这一页给了多少条。 */
+	listed: number;
+	/** 全体一共有多少条（不是这一页）。 */
+	total: number;
+	/** 还有没给的（`total > listed`）。 */
+	truncated: boolean;
+}
+
+export function listPage(listed: number, total: number): ListPage {
+	const shown = Math.max(0, Math.floor(Number(listed) || 0));
+	// 总数不可能比已经列出来的还少：口径打起来时按已列出的算，不虚报一个更小的「总数」。
+	const all = Math.max(shown, Math.floor(Number(total) || 0));
+	return { listed: shown, total: all, truncated: all > shown };
+}
