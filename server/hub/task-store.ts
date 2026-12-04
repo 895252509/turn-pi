@@ -40,7 +40,7 @@ import type {
 	TaskStage,
 	TaskView,
 } from './task-fold.ts';
-import { parseTaskEvents, serializeTaskEvent } from './task-format.ts';
+import { forbiddenPatchKeys, parseTaskEvents, serializeTaskEvent } from './task-format.ts';
 import { HUB_PAGE_DEFAULT, clip, hubError, isTaskId, newTaskId, pageLimit, pageOffset, positiveInt } from './util.ts';
 
 /* ------------------------------ 类型面（对外形状不变） ------------------------------ */
@@ -256,11 +256,29 @@ function storedOrThrow(id: string): StoredTask {
 }
 
 /**
+ * `patched` 的能力边界：**只收非语义的补充 / 修正**。
+ *
+ * 语义事实（`status` / `outcome` / `debt` / `exec` / `closed` / `closedAt` / `sessionId`）
+ * 写进来直接抛 `E_PATCH_FIELD`，**一行都不落盘**（不是写完再忽略：那样日志里会留假事实）。
+ * `result`（交卷正文）不在禁收列表里：它只补内容、不推情形，见 `task-format.ts` 的 `TASK_PATCH_FORBIDDEN`。
+ */
+function assertPatchWritable(fields: unknown): void {
+	const bad = forbiddenPatchKeys(fields);
+	if (bad.length) {
+		throw hubError(
+			'E_PATCH_FIELD',
+			`patched 不能写这些字段：${bad.join(' / ')}（语义事实只能由事件表达：情形走 started/froze/thawed/reported/closing/closed，会话归属走 started）`,
+		);
+	}
+}
+
+/**
  * 追加若干事件（**唯一写入口**）。
  *
- * 顺序：先把「现有 + 新事件」fold 一遍（判顺序、也算新视图）→ 通过才落盘 → 更新索引。
+ * 顺序：先校验 `patched` 的字段边界 + 把「现有 + 新事件」fold 一遍（判顺序、也算新视图）→
+ * 通过才落盘 → 更新索引。
  * 落盘是 `open('a') → write → fsync → close`：一行一条，永不重写已有行。
- * fold 说不认识这个顺序时抛 `E_TRANSITION`（写侧的老错误码；合并后的日志**没有**落盘）。
+ * 校验没过时抛 `E_PATCH_FIELD` / `E_TRANSITION`，**一行都不写**。
  */
 export async function appendTaskEvents(id: string, events: readonly TaskEvent[]): Promise<TaskView> {
 	await ensureLoaded();
@@ -268,6 +286,9 @@ export async function appendTaskEvents(id: string, events: readonly TaskEvent[])
 	if (!stored && events[0]?.kind !== 'created') throw hubError('E_NOT_FOUND', `任务不存在：${id}`);
 	if (!events.length) return storedOrThrow(id).view;
 	const candidate = [...(stored?.events ?? []), ...events];
+	for (const event of events) {
+		if (event.kind === 'patched') assertPatchWritable(event.fields);
+	}
 	let view: TaskView;
 	try {
 		view = foldTask(candidate);
@@ -336,11 +357,13 @@ export type TaskTransitionPatch = Partial<
 	>
 >;
 
-/** 写侧一律不接受的派生字段（`transition` 的补丁里混进来就直接丢掉，见上面注释）。 */
-const DERIVED_KEYS: readonly string[] = [
+/**
+ * 写侧一律「忽略」的派生字段：视图内部量（行号、时间戳、history），传进来也没有意义。
+ * 跟下面 `FORBIDDEN` 的区别：这些是「没意义」，它们是「不允许」——必须拒，不能静默落盘。
+ */
+const VIEW_ONLY_KEYS: readonly string[] = [
 	'v',
 	'id',
-	'status',
 	'createdAt',
 	'updatedAt',
 	'history',
@@ -349,9 +372,6 @@ const DERIVED_KEYS: readonly string[] = [
 	'pausedAt',
 	'events',
 	'why',
-	'debt',
-	'exec',
-	'outcome',
 ];
 
 /** 事件已经表达过的字段：不再重复写进 `patched`（否则同一件事两行）。 */
@@ -517,7 +537,7 @@ function leftoverPatch(
 		cacheWrite?: number | null;
 	};
 } {
-	const consumed = new Set<string>([...DERIVED_KEYS, ...(CONSUMED_BY_EVENT[event.kind] ?? [])]);
+	const consumed = new Set<string>([...VIEW_ONLY_KEYS, ...(CONSUMED_BY_EVENT[event.kind] ?? [])]);
 	const rest: TaskPatch = {};
 	let usage: ReturnType<typeof leftoverPatch>['usage'];
 	for (const [key, value] of Object.entries(patch)) {

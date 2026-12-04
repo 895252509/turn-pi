@@ -19,6 +19,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -467,6 +468,145 @@ await ok('E1 docs/hub-task-storage.md 在，且映射表与 TASK_SITUATION_SHAPE
 	for (const [status, shape] of Object.entries(fold.TASK_SITUATION_SHAPE)) {
 		const row = new RegExp(`\\|\\s*\`?${status}\`?\\s*\\|\\s*\`?${shape.exec}\`?\\s*\\|\\s*\`?${shape.owedBy ?? '—'}\`?\\s*\\|\\s*\`?${shape.outcome ?? '—'}\`?`);
 		assert.match(doc, row, `文档表格里 ${status} 那一行要跟 TASK_SITUATION_SHAPE 一致`);
+	}
+});
+
+/* ------------------------------ G. `patched` 的能力边界 ------------------------------ */
+
+/**
+ * `patched` 是「对已有事实的修正」通道，也是潜在的第二真相入口。
+ * 这一组守两件事：**能改什么**（只有非语义事实）、**写不进去时会不会留假事实**（拒收 + 无副作用）。
+ */
+const digest = (text) => createHash('md5').update(text).digest('hex');
+
+await ok('G1 允许的字段：patched 生效，且改不动情形', async () => {
+	const task = await store.createTask({ goal: '补事实', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
+	await store.transition(task.id, 'running', { sessionId: 's-g1' });
+	const before = linesOf(task.id).length;
+	await store.patchTask(task.id, {
+		error: 'process-restart',
+		timerAttached: false,
+		timerTracked: true,
+		budget: { maxMs: 60_000, maxTokens: 1_000 },
+		isolation: { mode: 'worktree', reason: 'g1', write: true },
+		startedAt: 1_234,
+	});
+	const view = await store.getTask(task.id);
+	assert.equal(view.error, 'process-restart', 'error 是事实，允许补');
+	assert.equal(view.timerAttached, false);
+	assert.equal(view.timerTracked, true);
+	assert.equal(view.budget.maxTokens, 1_000);
+	assert.equal(view.isolation.mode, 'worktree');
+	assert.equal(view.startedAt, 1_234);
+	assert.equal(linesOf(task.id).length, before + 1, '一条允许的补丁只多一行');
+	assert.equal(view.status, 'running', 'patched 不推情形（只有状态事件能改）');
+	assert.equal(view.exec, 'running');
+});
+
+await ok('G2 禁止的字段：追加被拒（E_PATCH_FIELD）且**无副作用**（行数 / md5 都不变）', async () => {
+	const task = await store.createTask({ goal: '禁字段', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
+	await store.transition(task.id, 'running', { sessionId: 's-g2' });
+	const before = readFileSync(fileOf(task.id), 'utf8');
+	const cases = [
+		['status', 'done'],
+		['outcome', 'done'],
+		['debt', null],
+		['exec', 'none'],
+		['sessionId', 's-evil'],
+		['closed', 'done'],
+		['closedAt', 1],
+	];
+	for (const [key, value] of cases) {
+		const error = await rejectionCode(() => store.patchTask(task.id, { [key]: value }), 'E_PATCH_FIELD');
+		assert.match(String(error.message), new RegExp(key), `${key} 的报错要点名这个字段：${error.message}`);
+	}
+	// 换一条路（直接 append）也一样被拦：唯一写入口就这一道关。
+	await rejectionCode(
+		() => store.appendTaskEvent(task.id, { kind: 'patched', at: Date.now(), by: 'system', fields: { status: 'done' } }),
+		'E_PATCH_FIELD',
+	);
+	assert.equal(linesOf(task.id).length, before.trimEnd().split('\n').length, '被拒的补丁不许多一行');
+	assert.equal(readFileSync(fileOf(task.id), 'utf8'), before, '被拒的补丁一个字节都不许落盘');
+	assert.equal(digest(readFileSync(fileOf(task.id), 'utf8')), digest(before), 'md5 不变（内容也没被改写）');
+	const after = await store.getTask(task.id);
+	assert.equal(after.status, 'running', '情形没被假事实带歪');
+	assert.equal(after.sessionId, 's-g2', '会话归属没被改');
+});
+
+await ok('G3 result（交卷正文）：可以补内容，但改不动情形（情形只认 reported / closed）', async () => {
+	const task = await store.createTask({ goal: '交卷正文', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
+	await store.transition(task.id, 'running', { sessionId: 's-g3' });
+	// 为什么要留这条口子：`exhausted + 正文` / `interrupted + 正文` 这两种真形态只能靠它补（迁移也是这么写）。
+	await store.patchTask(task.id, {
+		result: { outcome: 'done', did: '稿子在手上', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	const after = await store.getTask(task.id);
+	assert.equal(after.result.did, '稿子在手上', '正文补得进去（`hub_accept` / 读侧提示要读它）');
+	assert.equal(after.status, 'running', '正文不是交卷：情形仍由 reported / closed 事件推');
+	assert.equal(after.outcome, null, '落地结果没被正文带走');
+	assert.deepEqual(after.debt.actions, ['execute'], '欠账还是「干活」');
+	// 想改落地的，得走事件；写进 patched 会被拒（G2 已验）。
+	await rejectionCode(() => store.patchTask(task.id, { outcome: 'done' }), 'E_PATCH_FIELD');
+	assert.equal((await store.getTask(task.id)).status, 'running');
+});
+
+await ok('G4 反向断言：fold 里没有「fields.status/outcome/debt/exec 覆盖派生状态」的分支', () => {
+	const source = read('server/hub/task-fold.ts');
+	const at = source.indexOf('function applyPatch');
+	assert.ok(at > 0, '找不到 applyPatch');
+	const apply = source.slice(at, at + 3000);
+	for (const key of ['status', 'outcome', 'debt', 'exec', 'sessionId', 'closedAt']) {
+		assert.doesNotMatch(apply, new RegExp(`fields\\.${key}\\b`), `applyPatch 不该有 fields.${key} 这个分支`);
+	}
+	assert.equal(typeof format.forbiddenPatchKeys, 'function', '缺少 task-format 的 forbiddenPatchKeys（写侧边界）');
+	for (const key of ['status', 'outcome', 'debt', 'exec', 'sessionId', 'closed', 'closedAt']) {
+		assert.ok(format.TASK_PATCH_FORBIDDEN.includes(key), `TASK_PATCH_FORBIDDEN 要含 ${key}`);
+	}
+	assert.ok(!format.TASK_PATCH_FIELDS.includes('sessionId'), '白名单里不该再有 sessionId（它走 started 事件）');
+	// 就算有人手工把 status 写进日志，fold 也只认事件顺序：情形不变。
+	const view = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }),
+		{ kind: 'patched', at: 1_200, by: 'system', fields: { status: 'done', outcome: 'done', exec: 'none' } },
+	]);
+	assert.equal(view.status, 'running', 'patched 不许把 running 改成 done');
+	assert.equal(view.outcome, null, 'patched 不许写落地结果');
+	assert.equal(view.exec, 'running');
+	// 读侧也不把禁字段收进视图（不静默「收下有假事实」）。
+	assert.equal('status' in (format.normalizePatch({ status: 'done' }) ?? {}), false);
+});
+
+await ok('G5 读侧兼容：历史 migrated 行的 patched.result 仍读得出来（真语料 60 行）', () => {
+	const view = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }),
+		ev('reported', { did: '做了', how: '', pitfalls: [], tools: [], evidence: [] }, 1_200),
+		ev('closing', { stage: 'merge' }, 1_250),
+		ev('closed', { outcome: 'done' }, 1_300),
+		{
+			kind: 'patched',
+			at: 1_400,
+			by: 'migrated',
+			fields: { result: { outcome: 'done', did: '真的做了', how: '', pitfalls: [], tools: [], evidence: [] } },
+		},
+	]);
+	assert.equal(view.result.did, '真的做了', '历史行（迁移写进来的正文）仍要读出来');
+	assert.equal(view.status, 'done', '补记正文不改情形');
+});
+
+await ok('G6 文档：`patched` 的能力边界写清了（能改什么 / 谁写 / 被禁 / 为什么不是第二真相）', () => {
+	const doc = read('docs/hub-task-storage.md');
+	const at = doc.indexOf('`patched` 的能力边界');
+	assert.ok(at > 0, '文档要有「patched 的能力边界」一节');
+	const section = doc.slice(at, at + 4000);
+	assert.ok(Array.isArray(format.TASK_PATCH_FORBIDDEN), '缺少 task-format 的 TASK_PATCH_FORBIDDEN（写侧禁收列表）');
+	for (const key of format.TASK_PATCH_FORBIDDEN) {
+		assert.ok(section.includes(`\`${key}\``), `文档要点名被禁字段 \`${key}\``);
+	}
+	assert.ok(section.includes('E_PATCH_FIELD'), '文档要说清被禁字段会抛 E_PATCH_FIELD');
+	assert.ok(section.includes('applyPatch'), '文档要说清 fold 里没有改情形的分支');
+	for (const writer of ['`transition()`', '`patchTask()`', '`markReportNudged()`']) {
+		assert.ok(section.includes(writer), `文档要点名写入口 ${writer}`);
 	}
 });
 

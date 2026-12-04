@@ -104,24 +104,25 @@ await ok('终态任务：仍然有归属，但 live=false', async () => {
 	assert.equal(settled.debt, null, '落地之后不欠任何动作');
 });
 
-await ok('sessionId 改绑：旧会话查不到，新会话命中', async () => {
+await ok('sessionId 不可改绑：patched 拒收（会话归属走 started 事件），索引不变', async () => {
 	const task = await taskWithSession('改绑', 's-old');
-	await hubStore.patchTask(task.id, { sessionId: 's-new' });
-	assert.equal(hubStore.taskForSession('s-old'), undefined);
-	assert.equal(hubStore.taskForSession('s-new')?.id, task.id);
+	// `patched` 不能改会话归属：否则同一个任务能被悄悄指到另一个班次上（续跑 / 发话都会跑错会话）。
+	await assert.rejects(() => hubStore.patchTask(task.id, { sessionId: 's-new' }), (error) => error?.code === 'E_PATCH_FIELD');
+	assert.equal(hubStore.taskForSession('s-old')?.id, task.id, '旧会话仍然命中');
+	assert.equal(hubStore.taskForSession('s-new'), undefined, '新会话不该被凭空绑定');
 });
 
 await ok('重启：索引从磁盘重建，不需要注册', async () => {
 	// 模拟「新进程」：清空内存索引后重新扫盘。
 	await hubStore.loadTasks();
-	assert.equal(hubStore.taskForSession('s-new')?.id, (await hubStore.taskForSession('s-new'))?.id);
-	assert.ok(hubStore.taskClaim('s-new'), '重新加载后仍然能反查');
+	assert.ok(hubStore.taskForSession('s-old'), '重新加载后仍然能反查');
+	assert.ok(hubStore.taskClaim('s-old'), '重新加载后仍然能反查');
 });
 
 await ok('重开班次会话：认领 taskId 并上锁', async () => {
-	// 真实顺序：先有任务，再用它的 id 起会话，最后把 sessionId 写回任务。
+	// 真实顺序（跟 `spawn.ts` 一致）：先有任务，用它的 id 起会话，**再**用 `started` 事件写入 sessionId。
+	// `patched` 不能事后改绑会话（写侧 `E_PATCH_FIELD`）。
 	const task = await hubStore.createTask({ goal: '认领', agent: 'agent-claim', parent });
-	await hubStore.transition(task.id, 'running');
 	const chat = await chatModule.Session.create({
 		id: 'claim-reopen-1',
 		agentId: 'agent-claim',
@@ -129,9 +130,9 @@ await ok('重开班次会话：认领 taskId 并上锁', async () => {
 		model: 'faux/faux-1',
 		hub: { taskId: task.id, parentSessionId: 'web-parent', depth: 1 },
 	});
+	await hubStore.transition(task.id, 'running', { sessionId: chat.sessionId });
 	await say(chat);
 	const sessionPath = chat.sessionPathNow();
-	await hubStore.patchTask(task.id, { sessionId: chat.sessionId });
 	await chat.dispose('claim');
 	const reopened = await chatModule.Session.create({
 		id: 'claim-reopen-1b',
@@ -179,7 +180,6 @@ await ok('别人的任务不认领（fork 继承 entry 的场景）', async () =
 
 await ok('会话列表：班次带 taskId / taskStatus / taskLocked', async () => {
 	const task = await hubStore.createTask({ goal: '列表', agent: 'agent-claim', parent });
-	await hubStore.transition(task.id, 'running');
 	const chat = await chatModule.Session.create({
 		id: 'claim-list-1',
 		agentId: 'agent-claim',
@@ -188,8 +188,9 @@ await ok('会话列表：班次带 taskId / taskStatus / taskLocked', async () =
 		hub: { taskId: task.id, parentSessionId: 'web-parent', depth: 1 },
 	});
 	const sessionId = chat.sessionId;
+	// 会话归属由 `started` 事件写入（`patched` 不能改绑）。
+	await hubStore.transition(task.id, 'running', { sessionId });
 	await say(chat);
-	await hubStore.patchTask(task.id, { sessionId });
 	await chat.dispose('claim');
 	const list = await listSessions();
 	const row = list.find((item) => item.id === sessionId);

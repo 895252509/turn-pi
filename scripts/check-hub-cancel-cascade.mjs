@@ -191,10 +191,10 @@ async function makeTask({
 	if (sessionId) {
 		chats.delete(sessionId);
 		fakeChat(sessionId);
-		await hubStore.patchTask(created.id, { sessionId });
 	}
 	if (status === 'queued') return hubStore.getTask(created.id);
-	await hubStore.transition(created.id, 'running');
+	// 会话归属由 `started` 事件写入（`patched` 不能改绑）。
+	await hubStore.transition(created.id, 'running', sessionId ? { sessionId } : {});
 	if (status === 'running') return hubStore.getTask(created.id);
 	if (status === 'paused') {
 		await hubStore.transition(created.id, 'paused', { pausedAt: Date.now() });

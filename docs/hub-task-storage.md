@@ -50,6 +50,26 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 `by`: `system` / `worker` / `main` / `user` / `migrated`（迁移翻译出来的行）。
 `patched.fields` 只收纯事实（`server/hub/task-format.ts` 的白名单）；**状态与时间线不在里面**。
 
+### `patched` 的能力边界
+
+`patched` 是「对已有事实的修正」，**不是第二个状态入口**。三件事写死：
+
+- **能改什么**：白名单里的非语义事实（`TASK_PATCH_FIELDS`，`server/hub/task-format.ts`）——`title` /
+  `parent` / `planId` / `stepId` / `delivery` / `stage` / `error` / `rejects` / `nudgedAt` / `inboxedAt` /
+  `staleAt` / `timerAttached` / `timerTracked` / `pauseRequestedAt` / `pauseReason` / `budget` /
+  `budgetFlags` / `isolation` / `worktreeId` / `waitingOn` / `closing` / `result` / `activeMs` /
+  `pausedMs` / `startedAt`。白名单外的键在读侧丢掉（兼容历史行），写侧不许进。
+- **谁写**：只有三处代码——`transition()` 里「事件没表达完」的剩余字段、`patchTask()`、
+  `markReportNudged()`（`by` 跟调用方：`system` / `worker` / `main` / `user`）；迁移脚本写 `by:'migrated'`。
+  读 / 重建索引（`loadTasks` / `reloadTasks`）不写任何事件。
+- **被禁的字段**：`status` / `outcome` / `debt` / `exec` / `closed` / `closedAt` / `sessionId`。
+  追加时直接抛 `E_PATCH_FIELD`，**一行都不落盘**（`TASK_PATCH_FORBIDDEN`）：不是写完再忽略——
+  那样日志里会留下一堆假事实，下一个人照样读到「这条 `patched` 写了 status」。
+- **为什么它当不了第二真相**：`fold` 的 `applyPatch` 里没有「`fields.status` 改情形」这种分支，
+  `debt` / `exec` / `outcome` 只由状态事件（`started` / `froze` / `reported` / `closing` / `closed`…）推；
+  会话归属只由 `started` / `created` 写。`result`（交卷正文）是唯一可补的正文：它只补内容、不改情形，
+  首次交卷仍然走 `reported`（带 `by` 与 `ref`，`why` 能引用）。
+
 ## 2. 情形 ↔ (debt, exec, outcome)
 
 「情形」是 fold 的中间结果，也是**投影标签**（旧 `TaskStatus` 的那 12 个名字，给展示与既有回归读，

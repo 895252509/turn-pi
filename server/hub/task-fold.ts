@@ -194,7 +194,11 @@ export interface TaskWaitingOn {
 	since: number;
 }
 
-/** 事件里能带的「非状态事实」：只收纯字段，不允许出现状态 / 时间线（那些是事件本身）。 */
+/**
+ * 事件里能带的「非状态事实」：只收纯字段，不允许出现状态 / 时间线（那些是事件本身）。
+ * `status` / `outcome` / `debt` / `exec` / `closed` / `closedAt` / `sessionId` 不在这里：
+ * 写侧见到直接拒收（`task-format.ts` 的 `TASK_PATCH_FORBIDDEN`）。
+ */
 export interface TaskPatch {
 	title?: string;
 	/** 派活者（会话 / 父任务 / 岗位）；`hub_spawn` 建任务时写，脏数据修复时也能改。 */
@@ -225,7 +229,6 @@ export interface TaskPatch {
 	pausedMs?: number;
 	/** 迁移用：直接声明起点（旧文件里的 `startedAt`）。 */
 	startedAt?: number | null;
-	sessionId?: string | null;
 }
 
 /* ------------------------------------------------------------------ 事件 */
@@ -1035,7 +1038,6 @@ function applyPatch(draft: Draft, fields: TaskPatch): void {
 	if (fields.activeMs !== undefined) draft.activeMs = Math.max(0, Number(fields.activeMs) || 0);
 	if (fields.pausedMs !== undefined) draft.pausedMs = Math.max(0, Number(fields.pausedMs) || 0);
 	if (fields.startedAt !== undefined) draft.startedAt = fields.startedAt === null ? null : Number(fields.startedAt) || null;
-	if (fields.sessionId !== undefined) draft.sessionId = fields.sessionId ?? null;
 }
 
 /** 一句人话：谁欠谁什么、凭哪一行；落地了就说落地在哪儿。 */
