@@ -1,6 +1,6 @@
 {
 	"name": "turn-pi",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Turn Pi — a self-hosted web UI for the Pi coding agent.",
 	"license": "MIT",
 	"type": "module",

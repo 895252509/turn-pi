@@ -174,6 +174,19 @@ npm run check:server-undefined # server 里用了但没导入的标识符（tsc 
   上面那条模糊匹配已经打不中它。**起临时实例后请用记录的 PID 精确 kill，不要用 `pkill -f` 模糊匹配。**
   服务真被杀掉时：`docker restart turn-pi` 一条命令即可恢复。
 
+## 已知缺口与路线
+
+上面「已知限制」是设计上就这样、短期不改的边界；「已知缺口」是还没做、但有阶段与判据的：
+
+- **多租户 / 沙箱未开工**（roadmap 的 ①A 授权、①B 运行时边界）：仍是单用户、单个访问 token、所有会话共享一个运行态。
+- **fork / merge 卡（K17 / K18）与 P6 巡检 / `hub-clean` 单树粒度未实现**：都在 roadmap 的中期②。
+- **预算整条线待定**：是否阻塞、`blocked` 任务能不能加预算、轮次与暂停 / 恢复要不要上限，都没有定口径；
+  今天的默认行为是「只提醒、不阻塞」，这是决定，不是漏修。
+
+阶段、判据与「明确不做」清单见 [`docs/roadmap.md`](docs/roadmap.md)。
+0.3.0 修了什么、还差什么、怎么自己复算，见 [`docs/release-0.3.0.md`](docs/release-0.3.0.md)
+（逐条证据在 [`docs/release-0.3.0-checklist.md`](docs/release-0.3.0-checklist.md)）。
+
 ## 文档
 
 - `GLOSSARY.md` —— 领域术语表（写代码/写文档前先对一遍说法）
