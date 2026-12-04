@@ -267,7 +267,8 @@
 | **B 单实例 + 工具级约束** | 保留单进程：`can()` 授权 + `read` / `edit` / `write` / `bash` 的路径白名单 + Linux **landlock** 对含 `bash` 在内的子进程做 FS 限制 | **误伤**（改错树）；**挡不住**同 uid 的刻意读取 | **中等**：工具层包一层 + 一个 landlock launcher | 「隐私」只到「不故意」，不是硬边界；landlock 必须在子进程 `exec` 前施加，而 `bash` 是 SDK 内建工具、`spawn` 发生在 SDK 里（`node_modules/@earendil-works/pi-coding-agent/dist/core/tools/bash.js:63`），要么换 PATH 上的 shell 包装，要么自己包一层 bash 工具；可信同事前提下「可能够用」，但它是**约定级**而不是**内核级**边界 | `server/tools.ts:25-27`（三个工具默认开、无路径参数）、`server/agent-assembly.ts:103` / `:109`（`createAgentSession` 只按**名字**给 allowlist，没有路径策略）、`server/custom-tools.ts:275`（自定义工具入口） |
 | **D 单实例 + 会话拆进 worker** | 主进程只做 hub 协调与 IPC；每同事 uid 的 sandboxed worker 进程跑 `Session` | 三条威胁全部，且**保留共享视图** | **最大**：会话事件、`stats()`、`prompt()`、工具执行、生命周期全要跨进程 | 会牵动刚修好的计量（K20/K3）与计时（activeMs）：`attachTaskLifecycle` / `attachSessionHooks` 现在直接挂内存对象；IPC 后错误语义、流式输出、取消 / 暂停都要重新设计；IPC 层本身也要防越权 | `server/engine/registry.ts:15-17`（`Map<string, Session>`）、`server/engine/session.ts:367-369`（进程内事件总线 `on`）、`:850`（SDK `subscribe` 前进）、`server/hub/spawn.ts:471`（`attachTaskLifecycle`）/ `:638`（按 chat 挂钩子）、`server/hub/task-store.ts:1161`（`attachSessionHooks`，调用点 `server/hub/spawn.ts:923`） |
 
-- **选哪条路径需要用户拍板，本文档不替他选。** 三条都成立、代价差一个量级；本文只给三个判据：
+- **这三条不是互斥选项，是分层组合（见 ①B-1d）：D 的进程粒度 + A 的 uid 粒度 + B 的工具下沉可以叠着用。**
+  「选哪条」只在「要不要共用一个服务 / 隐私到哪一档」这两问上需要用户拍板；三条都成立、代价差一个量级，本文只给三个判据：
   ① 是否必须「共用一个服务」（选 A 就放弃它，选 B/D 保留）；② 隐私要「不故意」还是「读不到」（B vs D）；
   ③ 愿不愿意为 ①B-4 的两条硬判据付 D 的改造量。
 - 无论选哪条，**①B-0（服务非 root）都是前提**；Windows 宿主还多一条 ①B-5（bind mount 的 700 不可靠）。
@@ -433,6 +434,145 @@
 | 1000+ | 多租户编排（①B-1b 路径 A 的放大版：每租户一个实例） | 不是这一个服务该解的问题；`/etc/passwd` 到这一步才开始需要 NSS 缓存 | 全部 |
 
 - 三张表合起来的一句话：**用户数从来不是约束；约束是「每人一份状态」的磁盘与初始化，以及「uid 四处一致」的运维**。
+
+##### ①B-1d 进程粒度 ≠ 身份粒度（三档梯度）
+
+> 编号说明：与 ①B-1a / ①B-1b / ①B-1c 并列（晚一班追写），不改已有编号（第 1 节约定）。本节只回答
+> 「①B-1b 那三条怎么落地、按什么粒度落地」，不重复 ①B-1a（为什么不能按会话分 uid）与
+> ①B-1c（uid 数量 / `$HOME` 体积 / 运维一致性）的正文。
+
+**一句话**：**①B-1b 的 A / B / D 不是三选一，是三层的组合**——进程粒度按会话拆（D）、uid 粒度停在人（A）、
+工具执行下沉到受限子进程（B）。三者可以叠起来，也可以只做一层；做哪一层、什么时候做，看第 5 节的触发判据。
+
+**1. 「三选一」是误读：三个问题，三种粒度**
+
+- ①B-1b 那张表按「形态」列 A / B / D，读起来像三条互斥路线；它们回答的其实是三个不同的问题：
+
+  | 路径 | 回答的问题 | 粒度能细到 | 解决什么 |
+  | --- | --- | --- | --- |
+  | **D 单实例 + 会话拆进 worker** | 谁跑这段会话 | 进程（可细到会话） | 崩溃 / 阻塞 / 资源隔离 |
+  | **A per-colleague 实例（实例内仍可多 session）** | 以什么身份跑 | uid（停在人） | 权限隔离（700 真的挡人） |
+  | **B 工具级约束 / 工具下沉** | 代码在哪跑 | 子进程（可带同事 uid） | 任意代码执行、越权改文件 |
+
+- 最优形态是**三层叠加**：**5 个 session → 5 个进程 → 都跑在 3 个同事各自的 uid 下**。
+  进程粒度回答「炸不炸」，uid 粒度回答「读不读得到」，工具下沉回答「能不能在这个进程里跑别人的代码」。
+- 只做一层会缺什么：只做 B → 主进程仍与所有会话同生共死（崩溃 / 事件循环阻塞一条都不解决）；
+  只做 D → 进程换了、身份没换，同一 uid 的子进程照样读别人的 700（①B-1a 的结论）；
+  只做 A 的 uid + 700、不做 B/D → 效果和今天一样（会话都在一个进程里，同一个 uid，700 只是装饰，①B-1a）。
+- ①B-1b 原表保留（形态 / 代价 / 代码落点仍然有效），只是「选哪条」按本节读——那一句已经改成指路本节。
+
+**2. 粒度拆开：进程和 uid 是两个独立维度**
+
+- uid 是 `exec` 时定死的**进程**属性（①B-1a），一个 uid 可以带任意多个进程；拆进程**不要求**拆 uid。
+  反过来，一个 uid 下多进程是常态，拆 uid 也不要求一个 uid 一个进程。
+- 可行组合（本节推荐形态）：**5 个 session → 5 个进程 → 3 个 uid**。进程数 > uid 数是正常形态，不是浪费。
+- **反例（必须写清楚）**：**一个 session 一个 uid 会直接撞上 ①B-1c 的墙一**。
+  历史会话是累计量（①B-1c 读数 993 个 `jsonl`；本班读数与口径差异见第 5 节 / A-20），按会话分 uid = 几百个 uid，
+  每个 uid 一份 `~/.npm`（31M）/ `~/.m2`（331M）/ `~/.pi`（9.1M）→ 全私有 **724.6M/人**（①B-1c 第 2 节），
+  磁盘问题原样回来；「能共享的共享」那套 `$HOME` 骨架（`~/.m2`、`~/.npm`、`node_modules` 走符号链接）也做不成——
+  几百个 `$HOME` 每个都要挂一遍共享缓存。
+- 所以：**uid 粒度停在「人」**（①B-1c 已给 2–10 人 / 共享缓存 / `0770` 组的口径）；进程粒度可以细到会话。
+- 顺带一条：uid 还是 per-uid 内核额度的分配单位（inotify `max_user_instances` 128 / `max_user_watches` 498995，
+  ①B-1c 第 5 节）。uid 越细，「每人一份额度」越没意义——几百个 uid 各拿一份 128，反而更难查「谁在吃额度」。
+
+**3. 三档梯度（每档都要看「不解决什么」）**
+
+| 档 | 做法 | 解决 | 不解决 | 改造面 | 代价 |
+| --- | --- | --- | --- | --- | --- |
+| **1 工具下沉** | LLM 循环与会话状态留主进程；`bash` / `edit` / `write` 的执行放到子进程，以同事 uid 跑 | 任意代码执行、越权改文件 | 主进程自身崩溃、事件循环阻塞（会话仍在一个进程里） | 包一层工具 + 一个 launcher（setuid 或 sudo 规则） | 每次工具调用一次 IPC + 输出回传；launcher 是新的特权面（要审）；SDK 自己 `spawn` 的子进程要一起收（`bash` 之外还有 git / node，`node_modules/@earendil-works/pi-coding-agent/dist/core/tools/bash.js:63`） |
+| **2 per-colleague 进程** | 每同事一个进程，内含其全部 session，各自 uid | 上面 + 账户级隔离、心跳 / 重启隔离到人 | 同一人的两个 session 互相拖累（一个卡住两个都慢） | 会话注册表拆进程（`server/engine/registry.ts:17` 的 Map 变成每进程一份）、IPC | 第 4 节六条耦合全部要跨进程；计数类闸门（`maxLive` / 单卡）从进程内计数变成跨进程计数（`server/hub/task-store.ts:240`）；进程数 = 人数 |
+| **3 per-session 进程** | 每 session 一个进程，uid 仍按人 | 上面 + 单会话炸不了同一个人其他会话、单会话可 `SIGKILL`、可设 cgroup 限额 | 跨人的权限（仍需 uid；拆进程本身不给权限） | 全部六条耦合都要过 IPC | 进程数 = 并发会话数（今天个位数量级，见第 5 节）；每进程一份 Node 运行时开销（未测，A-22）；会话注册表 / 后台 sweeper / 工作区闸门 / 串行写队列全部要跨进程重做 |
+
+- 三档是**包含关系**不是替代关系：档 2 含档 1，档 3 含档 2。跳档做没有意义——档 3 不给 uid，权限仍不隔离；
+  档 2 不做档 1，同事 uid 的进程里照样能跑到别人的可写目录。
+- 档 1 与 ①B-1b 表里 B 行的关系：B 行给的是「路径白名单 + landlock」两种**手段**（挡误伤，不挡刻意读），
+  档 1 是另一条手段——**换执行身份**（以同事 uid 跑），挡的是「读不到」。两者可以并用，但只有换 uid 才改变边界性质。
+
+**4. 六条进程内耦合（「改造大」的具体内容）**
+
+拆进程不是「把 `Session` 搬出去」一行；今天 hub 与会话之间是**函数调用 + 内存对象**，至少这六处要重新设计。
+每条都给了今天的落点（`file:line` 按本班基线复核过）与拆进程后的形态：
+
+1. **`chat.prompt()` —— 进程内调用**。首次派活 `server/hub/spawn.ts:644`，续跑 / 自动恢复 `server/hub/task-store.ts:1210` / `:1266`，
+   验收、加额度、决策投递 `server/hub/accept.ts:215`、`server/hub/budget.ts:408`、`server/hub/decisions-flow.ts:240`。
+   拆进程后每次投递都是「IPC 请求 + 等回应」，而 `chat.busy ? 'steer' : 'prompt'` 这种「按忙闲选模式」的判断要先跨进程拿状态。
+2. **`chat.on('turn')` / `on('settled')` —— 计量、暂停消化、没交卷提醒全靠它**。挂载点 `server/hub/spawn.ts:471`（`attachTaskLifecycle`），
+   `turn` 在 `:485`，`settled` 上串着三件事：结算这一轮 + 消化暂停（`:491`）、用量对账（`:512`）、没交卷提醒（`:515`）；
+   计时的结算本体是 `server/hub/task-store.ts:942`（`settleTurn`）/ `:961`（写回）。这三件事必须**保序**，
+   而进程内事件天然有序；IPC 化后要么 worker 上报（要定重放 / 去重），要么主进程订阅转发（丢了就等于 `activeMs` 停在 0、没人催收尾）。
+3. **`chat.stats()` —— 每 60 秒读一次用量**。ticker：`startHubTicker(60_000, …)`（`server/hub/spawn.ts:1596`，装配点 `server/index.ts:1743`）
+   → `sweepHubTimeouts`（`server/hub/spawn.ts:1370`，tick 内调用在 `:1599`）→ `syncUsage`（`:1386` / `:1487`）→
+   `stats()`（`server/engine/session.ts:1062`）。拆进程后是「每分钟 N 个进程各回一份快照」，读取时刻、失败语义、
+   任务已终结后的对账（`syncUsage` 只对 `running` 生效，`server/hub/spawn.ts:1488`）都要重新定。
+4. **`cred_use` 审批 —— 进程内等待**。工具在会话进程里 `await` 一个 Promise：`authorizeCredentialUse`（`server/credentials.ts:1229`）
+   → `decideUse`（`:1344`）→ `await new Promise<ApprovalDecision>`（`:1383`），挂起表 `approvals`（`:1030`）；
+   人从 HTTP 点（`decideCredentialRequest`），hub 侧靠 `pendingApprovalSessionIds()`（`:1153`，注入点 `server/index.ts:1697`）
+   写 `waitingOn: approval`（`server/hub/spawn.ts:1460`–`:1463`，字段在 `server/hub/task-store.ts:186`）。
+   拆进程后要先定：挂起表在哪个进程、超时归谁、会话崩了谁 reject（今天的 `revokeSessionCredentials` 在 `server/credentials.ts:1115`）。
+5. **`hub_*` 工具 + `serialize()` 队列 —— 进程内调用**。今天 hub 工具是塞进会话工具表的普通函数：`server/custom-tools.ts:464`
+   把 `createHubTools(host)`（`server/hub-tools.ts:943`）并进会话；任务写入靠一条进程内队列 `mutationQueue`（`server/hub/task-store.ts:797`）
+   + `serialize()`（`:812`），工作区写权靠 `withWorkspaceGate`（`server/hub/spawn.ts:385`，表在 `:379`）。
+   跨进程后「进程内串行」变成「跨进程锁」——而 K19 的教训正是：只串行化落盘串不住「读-改-写」（`docs/hub-known-issues.md:78`）。
+6. **token 流 → 前端 SSE —— 进程内 fan-out**。SDK 事件 `subscribe`（`server/engine/session.ts:850`）→ `forward` →
+   `host.emit('delta')`（`server/engine/forward.ts:104`）→ `chat.on('delta')`（`server/index.ts:195`）→ `fanout` / `broadcast`
+   （`:282`）→ 浏览器 SSE（响应头 `:306`，订阅表 `:166`）。拆进程后每个 delta 要过一次 IPC 序列化 / 反序列化，
+   背压也变了：今天慢客户端只是拖住一个 `ServerResponse`，之后会堵住 IPC。
+
+- **风险（关键论据，不是保守）**：第 2、3 条正是上一轮（阶段 C）刚修好的东西。K20 把计量收成一个入口
+  `usageSnapshot()`（`server/hub/usage.ts:172`），`hub_status` / 越界报文 / 交卷快照都走它（`docs/hub-known-issues.md:79`）；
+  `activeMs` / `timerAttached` 的「没测到 ≠ 0」口径写在 `server/hub/task-store.ts:797`–`:815` 的注释里（真实现场：
+  `prompt` 同步 emit `turn` → 记下起跑时间，紧接着 `running` 迁移用还没看到它的旧快照写回，一轮长任务跑完 `activeMs` 仍是 0）。
+  **拆进程等于把它们重做一遍，而且是跨边界重做**：同一份「这一轮到底有没有测到」的判断，从「同一进程里的两个回调」
+  变成「两个进程的两条消息」，K19 / K20 那类「一个字段两种语义 / 两份真相不同步」会以新形式回来。
+  这也是「为什么不能顺手做」的全部理由——不是怕改，是改的正好是刚焊好的焊缝。
+
+**5. 触发判据（本节最重要的一节）**
+
+| 档 | 什么时候做 | 判据（可核对） | 触发之前该做什么 |
+| --- | --- | --- | --- |
+| **1 工具下沉** | 要让 agent 跑**不受信内容** | 出现「必须让 agent 处理不可信输入（外部 issue / 邮件 / 第三方页面）」的场景，且用户接受「读得到但改不了」的边界 | 靠 ①A 的 `can()` + 可信同事前提（【信任模型】）；不要把 700 当隔离 |
+| **2 per-colleague 进程** | **第二个真人开始用** | 出现第二个 principal，且他需要自己的会话 / 记忆 / worktree 互不可见（①B-2 的私有列） | ①B-0（非 root）、①B-1c 的 uid 声明 + 共享缓存骨架、①A 的 principal |
+| **3 per-session 进程** | **可靠性事故** | 出现过一次「一个会话导致其他会话被阻塞 / 服务整体不可用 / OOM」，且能定位到具体任务 id（从 `runtime/hub/tasks/*.json` + 会话 `jsonl` 能复现） | 先做档 1 与档 2：没有 uid 隔离的 per-session 只让「炸得慢一点」 |
+
+- **per-session 由「可靠性事故」触发，不由「要支持多用户」触发**：多用户要的是身份隔离，那是 A 的 uid + ①A 的 principal 的事；
+  per-session 解决的是「一个会话把整个进程拖死」。没有这次事故之前，per-session 是为尚未发生的问题付立即成本
+  （六条耦合全过 IPC，且要重做刚修好的计量 / 计时）。判据里「能定位到具体任务 id」是硬条件：
+  定位不到就不是 per-session 能解决的问题，先补观测。
+- **per-colleague 由「第二个真人开始用」触发**：不是「用户说要多用户」就上档 3；第二个人来了只需要人之间的隔离（档 2）。
+- **工具下沉由「要让 agent 跑不受信内容」触发**：今天的前提是可信同事（【信任模型】），所以档 1 的收益今天拿不到；
+  但它是档 2 / 3 的前提——不换 uid，拆进程也不给权限。
+
+**当前基准（本班实测；命令原文见附录 B）**：
+
+```bash
+ls /sessions/*.jsonl | wc -l                                    # 357
+ls /sessions | wc -l                                            # 999（含 .calls.ndjson / .payloads 目录项，口径差异 A-20）
+ls -lt /sessions/*.jsonl | head -5                              # 最近写入 10:39 / 10:40，之后是 08:05 / 08:03
+find /sessions -maxdepth 1 -name '*.jsonl' -mmin -60 | wc -l     # 2
+find /sessions -maxdepth 1 -name '*.jsonl' -mmin -180 | wc -l    # 4
+# runtime/hub/tasks/*.json 的 status 计数：done 197 / cancelled 18 / failed 5 / running 1 / reported 1
+# 其中 running 的那 1 个就是本任务（t-mx8djrb5-29ed）
+```
+
+- registry 的口径：`chats` 是 `Map<string, Session>`（`server/engine/registry.ts:17`），**没有容量上限**；
+  空闲超过 30 分钟、不在生成、也不被 hub 锁住的会话每 5 分钟被 sweeper 回收（`:116`–`:126`）→
+  **内存里的并发活会话 ≈ 最近 30 分钟内有活动的会话数**。
+- 结论：**并发活会话是个位数**（本班读数：最近 15 分钟在写的 2 个，60 分钟内 2 个，180 分钟内 4 个）。
+  历史 `jsonl` 数是**累计**，不是并发——993 / 357 / 999 都不能当并发读。
+- 这条基准的用处：给「per-session 现在不做」一个可核对的理由；未来触发时也有对照（并发上到几十，档 3 的调度成本才是真问题）。
+  **没有这个数就不要拍板**——直接读进程内 `chats` 的实时 size 今天没有 API（`/api/health` 只回 ok / 版本 / 工作区数 / 树数，
+  `server/index.ts:412`–`:420`），所以本节用的是代理指标，缺口记在 A-21。
+
+**6. 与其它节的关系 / 未验证**
+
+- **①B-0 仍是前提**：服务非 root，launcher 的 setuid / sudo 才有意义（root 下切 uid 等于自降权限，而主进程仍是 root）。
+- **①B-1c 决定 uid 数量与 `$HOME` 骨架**，本节只决定「几个进程」。**①B-2 决定哪些目录必须私有**，本节只决定「由哪个进程去读」。
+  **①B-4 是总验收**，两条都过才叫多用户开关可开；本节是它的路径分解，不是替代。**①B-5（Windows）不受影响**：
+  bind mount 的 700 不可靠不因分进程而消失。
+- 未验证：launcher 的具体形态（setuid 二进制 vs sudo 规则）与审计成本（A-21）；工具下沉后 SDK 内部 `spawn` 的子进程覆盖面
+  （`bash` 之外还有 git / node / 脚本工具，A-13 同类问题）；IPC 改造面的**工作量**——本节只数了调用面
+  （`grep -rn 'chat\.' server/hub/ server/index.ts --include='*.ts' | wc -l` = **113** 处 / 7 个文件，
+  其中 `chat.prompt` / `chat.on` / `chat.stats` 共 **42** 处），行数与协议设计没做（A-21）；每进程 RSS 没测（A-22）。
 
 #### ①B-2 共享 / 私有边界表
 
@@ -832,6 +972,8 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 8. **④B-1 → ④B-2**：出站先跑通，才知道评论串（`threadId`）长什么样；入站贵在状态机同步与不可信输入。
 9. **③-4 的硬前置是评测集**，不是别的阶段。
 10. **①A 全绿 ≠ 多用户开关**：开关在 ①B-4（进程身份 + 目录权限），不在 `can()`。
+11. **①B-1 的「A / B / D」不是三选一**：上面图里那行「待用户拍板」按 ①B-1d 读——进程粒度（D）/ uid 粒度（A）/
+    工具下沉（B）是三层组合，见 ①B-1d 第 1、5 节。
 
 ## 7. 明确不做（附理由与时点）
 
@@ -872,6 +1014,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 | v0.1 | 2026-12-02 | 首次落盘：四阶段（①/②/③/④0+④A+④B）、依赖图、明确不做、红线 | 用户 2026-12-02 02:07 的口述（`/runtime/sessions/2026-11-27T05-48-58-116Z_01a21b8c-bd83-725a-b59e-0583ad469312.jsonl:2204`）+ 代码基线 `4d49fc1` 逐条核实 |
 | v0.2 | 2026-12-03 | ① 拆成 ①A 授权 / ①B 运行时边界（①B-0 非 root、①B-1 三路径 A/B/D + ①B-1a 进程模型约束、①B-2 共享 / 私有边界、①B-3 合并写入口、①B-4 可执行判据、①B-5 Windows 部署事实）；新增【信任模型】、①A-4 principal 粒度、①A-5「①A 完成 ≠ 多用户」、②-0a 合并队列；明确不做加「每任务容器」与「分布式合并协调」 | 用户 2026-12-03 的目标口述与应用修正（三条路径 + Windows 事实）+ 本文件逐条 `file:line` 复核（附录 B）+ 真实合并实例 `t-mx48nmpi-0dbf` / `p-mx41s3ws-cb9f` + 代码基线 `c186cbb` |
 | v0.3 | 2026-12-03 | 新增 ①B-1c 用户数量与运维现实（内核无用户数上限 / `login.defs` 实测 / 墙一 `$HOME` 体积与共享骨架 / 墙二 uid 四处一致 / 墙三 `passwd` 线性查找 / per-uid inotify 额度 / 规模表）；附录 A 追加 A-14–A-19，附录 B 追加对应命令；**不改已有编号**（①B-1b 已被三条路径占用，故新节排 1c） | 用户 2026-12-03 的任务书 + 本容器内实测（`/etc/login.defs`、`du -sh`、`sysctl`、`findmnt`、`getent`、`useradd -u 60001` 探针）+ 代码基线 `10dd093` |
+| v0.4 | 2026-12-04 | 新增 ①B-1d 进程粒度 ≠ 身份粒度（三档梯度：工具下沉 / per-colleague 进程 / per-session 进程，每档给解决 / 不解决 / 改造面 / 代价）；六条进程内耦合逐条给落点；触发判据 + 并发基准实测；**修正 ①B-1b「选哪条」为分层组合**（原表不删，只加指路）；附录 A 追加 A-20–A-22，附录 B 追加对应命令 | 用户 2026-12-04 的任务书 + 本班代码复核（`server/hub/spawn.ts` / `task-store.ts` / `credentials.ts` / `engine/*`）+ 只读实测（`/sessions` 计数、`runtime/hub/tasks` 状态分布）+ 代码基线 `c5c8cf3` |
 
 本文档自己的演进规则：
 
@@ -903,6 +1046,9 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 | A-17 | 分 uid 后单个同事的 inotify 额度是否够用（今天只用 1 个实例 / 0 个 watch 挤到上限） | 今天全在 root 一份额度下跑，没有「按人计」的用量样本；498995 watch 这个值还是宿主调过的、不是镜像自带 | 分 uid 后对一个同事的会话压 `fs.watch` 到 `max_user_watches`，看是先报 `ENOSPC` 还是任务先跑完；同时 `find /proc/*/fd -lname 'anon_inode:inotify' \| wc -l` 数实例 |
 | A-18 | 「运行期 `useradd` 的账户在容器重建后消失，卷里 owner 变无主」 | 只测到机制：`findmnt -T /etc/passwd` = overlay、`/workspace`/`/runtime`/`/sessions`/`/root/.m2/repository` = bind；重建本身没做（不能在跑着的服务上 `--force-recreate`） | 副本环境里 `useradd -u 1500 a && touch /workspace/probe-a` → `docker compose up -d --force-recreate` → `getent passwd 1500`（期望空）与 `ls -ln /workspace/probe-a`（期望 1500） |
 | A-19 | 备份 / 恢复侧的 uid 还原（墙二第四处） | 仓库里没有任何备份脚本（`ls scripts \| grep -i backup` 0 命中），没有样本可看 | 做一版 `tar --numeric-owner -C / -p` 备份 + 恢复到另一个宿主：比 `stat -c '%u'` 在源 / 目标是否一致；故意用一个容器里不存在的 uid 试一次，看 `ls -l` 是否显数字 |
+| A-20 | ①B-1c 记的「`/sessions` **993** 个 `jsonl`」与本班读到的 **357** 不一致 | 只读到今天的数：`ls /sessions/*.jsonl` = 357，而 `ls /sessions` = 999（357 个 `*.jsonl` + 320 个 `*.calls.ndjson` + 321 个 `*.payloads` 目录 + 1 个 `archive/`）；差在**口径**（目录项 vs jsonl）还是期间清理，没核清；`archive/` 下另有 347 个文件，是归档不是删除 | 回看 ①B-1c 那班的命令原文；按扩展名分类计数 `ls /sessions \| sed 's/.*\.//' \| sort \| uniq -c`；`find /sessions/archive -type f \| wc -l`；再对一次 `du -sh /sessions`（两班都是 2.5G，说明总量没变） |
+| A-21 | ①B-1d 的两项：**并发活会话**只能间接量（最近写入的 `jsonl` + 任务状态，而不是进程内 `chats` 的实时 size）；**IPC 改造面的工作量** | 没有 API 暴露进程内 `chats` 的实时 size（`/api/health` 只回 ok / 版本 / 工作区数 / 树数，`server/index.ts:412`–`:420`）；改造面只数了调用点（113 处 / 7 个文件，其中 `chat.prompt` / `chat.on` / `chat.stats` 42 处），行数与协议设计没做 | 加一个只读端点或在 Hub 页显示 `registry.all().length`，与「最近 30 分钟写入的 `jsonl` 数」对账；挑一条耦合（建议先 `chat.stats`）在 `/tmp` 做一次跨进程原型，量行数 / 延迟 / 失败语义 |
+| A-22 | 档 3（每 session 一进程）的**常驻内存代价**：每进程一份 Node 运行时 | 没有第二个 Node 进程跑过会话；今天只有单进程的 RSS，无法外推 | `ps -o rss= -p <服务 pid>` 记基线；在 `/tmp` 起一个只加载 `Session` 的进程跑一个空会话，比 RSS 差值；再按「并发会话数 × 差值」估算 |
 
 ## 附录 B：复核本文的命令
 
@@ -1008,4 +1154,28 @@ du -sh /root/.m2/repository /root/.npm /workspace/turn-pi/node_modules /sessions
                                                     # 331M / 31M / 347M / 2.5G
 df -h /workspace                                    # 148G 用 123G，剩 18G
 grep -n '^passwd' /etc/nsswitch.conf                # 7: files（没有 nscd / LDAP）
+
+# ①B-1d 六条进程内耦合（本班复核过的落点）
+sed -n '471p;485p;491p;512p;515p;644p' server/hub/spawn.ts   # attachTaskLifecycle / turn / settled / 计量 / 催收尾 / prompt
+sed -n '1370p;1386p;1487p;1488p;1596p' server/hub/spawn.ts  # sweepHubTimeouts / syncUsage / ticker 60s
+sed -n '1062p' server/engine/session.ts                     # stats()
+sed -n '172p' server/hub/usage.ts                           # 计量唯一入口 usageSnapshot()
+sed -n '797p;812p;942p;961p;1161p' server/hub/task-store.ts  # mutationQueue / serialize / settleTurn / attachSessionHooks
+sed -n '379p;385p' server/hub/spawn.ts                      # 工作区闸门 workspaceGates / withWorkspaceGate
+sed -n '1030p;1115p;1153p;1229p;1344p;1383p' server/credentials.ts  # cred_use 审批在进程内 await
+sed -n '464p' server/custom-tools.ts                        # hub_* 工具与 worker 同进程
+sed -n '195p;282p;306p' server/index.ts                      # delta → fanout / broadcast → SSE
+sed -n '104p' server/engine/forward.ts                      # host.emit('delta')
+sed -n '17p;116,126p' server/engine/registry.ts             # chats Map / sweeper（30 分钟空闲回收）
+
+# ①B-1d 触发判据的并发基准（本班只读实测）
+ls /sessions/*.jsonl | wc -l                                # 357
+ls /sessions | wc -l                                        # 999（含 .calls.ndjson / .payloads）
+ls /sessions | sed 's/.*\.//' | sort | uniq -c               # jsonl 357 / payloads 321 / ndjson 320 / archive 1
+find /sessions/archive -type f | wc -l                      # 347
+ls -lt /sessions/*.jsonl | head -5                          # 最近写入 10:39 / 10:40，之后 08:05 / 08:03
+find /sessions -maxdepth 1 -name '*.jsonl' -mmin -60 | wc -l  # 2
+find /sessions -maxdepth 1 -name '*.jsonl' -mmin -180 | wc -l # 4
+grep -rn 'chat\.' server/hub/ server/index.ts --include='*.ts' | wc -l  # 113（7 个文件）
+grep -rn 'chat\.\(prompt\|on\|stats\)' server/ --include='*.ts' | wc -l  # 42
 ```
