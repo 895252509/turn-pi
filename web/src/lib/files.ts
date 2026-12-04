@@ -1,5 +1,6 @@
 /** /api/files/* 只读文件 API 的前端封装。 */
 
+import { bodyFailureMessage, httpContext, readResponseBody } from './api';
 import type { FileList, FileStat, FileText } from './types';
 
 export class FilesError extends Error {
@@ -29,7 +30,13 @@ async function request<T>(endpoint: string, root: string, path: string): Promise
 	} catch (error) {
 		throw new FilesError((error as Error).message || '网络请求失败', 0, 'files/network');
 	}
-	const data = await response.json().catch(() => ({}));
+	// 响应体判定走 api.ts 的唯一入口（清单 #7）：解析失败 / 空 body 不许当成 `{}`，
+	// 否则「读文件」会把坏响应画成空目录 / 空文件。
+	const context = httpContext(response.status, `/api/files/${endpoint}`);
+	const parsed = await readResponseBody(response, context).catch((failure: unknown) => {
+		throw new FilesError((failure as Error)?.message || '读取响应失败', response.status, 'files/network');
+	});
+	const data = parsed.kind === 'json' ? (parsed.value as any) : null;
 	if (!response.ok) {
 		throw new FilesError(
 			String(data?.error || data?.message || response.statusText || `HTTP ${response.status}`),
@@ -37,6 +44,7 @@ async function request<T>(endpoint: string, root: string, path: string): Promise
 			String(data?.code || 'files/error'),
 		);
 	}
+	if (parsed.kind !== 'json') throw new FilesError(bodyFailureMessage(parsed, context), response.status, 'files/bad-response');
 	return data as T;
 }
 
@@ -66,7 +74,9 @@ export function getFileRoots(): Promise<{
 }> {
 	return fetch('/api/files/roots')
 		.then(async (response) => {
-			const data = await response.json().catch(() => ({}));
+			const context = httpContext(response.status, '/api/files/roots');
+			const parsed = await readResponseBody(response, context);
+			const data = parsed.kind === 'json' ? (parsed.value as any) : null;
 			if (!response.ok) {
 				throw new FilesError(
 					String(data?.error || response.statusText),
@@ -74,6 +84,7 @@ export function getFileRoots(): Promise<{
 					String(data?.code || 'files/error'),
 				);
 			}
+			if (parsed.kind !== 'json') throw new FilesError(bodyFailureMessage(parsed, context), response.status, 'files/bad-response');
 			return data;
 		})
 		.catch((error) => {
