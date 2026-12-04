@@ -161,15 +161,16 @@ export function canCancelTask(status: string | null | undefined): boolean {
  * 队列里有没有插话**只有服务端知道**（列表快照不带队列），那一条点了会拿到 409，
  * `store.archiveSession` 会把服务端那句中文原样弹成 toast，不会静默失败。
  *
- * 出路（取消 / 验收）由服务端 `archiveBlock.hint` 下发，前端只渲染按钮、用户点了才动作。
+ * **只拦，不给一键出路**（用户决定）：本地也不渲染「取消任务 / 验收后归档」按钮，
+ * 用户自己回任务卡处理完再来归档。
  */
 export const ARCHIVE_BLOCKING_TASK_STATUSES: readonly string[] = ['running', 'waiting', 'paused', 'reported'];
 
 /**
  * 禁归档的原因（null = 本地看没有拦路的事实，交给服务端最终判）。
  *
- * 文案要与服务端的 `archiveBlock.error` 同口径：**说清出路**（取消 / 验收），
- * 不是只说「不能归档」。真正的按钮由服务端 `hint` 下发。
+ * 文案要与服务端的 `archiveBlock.error` 同口径：**说清原因与归属**（班次会话由中枢的任务状态决定），
+ * 不是只说「不能归档」；但只是一个说明，**不带按钮 / 不自动重试**。
  */
 export function archiveBlockedHint(input: {
 	busy?: boolean | null;
@@ -179,7 +180,7 @@ export function archiveBlockedHint(input: {
 	if (input.busy) return '这一轮还在运行，结束或取消任务后再归档';
 	const status = String(input.taskStatus ?? '');
 	if (!ARCHIVE_BLOCKING_TASK_STATUSES.includes(status)) return null;
-	if (status === 'paused') return '会话有已暂停的任务（可恢复），先取消任务再归档';
-	if (status === 'reported') return '会话有已交卷的任务，先验收（或取消）再归档';
-	return `会话还挂着${statusLabel(status)}任务，结束或取消任务后再归档`;
+	if (status === 'paused') return '这是班次会话（任务已暂停，可恢复），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档';
+	if (status === 'reported') return '这是班次会话（任务已交卷待验收），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档';
+	return `这是班次会话（任务${statusLabel(status)}），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档`;
 }
