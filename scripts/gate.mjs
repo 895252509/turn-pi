@@ -98,6 +98,9 @@ export const REGISTRY = {
 	'check-tools': {},
 	'check-turn-context': {},
 	'check-wakeme': {},
+	'check-web-hub-ui': {
+		note: '中枢前端：状态标签（含 paused / 未知兜底）/ waitingOn 文案 / 收件箱徽标=列表行 / 决策批不伪造已答 / api 解析失败必须抛',
+	},
 	'check-workspace-tools': {},
 	'check-worktree-deps': {},
 	'check-worktree-guidance': {},

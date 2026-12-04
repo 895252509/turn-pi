@@ -163,6 +163,12 @@
 	color: var(--warn);
 }
 
+/* 安全点冻结（清单 #11）：冻结不是失败，也不是在跑；只用手上已有的令牌。 */
+.hub-status.status-paused {
+	background: var(--panel-2);
+	color: var(--warn);
+}
+
 .hub-status.status-failed,
 .hub-status.status-interrupted {
 	background: rgba(247, 118, 142, 0.14);
@@ -175,6 +181,13 @@
 }
 
 .hub-empty {
+	color: var(--muted);
+	font-size: 12px;
+	padding: 8px 2px;
+}
+
+/* 「还没读到」不是「没有数据」：与 .hub-empty 分开一条，文案不共用。 */
+.hub-loading {
 	color: var(--muted);
 	font-size: 12px;
 	padding: 8px 2px;
