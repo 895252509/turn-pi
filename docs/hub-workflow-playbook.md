@@ -9,7 +9,7 @@
 
 ## 1. 五步流程与角色
 
-五步不是代码里的流水线，是计划模板里的数据：`PLAN_TEMPLATES.git`（`server/hub/plan-store.ts:263-299`）。
+五步不是代码里的流水线，是计划模板里的数据：`PLAN_TEMPLATES.git`（`server/hub/plan-format.ts`）。
 `kind` 是这一步在干什么，`owner` 是谁动手，`criteria` 就是「什么算过」——派活时随提示词注入执行者。
 
 | 步 | kind | owner | 谁做 | 产出 | 什么算过 |
@@ -23,7 +23,7 @@
 三条最容易写错的边界：
 
 - **develop 不 push、不开 PR。** develop 的判据只有「已提交 + 验证可核对」，push/PR 是 merge 步骤的判据
-  （同一段模板，`plan-store.ts:271-291`）。执行者在 worktree 里 commit 就交卷。
+  （同一段模板，`plan-format.ts` 的 `PLAN_TEMPLATES.git`）。执行者在 worktree 里 commit 就交卷。
 - **merge 在 base 跑。** 隔离按 delivery + stage 定：只有 `delivery === 'git'` 且 `stage === 'develop'`
   才开 worktree，其余一律 `shared`（`server/hub/spawn.ts:682-687`）。合并班次的 cwd 就是 base，
   `hub_accept` 之后的 `closing` 流水线负责 ff 与删树（见 `docs/hub.md`）。
@@ -166,19 +166,22 @@ node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx --yes      # 3. 幂
 | --- | --- | --- | --- |
 | 事实 | `task.history`（`runtime/hub/tasks/<id>.json`） | 只有系统（`transition()` 自动追加） | 这个任务发生过什么 |
 | 进度 | `step.progress`（读时投影） | 纯函数从事实算 | 这步干到哪了 |
-| 判断 | `step.acceptance`（`runtime/hub/plans/<id>.json`） | 主脑 / 人 | 这步过没过 |
+| 判断 | `runtime/hub/plans/<id>/judgments.jsonl`（读时折成 `step.acceptance`） | 主脑 / 人 | 这步过没过 |
+
+状态不落盘：步骤 `status` / 计划 `status` 都是读时 `foldPlan(structure, judgments, tasks)` 现算的
+（`docs/hub-plan-storage.md`）。
 
 四条纪律（都不是建议，代码会拦）：
 
-1. **主脑的意见永不进 history。** 事实层记「发生了什么」，意见写 `acceptance`
-   （`docs/hub-plan-status-model.md:34`）。想在 history 里留一段说明 = 改错层。
-2. **`hub_plan update` 不接受手写 status。** 传 `status` 一律 `E_PLAN_DERIVED`
-   （`server/hub/plan-store.ts:1159`），状态由事实投影 + acceptance 算出来（`plan-store.ts:118`）。
-   要表达判断就写 `acceptance`，要补证据就写 `evidence` / `verify`。
+1. **主脑的意见永不进 history。** 事实层记「发生了什么」，意见写一条 `acceptance` 判断
+   （`docs/hub-plan-status-model.md` §2）。想在 history 里留一段说明 = 改错层。
+2. **`hub_plan update` 不接受手写 status。** 传 `status` / `planStatus` 一律 `E_PLAN_DERIVED`
+   （`server/hub/plan-store.ts` 的 `updatePlan`），状态由判断 + 任务事实算出来。
+   要表达判断就写 `acceptance`（`evidence` 只能跟判断一起写），要补说明就写 `note`。
 3. **close 是显式动作，关闭后只读。** 三个前置齐了才能关（判据全给定、名下没有 running/reported、
    子计划全终态），关完再往里派任务是 `E_PLAN_CLOSED`（`server/hub/spawn.ts:228-233`）。
 4. **要接着干就新开计划，用 `supersedesPlanId` 指过去。** 计划不是可生长的树，没有「复活」
-   （`plan-store.ts:17`；挂子计划到已关闭父计划同样被拒，`plan-store.ts:843`）。
+   （`server/hub/plan-store.ts` 的 `createPlan` / `updatePlan` 都以 `close` 判断拦；挂子计划到已关闭父计划同样被拒）。
 
 ## 已知限制（引用数字前先看）
 
