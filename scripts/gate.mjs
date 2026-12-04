@@ -107,6 +107,9 @@ export const REGISTRY = {
 	'check-tools': {},
 	'check-turn-context': {},
 	'check-wakeme': {},
+	'check-web-hub-debt': {
+		note: '任务卡片的「等谁」= fold 的 debt.owedBy（12 情形 → word/who/next 逐行）；反向：status 不参与判断、缺字段必须显示未知、颜色仍走 hub-tone',
+	},
 	'check-web-hub-ui': {
 		note: '中枢前端：状态标签（含 paused / 未知兜底）/ waitingOn 文案 / 收件箱徽标=列表行 / 决策批不伪造已答 / api 解析失败必须抛',
 	},

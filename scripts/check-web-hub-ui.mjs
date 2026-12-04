@@ -236,7 +236,10 @@ await ok('④ #11 状态标签覆盖服务端情形表全部值（含 paused）�
 	assert.match(hub.statusHint('brand_new_status'), /brand_new_status/, '原文放进 title 给排查的人看');
 	assert.equal(hub.statusHint('running'), undefined, '认识的状态不需要 title');
 	const view = read('web/src/components/HubView.tsx');
-	assert.match(view, /\{statusLabel\(task\.status\)\}/, '任务行要用 statusLabel，不许回落到生英文');
+	// 状态词现在由 `hub-debt.ts` 的 `debtLabel` 统一给（word 与 TASK_STATUS_LABELS 同值，
+	// 新门禁 `check-web-hub-debt.mjs` 逐行比对），任务徽标不再直接写状态词。
+	assert.match(view, /\{label\.word\}/, '任务行要渲染状态词（来自 debtLabel，不许回落到生英文）');
+	assert.match(view, /debtLabel\(\{/, '状态词 + 等谁出自 hub-debt 的 debtLabel');
 	assert.doesNotMatch(view, /\bSTATUS_LABELS\[/, '本地捡一份标签表会漂，删掉');
 	// 续跑 / 取消按钮问 fold 的投影（`final` / `debt`），不读状态字面量（与服务端同一份判据）。
 	assert.match(view, /canResumeTask\(task\)/, '暂停的班次要能续跑（清单 #11）');

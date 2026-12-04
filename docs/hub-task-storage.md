@@ -76,6 +76,9 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 **不落盘**）。`debt` = 欠谁一个动作（零号原则：非终态任务必须答得出「在等谁」），
 `exec` = 执行态，`outcome` = 落地结果。
 
+> 页面怎么显示：状态词 = 投影，徽标后缀「等谁」= `debt.owedBy`；缺字段显示「未知（无状态依据）」。
+> 口径与 12 行文案见 [`hub-ui-status.md`](./hub-ui-status.md)（回归 `scripts/check-web-hub-debt.mjs`）。
+
 | 情形（旧状态） | exec | owedBy | outcome | 为什么 |
 | --- | --- | --- | --- | --- |
 | `queued` | `none` | — | — | 等系统起会话：没有欠账，也没人在跑 |
