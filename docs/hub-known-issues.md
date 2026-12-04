@@ -89,6 +89,8 @@
 
 （**K15 是空号**：`grep -c '^| K15 ' docs/hub-known-issues.md` = 0，历史上没开过这个号；新增从 K21 起，别把它补成 K15 造成引用错位。）
 
+| K27 | **「记录值≠派生值，以派生为准」：盘上存一份状态、读时再算一份 —— 已修（2026-12 重写，本单）**。现象：同一个 `hub_plan read` 里既有「记录 awaiting_accept / 派生 running」也有「记录值过期」，谁都得先判断信哪个；系统补了一条 `waived` 判断（cleanup 步按事实跳过）后记录值还停在 `pending`，于是读出来是 pending、派生是 skipped。真实语料回放（`scripts/hub-plan-fold-replay.mjs`，101 个计划）里，旧实现的 `step.status` 有 7 处是过期的 `done`（实际无判断 / 任务已取消）、152 处任务集合漏计（显式 `taskIds` 盖住了同一步的其它任务） | **删掉「记录值」整层**：`plan.json` 只留结构，判断进 `judgments.jsonl`，状态由 `server/hub/plan-fold.ts` 的 `foldPlan(structure, judgments, tasks)` 现算；`step.status` / `acceptance` / `close.derivedAtClose` / `override` / `taskIds` 都不再落盘 | 判据：`grep -n 'status' runtime/hub/plans/<id>/plan.json` 在 steps 里不该有；读两次（写一次结构之外）结果一致；`close` 只有 `close` + `cleanup` 两条判断 | 验证：`node scripts/check-hub-plan-fold.mjs`（14 项：fold 规则 / 迁移幂等 / 隔离实例 `/api/hub` + `hub_plan read` 同口径）；`node scripts/check-hub-plan-judgments.mjs`（9 项，含「盘上不许有 status / acceptance / taskIds」反向断言）；回放：`node scripts/hub-plan-fold-replay.mjs --runtime … --old-tree …` 差异 210 条逐条解释见 `docs/hub-plan-storage.md`。改前红：同一批断言跑在 base `461dafd` 上 4 项全红（`plan.json 不许有 status  true !== false` 等） |
+
 ## 表 2 已实现但没实测（VERIFY）
 
 | 编号 | 事项 | 现状 | 下一步 | 证据 |
@@ -103,7 +105,7 @@
 | L1 | `wt_59e5efda` 归属漂移 | 别人的常驻工作树，按规矩不动 | `check-hub-clean --strict` 会常驻 exit=3（0 违反 / 1 警告），那不是失败 | 本轮实测 exit=3、1 条 WARN「既无 planId 也无 taskId」；码表见 `docs/hub-clean.md:210` |
 | L2 | 历史 pending acceptance | 已关闭计划只读（`E_PLAN_CLOSED`），补判断等于改历史 | 想区分「历史未判断」与「待判断」要加 `legacy/unjudged` 状态，可选但不排期 | 本轮实测 26 条（27 个计划；其中 7 条落在 7 个已关闭计划里），命令见文末；早先记录 21 条，样本随新计划增长 |
 | L3 | metrics 里 `planId` / `stepId` 为 null 的历史行 | C 之前的派活没有归属，回填不了 | 读侧把旧行读成「根 = 自己」且不重写历史行，别把 null 当异常 | `/runtime/hub/metrics.jsonl` 本轮 67 行里 22 行 `planId` 为 null；`server/hub/metrics.ts:224` |
-| L4 | adhoc 计划与正式计划在列表里并列 | 用户已明确要求不隐藏（见 D2） | 看到 adhoc 不是 bug：它只是归属索引，不能加步骤 | `docs/hub-plan-tree.md:254-265`；树不按 adhoc 过滤（`server/hub/plan-tree.ts:196`） |
+| L4 | adhoc 计划与正式计划在列表里并列 —— **2026-12 重写后不再存在**：`adhoc` 字段整层删除（退役写法的只读标记随「结构里不许有状态/兼容字段」一起删），旧计划由 `scripts/migrate-hub-plans.mjs` 丢掉标记后按普通计划读 | 这是重写带来的形态变化，不是丢失：adhoc 的收尾动作仍是显式 `close` | 别再按 adhoc 找计划；要区分「自动补的归属」只能查历史提交 | `grep -rn adhoc server/` 只剩旧格式识别清单一行；`docs/hub-plan-storage.md` §4 |
 | L5 | `hub_pause` 没有级联暂停（一次只冻结一个班次） | 用户 2026-11-27 决定不补：暂停的恢复侧天生需要"给每个班次一条指令"（`hub_send` 的 text 是必填，恢复消息 = 【恢复】摘要 + 你这句话），所以"父恢复要不要带着子一起恢复"是策略决定，没有默认答案；而暂停是可逆的实时操作，半成品级联（A 冻住、B 还在跑、C 是 queued 直接 `E_PAUSE_STATE`）没有任何状态机边能表达，比不做更糟 | 想"整条链停"只有两条路：① `hub_cancel` 根任务——会级联，且 `CANCELLABLE` 里含 `paused`，所以挂着的冻结子任务会一起被取消（不可逆）；② 逐层 `hub_pause`——只能由**该任务的父会话本人**调，别的主脑会得到 `E_FORBIDDEN 只能暂停自己派出的班次`。另注意暂停期间子任务的 report / 决策答复只进收件箱，不会把暂停的班次叫醒（`hubLocked` 直接 return；决策投递有 `status !== 'waiting'` 守卫） | `server/hub/spawn.ts:987-1035`（`pauseTask` 全文无 `cascadeCancel`，与 `cancelTask` 的 `spawn.ts:1047-1075` 对比，级联调用在 `1059`）；`server/hub/cascade.ts:24`（`CANCELLABLE` 含 `paused`）；`server/chat/bridge.ts:52`（`hubLocked` 不叫醒）；`server/hub/decisions-flow.ts:262`（`if (task.status !== 'waiting') return`）；恢复侧 `server/hub/spawn.ts:833-855`（恢复分支注入 `resumeBrief`，`hub_send` 的 text 必填见 `server/hub-tools.ts:436`） |
 
 ## 表 4 已决定不做（DECIDED-NO）
@@ -111,8 +113,8 @@
 | 编号 | 事项 | 决定 | 谁定的 | 证据 |
 | --- | --- | --- | --- | --- |
 | D1 | 主脑自身开销入账 | **部分做**（2026-12-02）：只记一列（metrics 的 `parentUsage`，与班次并列、不混加），取不到标 unknown；合并进单任务成本 / 按它做优化仍不做 | 用户 2026-11-26「先不管」的边界没变；见 K3 行 | 与 K3 同一条，别重复提 |
-| D2 | 隐藏 adhoc 计划 | 不隐藏，跟正常 plan 一样显示 | 用户 | 与 L4 同一条 |
-| D3 | adhoc 计划追加 step | 不允许；要长大就新建正式计划（可用 `supersedes` 指过去）。普通（非 adhoc）计划 P2 起可 `addStep` / `dropStep`（带 reason、记 `structureLog`），见 `docs/hub-plan-tree.md` §9.2.1 | 代码即决策 | `E_PLAN_ADHOC_LOCKED`（`server/hub/plan-store.ts:1221`） |
+| D2 | 隐藏 adhoc 计划 | 不隐藏，跟正常 plan 一样显示（2026-12 重写后 adhoc 字段已不存在，见 L4） | 用户 | 与 L4 同一条 |
+| D3 | adhoc 计划追加 step | 随重写作废：没有 adhoc 计划了，结构变更只有一条路 `addStep` / `dropStep`（必须带 `reason`，记一条 `structure` 判断），见 `docs/hub-plan-storage.md` §2 | 代码即决策（2026-12 重写） | `scripts/check-hub-plan-structure.mjs`（11 项）；`server/hub/plan-store.ts` 的 `addStep` / `dropStep` |
 | D4 | 计划自动关闭 | 不做：`outcome` 是判断，自动关闭会抹平事实差异 | 架构决策 | `docs/hub-plan-tree.md:237`；`server/hub/cascade.ts:11-12` |
 
 ## 表 5 易踩坑（PITFALL）

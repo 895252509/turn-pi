@@ -907,7 +907,7 @@ export interface PlanResourceItem {
 	reason: string;
 }
 
-/** close 记录里的清理快照：跟 `derivedAtClose` 同一性质（事实，不是任务）。 */
+/** 清理账：close 落成一条 `cleanup` 判断（事实：关的那一刻删了什么 / 跳过什么 / 卡在哪）。 */
 export interface PlanCleanupSnapshot {
 	baseHead: string | null;
 	removed: PlanResourceItem[];

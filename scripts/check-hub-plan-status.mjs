@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * 回归检查：三层状态模型（P3）—— 事实（task.history）/ 进度（plan-progress）/ 判断（step.acceptance）。
+ * 回归检查：状态模型 —— 事实（task.history）/ 进度（plan-progress）/ 判断（judgments.jsonl）；
+ * 步骤 / 计划状态由 fold 现算（`server/hub/plan-fold.ts`），盘上没有记录值。
  *
  *   node scripts/check-hub-plan-status.mjs
  *
@@ -12,10 +13,10 @@
  *  - 并发 transition 不丢事件（整段串行，不是只串行写盘）；
  *  - 进度层四类 outcomeClass（settled / active / cancelled-after-report / cancelled-bare / failed）
  *    与 phase 投影；派生值永不返回 `ready`；
- *  - 判断层：逐步 acceptance（默认 pending）、rejected 必填 reason、basedOnT = 任务 history 最新 t；
+ *  - 判断层：逐步 acceptance（默认 pending）、rejected 必填 reason；判断与任务事实一起折出生效状态；
  *  - `hub_plan update status` → E_PLAN_DERIVED；override 新写入 → E_PLAN_OVERRIDE；
  *  - close 前置：还有 pending 判断 → E_PLAN_ACCEPTANCE，还有 running/reported 任务 → E_PLAN_OPEN_TASKS；
- *    `close.derivedAtClose` 来自进度层投影（phase + counts），不是手填；
+ *    close 只落 close + cleanup 两条判断，不落进度快照（进度随时重算）；
  *  - `hub_accept` 顺手写所属 step 的 acceptance（by main）；
  *  - 迁移脚本：默认 dry-run、`--write` 才落盘且备份、二次执行 `changed: []`。
  */
@@ -283,57 +284,66 @@ await ok('进度层：四类 outcomeClass + phase 投影（永不返回 ready）
 	assert.equal(planLevel.steps.find((item) => item.id === 'accept').phase, 'settled');
 });
 
-await ok('判断层：每一步都有自己的 acceptance（默认 pending），basedOnT 取任务 history 最新 t', async () => {
+await ok('判断 + 事实 → 生效状态：每一步只有一条派生值（结构 / 判断 / 任务事实）', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '逐步判断', delivery: 'git' });
-	for (const step of plan.steps) {
-		assert.equal(step.acceptance.state, 'pending', `${step.id} 默认 pending`);
-	}
-	const task = await newTask('开发');
-	await taskStore.transition(task.id, 'running');
-	await taskStore.transition(task.id, 'done');
-	await updatePlan(plan.id, { step: 'develop', taskId: task.id, evidence: ['commit abc1234'] });
-	const accepted = await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted' });
-	const step = accepted.steps.find((item) => item.id === 'develop');
-	assert.equal(step.acceptance.state, 'accepted');
-	assert.equal(step.acceptance.by, 'main');
-	assert.equal(step.status, 'done', '任务 done + 判断 accepted → done');
-	const latestT = (await taskStore.getTask(task.id)).history.at(-1).t;
-	assert.equal(step.acceptance.basedOnT, latestT, 'basedOnT 是判断时的事实时间戳');
-	// 其它步骤仍然是 pending：判断要逐步给，不会互相传染。
+	const statusOf = async (stepId) =>
+		(await planStore.getPlan(plan.id)).steps.find((step) => step.id === stepId).status;
+	// 没任务、没判断 → pending。
 	assert.deepEqual(
-		accepted.steps.filter((item) => item.acceptance.state === 'pending').map((item) => item.id).sort(),
-		['accept', 'cleanup', 'dispatch', 'merge'],
+		(await planStore.getPlan(plan.id)).steps.map((step) => step.status),
+		['pending', 'pending', 'pending', 'pending', 'pending'],
+		'新建计划每步都是 pending（没人判、没有任务）',
 	);
-	// rejected 必须写 reason；acceptance 只收两种值。
-	const rejected = await updatePlan(plan.id, {
+
+	// 任务事实：develop 派一个、跑起来 → running。
+	const task = await newTask('开发');
+	await taskStore.patchTask(task.id, { planId: plan.id, stepId: 'develop' });
+	await taskStore.transition(task.id, 'running');
+	assert.equal(await statusOf('develop'), 'running', '任务在跑 → running');
+
+	// 事实比判断强：判 accepted 也不能把 running 写成 done。
+	const judgedWhileRunning = await updatePlan(plan.id, {
 		step: 'develop',
-		acceptance: 'rejected',
-		reason: '测试没跑',
+		acceptance: 'accepted',
+		evidence: ['commit abc1234'],
 	});
-	assert.equal(rejected.steps.find((item) => item.id === 'develop').status, 'blocked', 'rejected → blocked');
-	await rejectionCode(
-		() => updatePlan(plan.id, { step: 'develop', acceptance: 'pending' }),
-		'E_PLAN_ACCEPTANCE',
+	assert.equal(judgedWhileRunning.steps.find((step) => step.id === 'develop').status, 'running', '事实比判断强');
+	assert.equal(judgedWhileRunning.steps.find((step) => step.id === 'develop').acceptance.state, 'accepted');
+
+	// 任务干完 → 判断已 accepted → done。
+	await taskStore.transition(task.id, 'done');
+	assert.equal(await statusOf('develop'), 'done', '任务 done + 判断 accepted → done');
+
+	// 没任务的步：只看判断。rejected → blocked；waived → skipped。
+	await updatePlan(plan.id, { step: 'merge', acceptance: 'rejected', reason: 'PR 冲突' });
+	assert.equal(await statusOf('merge'), 'blocked', '没任务 + rejected → blocked');
+	await updatePlan(plan.id, { step: 'cleanup', acceptance: 'waived', reason: '这次不清场' });
+	assert.equal(await statusOf('cleanup'), 'skipped', 'waived 是判断，skipped 是生效状态');
+
+	// 判断只能逐条给：没判的步仍然是 pending（不互相传染）。
+	assert.deepEqual(
+		(await planStore.getPlan(plan.id)).steps.filter((step) => step.acceptance.state === 'pending').map((step) => step.id).sort(),
+		['accept', 'dispatch'],
 	);
-	await taskStore.transition(task.id, 'cancelled', { error: null }).catch(() => undefined);
+	await rejectionCode(() => updatePlan(plan.id, { step: 'accept', acceptance: 'pending' }), 'E_PLAN_ACCEPTANCE');
 });
 
-await ok('PlanView 契约：step.progress 由任务 history 投影 / acceptance 取持久字段（与 hub_plan read 同口径）', async () => {
+await ok('PlanView 契约：同一份（结构 + 判断 + 任务事实）在 read / listPlanViews 里算出来的一样', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '视图契约', delivery: 'git' });
 	// 干完的任务 → done 1
 	const finished = await newTask('干完');
+	await taskStore.patchTask(finished.id, { planId: plan.id, stepId: 'develop' });
 	await taskStore.transition(finished.id, 'running');
 	await taskStore.transition(finished.id, 'done');
 	// 交卷后被取消（取消之前有 reported）→ cancelledAfterReport 1
 	const reported = await newTask('被打断');
+	await taskStore.patchTask(reported.id, { planId: plan.id, stepId: 'merge' });
 	await taskStore.transition(reported.id, 'running');
 	await taskStore.transition(reported.id, 'reported');
 	await taskStore.transition(reported.id, 'cancelled');
-	await updatePlan(plan.id, { step: 'develop', taskId: finished.id, evidence: ['commit abc1234'] });
-	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted' });
-	await updatePlan(plan.id, { step: 'merge', taskId: reported.id });
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['commit abc1234'] });
 
-	// /api/hub 走的这条读路径：listPlanViews → planView
+	// /api/hub 走的这条读路径：listPlanViews（新名字与 listPlans 同一个形状）。
 	const view = (await planStore.listPlanViews({ limit: 50 })).find((item) => item.id === plan.id);
 	assert.ok(view, 'listPlanViews 要能拿到计划');
 	const develop = view.steps.find((step) => step.id === 'develop');
@@ -343,105 +353,53 @@ await ok('PlanView 契约：step.progress 由任务 history 投影 / acceptance 
 		develop.progress.tasks.map((row) => [row.id, row.outcomeClass]),
 		[[finished.id, 'settled']],
 	);
-	assert.equal(develop.acceptance.state, 'accepted', 'acceptance 是持久字段，视图直接带出来');
+	assert.equal(develop.acceptance.state, 'accepted', '判断是折叠出来的，视图直接带出来');
+	assert.equal(develop.status, 'done');
 	const merge = view.steps.find((step) => step.id === 'merge');
 	assert.equal(merge.progress.counts.cancelledAfterReport, 1, 'cancelled 前有 reported → cancelledAfterReport = 1');
 	assert.equal(merge.progress.counts.cancelledBare, 0);
-	assert.equal(merge.progress.phase, 'active');
+	assert.equal(merge.status, 'blocked', '取消也是事实（没做成）→ blocked');
 	assert.equal(merge.acceptance.state, 'pending', '没人下判断就是 pending');
 	// 没任务的步骤降级成 idle，不伪造事实。
 	assert.equal(view.steps.find((step) => step.id === 'dispatch').progress.phase, 'idle');
 
-	// 三处同口径：视图的 counts 必须与 hub_plan read 用的投影一模一样。
+	// 两处同口径：read 用的进度表和视图的 counts 必须一模一样。
 	const readProgress = await planStore.planStepProgress(await planStore.getPlan(plan.id));
 	assert.deepEqual(readProgress.get('merge').counts, merge.progress.counts, '视图与 read 的投影一致');
-
-	// 同步调用（不传任务表）也要能降级，不能去查盘、不能抛。
-	const sync = planStore.planView(await planStore.getPlan(plan.id));
-	assert.equal(sync.steps.find((step) => step.id === 'develop').progress.phase, 'idle');
 });
 
-await ok('PlanView 老数据兼容：缺 taskIds / 任务不存在 → progress 降级 idle、acceptance pending，不报错', async () => {
-	writeFileSync(
-		join(plansDir, 'p-view-old-01.json'),
-		JSON.stringify({
-			v: 1,
-			id: 'p-view-old-01',
-			parentSessionId: 'web-main',
-			goal: '老计划视图',
-			delivery: 'git',
-			status: 'active',
-			steps: [
-				{
-					id: 'develop',
-					title: '开发',
-					kind: 'develop',
-					owner: 'worker',
-					status: 'running',
-					dependsOn: [],
-					acceptance: [],
-					evidence: [],
-					note: '',
-				},
-				{
-					id: 'merge',
-					title: '合并',
-					kind: 'merge',
-					owner: 'main',
-					status: 'pending',
-					taskIds: ['t-nope-0001'],
-					dependsOn: [],
-					evidence: [],
-					note: '',
-				},
-			],
-			createdAt: 1,
-			updatedAt: 1,
-		}),
-		'utf8',
-	);
-	await planStore.loadPlans();
-	const view = (await planStore.listPlanViews({ limit: 200 })).find((item) => item.id === 'p-view-old-01');
-	assert.ok(view, '老计划要能在视图里读出来');
-	for (const step of view.steps) {
-		assert.equal(step.progress.phase, 'idle', `${step.id} 没有可用任务事实 → idle`);
-		assert.deepEqual(step.progress.counts, {
-			done: 0,
-			failed: 0,
-			cancelledAfterReport: 0,
-			cancelledBare: 0,
-			running: 0,
-			awaitingAccept: 0,
-		});
-		assert.equal(step.acceptance.state, 'pending', `${step.id} 缺 acceptance → pending`);
-	}
-	assert.deepEqual(view.steps[0].taskIds, [], '缺 taskIds → []');
-	assert.deepEqual(view.steps[1].taskIds, ['t-nope-0001'], '任务不存在也照原样带出 id，不丢');
-});
-
-await ok('update 语义：status 报 E_PLAN_DERIVED，override 报 E_PLAN_OVERRIDE，verify/note/evidence 仍可写', async () => {
+await ok('update 语义：status / planStatus 报 E_PLAN_DERIVED，override 报 E_PLAN_OVERRIDE，verify/note 仍可写', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '写入收紧', delivery: 'shared' });
 	const derivedError = await rejectionCode(() => updatePlan(plan.id, { step: 'develop', status: 'done' }), 'E_PLAN_DERIVED');
 	assert.match(derivedError.message, /acceptance/, derivedError.message);
+	await rejectionCode(() => updatePlan(plan.id, { planStatus: 'blocked' }), 'E_PLAN_DERIVED');
 	await rejectionCode(
 		() => updatePlan(plan.id, { step: 'develop', override: { status: 'done' } }),
 		'E_PLAN_OVERRIDE',
 	);
-	const written = await updatePlan(plan.id, {
-		step: 'develop',
-		verify: 'npm test',
-		note: '判据写清',
-		evidence: ['commit abc1234'],
-	});
+	// evidence 是判断的依据：单独写会被拒（不许在步上留第二份）。
+	await rejectionCode(() => updatePlan(plan.id, { step: 'develop', evidence: ['commit abc1234'] }), 'E_PLAN_EVIDENCE');
+	const written = await updatePlan(plan.id, { step: 'develop', verify: 'npm test', note: '判据写清' });
 	const step = written.steps.find((item) => item.id === 'develop');
 	assert.equal(step.verify, 'npm test');
 	assert.equal(step.note, '判据写清');
-	assert.deepEqual(step.evidence, ['commit abc1234']);
-	// 工具层同一套：传 status 直接失败，不悄悄忽略。
+	// 证据跟着判断走。
+	const accepted = await updatePlan(plan.id, {
+		step: 'develop',
+		acceptance: 'accepted',
+		evidence: ['commit abc1234'],
+	});
+	assert.deepEqual(accepted.steps.find((item) => item.id === 'develop').acceptance.evidence, ['commit abc1234']);
+	// 工具层同一套：传 status / taskId 直接失败，不悄悄忽略。
 	const tool = toolOf();
 	await assert.rejects(
 		() => tool.execute('x', { op: 'update', plan: plan.id, step: 'develop', status: 'done' }),
-		/E_PLAN_DERIVED|步骤状态不可手写/,
+		/E_PLAN_DERIVED|状态不可手写/,
+	);
+	const currentRev = (await planStore.getPlan(plan.id)).rev;
+	await assert.rejects(
+		() => tool.execute('x', { op: 'update', plan: plan.id, step: 'develop', taskId: 't-abc123', rev: currentRev }),
+		/计划不再绑定任务|E_PLAN_TASK/,
 	);
 });
 
@@ -454,9 +412,7 @@ await ok('close 前置：还有 pending 判断 → E_PLAN_ACCEPTANCE（报文列
 	);
 	for (const id of ['develop', 'accept']) assert.match(error.message, new RegExp(id), error.message);
 	assert.doesNotMatch(error.message, /dispatch/, '已经判过的步骤不列出来');
-	// P4：cleanup 步不用人下判断 —— 资源账已空时它按事实自动 skipped（close 里记 by=system 的 waived）。
 	assert.doesNotMatch(error.message, /cleanup/, '资源已空的 cleanup 步不再要求人下判断');
-	// 补完判断就能关；derivedAtClose 是进度快照。
 	for (const id of ['develop', 'accept']) {
 		await updatePlan(plan.id, { step: id, acceptance: 'accepted', evidence: ['看过'] });
 	}
@@ -464,32 +420,26 @@ await ok('close 前置：还有 pending 判断 → E_PLAN_ACCEPTANCE（报文列
 	const cleanupStep = closed.steps.find((step) => step.id === 'cleanup');
 	assert.equal(cleanupStep.acceptance.state, 'waived', 'cleanup 步按事实记 waived（by system）');
 	assert.equal(cleanupStep.acceptance.by, 'system');
-	const closedFacts = await planStore.planTaskFacts(closed);
-	assert.equal(
-		derive.deriveStepStatus(cleanupStep, closedFacts.statuses, closedFacts.stepIds),
-		'skipped',
-		'资源已空 → cleanup 步生效 skipped（不需要人下判断）',
-	);
-	assert.equal(closed.close.derivedAtClose.phase, 'settled', 'derivedAtClose 来自进度层投影');
-	assert.deepEqual(Object.keys(closed.close.derivedAtClose.counts).sort(), [
-		'awaitingAccept',
-		'cancelledAfterReport',
-		'cancelledBare',
-		'done',
-		'failed',
-		'running',
-	]);
-	assert.equal(closed.close.derivedAtClose.counts.done, 0, '没绑任务就没有 done 计数（不编）');
+	assert.equal(cleanupStep.status, 'skipped', '资源已空 → cleanup 步生效 skipped（不需要人下判断）');
+	// 关的那一刻只落两条判断：close + cleanup（没有进度快照）。
+	const lines = readFileSync(join(process.env.PI_HUB_DIR, 'plans', plan.id, 'judgments.jsonl'), 'utf8')
+		.split('\n')
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	const kinds = lines.map((entry) => entry.kind);
+	assert.deepEqual(kinds.slice(-2), ['cleanup', 'close'], `最后两条是 cleanup / close：${kinds.join(',')}`);
+	assert.equal('derivedAtClose' in closed.close, false, '不落进度快照（读时重算）');
+	assert.equal(closed.close.cleanup.baseHead, null, '清理账来自 cleanup 判断');
 });
 
 await ok('close 前置：还有 running / reported 任务 → E_PLAN_OPEN_TASKS', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '任务还开着', delivery: 'shared' });
 	const task = await newTask('还没交卷');
+	await taskStore.patchTask(task.id, { planId: plan.id, stepId: 'develop' });
 	await taskStore.transition(task.id, 'running');
-	await updatePlan(plan.id, { step: 'develop', taskId: task.id, evidence: ['commit 1'] });
 	// 判断先给全（任务还开着时判断也可以是 accepted），这样才测得到「任务没关」这条前置。
-	for (const id of ['dispatch', 'develop', 'accept', 'cleanup']) {
-		await updatePlan(plan.id, { step: id, acceptance: 'accepted' });
+	for (const id of ['dispatch', 'develop', 'accept']) {
+		await updatePlan(plan.id, { step: id, acceptance: 'accepted', evidence: ['commit 1'] });
 	}
 	const error = await rejectionCode(
 		() => closePlan(plan.id, { outcome: 'done', reason: '想关', by: 'main', actorSessionId: 'web-main' }),
@@ -505,36 +455,29 @@ await ok('close 前置：还有 running / reported 任务 → E_PLAN_OPEN_TASKS'
 	);
 	assert.match(reportedError.message, /reported/, reportedError.message);
 	// 任务收口 + 判断补上，就能关。
-	const done = await taskStore.transition(task.id, 'closing').catch(() => undefined);
-	assert.ok(done || true);
-	await taskStore.transition(task.id, 'done', { waitingAt: null }).catch(() => undefined);
-	if ((await taskStore.getTask(task.id)).status !== 'done') {
-		// closing → done 是收尾流水线的事；这里直接从 closing 落到 done（幂等检查不走流水线）。
-		const current = await taskStore.getTask(task.id);
-		if (current.status === 'closing') await taskStore.transition(task.id, 'done');
-	}
+	await taskStore.transition(task.id, 'closing').catch(() => undefined);
+	const current = await taskStore.getTask(task.id);
+	if (current.status === 'closing') await taskStore.transition(task.id, 'done');
 	const closed = await closePlan(plan.id, { outcome: 'done', reason: '任务收口了', by: 'main', actorSessionId: 'web-main' });
 	assert.equal(closed.close.outcome, 'done');
-	assert.equal(closed.close.derivedAtClose.counts.done, 1, '快照里数到那个 done');
+	assert.equal(closed.steps.find((step) => step.id === 'develop').progress.counts.done, 1, '读时能数到那个 done');
 });
 
-await ok('hub_accept：顺手写所属 step 的 acceptance（by main），basedOnT = 任务 history 最新 t', async () => {
+await ok('hub_accept：写所属 step 的判断（by main），任务 done + 判断 accepted → 步 done', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '验收写判断', delivery: 'shared' });
 	const task = await newTask('交卷');
-	await taskStore.transition(task.id, 'running');
-	await updatePlan(plan.id, { step: 'develop', taskId: task.id });
 	// 任务 → 步骤的绑定字段（生产里是 hub_spawn 写的）：hub_accept 靠它找所属 step。
 	await taskStore.patchTask(task.id, { planId: plan.id, stepId: 'develop' });
+	await taskStore.transition(task.id, 'running');
 	await taskStore.transition(task.id, 'reported', { error: null });
-	// 让 step 有可核对的证据（develop 判 accepted 要求有 evidence / note）。
-	await updatePlan(plan.id, { step: 'develop', evidence: ['commit abc1234'] });
+	// 让 step 有可核对的说明（develop 判 accepted 要求有 evidence 或 note）。
+	await updatePlan(plan.id, { step: 'develop', note: 'commit abc1234' });
 	const accepted = await hubAccept.acceptTask(task.id, { sessionId: caller.sessionId });
 	assert.equal(accepted.status, 'done');
 	const after = await planStore.getPlan(plan.id);
 	const step = after.steps.find((item) => item.id === 'develop');
 	assert.equal(step.acceptance.state, 'accepted');
 	assert.equal(step.acceptance.by, 'main');
-	assert.equal(step.acceptance.basedOnT, accepted.history.at(-1).t, 'basedOnT 取任务事实末条');
 	assert.equal(step.status, 'done');
 	// 事实层：验收是主脑的动作（by=main + reason）。
 	assert.equal(accepted.history.at(-1).by, 'main');
@@ -544,7 +487,7 @@ await ok('hub_accept：顺手写所属 step 的 acceptance（by main），basedO
 	assert.match(read.content[0].text, /进度：settled（done 1/, read.content[0].text);
 });
 
-await ok('迁移脚本：dry-run 不落盘；--write 落盘且备份；二次执行 changed: []', async () => {
+await ok('任务事实迁移脚本：dry-run 不落盘；--write 落盘且备份；二次执行 changed: []', async () => {
 	const fixture = join(sandbox, 'migrate-runtime');
 	const fixtureHub = join(fixture, 'hub');
 	const fixturePlans = join(fixtureHub, 'plans');
@@ -572,82 +515,30 @@ await ok('迁移脚本：dry-run 不落盘；--write 落盘且备份；二次执
 		}),
 		'utf8',
 	);
-	// 旧计划：develop 记录 done + 证据 → accepted；accept 记录 done 但没证据 → pending。
-	writeFileSync(
-		join(fixturePlans, 'p-old00001.json'),
-		JSON.stringify({
-			v: 1,
-			id: 'p-old00001',
-			parentSessionId: 'web-main',
-			goal: '历史计划',
-			delivery: 'shared',
-			status: 'done',
-			rev: 3,
-			steps: [
-				{
-					id: 'develop',
-					title: '开发',
-					kind: 'develop',
-					owner: 'worker',
-					status: 'done',
-					taskIds: ['t-old000001'],
-					dependsOn: [],
-					acceptance: ['改动已写入共享目录'],
-					evidence: ['commit abc1234'],
-					note: '',
-				},
-				{
-					id: 'accept',
-					title: '验收',
-					kind: 'accept',
-					owner: 'main',
-					status: 'done',
-					taskIds: [],
-					dependsOn: ['develop'],
-					acceptance: [],
-					evidence: [],
-					note: '',
-				},
-			],
-			createdAt: 1700000000000,
-			updatedAt: 1700000005000,
-		}),
-		'utf8',
-	);
 
 	const script = join(root, 'scripts/hub-plan-status-migrate.mjs');
 	const childEnv = { ...process.env, PI_HUB_DIR: fixtureHub, PI_ARCHIVE_DIR: join(sandbox, 'migrate-archive') };
 	const dry = execFileSync(process.execPath, [script, '--runtime', fixture], { encoding: 'utf8', env: childEnv });
 	assert.match(dry, /\[task\] t-old000001/, dry);
-	assert.match(dry, /\[plan\] p-old00001\/develop\s+判断 ← accepted/, dry);
-	assert.match(dry, /\[plan\] p-old00001\/accept\s+判断 ← pending/, dry);
 	assert.match(dry, /dry-run：没有写盘/, dry);
-	const untouched = JSON.parse(readFileSync(join(fixturePlans, 'p-old00001.json'), 'utf8'));
-	assert.equal(untouched.steps[0].acceptance.state, undefined, 'dry-run 不写判断对象');
+	const untouched = JSON.parse(readFileSync(join(fixtureTasks, 't-old000001.json'), 'utf8'));
+	assert.equal(untouched.history, undefined, 'dry-run 不写 history');
 
 	const wrote = execFileSync(process.execPath, [script, '--runtime', fixture, '--write'], { encoding: 'utf8', env: childEnv });
 	assert.match(wrote, /已写/, wrote);
-	const planRaw = JSON.parse(readFileSync(join(fixturePlans, 'p-old00001.json'), 'utf8'));
-	assert.equal(planRaw.steps[0].acceptance.state, 'accepted');
-	assert.equal(planRaw.steps[0].acceptance.by, 'migrated');
-	assert.equal(planRaw.steps[0].acceptance.basedOnT, 1700000008000, 'basedOnT 取任务事实时间');
-	assert.deepEqual(planRaw.steps[0].criteria, ['改动已写入共享目录'], '旧判据搬到 criteria');
-	assert.equal(planRaw.steps[1].acceptance.state, 'pending', '没证据的 done 不由脚本站台');
-	assert.equal(planRaw.rev, 4, '迁移也是一次写入：rev +1');
-	assert.ok(
-		readdirSync(join(sandbox, 'migrate-archive')).some((name) => name.startsWith('p-old00001.json.')),
-		'写前要有备份',
-	);
 	const taskRaw = JSON.parse(readFileSync(join(fixtureTasks, 't-old000001.json'), 'utf8'));
 	assert.equal(taskRaw.history.length, 1);
 	assert.equal(taskRaw.history[0].by, 'migrated');
+	assert.equal(taskRaw.history[0].s, 'done');
+	assert.ok(
+		readdirSync(join(sandbox, 'migrate-archive')).some((name) => name.startsWith('t-old000001.json.')),
+		'写前要有备份',
+	);
 
 	// 幂等：再跑一次（write）什么都不改。
 	const again = execFileSync(process.execPath, [script, '--runtime', fixture, '--write'], { encoding: 'utf8', env: childEnv });
 	assert.match(again, /changed: \[\]/, again);
-	const planAgain = JSON.parse(readFileSync(join(fixturePlans, 'p-old00001.json'), 'utf8'));
-	assert.equal(planAgain.rev, 4, '幂等：rev 不再涨');
-	assert.equal(planAgain.steps[0].acceptance.state, 'accepted');
+	assert.equal(JSON.parse(readFileSync(join(fixtureTasks, 't-old000001.json'), 'utf8')).history.length, 1);
 	assert.equal(existsSync(join(sandbox, 'archive', 'x')), false);
 });
 

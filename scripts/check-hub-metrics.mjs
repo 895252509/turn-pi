@@ -41,10 +41,16 @@ const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
 const plansDir = join(process.env.PI_HUB_DIR, 'plans');
 
 /** 直接写计划 json（绕过 createPlan：测试要造环、造已关闭的父计划）。 */
+/**
+ * 写一份计划**结构**（`plans/<id>/plan.json`）：状态不落盘，所以漏斗只需要结构 + 父链；
+ * 关闭状态靠 `judgments.jsonl` 里的 close 判断（metrics 的根计划解析不看它，但保持格式一致）。
+ */
 function writePlan(id, extra = {}) {
-	mkdirSync(plansDir, { recursive: true });
+	const dir = join(plansDir, id);
+	mkdirSync(dir, { recursive: true });
+	const { close, ...rest } = extra;
 	writeFileSync(
-		join(plansDir, `${id}.json`),
+		join(dir, 'plan.json'),
 		`${JSON.stringify(
 			{
 				v: 1,
@@ -52,29 +58,32 @@ function writePlan(id, extra = {}) {
 				parentSessionId: 'web-main',
 				goal: `测试计划 ${id}`,
 				delivery: 'git',
-				status: 'active',
-				steps: [{ id: 'step-1', kind: 'develop', status: 'pending' }],
-				createdAt: Date.now(),
-				updatedAt: Date.now(),
-				close: null,
-				supersedesPlanId: null,
-				rev: 1,
-				nudgeAt: null,
 				parentPlanId: null,
 				parentStepId: null,
-				rootPlanId: id,
+				supersedesPlanId: null,
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
 				createdBy: null,
 				context: null,
 				template: 'git',
-				adhoc: false,
-				adhocReason: null,
-				...extra,
+				rootPlanId: id,
+				rev: 1,
+				nudgeAt: null,
+				steps: [{ id: 'step-1', title: '开发', kind: 'develop', owner: 'worker', dependsOn: [], criteria: [], verify: '', note: '' }],
+				...rest,
 			},
 			null,
 			2,
 		)}\n`,
 		'utf8',
 	);
+	if (close) {
+		writeFileSync(
+			join(dir, 'judgments.jsonl'),
+			`${JSON.stringify({ kind: 'close', outcome: close.outcome, reason: close.reason, by: close.by, at: close.at, rev: 2 })}\n`,
+			'utf8',
+		);
+	}
 }
 
 const failures = [];

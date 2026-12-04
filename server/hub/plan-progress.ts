@@ -14,8 +14,8 @@
  * phase 只看事实：没任务 = `idle`，全 settled = `settled`，其余 = `active`。
  * **这里永远不返回 `ready`**：ready 是主脑对依赖的判断，任务事实推不出来（P1 起的约定）。
  *
- * 注意分工：progress 是**事实**，`step.judgments` / `step.acceptance` 是**判断**（`plan-store.ts`；
- * acceptance 是 judgments 最后一条的投影）。
+ * 注意分工：progress 是**事实**，`judgments.jsonl` 里的 `acceptance` 是**判断**（读时由
+ * `plan-fold.ts` 折成 `step.acceptance`）。
  * 事实说「干完了」，判断说「算不算过」，两个都不许冒充对方。
  */
 import type { TaskHistoryEntry } from './task-store.ts';
@@ -52,7 +52,10 @@ export interface StepProgress {
 	tasks: StepTaskProgress[];
 }
 
-/** 计划级快照（`close.derivedAtClose` 就用它，值必须来自这里，不许手填）。 */
+/**
+ * 计划级快照。**不落盘**：`close` 只记「关的那一刻的判断」，进度是读时用这个纯函数重算的
+ * （存一份快照就是又造一个「记录值」）。`/api/hub` 的 `progress` 计数也从这里来。
+ */
 export interface PlanProgress {
 	phase: StepPhase;
 	counts: StepProgressCounts;

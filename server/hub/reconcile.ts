@@ -1,53 +1,39 @@
 /**
  * 计划 / 任务对账（只读）。
  *
- * 计划是主脑亲手写的检查清单，任务是状态机跑的；两者是**两套真相**——这是有意的
- * （计划只有一个写者，工具不替主脑改计划）。代价是它们会对不上：step 写着
- * `awaiting_accept`，任务其实早就 `running` 了；step 标了 `done`，任务还在跑。
- * 以前这种偏差只能靠主脑每次 `hub_status` + `hub_plan read` 自己心算，算漏了
- * Hub 页上就会留着一张「4/5」的假进度。
+ * 状态不落盘之后，步骤状态**本身就是**任务事实 + 判断算出来的（`plan-fold.ts`），
+ * 所以「计划说 running、任务其实 done」这类差异在结构上就不存在了。剩下会对不上的只有三类：
  *
- * 这里不做自动修正（那会破坏「计划只有一个写者」），只把差异摆出来。
+ *  1. **绑定断了**：步骤绑着任务 id，但任务记录查不到（被清理 / 手改过）——读的人要知道
+ *     这个 id 现在没人认；
+ *  2. **判断与事实打架**：这一步判了 accepted，但任务并不是 done（事实比判断强，生效值
+ *     不会跟着变成 done，读的人得知道为什么卡在 awaiting_accept / running）；
+ *  3. **历史账目不对**：已移除（软删）的步骤还绑着活任务，或计划已 close 但名下还有活任务。
  *
- * 任务集合走**读侧统一口径**（`stepTaskIds`）：显式 `taskIds` 优先，空则回落
- * 任务侧扫描（`task.planId` + `task.stepId`）。以前只读 `step.taskId`，于是
- * spawn 只写任务、计划没写 `taskIds` 的步骤天天被报「标了 running 但没有绑定任务」。
+ * 这里不做自动修正（计划只有一个写者），只把差异摆出来。
  */
-import type { HubPlan, HubPlanStep } from './plan-store.ts';
-import { planTaskFacts } from './plan-store.ts';
-import { stepTaskIds } from './plan-derive.ts';
-import type { StepTaskIndex } from './plan-derive.ts';
+import type { HubPlan, PlanViewStep } from './plan-store.ts';
 import { getTask, isTerminal } from './task-store.ts';
-import type { TaskStatus } from './task-store.ts';
-
-const EXPECTED: Partial<Record<HubPlanStep['status'], (status: TaskStatus) => boolean>> = {
-	// 每种 step 状态「正常应该看到」的任务状态；返回 false 就是出入。
-	pending: () => true,
-	ready: () => true,
-	running: (status) => status === 'queued' || status === 'running' || status === 'waiting',
-	awaiting_accept: (status) => status === 'reported',
-	done: (status) => isTerminal(status),
-	blocked: (status) => status !== 'done',
-	skipped: () => true,
-};
 
 /** 一步的出入描述；没错就返回空数组。 */
-async function stepDivergence(step: HubPlanStep, ids: readonly string[]): Promise<string[]> {
-	if (!ids.length) {
-		return step.status === 'running' || step.status === 'awaiting_accept'
-			? [`${step.id}：标了 ${step.status} 但没有绑定任务`]
-			: [];
-	}
+async function stepDivergence(step: PlanViewStep): Promise<string[]> {
 	const out: string[] = [];
-	for (const id of ids) {
+	if (!step.taskIds.length) {
+		// 没绑任务但判了 accepted 是正常的（dispatch / accept 这类主脑步骤）；
+		// 有任务却查不到才是账对不上。
+		return out;
+	}
+	for (const id of step.taskIds) {
 		const task = await getTask(id).catch(() => undefined);
 		if (!task) {
-			out.push(`${step.id}：绑定的任务 ${id} 不存在`);
+			out.push(`${step.id}：绑定的任务 ${id} 查不到（记录可能已清理）`);
 			continue;
 		}
-		const expected = EXPECTED[step.status];
-		if (expected && !expected(task.status)) {
-			out.push(`${step.id}：计划说 ${step.status}，任务 ${task.id} 实际是 ${task.status}`);
+		if (step.removed && !isTerminal(task.status)) {
+			out.push(`${step.id}：步骤已移除（${step.removed.reason}），但任务 ${task.id} 还在 ${task.status}`);
+		}
+		if (step.acceptance.state === 'accepted' && !isTerminal(task.status) && task.status !== 'done') {
+			out.push(`${step.id}：判了 accepted，但任务 ${task.id} 是 ${task.status}（事实比判断强，生效值不会变 done）`);
 		}
 	}
 	return out;
@@ -55,22 +41,23 @@ async function stepDivergence(step: HubPlanStep, ids: readonly string[]): Promis
 
 /**
  * 整个计划的出入。返回给模型看的短句，控制在 8 条以内（多了说明根本没在对账）。
- *
- * `stepIds` 不传时自己读一遍任务事实（与 read / 派生同一口径）。
+ * 只读任务记录，不改任何状态。
  */
-export async function planDivergence(plan: HubPlan, stepIds?: StepTaskIndex): Promise<string[]> {
-	const index = stepIds ?? (await planTaskFacts(plan)).stepIds;
+export async function planDivergence(plan: HubPlan): Promise<string[]> {
 	const out: string[] = [];
 	for (const step of plan.steps) {
-		out.push(...(await stepDivergence(step, stepTaskIds(step, index))));
+		out.push(...(await stepDivergence(step)));
 		if (out.length >= 8) break;
 	}
-	if (plan.status === 'done' && plan.steps.some((step) => !isTerminalStep(step))) {
-		out.push('计划标了 done，但还有步骤没结束');
+	if (plan.close && plan.close.outcome === 'done') {
+		const live: string[] = [];
+		for (const step of plan.steps) {
+			for (const id of step.taskIds) {
+				const task = await getTask(id).catch(() => undefined);
+				if (task && !isTerminal(task.status)) live.push(`${task.id}(${task.status})`);
+			}
+		}
+		if (live.length) out.push(`计划已按 done 关闭，但名下还有没收口的任务：${live.join('、')}`);
 	}
 	return out.slice(0, 8);
-}
-
-function isTerminalStep(step: HubPlanStep): boolean {
-	return step.status === 'done' || step.status === 'skipped';
 }

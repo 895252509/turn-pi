@@ -184,7 +184,7 @@ await ok('hub_plan 工具：只有主脑能建，create/update/read 都能用', 
 	const beforeRev = (await hubPlans.getPlan(planId)).rev;
 	await assert.rejects(
 		() => planTool.execute('x', { op: 'update', plan: planId, step: 'develop', status: 'running', rev: beforeRev }),
-		/E_PLAN_DERIVED|步骤状态不可手写/,
+		/E_PLAN_DERIVED|状态不可手写/,
 	);
 	const updated = await planTool.execute('x', {
 		op: 'update',
@@ -219,20 +219,25 @@ await ok('建 shared 计划：四步，没有 merge', async () => {
 	assert.deepEqual(plan.steps.map((step) => step.kind), ['dispatch', 'develop', 'accept', 'cleanup']);
 });
 
-await ok('计划更新：主脑只写 taskId / evidence / 判断，状态由任务事实投影', async () => {
+await ok('计划更新：主脑只写 note / criteria / 判断，归属在任务侧，状态由事实算出来', async () => {
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '更新', delivery: 'git' });
-	const task = await hubStore.createTask({ goal: '干活', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
-	await hubStore.transition(task.id, 'running');
-	const running = await updatePlan(plan.id, {
-		step: 'develop',
-		taskId: task.id,
-		evidence: ['commit abc123'],
-		note: '开工',
+	const task = await hubStore.createTask({
+		goal: '干活',
+		agent: 'agent-dev',
+		parent: { sessionId: 'web-main' },
+		planId: plan.id,
+		stepId: 'develop',
 	});
+	await hubStore.transition(task.id, 'running');
+	const running = await updatePlan(plan.id, { step: 'develop', note: '开工', criteria: ['测试跑过'] });
 	const develop = running.steps.find((step) => step.kind === 'develop');
-	assert.equal(develop.taskId, task.id, 'taskId 是主脑显式写的');
+	assert.deepEqual(develop.taskIds, [task.id], '归属来自任务自己记的 planId / stepId');
 	assert.equal(develop.status, 'running', '状态跟着任务事实走');
 	assert.equal(running.status, 'active');
+	assert.equal(develop.note, '开工');
+	assert.deepEqual(develop.criteria, ['测试跑过']);
+	// 计划侧不再接受 taskId（归属只有任务侧一份）。
+	await rejectionCode(() => updatePlan(plan.id, { step: 'develop', taskId: task.id }), 'E_PLAN_TASK');
 	await hubStore.transition(task.id, 'done');
 	for (const step of running.steps) {
 		// develop / merge 判 accepted 要带可核对的东西（E_PLAN_EVIDENCE）。
@@ -298,8 +303,8 @@ await ok('派活绑定 plan：task 带字段，但计划本身不被 spawn 自�
 	assert.equal(task.stage, 'develop');
 	const planAfter = await hubPlans.getPlan(plan.id);
 	const step = planAfter.steps.find((item) => item.id === 'develop');
-	assert.equal(step.status, 'pending', 'spawn 不能替主脑写 step 状态');
-	assert.equal(step.taskId, null, 'spawn 不能替主脑绑定 taskId');
+	assert.deepEqual(step.taskIds, [result.taskId], '读到这一步的任务（归属在任务侧）');
+	assert.equal(step.status, 'running', '状态按任务事实现算（没人写计划）');
 	await cleanup(result.taskId);
 });
 
@@ -380,20 +385,19 @@ await ok('report 不改计划；accept 只写判断（不绑任务、不手写�
 		},
 		caller,
 	);
-	// 主脑显式绑定任务 + 证据；之后计划只读事实，不再手写状态。
-	await updatePlan(plan.id, { step: 'develop', taskId: result.taskId, evidence: ['report: 写完了'] });
+	// 主脑只写说明；归属 / 状态全由任务事实来。
+	await updatePlan(plan.id, { step: 'develop', note: 'report: 写完了' });
 	await hubSpawn.reportTask(
 		{ outcome: 'done', did: '写完了', how: 'read + report', pitfalls: [], tools: ['read'] },
 		{ sessionId: result.sessionId, taskId: result.taskId },
 	);
 	assert.equal((await hubStore.getTask(result.taskId)).status, 'reported');
-	// 交卷不写计划（recorded 还是绑定时的投影）；读的时候用派生值看现状。
+	// 交卷不写计划：状态是读的时候按任务事实算的。
 	const afterReport = await hubPlans.getPlan(plan.id);
-	const statuses = await hubPlans.planTaskStatuses(afterReport);
 	assert.equal(
-		hubDerive.planDerivedStatus(afterReport, statuses).steps.get('develop').status,
+		afterReport.steps.find((step) => step.id === 'develop').status,
 		'awaiting_accept',
-		'任务 reported → 派生 awaiting_accept',
+		'任务 reported → awaiting_accept',
 	);
 	assert.equal(afterReport.steps.find((step) => step.id === 'develop').acceptance.state, 'pending', 'report 不写判断');
 	await hubAccept.acceptTask(result.taskId, { sessionId: caller.sessionId });
@@ -402,7 +406,8 @@ await ok('report 不改计划；accept 只写判断（不绑任务、不手写�
 	const step = after.steps.find((item) => item.id === 'develop');
 	assert.equal(step.acceptance.state, 'accepted', 'accept 顺手写判断层');
 	assert.equal(step.acceptance.by, 'main');
-	assert.ok(step.acceptance.basedOnT > 0, 'basedOnT 取任务 history 的最新 t');
+	assert.ok(step.acceptance.at > 0, '判断带时间戳');
+	assert.equal(step.acceptance.count, 1, '只追加了一条判断');
 	assert.equal(step.status, 'done', '任务 done + 判断 accepted → 步骤 done');
 	const task = await hubStore.getTask(result.taskId);
 	assert.equal(task.history.at(-1).by, 'main', '验收是主脑的动作（事实层记 by=main）');
@@ -451,7 +456,15 @@ await ok('绑定校验：缺 stepId 一次报清（不再自动补）/ 工作流
 			),
 		'E_PLAN_STAGE',
 	);
-	await updatePlan(plan.id, { planStatus: 'done' });
+	// 计划状态是派生的：把各步都判成终态 → 计划 done → 派活被拦（E_PLAN_STATE）。
+	for (const step of plan.steps) {
+		await updatePlan(plan.id, {
+			step: step.id,
+			acceptance: 'waived',
+			reason: '夹具：这一步不做了',
+		});
+	}
+	assert.equal((await hubPlans.getPlan(plan.id)).status, 'done', '夹具：每步终态 → 计划 done');
 	await rejectionCode(
 		() =>
 			hubSpawn.spawnTask(
@@ -517,21 +530,27 @@ await ok('旧任务：没有 delivery/stage 时按 worktreeId 反推', async () 
 	await cleanup(withTree.id);
 });
 
-await ok('计划与任务对账：step 说 awaiting_accept、任务还在 running → 摆出来', async () => {
+await ok('计划与任务对账：判了 accepted 但任务还在跑 → 摆出来（事实比判断强）', async () => {
 	const plan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: '对账', delivery: 'git' });
-	const task = await hubStore.createTask({ goal: '还在干', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
+	const task = await hubStore.createTask({
+		goal: '还在干',
+		agent: 'agent-dev',
+		parent: { sessionId: 'web-main' },
+		planId: plan.id,
+		stepId: 'develop',
+	});
 	await hubStore.transition(task.id, 'running');
-	await updatePlan(plan.id, { step: 'develop', taskId: task.id });
-	await hubStore.transition(task.id, 'reported');
-	// 交卷时盘上的投影是 awaiting_accept；主脑打回让任务回 running，盘还没来得及刷。
-	await updatePlan(plan.id, { step: 'develop', note: '等验收' });
-	await hubStore.transition(task.id, 'running');
-	const diff = await hubReconcile.planDivergence(await hubPlans.getPlan(plan.id));
-	assert.ok(diff.some((line) => /awaiting_accept/.test(line) && /running/.test(line)), diff.join('|'));
-	await hubStore.transition(task.id, 'reported');
-	await updatePlan(plan.id, { step: 'develop', note: '重新交卷' });
-	const after = await hubReconcile.planDivergence(await hubPlans.getPlan(plan.id));
-	assert.equal(after.length, 0, after.join('|'));
+	// 归属在任务侧：任务被清理 = 这一步就没有绑定了（没有第二份注册表可以对不上）。
+	assert.deepEqual(await hubReconcile.planDivergence(await hubPlans.getPlan(plan.id)), []);
+	// 判 accepted 但任务还在跑：事实比判断强，对账要把矛盾点出来。
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['commit abc1234'] });
+	const planAfter = await hubPlans.getPlan(plan.id);
+	assert.equal(planAfter.steps.find((step) => step.id === 'develop').status, 'running', '事实比判断强');
+	const diff = await hubReconcile.planDivergence(planAfter);
+	assert.ok(
+		diff.some((line) => line.includes(task.id) && /accepted/.test(line) && /running/.test(line)),
+		diff.join('|'),
+	);
 	await cleanup(task.id);
 });
 

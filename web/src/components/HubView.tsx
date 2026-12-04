@@ -183,16 +183,6 @@ interface HubStructureLogEntry {
 	rev: number;
 }
 
-/** 计划级判断（P4）：目前只有一种 —— 资源还在、但主脑决定不清。 */
-interface HubPlanJudgment {
-	at: number;
-	kind: 'resources-waived';
-	value: 'waived';
-	by: JudgmentBy;
-	reason: string;
-	rev: number;
-}
-
 /** close 的清理快照里的一条资源（事实：关的那一刻删了什么 / 跳过什么 / 卡在哪）。 */
 interface HubCleanupItem {
 	kind: string;
@@ -204,7 +194,7 @@ interface HubCleanupItem {
 	reason: string;
 }
 
-/** close 的清理快照（P4）：跟 `derivedAtClose` 同一性质 —— 事实，不是任务。 */
+/** 清理账（来自 cleanup 判断）：关的那一刻删了什么 / 跳过什么 / 卡在哪。 */
 interface HubCleanupSnapshot {
 	baseHead: string | null;
 	removed: HubCleanupItem[];
@@ -228,16 +218,14 @@ interface HubPlan {
 		outcome: 'done' | 'blocked' | 'cancelled';
 		reason: string;
 		evidence: string[];
-		/** 关闭那一刻的进度快照（事实），不是主脑写的状态。 */
-		derivedAtClose?: HubStepProgress;
-		/** 关闭时的清理快照（事实）；老记录没有这个字段 → null。 */
+		/** 资源还在但决定不清的理由（close 判断里的一条）。 */
+		resourcesWaived?: string;
+		/** 清理账（cleanup 判断）：关的那一刻删了什么 / 跳过什么；老记录没有 → null。 */
 		cleanup?: HubCleanupSnapshot | null;
 		by: string;
 		at: number;
 	} | null;
-	/** 计划级判断（append-only）：资源不清的豁免等；老计划没有 → 空数组。 */
-	judgments?: HubPlanJudgment[];
-	/** 结构变更日志（append-only）：加 / 软删步骤各记一条；老计划没有 → 空数组。 */
+	/** 结构判断（append-only）：加 / 软删步骤各记一条，读时从判断日志投影出来。 */
 	structureLog?: HubStructureLogEntry[];
 }
 
@@ -456,15 +444,6 @@ function cleanupLine(item: HubCleanupItem): string {
 	const tip = item.tip ? `（tip ${item.tip.slice(0, 8)}）` : '';
 	const reason = item.reason ? `：${item.reason}` : '';
 	return `${kind} ${item.target}${tip}${reason}`;
-}
-
-/** 关闭时的进度快照一行。 */
-function derivedAtCloseText(snapshot: HubStepProgress | undefined): string | null {
-	if (!snapshot) return null;
-	const phase = PLAN_STEP_PHASE_LABELS[snapshot.phase] ?? snapshot.phase;
-	const counts: Partial<HubStepProgressCounts> = snapshot.counts ?? {};
-	const parts = [`完成 ${counts.done ?? 0}`, `待验收 ${counts.awaitingAccept ?? 0}`, `失败 ${counts.failed ?? 0}`];
-	return `${phase}（${parts.join(' / ')}）`;
 }
 
 /** 判断层的「谁 · 何时」；没有判断记录返回 null。 */
@@ -1016,10 +995,8 @@ export function HubView() {
 									const removedSteps = plan.steps.filter((step) => step.removed);
 									const progress = plan.progress ?? { done: 0, total: liveSteps.length };
 									const structureLog = plan.structureLog ?? [];
-									const planJudgments = (plan.judgments ?? []).filter((entry) => entry.kind === 'resources-waived');
 									const close = plan.close ?? null;
 									const cleanup = close?.cleanup ?? null;
-									const closedSnapshot = derivedAtCloseText(close?.derivedAtClose);
 									return (
 									<article className={`hub-plan status-${plan.status}`} key={plan.id}>
 										<header className="hub-plan-head">
@@ -1068,17 +1045,7 @@ export function HubView() {
 												))}
 											</div>
 										) : null}
-										{/* 计划级判断（P4）：资源还在、但主脑决定不清 —— 判断，不是事实。 */}
-										{planJudgments.length ? (
-											<div className="hub-plan-flags">
-												{planJudgments.map((entry, index) => (
-													<span className="hub-plan-flag" key={`${entry.at}-${index}`}>
-														资源：主脑决定不清资源（{entry.reason}；{ACCEPTANCE_BY_LABELS[entry.by] ?? entry.by} · {when(entry.at)}）
-													</span>
-												))}
-											</div>
-										) : null}
-										{/* 关闭快照：outcome / 理由 / 证据是判断，derivedAtClose / cleanup 是事实，分开画。 */}
+										{/* 关闭：outcome / 理由 / 证据 / 资源豁免是 close 判断，清理明细来自 cleanup 判断。 */}
 										{close ? (
 											<div className="hub-plan-close">
 												<div className="hub-plan-close-head">
@@ -1094,10 +1061,8 @@ export function HubView() {
 												{close.evidence.length ? (
 													<span className="hub-plan-step-meta">关闭证据：{close.evidence.join('；')}</span>
 												) : null}
-												{closedSnapshot ? (
-													<span className={withTone('hub-plan-step-meta', stepProgressTone(close?.derivedAtClose))}>
-														关闭时进度：{closedSnapshot}
-													</span>
+												{close.resourcesWaived ? (
+													<span className="hub-plan-step-meta">资源不清（理由：{close.resourcesWaived}）</span>
 												) : null}
 												<div className="hub-plan-cleanup">
 													<span className="hub-plan-block-title">

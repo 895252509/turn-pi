@@ -75,48 +75,25 @@ async function rejectionCode(fn, code) {
 
 const mapOf = (pairs) => new Map(pairs);
 
-await ok('派生步骤状态：事实 + 判断（accepted 才 done）', () => {
-	const judged = (state) => ({ taskIds: [], acceptance: { state } });
-	// 任务全 done 只说明干完了；判断 accepted 才是 done（P3：事实与判断分开）。
-	assert.equal(derive.deriveStepStatus({ taskIds: ['t1', 't2'] }, mapOf([['t1', 'done'], ['t2', 'done']])), 'awaiting_accept');
-	assert.equal(
-		derive.deriveStepStatus(
-			{ taskIds: ['t1', 't2'], acceptance: { state: 'accepted' } },
-			mapOf([['t1', 'done'], ['t2', 'done']]),
-		),
-		'done',
-	);
+await ok('派生步骤状态：事实 + 判断（accepted 才 done），规则纯函数可复现', () => {
+	const at = (value, statuses) => derive.deriveStepStatus({}, value, ['t1', 't2'], mapOf(statuses));
+	// 任务全 done 只说明干完了；判断 accepted 才是 done（事实与判断分开）。
+	assert.equal(at('pending', [['t1', 'done'], ['t2', 'done']]), 'awaiting_accept');
+	assert.equal(at('accepted', [['t1', 'done'], ['t2', 'done']]), 'done');
 	// 判 rejected：活干完了也不收。
-	assert.equal(
-		derive.deriveStepStatus(
-			{ taskIds: ['t1', 't2'], acceptance: { state: 'rejected' } },
-			mapOf([['t1', 'done'], ['t2', 'done']]),
-		),
-		'blocked',
-	);
-	assert.equal(
-		derive.deriveStepStatus({ taskIds: ['t1', 't2'] }, mapOf([['t1', 'done'], ['t2', 'reported']])),
-		'awaiting_accept',
-	);
-	assert.equal(
-		derive.deriveStepStatus({ taskIds: ['t1', 't2'] }, mapOf([['t1', 'reported'], ['t2', 'running']])),
-		'awaiting_accept',
-		'reported 比 running 更需要人动',
-	);
-	assert.equal(derive.deriveStepStatus({ taskIds: ['t1'] }, mapOf([['t1', 'running']])), 'running');
-	assert.equal(derive.deriveStepStatus({ taskIds: ['t1'] }, mapOf([['t1', 'queued']])), 'running');
-	assert.equal(
-		derive.deriveStepStatus({ taskIds: ['t1', 't2'] }, mapOf([['t1', 'cancelled'], ['t2', 'failed']])),
-		'blocked',
-		'全是失败/取消 → blocked',
-	);
-	assert.equal(derive.deriveStepStatus({ taskIds: ['t1'] }, mapOf([['t1', 'blocked']])), 'blocked');
-	assert.equal(derive.deriveStepStatus({ taskIds: [] }, mapOf([])), 'pending');
+	assert.equal(at('rejected', [['t1', 'done'], ['t2', 'done']]), 'blocked');
+	assert.equal(at('pending', [['t1', 'done'], ['t2', 'reported']]), 'awaiting_accept');
+	assert.equal(at('pending', [['t1', 'reported'], ['t2', 'running']]), 'awaiting_accept', 'reported 比 running 更需要人动');
+	// 单任务口径（只给一个 id）。
+	assert.equal(derive.deriveStepStatus({}, 'pending', ['t1'], mapOf([['t1', 'running']])), 'running');
+	assert.equal(derive.deriveStepStatus({}, 'pending', ['t1'], mapOf([['t1', 'queued']])), 'running');
+	assert.equal(at('pending', [['t1', 'cancelled'], ['t2', 'failed']]), 'blocked', '全是失败/取消 → blocked');
+	assert.equal(derive.deriveStepStatus({}, 'pending', ['t1'], mapOf([['t1', 'blocked']])), 'blocked');
+	assert.equal(derive.deriveStepStatus({}, 'pending', [], mapOf([])), 'pending');
 	// 没任务时不伪造 ready（ready 是主脑对依赖的判断，任务状态推不出来）。
-	assert.notEqual(derive.deriveStepStatus({ taskIds: [] }, mapOf([])), 'ready');
-	// 兼容只有单个 taskId 的旧数据（没判断 → 待验收）。
-	assert.equal(derive.deriveStepStatus({ taskId: 't1' }, mapOf([['t1', 'done']])), 'awaiting_accept');
-	assert.equal(derive.deriveStepStatus(judged('pending'), mapOf([])), 'pending');
+	assert.notEqual(derive.deriveStepStatus({}, 'pending', [], mapOf([])), 'ready');
+	// 已移除（软删）的步：不管判断和任务，生效 skipped。
+	assert.equal(derive.deriveStepStatus({ removed: { at: 1, reason: '不做了' } }, 'accepted', ['t1'], mapOf([['t1', 'done']])), 'skipped');
 });
 
 await ok('派生计划状态：全 done → done；有 blocked 且无 running → blocked；否则 active', () => {
@@ -127,81 +104,41 @@ await ok('派生计划状态：全 done → done；有 blocked 且无 running �
 	assert.equal(derive.derivePlanStatus(['pending', 'done']), 'active');
 });
 
-await ok('override：签名命中用 override，输入一变就回落派生值并标 overrideStale', () => {
-	const recorded = {
-		taskIds: ['t1'],
-		status: 'pending',
-		override: { status: 'done', reason: '人确认过产出物', basedOn: 't1:running', by: 'user', at: 1 },
-	};
-	// 写死算法：taskIds.map(id => id + ':' + status).sort().join(',')
-	assert.equal(derive.inputSignature(['t2', 't1'], mapOf([['t1', 'running'], ['t2', 'done']])), 't1:running,t2:done');
-	assert.equal(derive.inputSignature([], mapOf([])), '');
-
-	const hit = derive.effectiveStepStatus(recorded, mapOf([['t1', 'running']]));
-	assert.equal(hit.status, 'done', '签名一致 → 用 override');
-	assert.equal(hit.derived, 'running');
-	assert.equal(hit.overrideStale, false);
-	assert.equal(hit.recorded, 'pending');
-
-	// 任务状态变了：basedOn 不再匹配，override 自动失效。
-	const stale = derive.effectiveStepStatus(recorded, mapOf([['t1', 'failed']]));
-	assert.equal(stale.status, 'blocked', '失效后回落到派生值');
-	assert.equal(stale.overrideStale, true);
-	assert.ok(recorded.override, 'override 记录要保留（审计），不能悄悄删掉');
-
-	// 任务换了（同状态）也算输入变了。
-	const swapped = derive.effectiveStepStatus(recorded, mapOf([['t9', 'running']]));
-	assert.equal(swapped.overrideStale, true);
-	assert.equal(swapped.signature, 't1:missing', '找不到的任务记 missing，签名照样可复现');
-});
-
-await ok('旧数据兼容：只有 taskId / 缺 rootPlanId / 缺 context 都能读', async () => {
+await ok('结构缺可选字段：rootPlanId / context / createdBy / template 都能读（默认值不猜）', async () => {
+	const id = 'p-old-0001';
+	mkdirSync(join(plansDir, id), { recursive: true });
 	writeFileSync(
-		join(plansDir, 'p-old-0001.json'),
+		join(plansDir, id, 'plan.json'),
 		JSON.stringify({
 			v: 1,
-			id: 'p-old-0001',
+			id,
 			parentSessionId: 'web-main',
-			goal: '旧计划',
+			goal: '结构很瘦的计划',
 			delivery: 'git',
-			status: 'active',
-			steps: [
-				{
-					id: 'develop',
-					title: '开发',
-					kind: 'develop',
-					owner: 'worker',
-					status: 'running',
-					taskId: 't-abc-1234',
-					dependsOn: [],
-					acceptance: [],
-					evidence: [],
-					note: '',
-				},
-			],
+			steps: [{ id: 'develop', title: '开发', kind: 'develop', owner: 'worker' }],
 			createdAt: 1,
 			updatedAt: 1,
 		}),
 		'utf8',
 	);
-	await planStore.loadPlans();
-	const plan = await planStore.getPlan('p-old-0001');
-	assert.ok(plan, '旧计划要能加载');
-	assert.deepEqual(plan.steps[0].taskIds, ['t-abc-1234'], '旧 taskId → taskIds');
-	assert.equal(plan.steps[0].taskId, 't-abc-1234', 'taskId 读取兼容不能丢');
-	assert.equal(plan.rootPlanId, 'p-old-0001', '缺 rootPlanId 时默认 = 自己');
+	await planStore.reloadPlans();
+	const plan = await planStore.getPlan(id);
+	assert.ok(plan, '缺可选字段的计划要能加载');
+	assert.equal(plan.rootPlanId, id, '缺 rootPlanId 时默认 = 自己');
 	assert.equal(plan.parentPlanId, null);
 	assert.equal(plan.createdBy, null);
 	assert.equal(plan.context, null);
 	assert.equal(plan.template, null);
+	assert.deepEqual(plan.steps[0].taskIds, [], '没有任务就是空（归属只看任务侧）');
+	assert.equal(plan.steps[0].status, 'pending');
 
-	// 写入只写 taskIds：磁盘上不能残留旧字段。
-	await updatePlan(plan.id, { step: 'develop', taskId: 't-def-5678' });
-	const raw = JSON.parse(readFileSync(join(plansDir, 'p-old-0001.json'), 'utf8'));
-	assert.deepEqual(raw.steps[0].taskIds, ['t-def-5678']);
-	assert.equal(Object.hasOwn(raw.steps[0], 'taskId'), false, '写盘只写 taskIds');
-	await planStore.loadPlans();
-	assert.deepEqual((await planStore.getPlan(plan.id)).steps[0].taskIds, ['t-def-5678']);
+	// 写盘只写结构：没有 status / acceptance / taskIds 这些字段。
+	await updatePlan(plan.id, { step: 'develop', note: '写了备注' });
+	const raw = JSON.parse(readFileSync(join(plansDir, id, 'plan.json'), 'utf8'));
+	for (const field of ['status', 'acceptance', 'judgments', 'taskIds', 'taskId', 'evidence']) {
+		assert.equal(Object.hasOwn(raw.steps[0], field), false, `盘上不许有 ${field}`);
+	}
+	assert.equal(raw.steps[0].note, '写了备注');
 });
 
 await ok('新建计划：createdBy / context 快照 / 子计划 rootPlanId / 深度与扇出上限', async () => {
@@ -310,62 +247,71 @@ await ok('新 kind：review / investigate / verify / spike 都能进计划', asy
 	assert.deepEqual(plan.steps.map((step) => step.kind), ['review', 'investigate', 'verify', 'spike']);
 });
 
-await ok('树组装：父子嵌套到步骤下，状态用派生值', () => {
+await ok('树组装：父子嵌套到步骤下，状态用 fold 出来的生效值', async () => {
+	const { foldPlan } = await import(join(root, 'server/hub/plan-fold.ts'));
 	const step = (overrides = {}) => ({
 		id: 'develop',
 		title: '开发',
 		kind: 'develop',
 		owner: 'worker',
-		status: 'running',
-		taskId: 't-a',
-		taskIds: ['t-a'],
 		dependsOn: [],
 		criteria: [],
-		acceptance: { state: 'pending', by: 'migrated', at: 1, basedOnT: 0, evidence: [] },
-		evidence: [],
 		verify: '',
 		note: '',
 		...overrides,
 	});
-	const planOf = (id, overrides = {}) => ({
+	const structureOf = (id, overrides = {}) => ({
 		v: 1,
 		id,
 		parentSessionId: 'web-main',
 		goal: `目标 ${id}`,
 		delivery: 'git',
-		status: 'active',
-		steps: [step()],
-		createdAt: 1,
-		updatedAt: 1,
 		parentPlanId: null,
 		parentStepId: null,
-		rootPlanId: id,
+		supersedesPlanId: null,
+		createdAt: 1,
+		updatedAt: 1,
 		createdBy: { sessionId: 'web-main', taskId: null, agent: 'main' },
 		context: null,
 		template: 'git',
+		rootPlanId: id,
+		rev: 1,
+		nudgeAt: null,
+		steps: [step()],
 		...overrides,
 	});
-	const fakePlans = [
-		planOf('p-root-0001'),
-		planOf('p-child-001', { parentPlanId: 'p-root-0001', parentStepId: 'develop', rootPlanId: 'p-root-0001' }),
-		planOf('p-done-0001', {
-			steps: [
-				step({
-					status: 'done',
-					taskId: 't-d',
-					taskIds: ['t-d'],
-					acceptance: { state: 'accepted', by: 'main', at: 1, basedOnT: 1, evidence: [] },
-				}),
-			],
-			status: 'done',
-		}),
-		planOf('p-orphan-01', { parentPlanId: 'p-root-0001', rootPlanId: 'p-root-0001' }), // 没 parentStepId
-	];
 	const fakeTasks = [
+		{ id: 't-a', status: 'running', planId: 'p-root-0001', stepId: 'develop' },
+		{ id: 't-d', status: 'done', planId: 'p-done-0001', stepId: 'develop' },
+	];
+	const fakePlans = [
+		// 树组装吃的是 fold 的输出（读侧唯一形状）。
+		foldPlan({ structure: structureOf('p-root-0001'), judgments: [], tasks: fakeTasks }),
+		foldPlan({
+			structure: structureOf('p-child-001', {
+				parentPlanId: 'p-root-0001',
+				parentStepId: 'develop',
+				rootPlanId: 'p-root-0001',
+			}),
+			judgments: [],
+			tasks: fakeTasks,
+		}),
+		foldPlan({
+			structure: structureOf('p-done-0001'),
+			judgments: [{ kind: 'acceptance', step: 'develop', value: 'accepted', by: 'main', at: 1, rev: 1, evidence: ['t-d'] }],
+			tasks: fakeTasks,
+		}),
+		foldPlan({
+			structure: structureOf('p-orphan-01', { parentPlanId: 'p-root-0001', rootPlanId: 'p-root-0001' }),
+			judgments: [],
+			tasks: fakeTasks,
+		}),
+	];
+	const treeTasks = [
 		{ id: 't-a', agent: 'agent-dev', status: 'running', tokens: 1234, worktreeId: 'wt-1', activeMs: 42 },
 		{ id: 't-d', agent: 'agent-dev', status: 'done', tokens: 9, worktreeId: null, activeMs: 7 },
 	];
-	const tree = planTree.assemblePlanTree(fakePlans, fakeTasks, { includeDone: true });
+	const tree = planTree.assemblePlanTree(fakePlans, treeTasks, { includeDone: true });
 	assert.deepEqual(
 		tree.plans.map((plan) => plan.id).sort(),
 		['p-done-0001', 'p-root-0001'],
@@ -378,19 +324,22 @@ await ok('树组装：父子嵌套到步骤下，状态用派生值', () => {
 	assert.equal(rootNode.steps[0].plans[0].id, 'p-child-001');
 	assert.equal(rootNode.plans.length, 1, '挂不回步骤的子计划不丢，放在计划级 plans');
 	assert.equal(rootNode.plans[0].id, 'p-orphan-01');
-	assert.equal(rootNode.steps[0].status, 'running', '生效状态 = 派生值');
+	assert.equal(rootNode.steps[0].status, 'running', '生效状态 = fold 出来的值');
+	assert.equal(rootNode.status, 'active');
+	assert.equal('recordedStatus' in rootNode.steps[0], false, '树里没有记录值（状态不落盘）');
+	assert.equal('overrideStale' in rootNode.steps[0], false, '树里没有 override 概念');
 
 	// 默认不输出派生为 done 的计划。
-	const filtered = planTree.assemblePlanTree(fakePlans, fakeTasks, {});
+	const filtered = planTree.assemblePlanTree(fakePlans, treeTasks, {});
 	assert.equal(filtered.plans.some((plan) => plan.id === 'p-done-0001'), false);
-	const someDone = planTree.assemblePlanTree(fakePlans, fakeTasks, { includeDone: true });
+	const someDone = planTree.assemblePlanTree(fakePlans, treeTasks, { includeDone: true });
 	assert.equal(someDone.plans.some((plan) => plan.id === 'p-done-0001'), true);
 
 	// 只看某棵树。
-	const scoped = planTree.assemblePlanTree(fakePlans, fakeTasks, { rootPlanId: 'p-root-0001', includeDone: true });
+	const scoped = planTree.assemblePlanTree(fakePlans, treeTasks, { rootPlanId: 'p-root-0001', includeDone: true });
 	assert.equal(scoped.plans.length, 1);
 	assert.equal(scoped.plans[0].steps[0].plans[0].id, 'p-child-001');
-	const missing = planTree.assemblePlanTree(fakePlans, fakeTasks, { rootPlanId: 'p-nope-0001' });
+	const missing = planTree.assemblePlanTree(fakePlans, treeTasks, { rootPlanId: 'p-nope-0001' });
 	assert.deepEqual(missing.plans, []);
 });
 
@@ -437,26 +386,24 @@ await ok('worktree：旧数据不炸，bindWorktreeSession 能补计划归属', 
 	assert.equal(raw.worktrees[0].sessionId, 's-1', '原有字段不能被冲掉');
 });
 
-await ok('hub_plan read：记录值 / 派生值并排，override 失效显式标出', async () => {
-	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '并排显示', delivery: 'git' });
+await ok('hub_plan read：只有一个状态（不再有「记录值 / 派生值」两套）', async () => {
+	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '读侧只有一个状态', delivery: 'git' });
 	const task = await taskStore.createTask({
 		goal: '执行开发',
 		agent: 'agent-dev',
 		parent: { sessionId: 'web-main' },
+		planId: plan.id,
+		stepId: 'develop',
 	});
 	await taskStore.transition(task.id, 'running');
-	await updatePlan(plan.id, { step: 'develop', taskId: task.id });
-	// 交卷时盘上的投影是 awaiting_accept；主脑打回把任务改回 running，盘还没刷 → 两边并排。
 	await taskStore.transition(task.id, 'reported');
-	await updatePlan(plan.id, { step: 'develop', note: '等验收' });
-	await taskStore.transition(task.id, 'running');
 	const tool = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator', agentId: 'main' }).find(
 		(item) => item.name === 'hub_plan',
 	);
 	const read = await tool.execute('x', { op: 'read', plan: plan.id });
 	const text = read.content[0].text;
-	assert.match(text, /记录 awaiting_accept \/ 派生 running/, text);
-	assert.match(text, /记录 active \/ 派生 active/, text);
+	assert.match(text, /- \[awaiting_accept\] develop /, text);
+	assert.doesNotMatch(text, /记录值|派生值|记录 \w+ \/ 派生/, `read 不该再出现两套口径：\n${text}`);
 	await taskStore.transition(task.id, 'cancelled');
 });
 

@@ -686,7 +686,7 @@
 	overflow-wrap: anywhere;
 }
 
-/* 关闭快照：outcome / 理由 / 证据（判断）在上，derivedAtClose / cleanup（事实）在下。 */
+/* 关闭块：outcome / 理由 / 证据 / 资源豁免（close 判断）在上，cleanup 清理账（事实）在下。 */
 .hub-plan-close {
 	display: flex;
 	flex-direction: column;

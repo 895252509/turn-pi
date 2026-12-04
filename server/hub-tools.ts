@@ -17,20 +17,9 @@ import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
-import { isStoppedStatus, planDerivedStatus, planNeedsClose, stepTaskIds } from './hub/plan-derive.ts';
-import type { PlanDerivedStatus, StepTaskIndex } from './hub/plan-derive.ts';
+import { isStoppedStatus } from './hub/plan-derive.ts';
 import { blockedStepHints, hintFactOf } from './hub/plan-hints.ts';
-import {
-	closePlan,
-	createPlan,
-	effectiveAcceptance,
-	getPlan,
-	listPlans,
-	planStepProgress,
-	planTaskFacts,
-	planView,
-	updatePlan,
-} from './hub/plan-store.ts';
+import { closePlan, createPlan, getPlan, listPlans, planTaskFacts, updatePlan } from './hub/plan-store.ts';
 import type { HubPlan, PlanClosedBy, PlanView } from './hub/plan-store.ts';
 import { planDivergence } from './hub/reconcile.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
@@ -195,11 +184,11 @@ const hubSpawnMeta = {
 
 const PLAN_GUIDELINES = [
 	'hub_plan 是计划的唯一写入口，只有主脑能调；hub_spawn / hub_accept / hub_reject / hub_cancel / closing 都不会自动改计划。',
-	'hub_plan 派活后用 hub_plan update 绑 taskId；步骤的 running / done 由任务事实投影出来，不用也不能手写（传 status 报 E_PLAN_DERIVED）。',
+	'hub_plan 的步骤归属只由 hub_spawn plan=… step=… 写在任务侧（task.planId / task.stepId）；计划侧不存 taskIds，也没有「事后绑 taskId」这条路（传 taskId 报 E_PLAN_TASK）。步骤的 running / done 由判断 + 任务事实算出来，不用也不能手写（传 status 报 E_PLAN_DERIVED）。',
 	'hub_plan 的 git 计划是五步：dispatch → develop → accept → merge → cleanup；shared 计划是四步：dispatch → develop → accept → cleanup。PR 属于 merge 步骤，不单独拆一步。',
 	'hub_plan 的 planId / stepId 绑定只由 hub_spawn 做校验和任务追溯，不会替你写计划；工具结果里的提醒不是可选项。',
-	'hub_plan 的判断层是 append-only 日志 judgments：hub_plan update step=<id> acceptance=accepted|rejected|waived（rejected / waived 必须写 reason）；develop / merge 判 accepted 要有 evidence 或 note，否则 E_PLAN_EVIDENCE。',
-	'hub_plan 的判断只能追加：撤回判断 = 再判一次（旧判断留在 judgments 里，acceptance / read 显示最后一条 + 判过几次）。',
+	'hub_plan 的判断是 judgments.jsonl 里只追加的记录：hub_plan update step=<id> acceptance=accepted|rejected|waived（rejected / waived 必须写 reason）；develop / merge 判 accepted 要带 evidence=[…] 或 note，否则 E_PLAN_EVIDENCE。evidence 是「这条判断的依据」，只能跟判断一起写。',
+	'hub_plan 的判断只能追加：撤回判断 = 再判一次（旧判断留在 judgments.jsonl 里，read 显示最后一条 + 判过几次）；状态不落盘，每次读都由结构 + 判断 + 任务事实重新 fold。',
 	'hub_plan 的 read / update 会附带「计划与任务对不上」清单（step 写着 awaiting_accept 但任务其实 running 等）；以任务状态为准，用 update 改计划。',
 	'hub_plan 的状态是三层投影：事实（任务 history）→ 进度（done/running/失败计数）→ 判断（judgments 最后一条）；read 会显示判过几次与最后一条，不一致时以任务事实为准。',
 	'hub_plan 建子计划要同时给 parentPlan + parentStep：子计划不需要审批，但受父计划的 maxDepth / maxFanout 限制；主脑收到的是收件箱汇总，不是决策卡。',
@@ -207,13 +196,13 @@ const PLAN_GUIDELINES = [
 	'hub_plan 的合并冲突回退：merge 任务 failed / cancelled 时派生 blocked；起解冲突任务并绑到 merge step 后重新派生 running，不用手写状态。',
 	'hub_plan 的完成不等于关闭：全部步骤 done 后要显式 hub_plan close（outcome + reason + evidence）；服务只会在收件箱提醒一次 [待关闭]，绝不自动关。',
 	'hub_plan 关闭后一律只读：加 steps / 派任务 / 建子计划 / update（含 note、acceptance、verify）全部拒绝（E_PLAN_CLOSED）；要接着干请新开计划并 supersedes 指过去。',
-	'hub_plan close 的 outcome 是判断、derivedAtClose 是进度快照（phase + counts），两个都落盘；还有步骤没终态判断（accepted / rejected / waived）报 E_PLAN_ACCEPTANCE，还有 running/reported 任务报 E_PLAN_OPEN_TASKS，子计划没全终态报 E_PLAN_OPEN_CHILDREN。',
+	'hub_plan close 只落两条判断：close（outcome / reason / evidence / 资源豁免）与 cleanup（删了什么 / 跳过什么）；不存进度快照（进度随时可重算）。还有步骤没终态判断（accepted / rejected / waived）报 E_PLAN_ACCEPTANCE，还有 running/reported 任务报 E_PLAN_OPEN_TASKS，子计划没全终态报 E_PLAN_OPEN_CHILDREN。',
 	'hub_plan close 承担清理（P4）：先派生该计划名下的 worktree / 本地分支 / 远端分支 / 残留会话；能删的删掉（已并入 base），删不掉或判不了的报 E_PLAN_RESOURCES 并逐条列树 / 分支与原因。清什么落 close.cleanup 快照；dryRun:true 只报账（会删 / 会跳过 / 为什么跳过），不删也不关。',
-	'hub_plan close 的 cleanup 步不用人下判断：资源账已空时它按事实自动 skipped（系统记 by=system 的 waived）。资源还在但决定不清时，close 带 resourcesWaived:{reason:"…"}（必须写理由，落成计划级判断，read 里显示「主脑决定不清资源」）。',
+	'hub_plan close 的 cleanup 步不用人下判断：资源账已空时它按事实自动 skipped（系统记 by=system 的 waived）。资源还在但决定不清时，close 带 resourcesWaived:{reason:"…"}（必须写理由，落进 close 判断，read 里显示「主脑决定不清资源」）。',
 	'hub_plan update / close 必须带 rev（read 输出里有，每次写入 +1）：不带 → E_PLAN_REV_REQUIRED，对不上磁盘 rev → E_PLAN_STALE。先 read 拿最新 rev 再改，别拿旧版本覆盖别人的写入；并发写同一个 rev 只有一个能落盘，其余收 E_PLAN_STALE（修前不带 rev 就跳过校验，4 个并行写只有 1 个落盘、其余静默丢）。',
-	'hub_plan 的 override 从 P3 起只读兼容：hub_plan update 不能再写（E_PLAN_OVERRIDE），要表达判断请用 acceptance。',
-	'hub_plan update 可以事后加一步：addStep={kind,title,dependsOn?,acceptance?,verify?} + reason（必填，记进 structureLog）；id 省略按 kind 自动生成（verify / verify-2 …，结果会告知新 id）。加到「各步都 done/skipped」的计划 = 重新打开范围：派生值从 done 回到 active，新步立即需要一条终态判断（否则 close 报 E_PLAN_ACCEPTANCE）。kind 不合法 / id 冲突 / dependsOn 指向不存在的步 / title 空 → E_PLAN_STRUCTURE。',
-	'hub_plan update 的 dropStep=<step> + reason 是软删：步上写 removed（read 显示「已移除（理由…）」），judgments / evidence 一条不少；已移除的步不参与 close 的 pending 检查与派生。删还有活任务的步 → E_PLAN_STEP_BUSY；删已 done 的步 → E_PLAN_STEP_DONE（做完的步不能删，要表达「后面不做了」用 acceptance=waived）。',
+	'hub_plan 没有 override 通道（E_PLAN_OVERRIDE）：状态没有「记录值」可盖，要表达判断请用 acceptance。',
+	'hub_plan update 可以事后加一步：addStep={kind,title,dependsOn?,criteria?,verify?} + reason（必填，写一条 structure 判断）；id 省略按 kind 自动生成（verify / verify-2 …，结果会告知新 id）。加到「各步都 done/skipped」的计划 = 重新打开范围：派生值从 done 回到 active，新步立即需要一条终态判断（否则 close 报 E_PLAN_ACCEPTANCE）。kind 不合法 / id 冲突 / dependsOn 指向不存在的步 / title 空 → E_PLAN_STRUCTURE。',
+	'hub_plan update 的 dropStep=<step> + reason 是软删：步上写 removed（read 显示「已移除（理由…）」），判断一条不少；已移除的步不参与 close 的 pending 检查与派生。删还有活任务的步 → E_PLAN_STEP_BUSY；删已 done 的步 → E_PLAN_STEP_DONE（做完的步不能删，要表达「后面不做了」用 acceptance=waived）。',
 ];
 
 const PLAN_STEP_KINDS = [
@@ -288,14 +277,14 @@ const hubPlanMeta = {
 				},
 				{
 					description:
-						'update: add one step (structure change). reason is REQUIRED and is written into structureLog. Adding a step to an all-done plan reopens its scope (derived done → active) and the new step owes a judgment. Invalid kind / id conflict / unknown dependsOn / empty title → E_PLAN_STRUCTURE.',
+						'update: add one step (structure change). reason is REQUIRED and is written as a `structure` judgment. Adding a step to an all-done plan reopens its scope (derived done → active) and the new step owes a judgment. Invalid kind / id conflict / unknown dependsOn / empty title → E_PLAN_STRUCTURE.',
 				},
 			),
 		),
 		dropStep: Type.Optional(
 			Type.String({
 				description:
-					'update: soft-remove one step (reason REQUIRED). The step keeps its judgments / history; read shows 「已移除（理由…）」. Removed steps no longer block close and do not count in derivation. Fails with E_PLAN_STEP_BUSY while the step still has live tasks, E_PLAN_STEP_DONE once it is done.',
+					'update: soft-remove one step (reason REQUIRED, written as a `structure` judgment). The step keeps its judgments / history; read shows 「已移除（理由…）」. Removed steps no longer block close and do not count in derivation. Fails with E_PLAN_STEP_BUSY while the step still has live tasks, E_PLAN_STEP_DONE once it is done.',
 			}),
 		),
 		parentPlan: Type.Optional(
@@ -312,7 +301,8 @@ const hubPlanMeta = {
 		),
 		outcome: Type.Optional(
 			Type.Union([Type.Literal('done'), Type.Literal('blocked'), Type.Literal('cancelled')], {
-				description: 'close: the judgment for this plan (derivedAtClose records the fact separately).',
+				description:
+					'close: the judgment for this plan. Records two judgments: close (outcome / reason / evidence) and cleanup (what was removed / skipped); no progress snapshot is stored.',
 			}),
 		),
 		reason: Type.Optional(Type.String({ description: 'update / close: why. Required for rejected and waived (waived = why it is not being done).' })),
@@ -331,7 +321,7 @@ const hubPlanMeta = {
 		resourcesWaived: Type.Optional(
 			Type.Object(
 				{ reason: Type.String({ description: 'Why the remaining resources are being left alone (required).' }) },
-				{ description: 'close: resources still exist but you decide NOT to clean them; records a plan-level judgment.' },
+				{ description: 'close: resources still exist but you decide NOT to clean them; the reason is recorded in the close judgment.' },
 			),
 		),
 		status: Type.Optional(
@@ -341,14 +331,27 @@ const hubPlanMeta = {
 			}),
 		),
 		planStatus: Type.Optional(
-			Type.Union([Type.Literal('active'), Type.Literal('done'), Type.Literal('blocked'), Type.Literal('cancelled')], {
-				description: 'Explicit plan status; normally derived from steps.',
+			Type.String({
+				description:
+					'DEPRECATED: plan status is derived (per-step effective status, or close.outcome) and cannot be written; passing it returns E_PLAN_DERIVED.',
 			}),
 		),
-		taskId: Type.Optional(Type.String({ description: 'Bind a task id to this step.' })),
-		clearTask: Type.Optional(Type.Boolean({ description: 'Unbind taskId from the step.' })),
-		evidence: Type.Optional(Type.Array(Type.String(), { description: 'Commit / command / PR / merge evidence.' })),
-		note: Type.Optional(Type.String({ description: 'Why the judgment changed; blockers or handoff notes.' })),
+		taskId: Type.Optional(
+			Type.String({
+				description:
+					'DEPRECATED: step ownership lives on the task (task.planId / task.stepId, written by hub_spawn); passing taskId returns E_PLAN_TASK.',
+			}),
+		),
+		evidence: Type.Optional(
+			Type.Array(Type.String(), {
+				description: 'Commit / command / PR evidence for THIS judgment; only accepted together with acceptance (else E_PLAN_EVIDENCE).',
+			}),
+		),
+		note: Type.Optional(
+			Type.String({
+				description: 'Step note (structure field, not a judgment): what is being done here, blockers, handoff notes. Can be updated on its own.',
+			}),
+		),
 		acceptance: Type.Optional(
 			Type.Union([Type.Literal('accepted'), Type.Literal('rejected'), Type.Literal('waived')], {
 				description:
@@ -782,57 +785,41 @@ function emitPlan(type: 'created' | 'updated', plan: PlanView): void {
 
 function renderPlan(
 	plan: PlanView,
-	derived: PlanDerivedStatus,
-	progress?: Map<string, { phase: string; counts: Record<string, number> }>,
-	stepIds?: StepTaskIndex,
 	// 任务事实（id → 任务）：blocked 步的「卡住原因」只能从它读，不在这里另查一次盘。
 	tasks?: Map<string, Task>,
 ): string {
 	const delivery = plan.delivery === 'git' ? 'git 五步' : 'shared 四步';
-	const planFlag = derived.status === derived.recorded ? '' : '（记录值≠派生值）';
 	const closed = plan.close ? `closed:${plan.close.outcome} · ` : '';
 	// 「已完成未关闭」：只提示，绝不自动关（outcome 是判断，服务没有这个判断）。
-	const closable =
-		!plan.close && planNeedsClose([...derived.steps.values()].map((item) => item.status));
+	const closable = plan.needsClose;
 	const lines = [
-		`计划 ${plan.id} · ${delivery} · ${closed}记录 ${derived.recorded} / 派生 ${derived.status}${planFlag}` +
+		`计划 ${plan.id} · ${delivery} · ${closed}${plan.status}` +
 			` · ${plan.progress.done}/${plan.progress.total} · rev ${plan.rev}${closable ? ' · [待关闭]' : ''}`,
 		`目标：${plan.goal}`,
 		`主脑会话：${plan.parentSessionId}`,
 	];
-	// 只读兼容：退役前的 adhoc 计划（当时在 hub_spawn 不给 planId 时自动建）要标出来，别让读的人
-	// 以为是自己排的。P0b 起不再产生这种计划，新计划恒 `adhoc: false`，这行不会出现。
-	if (plan.adhoc) lines.push(`自动生成（adhoc，已退役写法）：${plan.adhocReason ?? '未写理由'}；收尾后 hub_plan close 它。`);
-	// 结构变更日志（P2，append-only）：加 / 软删步骤都留痕，read 必须看得见。
-	for (const entry of plan.structureLog ?? []) {
+	// 结构判断（append-only）：加 / 软删步骤都留痕，read 必须看得见。
+	for (const entry of plan.structureLog) {
 		const day = new Date(entry.at).toISOString().slice(0, 10);
 		lines.push(`结构变更：${day} ${entry.op === 'add' ? '+' : '-'} ${entry.step}（${entry.reason}）`);
 	}
-	// 计划级判断（P4，append-only）：资源还在但主脑决定不清时记一条，读的时候必须看得见。
-	for (const judgment of plan.judgments ?? []) {
-		if (judgment.kind !== 'resources-waived') continue;
-		lines.push(
-			`资源：主脑决定不清资源（理由：${judgment.reason}；by ${judgment.by} · ` +
-				`${new Date(judgment.at).toISOString().slice(0, 16)}）`,
-		);
-	}
 	if (plan.close) {
-		// derivedAtClose 是进度层快照（phase + counts），不是主脑写的状态。
-		const snapshot = plan.close.derivedAtClose;
 		lines.push(
-			`已关闭：${plan.close.outcome} · 关闭时进度 ${snapshot.phase}` +
-				`（done ${snapshot.counts.done} / 待验收 ${snapshot.counts.awaitingAccept} / 失败 ${snapshot.counts.failed}）` +
-				` · by ${plan.close.by} · ${new Date(plan.close.at).toISOString()}`,
+			`已关闭：${plan.close.outcome} · by ${plan.close.by} · ${new Date(plan.close.at).toISOString()}`,
 			`关闭理由：${plan.close.reason}`,
 			...(plan.close.evidence.length ? [`关闭证据：${plan.close.evidence.join('；')}`] : []),
-			'关闭后只读：要接着干请新开计划（supersedes 指过来），不做「复活」。',
 		);
-		// 清理快照（P4）：close 承担清理，删了什么 / 跳过什么 / 卡在哪都要能回看。
+		// 资源豁免是一条判断（跟步骤 waived 同一条规矩），读的时候必须看得见。
+		if (plan.close.resourcesWaived) {
+			lines.push(`资源：主脑决定不清资源（理由：${plan.close.resourcesWaived}）`);
+		}
+		lines.push('关闭后只读：要接着干请新开计划（supersedes 指过来），不做「复活」。');
+		// 清理账（cleanup 判断）：close 承担清理，删了什么 / 跳过什么 / 卡在哪都要能回看。
 		const cleanup = plan.close.cleanup;
 		if (cleanup) {
 			const base = cleanup.baseHead ? ` · base ${cleanup.baseHead.slice(0, 8)}` : '';
 			lines.push(
-				`清理快照：removed ${cleanup.removed.length} / skipped ${cleanup.skipped.length} / ` +
+				`清理账：removed ${cleanup.removed.length} / skipped ${cleanup.skipped.length} / ` +
 					`blocked ${cleanup.blocked.length}${base}`,
 			);
 			for (const item of cleanup.blocked) {
@@ -850,32 +837,25 @@ function renderPlan(
 		);
 	}
 	for (const step of plan.steps) {
-		// 已移除（软删，P2）：历史与判断都还在，只是不再参与派生 / close；把它显示清楚，别让人以为步丢了。
+		// 已移除（软删）：历史与判断都还在，只是不再参与派生 / close；显示清楚，别让人以为步丢了。
 		if (step.removed) {
 			lines.push(`- [已移除] ${step.id} ${step.title}（${step.kind}/${step.owner}）`);
 			lines.push(
-				`  已移除（理由：${step.removed.reason} · by ${step.removed.by} · ` +
-					`${new Date(step.removed.at).toISOString().slice(0, 16)}）`,
+				`  已移除（理由：${step.removed.reason} · ${new Date(step.removed.at).toISOString().slice(0, 16)}）`,
 			);
-			const kept = effectiveAcceptance(plan, step.id);
-			if (kept.count) lines.push(`  判断：${kept.state}（${kept.count} 条记录保留，不参与派生 / close）`);
+			if (step.acceptance.count) {
+				lines.push(`  判断：${step.acceptance.state}（${step.acceptance.count} 条记录保留，不参与派生 / close）`);
+			}
 			continue;
 		}
-		const effective = derived.steps.get(step.id);
-		// 记录值是「上一次写入时的投影」：跟派生值不一样时不是矛盾，是过期——标出来，
-		// 不然读的人会以为计划说 pending、任务在跑（同一个读里两套口径）。
-		const recordedStale = effective && effective.recorded !== effective.status && !effective.overrideStale;
-		const status = effective
-			? `记录 ${effective.recorded} / 派生 ${effective.status}` +
-				`${recordedStale ? '（记录值过期，以派生为准）' : ''}${effective.overrideStale ? ' / override 已失效' : ''}`
-			: `记录 ${step.status}`;
-		// 任务集合要按读侧统一口径显示（显式 taskIds + 任务侧扫描），不然后台在跑、这行却像没绑任务。
-		const bound = stepTaskIds(step, stepIds);
+		const status = step.status;
+		// 任务集合由 fold 从任务侧归属算出来（计划侧没有第二份绑定）。
+		const bound = step.taskIds;
 		const task = bound.length ? ` · task=${bound.join(',')}` : '';
 		const deps = step.dependsOn.length ? ` · depends=${step.dependsOn.join(',')}` : '';
 		lines.push(`- [${status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
-		// 判断摘要走 `effectiveAcceptance`（append-only 日志为真相）：能看出「判过几次」，不只有最后值。
-		const judgment = effectiveAcceptance(plan, step.id);
+		// 判断摘要走 fold 的 acceptance（append-only 日志为真相）：能看出「判过几次」，不只有最后值。
+		const judgment = step.acceptance;
 		if (judgment.count && judgment.last) {
 			const stamp = new Date(judgment.last.at).toISOString().slice(0, 16);
 			lines.push(
@@ -883,23 +863,20 @@ function renderPlan(
 					`${judgment.last.reason ? ` · ${judgment.last.reason}` : ''}）`,
 			);
 		} else {
-			lines.push(
-				`  判断：${judgment.state}${judgment.state === 'pending' ? '（还没人下判断）' : '（没有判断记录，只有投影值）'}`,
-			);
+			lines.push(`  判断：${judgment.state}（还没人下判断）`);
 		}
 		if (step.criteria.length) lines.push(`  验收判据：${step.criteria.join('；')}`);
-		const stepProgress = progress?.get(step.id);
-		if (stepProgress) {
-			const c = stepProgress.counts;
-			lines.push(
-				`  进度：${stepProgress.phase}（done ${c.done} / 跑 ${c.running} / 待验收 ${c.awaitingAccept}` +
-					` / 失败 ${c.failed} / 取消 ${c.cancelledAfterReport + c.cancelledBare}）`,
-			);
-		}
+		const stepProgress = step.progress;
+		const c = stepProgress.counts;
+		lines.push(
+			`  进度：${stepProgress.phase}（done ${c.done} / 跑 ${c.running} / 待验收 ${c.awaitingAccept}` +
+				` / 失败 ${c.failed} / 取消 ${c.cancelledAfterReport + c.cancelledBare}）`,
+		);
 		if (step.verify) lines.push(`  验证命令：${step.verify}`);
-		if (step.evidence.length) lines.push(`  证据：${step.evidence.join('；')}`);
+		// evidence 挂在判断上（它是「这条判断的依据」），不在步上单独存一份。
+		if (judgment.evidence.length) lines.push(`  证据：${judgment.evidence.join('；')}`);
 		if (step.note) lines.push(`  备注：${step.note}`);
-		// blocked 步：不给「为什么卡住 + 现在能做什么」，读的人只能自己翻任务历史（C）。
+		// blocked 步：不给「为什么卡住 + 现在能做什么」，读的人只能自己翻任务历史。
 		// 原因与出路全部来自事实（任务状态 + 任务里的原始 error / history reason / ref + 判断记录），
 		// 动作可用性由 `plan-hints.ts` 一处负责（终态不许提示 hub_send 之类的硬约束也在那里）。
 		const hintFacts = bound
@@ -912,19 +889,18 @@ function renderPlan(
 			judgment: judgment.state,
 			judgmentReason: judgment.last?.reason ?? null,
 			// 计划派生 blocked = 有 blocked 步且没有 running 步（`derivePlanStatus` 的 `&& !running`）。
-			planBlocked: derived.status === 'blocked',
+			planBlocked: plan.status === 'blocked',
 		};
-		if (effective?.status === 'blocked') {
+		if (status === 'blocked') {
 			for (const line of blockedStepHints({ ...hintInput, tasks: hintFacts })) {
 				lines.push(`  ${line}`);
 			}
 		} else {
 			// 清单 #6：同一步里既有 running 又有 exhausted / interrupted 时，`deriveStepStatus` 先判 running，
 			// 于是派生值不是 blocked、上面那一支不会走——停住的那个任务一条出路都没有。
-			// 这里**不看派生状态**，直接按任务状态扫：只把「停住」的任务交给同一套话术（`plan-hints.ts`）。
 			const stopped = hintFacts.filter((fact) => isStoppedStatus(fact.status));
 			if (stopped.length) {
-				lines.push(`  停住的任务（这一步派生 ${effective?.status ?? step.status}，不是 blocked）：`);
+				lines.push(`  停住的任务（这一步派生 ${status}，不是 blocked）：`);
 				for (const line of blockedStepHints({ ...hintInput, tasks: stopped })) {
 					lines.push(`  ${line}`);
 				}
@@ -936,13 +912,13 @@ function renderPlan(
 
 /** 计划 + 任务对账：进入工具结果的文本里，主脑不用手算两张表。 */
 async function renderPlanWithReality(plan: HubPlan): Promise<string> {
-	// 任务事实只读一遍：派生（状态）/ 进度（计数）/ 展示（绑了哪些任务）都用这份。
+	// 任务事实只读一遍：卡点提示（原因 / 出路）用这份，不在这里另查一次盘。
 	const facts = await planTaskFacts(plan);
-	const progress = await planStepProgress(plan).catch(() => undefined);
-	const derived = planDerivedStatus(plan, facts.statuses, facts.stepIds);
-	const text = renderPlan(planView(plan, facts.tasks), derived, progress, facts.stepIds, facts.tasks);
-	const diff = await planDivergence(plan, facts.stepIds).catch(() => []);
-	return diff.length ? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}` : text;
+	const text = renderPlan(plan, facts.tasks);
+	const diff = await planDivergence(plan).catch(() => []);
+	return diff.length
+		? `${text}\n\n计划与任务对不上（以任务状态为准，改计划用 hub_plan update）：\n${diff.map((line) => `- ${line}`).join('\n')}`
+		: text;
 }
 
 /** 派活结果里的计划归属行（`direct` 派活没有归属，不显示）。 */
@@ -1060,7 +1036,7 @@ export function createHubTools(host: HubToolHost) {
 					if (error?.code === 'E_PLAN_CLOSE_DRYRUN') return text(error.message);
 					throw error;
 				}
-				emitPlan('updated', planView(closed));
+				emitPlan('updated', closed);
 				const cleaned = closed.close?.cleanup;
 				const cleanupLine = cleaned
 					? `清理：removed ${cleaned.removed.length} / skipped ${cleaned.skipped.length} / blocked ${cleaned.blocked.length}。\n`
@@ -1095,7 +1071,7 @@ export function createHubTools(host: HubToolHost) {
 							}))
 						: undefined,
 				});
-				emitPlan('created', planView(created));
+				emitPlan('created', created);
 				return text(`已建计划。\n${await renderPlanWithReality(created)}`);
 			}
 			if (op === 'update') {
@@ -1107,11 +1083,14 @@ export function createHubTools(host: HubToolHost) {
 				}
 				const before = new Set((existing.steps ?? []).map((step) => step.id));
 				const updated = await updatePlan(planId, {
-					planStatus: params?.planStatus,
 					step: typeof params?.step === 'string' ? params.step.trim() || undefined : undefined,
-					// 状态是投影，传了就由 store 报 E_PLAN_DERIVED（这里不悄悄忽略）。
+					// 状态是派生值，传了就由 store 报 E_PLAN_DERIVED（这里不悄悄忽略）。
 					status: params?.status,
-					taskId: params?.clearTask === true ? null : typeof params?.taskId === 'string' ? params.taskId.trim() : undefined,
+					// 计划状态也是派生值：传 planStatus 同样报 E_PLAN_DERIVED。
+					planStatus: params?.planStatus,
+					// 归属只能在任务侧：传了 taskId 由 store 报 E_PLAN_TASK（不悄悄忽略）。
+					taskId: params?.taskId,
+					// evidence 是判断的依据：只能跟 acceptance 一起写（单独传 → E_PLAN_EVIDENCE）。
 					evidence: Array.isArray(params?.evidence) ? params.evidence.map(String) : undefined,
 					note: typeof params?.note === 'string' ? params.note : undefined,
 					acceptance:
@@ -1125,16 +1104,19 @@ export function createHubTools(host: HubToolHost) {
 					dropStep: typeof params?.dropStep === 'string' ? params.dropStep.trim() || undefined : undefined,
 					rev: typeof params?.rev === 'number' ? params.rev : undefined,
 				});
-				emitPlan('updated', planView(updated));
+				emitPlan('updated', updated);
 				// 结构变更要自己说清楚改了哪一步（新生成的 id 不告知，调用方只能到 read 里猜）。
 				const added = params?.addStep
 					? updated.steps.filter((step) => !before.has(step.id)).map((step) => step.id)
 					: [];
-				const dropped = typeof params?.dropStep === 'string' ? updated.steps.filter((step) => step.removed).map((step) => step.id) : [];
+				const dropped =
+					typeof params?.dropStep === 'string'
+						? updated.steps.filter((step) => step.removed).map((step) => step.id)
+						: [];
 				const structureLine =
 					added.length || dropped.length
 						? `结构变更：${[...added.map((id) => `+ ${id}`), ...dropped.map((id) => `- ${id}（已移除）`)].join('；')}` +
-							`（已记 structureLog，rev ${updated.rev}）\n`
+							`（已记 structure 判断，rev ${updated.rev}）\n`
 						: '';
 				return text(`${structureLine}已更新计划（rev → ${updated.rev}）。\n${await renderPlanWithReality(updated)}`);
 			}

@@ -60,14 +60,15 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 计划是一张检查清单，steps 顺序执行。一个计划属于一个主脑会话（`parentSessionId`）。
 
-> P1 起计划可以嵌套（`parentPlanId` / `parentStepId`）、每个步骤可以绑多个任务（`taskIds`），
-> 步骤状态有「记录值 / 派生值」两套；树结构、派生规则、override 与回填见 **`docs/hub-plan-tree.md`**。
+> 计划可以嵌套（`parentPlanId` / `parentStepId`）；任务归属只写在任务侧（`task.planId` / `task.stepId`），
+> 计划侧不存 `taskIds`。**状态不落盘**：磁盘上只有结构 + 判断日志，步骤 / 计划状态由 `server/hub/plan-fold.ts`
+> 每次读现算（2026-12 重写，`docs/hub-plan-storage.md` / `docs/hub-plan-status-model.md`）。
 > 本阶段仍不强制依赖，写入口仍是 `hub_plan`。
 
 ```json
 {"v":1,"id":"p-…","parentSessionId":"web-…","goal":"…",
- "delivery":"git","status":"active",
- "steps":[{"id":"develop","title":"开发","kind":"develop","owner":"worker","status":"running",
+ "delivery":"git","rev":3,
+ "steps":[{"id":"develop","title":"开发","kind":"develop","owner":"worker",
            "taskId":"t-…","dependsOn":["dispatch"],"acceptance":["…"],"verify":"npm run check:hub",
            "evidence":["commit abc123"],"note":""}]}
 ```

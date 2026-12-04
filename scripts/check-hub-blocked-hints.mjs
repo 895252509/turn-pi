@@ -197,16 +197,11 @@ await ok('① blocked 计划可以派活（修前：E_PLAN_STATE 死锁）', asy
 		goal: 'blocked 计划也要能往卡住的步派解阻塞任务',
 		delivery: 'shared',
 	});
-	// 记录值 blocked（修前这一行直接让 spawn 报 E_PLAN_STATE）。
-	await updatePlan(plan.id, { planStatus: 'blocked' });
+	// 状态不落盘：一个 blocked 任务、没有 running 步 → 计划（读时）就是 blocked（死锁现场）。
 	const stuck = await taskAt(plan.id, 'develop', 'blocked', 'worker 未调用 hub_report');
-	// 事实层也真的 blocked：一个 blocked 任务、没有 running 步 → 计划派生 blocked（死锁现场）。
 	const before = await planStore.getPlan(plan.id);
-	const facts = await planStore.planTaskFacts(before);
-	const derivedBefore = derive.planDerivedStatus(before, facts.statuses, facts.stepIds);
-	assert.equal(before.status, 'blocked', '夹具：记录值必须是 blocked');
-	assert.equal(derivedBefore.steps.get('develop').status, 'blocked', '夹具：develop 步派生 blocked');
-	assert.equal(derivedBefore.status, 'blocked', '夹具：计划派生也是 blocked（没有 running 步）');
+	assert.equal(before.steps.find((step) => step.id === 'develop').status, 'blocked', '夹具：develop 步是 blocked');
+	assert.equal(before.status, 'blocked', '夹具：计划也是 blocked（没有 running 步）');
 
 	const spawned = await hubSpawn.spawnTask(
 		{ planId: plan.id, stepId: 'develop' },
@@ -217,59 +212,56 @@ await ok('① blocked 计划可以派活（修前：E_PLAN_STATE 死锁）', asy
 	assert.equal(spawned.stepId, 'develop');
 	assert.equal(spawned.status, 'running');
 
-	// ② 派生自己动：不用任何人去「解除 blocked」。
+	// ② 状态自己动：不用任何人去「解除 blocked」（没有记录值可改，读时就是新事实算出来的）。
 	const after = await planStore.getPlan(plan.id);
-	const factsAfter = await planStore.planTaskFacts(after);
-	const derivedAfter = derive.planDerivedStatus(after, factsAfter.statuses, factsAfter.stepIds);
-	assert.equal(derivedAfter.steps.get('develop').status, 'running', '该步要派生 running（blocked + running 混合时 running 优先）');
-	assert.equal(derivedAfter.status, 'active', '计划派生要回 active（derivePlanStatus 的 && !running 不再成立）');
-	assert.equal(after.status, 'blocked', '记录值没人改：回 active 是派生的，不是谁手写「解除 blocked」');
+	assert.equal(after.steps.find((step) => step.id === 'develop').status, 'running', '该步是 running（blocked + running 混合同步：running 优先）');
+	assert.equal(after.status, 'active', '计划回 active（derivePlanStatus 的 && !running 不再成立）');
 	await cleanup(spawned.taskId);
 	await cleanup(stuck.id);
 });
 
 await ok('② 派进去后 read 也一致：该步派生 running、计划派生 active', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '读侧同一口径', delivery: 'shared' });
-	await updatePlan(plan.id, { planStatus: 'blocked' });
 	const stuck = await taskAt(plan.id, 'develop', 'blocked', 'worker 未调用 hub_report');
 	const blockedText = await readText(plan.id);
-	assert.match(blockedText, /记录 blocked \/ 派生 blocked/, blockedText);
+	assert.match(blockedText, /- \[blocked\] develop /, blockedText);
 	const spawned = await hubSpawn.spawnTask(
 		{ planId: plan.id, stepId: 'develop' },
 		{ goal: '解阻塞任务', agent: 'agent-read', delivery: 'shared' },
 		caller,
 	);
 	const text = await readText(plan.id);
-	assert.match(text, /- \[记录 pending \/ 派生 running[^\]]*\] develop /, text);
+	assert.match(text, /- \[running\] develop /, text);
 	// #6 起语义变了：这一步派生 running，但里面那个 blocked 任务**仍然停着** —— 读侧照样给它出路，
 	// 所以「有没有卡住原因」不再是判据。要守的是「别把这一步说成 blocked」这一层：
 	// 步头不许出现「派生 blocked」，计划级那条「派新任务解锁」也不许出现。
-	assert.doesNotMatch(text, /派生 blocked/, '步不在 blocked 上了，就不该再说这一步派生 blocked');
+	assert.doesNotMatch(text, /- \[blocked\] develop/, '步不在 blocked 上了，就不该再说它是 blocked');
 	assert.doesNotMatch(text, /计划派生 blocked 且没有 running 步/, '计划已经不 blocked，就不该给「派新任务解锁」那条');
 	// 混合步（清单 #6）：停住的那个任务必须看得到原因 + 出路。
 	assert.match(text, /停住的任务（这一步派生 running，不是 blocked）/, `混合步里的 blocked 任务仍要有出路：\n${text}`);
 	assert.match(text, /卡住原因：任务 t-[\w-]+ 处于 blocked/, '停住的那个任务原因照旧从事实里读');
 	// 出去的路真的写在这里：这一步现在在跑，计划就不该再显示阻塞结局。
-	assert.match(text, /计划 .*· 记录 blocked \/ 派生 active/, text);
+	assert.match(text, /计划 .*· active ·/, text);
 	cleanup(stuck.id);
 	cleanup(spawned.taskId);
 });
 
-await ok('③ done / cancelled / 已关闭的计划仍然被拦（闸门没全拆）', async () => {
-	for (const status of ['done', 'cancelled']) {
-		const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: `终态计划不能派活（${status}）`, delivery: 'shared' });
-		await updatePlan(plan.id, { planStatus: status });
-		const error = await rejectionCode(
-			() =>
-				hubSpawn.spawnTask(
-					{ planId: plan.id, stepId: 'develop' },
-					{ goal: 'x', agent: 'agent-read', delivery: 'shared' },
-					caller,
-				),
-			'E_PLAN_STATE',
-		);
-		assert.match(error.message, new RegExp(status), `报文要说清是哪个终态：${error.message}`);
-	}
+await ok('③ 全部步骤终态的计划（派生 done）仍然被拦；已关闭的按 E_PLAN_CLOSED 拦（闸门没全拆）', async () => {
+	// 计划状态是派生的：所有步都判了终态判断 → 计划派生 done → spawn 报 E_PLAN_STATE。
+	const plan = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: '终态计划不能派活（done）',
+		delivery: 'shared',
+		steps: [{ id: 'develop', title: '开发', kind: 'develop', owner: 'worker' }],
+	});
+	await updatePlan(plan.id, { step: 'develop', acceptance: 'waived', reason: '这次不做了' });
+	const donePlan = await planStore.getPlan(plan.id);
+	assert.equal(donePlan.status, 'done', '夹具：每步终态 → 计划 done');
+	const stateError = await rejectionCode(
+		() => hubSpawn.spawnTask({ planId: plan.id, stepId: 'develop' }, { goal: 'x', agent: 'agent-read', delivery: 'shared' }, caller),
+		'E_PLAN_STATE',
+	);
+	assert.match(stateError.message, /done/, `报文要说清是哪个终态：${stateError.message}`);
 	// 已关闭：更早一步按 close 拦（E_PLAN_CLOSED），与 E_PLAN_STATE 不混。
 	const closedPlan = await planStore.createPlan({
 		parentSessionId: 'web-main',
@@ -426,10 +418,9 @@ await ok('⑥ 提示里的动作名都是真实工具名（对着 hub-tools.ts �
 
 await ok('⑦ hub_plan read 真的渲染「卡住原因 + 现在能做」，含计划级「直接派新任务」', async () => {
 	const plan = await planStore.createPlan({ parentSessionId: 'web-main', goal: '读侧给出路', delivery: 'shared' });
-	await updatePlan(plan.id, { planStatus: 'blocked' });
 	const stuck = await taskAt(plan.id, 'develop', 'blocked', 'worker 未调用 hub_report');
 	const text = await readText(plan.id);
-	assert.match(text, /派生 blocked/, text);
+	assert.match(text, /- \[blocked\] develop /, text);
 	assert.match(text, /卡住原因：任务 t-[\w-]+ 处于 blocked（原始记录：worker 未调用 hub_report）/, text);
 	assert.match(text, /现在能做：先照原始 reason 修前提，修完 hub_send task=t-[\w-]+ 续跑/, text);
 	// A 之后成立的那条出路：计划级 blocked 且没有 running 步 → 直接派新任务，进来自动回 active。
@@ -461,7 +452,7 @@ await ok('⑨ hub_plan read：interrupted 已交卷的真实任务，出路指�
 		result: { outcome: 'done', did: '交付了什么：改了读侧提示', how: '先读被调方', pitfalls: [], tools: ['edit'], evidence: [] },
 	});
 	const text = await readText(plan.id);
-	assert.match(text, /派生 blocked/, text);
+	assert.match(text, /- \[blocked\] develop /, text);
 	assert.match(text, /卡住原因：任务 t-[\w-]+ 处于 interrupted（原始记录：process-restart）/, text);
 	assert.match(text, /已经交过卷/, text);
 	assert.match(text, /hub_accept task=t-[\w-]+/, text);
@@ -477,13 +468,11 @@ await ok('⑩ 混合步（running + exhausted/interrupted）：派生 running �
 	const burned = await taskAt(plan.id, 'develop', 'exhausted', 'token 预算用尽（200000/200000）');
 	const broken = await taskAt(plan.id, 'develop', 'interrupted', 'process-restart');
 	const before = await planStore.getPlan(plan.id);
-	const facts = await planStore.planTaskFacts(before);
-	const derived = derive.planDerivedStatus(before, facts.statuses, facts.stepIds);
-	assert.equal(derived.steps.get('develop').status, 'running', '夹具：同一步里 running 优先');
+	assert.equal(before.steps.find((step) => step.id === 'develop').status, 'running', '夹具：同一步里 running 优先');
 	assert.equal(
-		[...derived.steps.values()].some((item) => item.status === 'blocked'),
+		before.steps.some((item) => item.status === 'blocked'),
 		false,
-		'夹具：这一步派生 running，所以一个 blocked 步都没有（修前提示全被跳过）',
+		'夹具：这一步是 running，所以一个 blocked 步都没有（修前提示全被跳过）',
 	);
 	const text = await readText(plan.id);
 	// 修前：`blockedStepHints` 只在派生 blocked 时调用 → 下面每一条都不出现。

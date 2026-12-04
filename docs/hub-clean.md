@@ -46,9 +46,10 @@ hub_plan close plan=p-xxxx outcome=done reason=... resourcesWaived={reason:"树�
   不落第二份注册表；每棵树带 `tip` / `merged`（`git merge-base --is-ancestor`）/ `dirty`。
 - 清理动作与 `hub-clean --plan` **同一份实现**（`server/hub/plan-resources.ts`）：
   worktree → 本地分支 → 远端分支 → 会话归档；远端只认 `git ls-remote` 的现查结果。
-- 输出落 `close.cleanup = { removed, skipped, blocked }`（快照，不是任务，跟 `derivedAtClose` 同一性质）。
+- 输出落一条 `cleanup` 判断（`judgments.jsonl`，`ledger = { baseHead, removed, skipped, blocked }`）：
+  它是「关那一刻做了什么」的事实，读时投影成 `close.cleanup`；不落进度快照（进度随时重算）。
 - 三种 outcome（`done` / `blocked` / `cancelled`）一视同仁：放弃也要收摊。
-- 老计划里的 cleanup 步在资源已空时按事实自动 `skipped`（系统记 `by=system` 的 waived），
+- cleanup 步在资源已空时按事实自动 `skipped`（系统记一条 `by=system` 的 waived 判断），
   **不需要人下判断**；资源非空就走 `E_PLAN_RESOURCES`。
 - 远端缺凭据时落 `blocked[].needs-credentials`（不失败半截），close 仍被拒；先 `cred_use`（或跑下面的脚本）再 close。
 

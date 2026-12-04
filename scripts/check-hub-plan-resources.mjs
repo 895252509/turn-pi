@@ -273,6 +273,7 @@ await ok('③ 执行 close（真 git 夹具）：树 / 分支进 removed，close
 	registry.worktrees[0].taskId = task.id;
 	writeRegistry(registry.worktrees);
 
+	// bindTask 没给 step 判断：close 前把每步判过（develop 要证据）。
 	const closed = await closePlan(plan.id, {
 		outcome: 'done',
 		reason: '真夹具：树 / 分支都删了',
@@ -288,7 +289,13 @@ await ok('③ 执行 close（真 git 夹具）：树 / 分支进 removed，close
 	assert.ok(snapshot.removed.some((item) => item.kind === 'local-branch' && item.branch === branch));
 	assert.deepEqual(snapshot.blocked, [], '没有删不掉的东西');
 	const text = (await planTool.execute('x', { op: 'read', plan: plan.id })).content[0].text;
-	assert.match(text, /清理快照：removed [1-9]/, text);
+	assert.match(text, /清理账：removed [1-9]/, text);
+	// close 只落两条判断（cleanup + close），没有进度快照。
+	const judgments = readFileSync(join(plansDir, plan.id, 'judgments.jsonl'), 'utf8')
+		.split('\n')
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	assert.deepEqual(judgments.slice(-2).map((entry) => entry.kind), ['cleanup', 'close']);
 	// 幂等：再 close 一次是只读（E_PLAN_CLOSED），不会重复删。
 	await rejectionCode(
 		() => closePlan(plan.id, { outcome: 'done', reason: '再关一次', by: 'main', actorSessionId: 'web-main' }),
@@ -363,11 +370,17 @@ await ok('⑦ resourcesWaived + reason：close 通过，read 里能看到这条�
 		resourceDeps: deps,
 	});
 	assert.equal(closed.close.outcome, 'done');
-	assert.equal(closed.judgments.length, 1, '计划级判断 append-only');
-	assert.equal(closed.judgments[0].kind, 'resources-waived');
-	assert.equal(closed.judgments[0].reason, '树留给下一个计划接着用');
+	// 豁免落在 close 判断里（不再有「计划级 judgments」这个第二本账）。
+	assert.equal(closed.close.resourcesWaived, '树留给下一个计划接着用');
+	const lines = readFileSync(join(plansDir, plan.id, 'judgments.jsonl'), 'utf8')
+		.split('\n')
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	const closeJudgment = lines.at(-1);
+	assert.equal(closeJudgment.kind, 'close');
+	assert.equal(closeJudgment.resourcesWaived, '树留给下一个计划接着用');
 	assert.deepEqual(closed.close.cleanup.removed, [], '豁免时一项都不删');
-	assert.ok(closed.close.cleanup.skipped.length >= 1, '豁免要落 skipped 快照');
+	assert.ok(closed.close.cleanup.skipped.length >= 1, '豁免要落 skipped 账');
 	const text = (await planTool.execute('x', { op: 'read', plan: plan.id })).content[0].text;
 	assert.match(text, /主脑决定不清资源（理由：树留给下一个计划接着用/, text);
 	assert.deepEqual(deps.calls.remove, [], '豁免不允许顺手删');
@@ -390,8 +403,7 @@ await ok('⑧ 老 cleanup 步：资源已空 → 按事实自动 skipped（不�
 	const cleanup = closed.steps.find((step) => step.id === 'cleanup');
 	assert.equal(cleanup.acceptance.state, 'waived', '系统按事实记一条 waived');
 	assert.equal(cleanup.acceptance.by, 'system', '不是人下的判断');
-	const facts = await planStore.planTaskFacts(closed);
-	assert.equal(derive.deriveStepStatus(cleanup, facts.statuses, facts.stepIds), 'skipped', '生效状态是 skipped');
+	assert.equal(cleanup.status, 'skipped', '生效状态是 skipped');
 });
 
 await ok('⑨ cancelled 的 close 同样清账（不是只有 done 才清）', async () => {

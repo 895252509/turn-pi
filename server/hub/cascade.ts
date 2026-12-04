@@ -199,8 +199,8 @@ export async function cascadeCancel(root: Task, reason: string, hooks: CascadeHo
 /**
  * 计划 note：写在这张计划**绑定了被取消任务**的那个步骤上（没有就写第一步）。
  *
- * 为什么用 `updatePlan({ step, note })`：P3 起计划没有独立的 note 字段，note 是步骤级的；
- * 只写 note 不动 status / acceptance——状态仍然是任务事实的投影，级联不改判断层。
+ * 为什么用 `updatePlan({ step, note })`：计划没有独立的 note 字段，note 是步骤级的（结构里的说明）；
+ * 只写 note 不动判断层——状态是读时算的，级联不改判断。
  * 同一个根任务只写一次（marker 去重），重复调用不会把 note 越叠越长。
  */
 async function notePlanCascade(

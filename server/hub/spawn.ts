@@ -41,9 +41,8 @@ import type {
 	TaskWaitingOn,
 } from './task-store.ts';
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
-import { getPlan, listPlans, planTaskFacts } from './plan-store.ts';
+import { getPlan, listPlans } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
-import { planDerivedStatus } from './plan-derive.ts';
 import { cascadeCancel } from './cascade.ts';
 import type { CascadeResult } from './cascade.ts';
 import { deps } from './contracts.ts';
@@ -293,14 +292,11 @@ async function validateSpawnBinding(
 	return { planId: plan.id, stepId: step.id };
 }
 
-/** 计划里「未终态」的步骤（派生状态，不是记录值）：缺 stepId 时的候选清单。 */
+/** 计划里「未终态」的步骤（fold 出来的生效状态）：缺 stepId 时的候选清单。 */
 async function openStepCandidates(plan: HubPlan): Promise<string[]> {
-	const facts = await planTaskFacts(plan);
-	const derived = planDerivedStatus(plan, facts.statuses, facts.stepIds);
 	return plan.steps.flatMap((step) => {
-		const status = derived.steps.get(step.id)?.status ?? step.status;
-		if (status === 'done' || status === 'skipped') return [];
-		return [`${step.id}（${step.kind} · ${status}）`];
+		if (step.status === 'done' || step.status === 'skipped') return [];
+		return [`${step.id}（${step.kind} · ${step.status}）`];
 	});
 }
 

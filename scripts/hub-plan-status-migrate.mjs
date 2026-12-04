@@ -1,20 +1,18 @@
 #!/usr/bin/env node
 /**
- * P3 迁移：给历史数据补上三层状态模型（事实 / 进度 / 判断）。
+ * 任务事实层迁移：给历史**任务**补上 `history`（P3 三层状态模型的第 1 层）。
  *
  *   node scripts/hub-plan-status-migrate.mjs                  # dry-run（默认）：只打印将发生什么
  *   node scripts/hub-plan-status-migrate.mjs --write           # 真落盘；写前备份到 /runtime/archive/
  *   node scripts/hub-plan-status-migrate.mjs --runtime /workspace/turn-pi/runtime
  *
- * 做两件事（都只写「缺的东西」，不覆盖人已经给过的判断）：
+ * 只做一件事：任务没有 `history`（或末条与顶层 `status` 不一致）→ 补一条
+ * `{t: updatedAt ?? createdAt, s: status, by: 'migrated'}`。补完 `status === history.at(-1).s`
+ * 立刻成立，不用等下次状态迁移。
  *
- *  1. 任务没有 `history` → 补一条 `{t: updatedAt ?? createdAt, s: status, by: 'migrated'}`。
- *     补完 `status === history.at(-1).s` 立刻成立，不用等下次状态迁移。
- *  2. 计划步骤：
- *     - 记录 `status === 'done'` **且** 有证据 → 判断层 `accepted`（by `migrated`，
- *       `basedOnT` 取该步任务 history 的最新 t，没任务记 0），reason 写明是迁移；
- *     - 其它一律留 `pending`：没证据的 done 不该由脚本替主脑站台，由主脑逐个补判断。
- *     旧的 `acceptance: string[]`（判据列表）搬到 `criteria`——新字段 `acceptance` 是判断对象。
+ * 计划那一半已经搬走了：旧计划的「状态落盘」由 `scripts/migrate-hub-plans.mjs` 翻译成
+ * 判断日志（`plans/<id>/{plan.json,judgments.jsonl}`）。本脚本**不再碰计划文件**——它写出来的
+ * 会是旧格式，新代码读不了。
  *
  * 纪律：
  *  - 默认 dry-run；`--write` 才写，写前逐文件备份；
@@ -49,7 +47,6 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2));
 const runtimeDir = resolve(args.runtime ?? process.env.PI_RUNTIME_DIR ?? join(root, 'runtime'));
 const hubDir = process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(runtimeDir, 'hub');
-const plansDir = join(hubDir, 'plans');
 const tasksDir = join(hubDir, 'tasks');
 const archiveDir = resolve(process.env.PI_ARCHIVE_DIR ?? '/runtime/archive');
 
@@ -83,12 +80,6 @@ async function readJsonFiles(dir) {
 		}
 	}
 	return out;
-}
-
-/** 这一步绑了哪些任务（读旧数据：只有单个 taskId 也认）。 */
-function taskIdsOf(step) {
-	if (Array.isArray(step?.taskIds)) return step.taskIds.filter((id) => typeof id === 'string');
-	return typeof step?.taskId === 'string' ? [step.taskId] : [];
 }
 
 /** 任务事实层的最新 t：迁移后要补的那条也算（跟 `normalizeTask` 的口径一致）。 */
@@ -135,68 +126,6 @@ async function main() {
 			task.history = [...existing, { t, s: task.status, by: 'migrated' }];
 			const backupPath = await backup(entry.path);
 			await writeFile(entry.path, `${JSON.stringify(task, null, 2)}\n`, 'utf8');
-			console.log(`  已写 ${entry.path}（备份 ${backupPath}）`);
-		}
-	}
-
-	// 2) 计划判断层：done + 有证据 → accepted；其余留 pending。
-	const planFiles = await readJsonFiles(plansDir);
-	for (const entry of planFiles) {
-		const plan = entry.raw;
-		if (!plan || typeof plan !== 'object' || !Array.isArray(plan.steps)) continue;
-		let dirty = false;
-		for (const step of plan.steps) {
-			if (!step || typeof step !== 'object') continue;
-			// 旧字段名：`acceptance` 曾经是判据列表。新字段 `acceptance` 是判断对象。
-			const legacyCriteria = Array.isArray(step.acceptance) ? step.acceptance : null;
-			const judgment = step.acceptance && typeof step.acceptance === 'object' && !Array.isArray(step.acceptance)
-				? step.acceptance
-				: null;
-			// 已经迁移过（有判断对象）且判据也已经搬好 → 跳过（幂等）。
-			if (judgment && step.criteria !== undefined) continue;
-			if (judgment && judgment.state !== 'pending') continue;
-
-			const evidence = Array.isArray(step.evidence) ? step.evidence.filter((item) => typeof item === 'string' && item) : [];
-			const ids = taskIdsOf(step);
-			const basedOnT = ids.reduce((latest, id) => Math.max(latest, factT(taskById.get(id))), 0);
-			const accept = step.status === 'done' && evidence.length > 0;
-			const acceptance = accept
-				? {
-						state: 'accepted',
-						by: 'migrated',
-						at: Number(plan.updatedAt) || Number(plan.createdAt) || 0,
-						basedOnT,
-						reason: '迁移：关闭时记录为 done 且有证据',
-						evidence: [...evidence],
-					}
-				: {
-						state: 'pending',
-						by: 'migrated',
-						at: Number(plan.updatedAt) || Number(plan.createdAt) || 0,
-						basedOnT,
-						evidence: [],
-					};
-			const label = `[plan] ${plan.id}/${step.id}`;
-			note(
-				plan.id,
-				`${label}  判断 ← ${acceptance.state}` +
-					`（记录 ${step.status ?? 'pending'} · 证据 ${evidence.length} 条 · basedOnT ${basedOnT}）`,
-			);
-			if (args.write) {
-				if (legacyCriteria) {
-					step.criteria = legacyCriteria;
-				} else if (!Array.isArray(step.criteria)) {
-					step.criteria = [];
-				}
-				step.acceptance = acceptance;
-				dirty = true;
-			}
-		}
-		if (args.write && dirty) {
-			// 迁移也是一次写入：rev 自增，乐观锁才不会被老版本号骗过去。
-			if (Number.isFinite(Number(plan.rev))) plan.rev = Math.trunc(Number(plan.rev)) + 1;
-			const backupPath = await backup(entry.path);
-			await writeFile(entry.path, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
 			console.log(`  已写 ${entry.path}（备份 ${backupPath}）`);
 		}
 	}

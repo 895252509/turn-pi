@@ -5,14 +5,13 @@
  *   node scripts/check-hub-plan-close.mjs
  *
  * 守住的边界：
- *  - close 必填（outcome 枚举 + reason）、落 close.outcome / derivedAtClose / by / at；
+ *  - close 必填（outcome 枚举 + reason）、落一条 close 判断（outcome / reason / evidence / by / at）+ 一条 cleanup 判断；
  *  - 关闭后一律只读：update（含 note / acceptance / verify）、挂子计划、派任务全部 E_PLAN_CLOSED；
  *  - 子计划没全终态时不许关父计划（E_PLAN_OPEN_CHILDREN）；
  *  - worker 只能关自己的子计划（顶层 / 别人的 → E_PLAN_FORBIDDEN）；
  *  - `owner=main` 的步骤：有证据 + 状态显式写过 → 派生 done，否则 pending；
  *  - rev 乐观锁：**必传**（K19）——不符 → E_PLAN_STALE（报文给当前 rev），缺了 → E_PLAN_REV_REQUIRED；
  *  - `[待关闭]` 判定与「只提一次」的收件箱提示（绝不自动关闭）；
- *  - 补录脚本默认 dry-run、需要 --write。
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -34,7 +33,6 @@ process.env.PI_RUNTIME_DIR = sandbox;
 process.env.PI_HUB_DIR = hubDir;
 process.env.PI_HUB_PLAN_MAX_DEPTH = '3';
 process.env.PI_HUB_PLAN_MAX_FANOUT = '4';
-// 补录脚本的备份落点：别写真的 /runtime/archive。
 process.env.PI_ARCHIVE_DIR = join(sandbox, 'archive');
 
 const derive = await import(join(root, 'server/hub/plan-derive.ts'));
@@ -151,11 +149,10 @@ await ok('close 必填：outcome 必须合法，reason 不能空（E_PLAN_CLOSE�
 	assert.equal(after.close, null, '拒绝的 close 不能落盘');
 });
 
-await ok('close 成功：outcome/derivedAtClose 都留痕，closed=true，rev +1', async () => {
+await ok('close 成功：close 判断留痕（outcome / reason / evidence），closed=true，rev +1', async () => {
 	const plan = await liveGitPlan('终态化：关闭留痕');
 	const before = plan.rev;
-	const derivedBefore = derive.planDerivedStatus(plan, new Map()).status;
-	assert.equal(derivedBefore, 'done', 'main 步骤有证据 + 显式 done 时计划派生 done');
+	assert.equal(plan.status, 'done', '各步都有终态判断 → 计划派生 done');
 	const closed = await closePlan(plan.id, {
 		outcome: 'done',
 		reason: 'PR 已合并，清理已完成',
@@ -167,24 +164,19 @@ await ok('close 成功：outcome/derivedAtClose 都留痕，closed=true，rev +1
 	assert.equal(closed.close.outcome, 'done');
 	assert.equal(closed.close.reason, 'PR 已合并，清理已完成');
 	assert.deepEqual(closed.close.evidence, ['PR #111', 'merge commit 0123456']);
-	// derivedAtClose 是进度层快照（phase + counts），不是手写的状态字符串。
-	assert.equal(closed.close.derivedAtClose.phase, 'settled', '关那一刻的进度投影是 settled');
-	assert.deepEqual(
-		Object.keys(closed.close.derivedAtClose.counts).sort(),
-		['awaitingAccept', 'cancelledAfterReport', 'cancelledBare', 'done', 'failed', 'running'],
-		'快照带 counts 六项',
-	);
+	// 不落进度快照：读的时候按当前事实重算（存快照 = 又一个记录值）。
+	assert.equal('derivedAtClose' in closed.close, false, 'close 里没有进度快照');
+	assert.equal(closed.close.cleanup.baseHead, null, '清理账来自 cleanup 判断');
 	assert.equal(closed.close.by, 'main');
 	assert.equal(closed.close.at, 1700000000000);
 	assert.equal(closed.rev, before + 1, '写盘 rev +1');
-	assert.equal(planStore.planView(closed).closed, true, 'planView.closed 为 true');
-	// 只有 close 能改状态：outcome 不改写记录值（记录值是历史，不动）。
-	assert.equal(closed.status, plan.status, 'close 不改手写 status（判断在 close.outcome 里）');
+	assert.equal(closed.closed, true, 'closed 为 true');
+	// close.outcome 是判断：计划状态以它为准（没有第二份记录值可比）。
+	assert.equal(closed.status, 'done', '关了以后状态 = close.outcome');
 
 	const text = await readText(plan.id);
 	assert.match(text, /closed:done/, text);
 	assert.match(text, /关闭理由：PR 已合并，清理已完成/, text);
-	assert.match(text, /关闭时进度 settled/, text);
 	assert.doesNotMatch(text, /\[待关闭\]/, '关了就不再提示待关闭');
 	// 重开也只读：再关一次是 E_PLAN_CLOSED。
 	await rejectionCode(
@@ -207,10 +199,16 @@ await ok('关闭后只读：update（含 note/acceptance/verify）→ E_PLAN_CLO
 		const error = await rejectionCode(() => updatePlan(plan.id, input), 'E_PLAN_CLOSED');
 		assert.match(error.message, /关闭后一律只读/, error.message);
 	}
-	// 历史就是历史：磁盘上的记录值没被改成 running。
-	const raw = JSON.parse(readFileSync(join(plansDir, `${plan.id}.json`), 'utf8'));
-	assert.equal(raw.steps.find((step) => step.id === 'develop').status, 'done');
-	assert.equal(raw.close.outcome, 'done');
+	// 历史就是历史：盘上的结构没被改，判断日志里只有关闭前的那几条 + close / cleanup。
+	const raw = JSON.parse(readFileSync(join(plansDir, plan.id, 'plan.json'), 'utf8'));
+	assert.equal('status' in raw.steps.find((step) => step.id === 'develop'), false, '结构里没有状态');
+	const judgments = readFileSync(join(plansDir, plan.id, 'judgments.jsonl'), 'utf8')
+		.split('\n')
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	assert.equal(judgments.at(-1).kind, 'close');
+	assert.equal(judgments.at(-1).outcome, 'done');
+	assert.equal(judgments.filter((entry) => entry.kind === 'acceptance' && entry.step === 'develop').at(-1).value, 'accepted');
 });
 
 await ok('冻结：已关闭计划不能再挂子计划（E_PLAN_CLOSED）', async () => {
@@ -322,34 +320,25 @@ await ok('worker 只能关自己的子计划：顶层 / 别人的 → E_PLAN_FOR
 
 await ok('owner=main 步骤派生：只看判断（accepted → done，rejected → blocked，pending → pending）', () => {
 	const empty = new Map();
-	assert.equal(derive.deriveStepStatus({ taskIds: [], acceptance: { state: 'accepted' } }, empty), 'done');
-	assert.equal(derive.deriveStepStatus({ taskIds: [], acceptance: { state: 'rejected' } }, empty), 'blocked');
-	// 记录值不再参与派生：光写过 status=done 不算数（P3 起也不允许写）。
-	assert.equal(derive.deriveStepStatus({ taskIds: [], status: 'done', evidence: ['x'] }, empty), 'pending');
+	assert.equal(derive.deriveStepStatus({}, 'accepted', [], empty), 'done');
+	assert.equal(derive.deriveStepStatus({}, 'rejected', [], empty), 'blocked');
+	// 没有判断就是 pending（新模型没有「记录值」可以参与派生）。
+	assert.equal(derive.deriveStepStatus({}, 'pending', [], empty), 'pending');
 	// 绑了任务的步骤：事实比判断强——任务还在跑，判 accepted 也不能变 done。
-	assert.equal(
-		derive.deriveStepStatus({ taskIds: ['t-a'], acceptance: { state: 'accepted' } }, new Map([['t-a', 'running']])),
-		'running',
-	);
+	assert.equal(derive.deriveStepStatus({}, 'accepted', ['t-a'], new Map([['t-a', 'running']])), 'running');
 	// 任务全 done 但还没下判断 → awaiting_accept；judged rejected → blocked。
-	assert.equal(derive.deriveStepStatus({ taskIds: ['t-a'] }, new Map([['t-a', 'done']])), 'awaiting_accept');
-	assert.equal(
-		derive.deriveStepStatus({ taskIds: ['t-a'], acceptance: { state: 'rejected' } }, new Map([['t-a', 'done']])),
-		'blocked',
-	);
+	assert.equal(derive.deriveStepStatus({}, 'pending', ['t-a'], new Map([['t-a', 'done']])), 'awaiting_accept');
+	assert.equal(derive.deriveStepStatus({}, 'rejected', ['t-a'], new Map([['t-a', 'done']])), 'blocked');
 	// 计划级：5 步 git 模板，全部有判断 accepted、任务都 done → done。
-	const steps = [
-		{ taskIds: [], acceptance: { state: 'accepted' } },
-		{ taskIds: ['t-dev'], acceptance: { state: 'accepted' } },
-		{ taskIds: [], acceptance: { state: 'accepted' } },
-		{ taskIds: ['t-merge'], acceptance: { state: 'accepted' } },
-		{ taskIds: [], acceptance: { state: 'accepted' } },
-	];
 	const statuses = new Map([['t-dev', 'done'], ['t-merge', 'done']]);
-	assert.equal(
-		derive.derivePlanStatus(steps.map((step) => derive.deriveStepStatus(step, statuses))),
-		'done',
-	);
+	const steps = [
+		derive.deriveStepStatus({}, 'accepted', [], statuses),
+		derive.deriveStepStatus({}, 'accepted', ['t-dev'], statuses),
+		derive.deriveStepStatus({}, 'accepted', [], statuses),
+		derive.deriveStepStatus({}, 'accepted', ['t-merge'], statuses),
+		derive.deriveStepStatus({}, 'accepted', [], statuses),
+	];
+	assert.equal(derive.derivePlanStatus(steps), 'done');
 });
 
 await ok('rev 乐观锁：rev 不符 → E_PLAN_STALE；缺 rev → E_PLAN_REV_REQUIRED（K19 不再「不带就跳过」）', async () => {
@@ -441,47 +430,6 @@ await ok('启动提示只提一次：nudgeAt 去重，且绝不自动关闭', as
 	assert.match(hit[0].text, /hub_plan close/);
 	const second = await planStore.nudgeClosablePlans(1700000002000);
 	assert.equal(second.includes(plan.id), false, '第二轮不再提');
-});
-
-await ok('补录脚本：默认 dry-run 不落盘，5 个目标各一条', async () => {
-	const fixture = join(sandbox, 'backfill-runtime');
-	const fixturePlans = join(fixture, 'hub', 'plans');
-	mkdirSync(fixturePlans, { recursive: true });
-	const ids = ['p-mwuk50c8-e358', 'p-mwuni7n3-9260', 'p-mwvfu33r-f096', 'p-mwvhd05l-a8fe', 'p-mwvid5qp-8c8d'];
-	ids.forEach((id, index) => {
-		const pr = [105, 106, 107, 109, 110][index];
-		writeFileSync(
-			join(fixturePlans, `${id}.json`),
-			JSON.stringify({
-				v: 1,
-				id,
-				parentSessionId: 'web-main',
-				goal: `历史计划 ${pr}`,
-				delivery: 'git',
-				status: 'done',
-				rev: 7,
-				steps: [
-					{ id: 'merge', title: '合并', kind: 'merge', owner: 'worker', status: 'done', taskIds: [], dependsOn: [], acceptance: [], note: '', evidence: [`PR #${pr} https://gitea.example/x/y/pulls/${pr}`] },
-				],
-				createdAt: 1,
-				updatedAt: 1,
-			}),
-			'utf8',
-		);
-	});
-	const script = join(root, 'scripts/hub-plan-close-backfill.mjs');
-	const childEnv = { ...process.env, PI_HUB_DIR: join(fixture, 'hub') };
-	const output = execFileSync(process.execPath, [script, '--runtime', fixture], { encoding: 'utf8', env: childEnv });
-	for (const id of ids) assert.match(output, new RegExp(`\\[plan\\] ${id}`), output);
-	assert.match(output, /需补录 5 个/);
-	assert.match(output, /dry-run：没有写盘/);
-	const untouched = JSON.parse(readFileSync(join(fixturePlans, `${ids[0]}.json`), 'utf8'));
-	assert.equal(untouched.close, undefined, 'dry-run 不能写 close');
-
-	// 同一条名单再跑一次 dry-run 也幂等（没有 close 就还是 5 个）。
-	const again = execFileSync(process.execPath, [script, '--runtime', fixture], { encoding: 'utf8', env: childEnv });
-	assert.match(again, /需补录 5 个/);
-	assert.equal(existsSync(join(sandbox, 'archive', 'x')), false, 'dry-run 不产生备份');
 });
 
 rmSync(sandbox, { recursive: true, force: true });

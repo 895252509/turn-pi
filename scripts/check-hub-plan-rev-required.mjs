@@ -239,7 +239,7 @@ await ok('⑥ 并发 4 个带同一个 rev 的 update → 只有 1 个成功、�
 	}
 	const after = await planStore.getPlan(plan.id);
 	assert.equal(after.rev, rev + 1, `磁盘 rev 只能前进 1（修前 4 个都「成功」但只有 1 份内容），实际 ${after.rev}`);
-	const judged = after.steps.filter((step) => planStore.effectiveAcceptance(after, step.id).state === 'accepted');
+	const judged = after.steps.filter((step) => step.acceptance.state === 'accepted');
 	assert.equal(judged.length, 1, '只落地 1 条判断（其余 3 条是被拒的，不是静默丢的）');
 });
 

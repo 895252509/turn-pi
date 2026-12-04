@@ -125,9 +125,12 @@ hubContracts.initHub({
 
 /* ------------------------------ 夹具 ------------------------------ */
 
-/** 写 `hub/plans/<id>.json`：计划本身没有 workspace 字段，隔离看它下面的任务。 */
+/**
+ * 写 `hub/plans/<id>/plan.json`（结构；状态不落盘）：计划本身没有 workspace 字段，隔离看它下面的任务。
+ * 任务归属只由任务侧（`task.planId` / `task.stepId`）表达，所以夹具只写结构 + 父链 + createdBy。
+ */
 const PLAN_IDS = [];
-function writePlan({ id, parentPlanId = null, createdByTaskId = null, taskIds = [], parentSessionId = 'web-main' }) {
+function writePlan({ id, parentPlanId = null, createdByTaskId = null, parentSessionId = 'web-main' }) {
 	PLAN_IDS.push(id);
 	const persisted = {
 		v: 1,
@@ -135,29 +138,32 @@ function writePlan({ id, parentPlanId = null, createdByTaskId = null, taskIds = 
 		parentSessionId,
 		goal: `计划 ${id} 的目标`,
 		delivery: 'git',
-		status: 'active',
+		parentPlanId,
+		parentStepId: parentPlanId ? 'develop' : null,
+		supersedesPlanId: null,
+		createdAt: 1_000,
+		updatedAt: 1_000,
+		createdBy: { sessionId: 's-plan-worker', taskId: createdByTaskId, agent: 'agent-x' },
+		context: null,
+		template: 'git',
+		rootPlanId: parentPlanId ?? id,
+		rev: 1,
+		nudgeAt: null,
 		steps: [
 			{
 				id: 'develop',
 				title: '干活',
 				kind: 'develop',
 				owner: 'worker',
-				status: 'pending',
-				taskIds,
 				dependsOn: [],
 				criteria: [],
-				evidence: [],
 				verify: '',
 				note: '',
 			},
 		],
-		createdAt: 1_000,
-		updatedAt: 1_000,
-		parentPlanId,
-		parentStepId: parentPlanId ? 'develop' : null,
-		createdBy: { sessionId: 's-plan-worker', taskId: createdByTaskId, agent: 'agent-x' },
 	};
-	writeFileSync(join(process.env.PI_HUB_DIR, 'plans', `${id}.json`), `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
+	mkdirSync(join(process.env.PI_HUB_DIR, 'plans', id), { recursive: true });
+	writeFileSync(join(process.env.PI_HUB_DIR, 'plans', id, 'plan.json'), `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
 }
 
 /** 造任务（真实落盘到 `hub/tasks/*.json`）；`status` 走真实迁移，不手写 status。 */
