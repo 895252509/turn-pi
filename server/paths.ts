@@ -8,10 +8,65 @@
  * 规则（见 docs/refactor-architecture.md 硬规则 R6）：`import.meta.dirname` 只允许出现在这里。
  * 所有 `PI_*` 环境变量的名字与语义保持不变。
  */
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 /** 仓库根目录（`server/` 的上一级）。 */
 export const REPO_ROOT = resolve(import.meta.dirname ?? '.', '..');
+
+/**
+ * 代码身份的候选 git 根最多向上找几级（`CODE_ROOT_CANDIDATES` 用）。
+ * 上限写小是故意的：往上多爬几层就有机会撞到**别的仓库**，报出错的 commit 比报 null 更糟。
+ */
+export const CODE_ROOT_MAX_ANCESTORS = 3;
+
+/**
+ * 代码身份的候选 git 根（清单 #18b）：**按顺序**尝试，第一个能读到 `HEAD` 的获胜。
+ *
+ * 为什么不能只认 `REPO_ROOT`：容器里 `server/` 是单独 bind mount 到 `/app/server` 的，
+ * `/app` 本身不在任何 git 仓库里（`.git` 留在宿主仓库目录），于是 `commit` 恒为 `null`。
+ *
+ * 顺序即优先级：
+ *  1. `PI_CODE_ROOT`——部署者显式指定「这份代码的仓库在哪」。宿主路径与容器路径不同名时
+ *     （compose 只挂 `server/`，容器里根本没有 `.git`）这是唯一可靠的来源；
+ *  2. `REPO_ROOT`——本文件所在仓库（`server/` 的上一级），本地直跑 / 开发态命中这个；
+ *  3. `process.cwd()`——从仓库根以外的目录启动时仍然靠得上；
+ *  4. `REPO_ROOT` 与 `process.cwd()` 之上各 {@link CODE_ROOT_MAX_ANCESTORS} 层——
+ *     宿主布局里仓库不一定就是启动目录，中间可能隔一层（`app/`、`site/`）。
+ *
+ * 为什么不用工作区注册表里的仓库，也不写死宿主路径：注册表里是**agent 能改的目录**，不一定是
+ * **本进程在跑的那份代码**，拿它报 commit 会报出别的仓库的 HEAD（比 null 更糟）；写死某个用户的
+ * 目录等于把别人的机器当前提。候选只从「已有的配置入口 + 本模块自己的位置 + 进程 cwd」推导。
+ */
+export function codeRootCandidates(
+	env: NodeJS.ProcessEnv = process.env,
+	cwd: string = process.cwd(),
+): string[] {
+	const ordered: string[] = [];
+	const push = (path: string | undefined): void => {
+		if (!path || !path.trim()) return;
+		const abs = resolve(path);
+		if (!ordered.includes(abs)) ordered.push(abs);
+	};
+	push(env.PI_CODE_ROOT);
+	// `git -C <dir>` 自己会向上找 `.git`，所以下面两项对常见布局是冗余的；
+	// 它们仍然留在列表里：① 候选根不存在（挂载变了）时 git 会当场失败、不会继续向上；
+	// ② 失败时报出的「试过哪些根」能直接看出仓库可能在哪一层。
+	push(REPO_ROOT);
+	push(cwd);
+	for (const base of [REPO_ROOT, cwd]) {
+		let dir = resolve(base);
+		for (let level = 0; level < CODE_ROOT_MAX_ANCESTORS; level += 1) {
+			const parent = dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+			push(dir);
+		}
+	}
+	return ordered;
+}
+
+/** 模块加载时算一次（根在进程生命周期内不会变，与代码身份同一条口径）。 */
+export const CODE_ROOT_CANDIDATES = codeRootCandidates();
 
 export const RUNTIME_DIR = resolve(process.env.PI_RUNTIME_DIR ?? join(REPO_ROOT, 'runtime'));
 
