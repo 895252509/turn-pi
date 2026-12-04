@@ -691,7 +691,8 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
     `serial` 在 `:68`）里 → 同一服务进程里两个合并不会同时跑。缺的不是锁，是下面三件：
   - **没有 base 前进检测**：树创建时记了 `baseCommit`（`server/worktrees.ts:38`，写于 `:468` / `:486`），
     但 `mergeWorktree` 里从不比对它；`grep -rn 'baseCommit' server/` 的命中只有创建 / 展示（`:785` / `:787`）
-    与计划上下文快照（`server/hub/plan-store.ts:73`）。
+    与计划上下文快照（`server/hub/plan-store.ts:73`；行号是 2026-12 重写前的——计划存储已改成
+    「结构 + 判断日志」，见 `docs/hub-plan-storage.md`）。
   - **冲突回退已有**：文本冲突 → `git merge --abort`（`server/worktrees.ts:699`）→ `blocked` 且保留树
     （`server/hub/closing.ts:428`）；「已经合过」幂等（`server/worktrees.ts:679`）。这条不用新做，只用说清。
 - 【今天的实例（不是理论）】

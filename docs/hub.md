@@ -9,7 +9,7 @@
 - **主脑是 `main`**（`runtime/mainAgent/CARD.md`，`kind: orchestrator`）。它不接任务，只判断、派活、看进度。
 - **岗位是 `runtime/agents/<id>/CARD.md`**。冷启动只有 `base`；没有合适岗位时从 base fork 一个 `domain`，**永不并回 base**。
 - **任务是 `runtime/hub/tasks/<id>.json`**。磁盘是真相，内存 Map 只是索引；重启扫目录重建。
-- **计划是 `runtime/hub/plans/<id>.json`**。检查清单，只有主脑通过 `hub_plan` 写；任务工具不自动回写。P1 起计划可挂子计划（树）、状态有派生值，见 `docs/hub-plan-tree.md`。
+- **计划是 `runtime/hub/plans/<id>/{plan.json,judgments.jsonl}`**。检查清单，只有主脑通过 `hub_plan` 写；任务工具不自动回写。磁盘上只有「结构 + 判断」，状态读时由 `server/hub/plan-fold.ts` 现算（`docs/hub-plan-storage.md`）；计划可挂子计划（树），见 `docs/hub-plan-tree.md`。
 - **记忆分两层**：`runtime/agents/<id>/memory/journal.jsonl` 是原始流水（一行一个任务，只追加）；`MEMORY.md` 是 agent 自己整理的方法论（覆盖写，`hub_memory` 读写）。
 - **结果不主动起轮**：先落父会话的 `runtime/hub/inbox/<sessionId>.jsonl`，父会话**下一次发话**时注入 `<hub-result>`。
 - **班次会话对人只读**：任务未终结时 `POST /api/chat` 返回 409；`hub_send` 是唯一写入口。
@@ -60,14 +60,15 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 计划是一张检查清单，steps 顺序执行。一个计划属于一个主脑会话（`parentSessionId`）。
 
-> P1 起计划可以嵌套（`parentPlanId` / `parentStepId`）、每个步骤可以绑多个任务（`taskIds`），
-> 步骤状态有「记录值 / 派生值」两套；树结构、派生规则、override 与回填见 **`docs/hub-plan-tree.md`**。
+> 计划可以嵌套（`parentPlanId` / `parentStepId`）；任务归属只写在任务侧（`task.planId` / `task.stepId`），
+> 计划侧不存 `taskIds`。**状态不落盘**：磁盘上只有结构 + 判断日志，步骤 / 计划状态由 `server/hub/plan-fold.ts`
+> 每次读现算（2026-12 重写，`docs/hub-plan-storage.md` / `docs/hub-plan-status-model.md`）。
 > 本阶段仍不强制依赖，写入口仍是 `hub_plan`。
 
 ```json
 {"v":1,"id":"p-…","parentSessionId":"web-…","goal":"…",
- "delivery":"git","status":"active",
- "steps":[{"id":"develop","title":"开发","kind":"develop","owner":"worker","status":"running",
+ "delivery":"git","rev":3,
+ "steps":[{"id":"develop","title":"开发","kind":"develop","owner":"worker",
            "taskId":"t-…","dependsOn":["dispatch"],"acceptance":["…"],"verify":"npm run check:hub",
            "evidence":["commit abc123"],"note":""}]}
 ```

@@ -145,8 +145,8 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 }
 
 /**
- * 验收顺带写判断层：任务所属的 step 记 `accepted`（`by: 'main'`），
- * `basedOnT` 取这一步名下任务 history 的最新 t（`plan-store.setStepAcceptance`）。
+ * 验收顺带写判断层：任务所属的 step 追加一条 `accepted` 判断（`by: 'main'`，
+ * `plan-store.setStepAcceptance`）。状态不落盘：读的时候按判断 + 任务事实现算。
  *
  * 计划侧写失败**不能**把已经收完的任务打回去：任务是既成事实，判断可以补；
  * 这里只告警。没绑计划 / 计划已关闭也同样跳过。

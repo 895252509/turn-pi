@@ -120,7 +120,8 @@ const spawnTool = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrato
 	(item) => item.name === 'hub_spawn',
 );
 
-const planFiles = () => readdirSync(plansDir).filter((name) => name.endsWith('.json')).length;
+/** 计划目录数（新布局：一份计划 = 一个目录，结构 + 判断日志都在里面）。 */
+const planFiles = () => readdirSync(plansDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).length;
 
 const cleanup = async (id, sessionId = 'web-main') => {
 	const task = await taskStore.getTask(id);
@@ -256,7 +257,7 @@ await ok('⑤ 派活前后 runtime/hub/plans/ 文件数不变（spawn 不再建�
 	assert.equal(planFiles(), boundBefore, '两次派活都不许动计划文件：计划数只由 hub_plan 改');
 });
 
-await ok('⑥ server/** 里 adhoc 只剩读兼容/注释命中（白名单逐条核）', async () => {
+await ok('⑥ server/** 里不再有 adhoc：退役写法彻底删除（旧计划由迁移脚本丢标记）', async () => {
 	let output = '';
 	try {
 		output = execFileSync('grep', ['-rn', 'adhoc', 'server/'], { cwd: root, encoding: 'utf8' });
@@ -266,28 +267,23 @@ await ok('⑥ server/** 里 adhoc 只剩读兼容/注释命中（白名单逐条
 		output = '';
 	}
 	const hits = output.split('\n').filter(Boolean);
-	// 白名单按**内容**判（不按行号：行号会漂，内容不会）：只允许两类
-	//  - 注释行（读兼容说明）；
-	//  - 读兼容的取值 / 显示：normalizePlan 认老字段、createPlan 新计划恒 false、老计划不许长大、hub_plan read 标一行。
+	// 只允许两类命中：
+	//  - 注释里解释「为什么没有 adhoc 了」；
+	//  - 旧格式识别清单（读到带 adhoc 的结构就跳过 — 这是**拒绝**，不是兼容 / 写入）。
 	const allowed = [
-		/^server\/hub\/plan-store\.ts:\d+:\s*(\*|\/\*|\/\/)/, // 注释（含 /** 单行 JSDoc）
-		/^server\/hub\/plan-store\.ts:\d+:\s*adhoc: (raw\.adhoc === true|false|boolean;)/, // 读盘 / 新计划恒 false / 字段声明
-		/^server\/hub\/plan-store\.ts:\d+:\s*adhocReason: /, // 同上的字段
-		/^server\/hub\/plan-store\.ts:\d+:\s*if \(current\.adhoc\) \{/, // 老计划不许加步骤
-		/^server\/hub\/plan-store\.ts:\d+:\s*`计划 \$\{id\} 是退役前的 adhoc 计划/, // 同上：报错文案
-		/^server\/hub-tools\.ts:\d+:\s*(\*|\/\*|\/\/)/, // 注释（含 /** 单行 JSDoc）
-		/^server\/hub-tools\.ts:\d+:\s*if \(plan\.adhoc\) lines\.push\(/, // hub_plan read 标一行（读兼容）
+		/^server\/hub\/plan-(store|format)\.ts:\d+:\s*(\*|\/\*|\/\/)/,
+		/^server\/hub\/plan-format\.ts:\d+:const LEGACY_PLAN_MARKERS = /,
 	];
 	const bad = hits.filter((line) => !allowed.some((pattern) => pattern.test(line)));
-	assert.deepEqual(bad, [], `只允许读兼容/注释命中，这些是新写入路径或没登记的命中：\n${bad.join('\n')}`);
-	// 写入路径一条都不许剩（比白名单更硬的断言：名字级别的写入入口）。
-	const store = readFileSync(join(root, 'server/hub/plan-store.ts'), 'utf8');
+	assert.deepEqual(bad, [], `adhoc 相关只允许出现在注释里：\n${bad.join('\n')}`);
+	// 写入路径一条都不许剩（名字级别的硬断言）。
+	const store = readFileSync(join(root, 'server/hub/plan-store.ts'), 'utf8') + readFileSync(join(root, 'server/hub/plan-format.ts'), 'utf8');
 	const spawn = readFileSync(join(root, 'server/hub/spawn.ts'), 'utf8');
 	const tools = readFileSync(join(root, 'server/hub-tools.ts'), 'utf8');
 	for (const [name, source, patterns] of [
-		['plan-store.ts', store, [/input\.adhoc/, /E_PLAN_ADHOC\b/, /template: 'adhoc'/]],
+		['plan-store.ts', store, [/input\.adhoc/, /E_PLAN_ADHOC\b/, /template: 'adhoc'/, /adhoc: raw\.adhoc/]],
 		['spawn.ts', spawn, [/createAdhocPlan/, /ADHOC_STEP_ID/, /ADHOC_REASON/, /adhoc/]],
-		['hub-tools.ts', tools, [/createAdhocPlan/, /ADHOC_STEP_ID/, /result\.adhoc/]],
+		['hub-tools.ts', tools, [/createAdhocPlan/, /ADHOC_STEP_ID/, /result\.adhoc/, /plan\.adhoc/]],
 	]) {
 		for (const pattern of patterns) {
 			assert.ok(!pattern.test(source), `${name} 里不该再有写入路径 / 名字：${pattern}`);

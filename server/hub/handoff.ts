@@ -34,13 +34,14 @@ async function git(cwd: string, args: string[]): Promise<string | null> {
 	}
 }
 
-/** 计划里那个 develop 步骤派出去的任务；合并/清理步骤据此知道要合的是哪根分支。 */
+/** 计划里那个 develop 步骤派出去的第一个任务；合并/清理步骤据此知道要合的是哪根分支。 */
 async function developTask(task: Task): Promise<Task | undefined> {
 	if (!task.planId) return undefined;
 	const plan = await getPlan(task.planId).catch(() => undefined);
 	if (!plan) return undefined;
-	const step = plan.steps.find((item) => item.kind === 'develop' && item.taskId);
-	return step?.taskId ? getTask(step.taskId).catch(() => undefined) : undefined;
+	// 任务归属只看任务侧（`task.planId` / `task.stepId`），fold 把它投影成 `step.taskIds`。
+	const bound = plan.steps.find((item) => item.kind === 'develop')?.taskIds[0];
+	return bound ? getTask(bound).catch(() => undefined) : undefined;
 }
 
 function shortList(items: string[], max = 6): string {

@@ -94,11 +94,8 @@ const stepOf = async (planId, stepId) => {
 	const plan = await planStore.getPlan(planId);
 	return plan.steps.find((step) => step.id === stepId);
 };
-const derivedOf = async (planId) => {
-	const plan = await planStore.getPlan(planId);
-	const facts = await planStore.planTaskFacts(plan);
-	return derive.planDerivedStatus(plan, facts.statuses, facts.stepIds);
-};
+/** 派生值就是读一次（fold 输出）：没有「记录值」可以对照。 */
+const derivedOf = async (planId) => planStore.getPlan(planId);
 const derivedPlanStatus = async (planId) => (await derivedOf(planId)).status;
 
 /** 建一个两步的 shared 计划（develop + accept），两步都可以只靠判断收口。 */
@@ -205,7 +202,7 @@ await ok('③ addStep 到全 done 计划 → 派生 done 回到 active（核心�
 	const after = await derivedOf(plan.id);
 	assert.equal(after.status, 'active', '加步 = 重新打开范围：派生从 done 回到 active');
 	assert.equal(
-		derive.planNeedsClose([...after.steps.values()].map((item) => item.status)),
+		derive.planNeedsClose(after.steps.map((item) => item.status)),
 		false,
 		'[待关闭] 提示消失（不再是「全部完成」）',
 	);
@@ -289,7 +286,7 @@ await ok('⑧ dropStep 一个已 done（派生值）的步 → E_PLAN_STEP_DONE'
 	const plan = await createTwoStepPlan('删已完成的步 = 改写历史');
 	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', evidence: ['commit abc1234'] });
 	assert.equal(
-		(await derivedOf(plan.id)).steps.get('develop').status,
+		(await derivedOf(plan.id)).steps.find((step) => step.id === 'develop').status,
 		'done',
 		'develop 派生 done（判过 + 没任务）',
 	);
@@ -319,7 +316,6 @@ await ok('⑨ dropStep 是软删：removed 有值、judgments 保留、close 不
 	});
 	const gone = dropped.steps.find((step) => step.id === 'develop');
 	assert.equal(gone.removed.reason, '已并入 develop-2', 'removed 带理由');
-	assert.equal(gone.removed.by, 'main');
 	assert.ok(gone.removed.at > 0, 'removed 带时间');
 	assert.equal(gone.judgments.length, 1, 'judgments 一条没少（账本不可改）');
 	assert.deepEqual(gone.judgments, before, '判断内容一字不动');

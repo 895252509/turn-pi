@@ -14,6 +14,7 @@
  *  - 子计划建好后父计划主脑会话收到一条 `system` 收件箱汇总（不是决策卡）。
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -157,40 +158,35 @@ await ok('主脑（createdBy.taskId 为空）建子计划 / 顶层计划都不�
 	assert.equal(top.createdBy?.taskId, null);
 });
 
-await ok('退役前的 adhoc 计划不能加 step（E_PLAN_ADHOC_LOCKED，只读兼容），但判断 / 证据 / 关闭照旧', async () => {
-	// adhoc 已退役（P0b）：`createPlan` 不再接受这个入参，读兼容靠「盘上还留着老字段」——
-	// 这里就把计划文件改成退役前的样子再重读，模拟现场那些老计划。
-	const adhoc = await planStore.createPlan({
+await ok('老 adhoc 计划不再有专门通道：盘上带 adhoc 标记 = 旧格式，不加载（迁移脚本丢弃标记）', async () => {
+	// adhoc 已退役，且新模型**没有**「读旧字段猜行为」的兼容层：带 adhoc 的结构由迁移脚本转换。
+	const legacy = await planStore.createPlan({
 		parentSessionId: 'web-main',
 		goal: '临时补的归属',
 		delivery: 'shared',
 		steps: [{ id: 'task', title: '开发（ad-hoc 派活）', kind: 'develop', owner: 'worker' }],
 	});
-	const adhocPath = join(plansDir, `${adhoc.id}.json`);
-	const rawAdhoc = JSON.parse(readFileSync(adhocPath, 'utf8'));
-	writeFileSync(
-		adhocPath,
-		`${JSON.stringify({ ...rawAdhoc, adhoc: true, adhocReason: 'hub_spawn 没给 planId，服务补的归属', template: 'adhoc' }, null, 2)}\n`,
-		'utf8',
-	);
-	await planStore.loadPlans();
-	assert.equal((await planStore.getPlan(adhoc.id)).adhoc, true, '读兼容：老字段认得出来');
-	const rejected = await rejectionCode(
-		() => updatePlan(adhoc.id, { steps: [{ title: '再长一步', kind: 'verify', owner: 'main' }] }),
-		'E_PLAN_ADHOC_LOCKED',
-	);
-	assert.match(rejected.message, /adhoc 计划.*不能加步骤/, rejected.message);
-	assert.match(rejected.message, /supersedes/, rejected.message);
-	assert.equal((await planStore.getPlan(adhoc.id)).steps.length, 1, '被拒的追加不能留下半截步骤');
-
-	// 判断 / 证据 / note 不是结构增长，照旧可写；关计划也不受影响。
-	await updatePlan(adhoc.id, {
+	const path = join(plansDir, legacy.id, 'plan.json');
+	const raw = JSON.parse(readFileSync(path, 'utf8'));
+	writeFileSync(path, `${JSON.stringify({ ...raw, adhoc: true, adhocReason: 'hub_spawn 没给 planId，服务补的归属' }, null, 2)}\n`, 'utf8');
+	await planStore.reloadPlans();
+	assert.equal(await planStore.getPlan(legacy.id), undefined, '带 adhoc 的旧格式不加载（迁移负责翻译）');
+	// 迁移后是一份普通计划：结构可以长（addStep + reason），判断 / 关闭都不受影响。
+	execFileSync(process.execPath, [join(root, 'scripts/migrate-hub-plans.mjs'), '--plan', legacy.id, '--yes'], {
+		encoding: 'utf8',
+		env: { ...process.env, PI_RUNTIME_DIR: sandbox, PI_HUB_DIR: process.env.PI_HUB_DIR },
+	});
+	await planStore.reloadPlans();
+	const migrated = await planStore.getPlan(legacy.id);
+	assert.ok(migrated, '迁移后能读');
+	assert.equal('adhoc' in migrated, false, 'adhoc 字段不再存在');
+	await updatePlan(migrated.id, {
 		step: 'task',
 		acceptance: 'accepted',
 		reason: 'ad-hoc 任务已收口',
 		note: '证据：t-xxx done',
 	});
-	const closed = await closePlan(adhoc.id, {
+	const closed = await closePlan(migrated.id, {
 		outcome: 'done',
 		reason: 'ad-hoc 任务已收口',
 		by: 'main',
@@ -198,10 +194,11 @@ await ok('退役前的 adhoc 计划不能加 step（E_PLAN_ADHOC_LOCKED，只读
 	});
 	assert.equal(closed.close?.outcome, 'done');
 
-	// 非 adhoc 计划仍可追加：新 id 不撞已有的，且能 dependsOn 已有步骤。
+	// 结构增长只有 addStep 一条路（旧的 `steps` 追加通道已删）。
 	const normal = await planStore.createPlan({ parentSessionId: 'web-main', goal: '正常计划可以长', delivery: 'shared' });
 	const grown = await updatePlan(normal.id, {
-		steps: [{ title: '补一次核对', kind: 'verify', owner: 'main', dependsOn: ['develop'] }],
+		addStep: { title: '补一次核对', kind: 'verify', owner: 'main', dependsOn: ['develop'] },
+		reason: '补一次核对',
 	});
 	assert.equal(grown.steps.length, normal.steps.length + 1);
 	assert.equal(grown.steps.at(-1).id, 'verify');

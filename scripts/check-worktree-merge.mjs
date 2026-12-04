@@ -603,16 +603,12 @@ await ok('合并冲突回退：冲突任务挂回 develop 步（不改状态）�
 	assert.equal(task.planId, plan.id);
 	assert.equal(task.stepId, 'develop', '挂回 develop 步：这就是「重开」的落地方式（改任务归属，不改状态）');
 	assert.match(renderStatus([task]), new RegExp(`worktree=${worktree.id}`));
-	// spawn 只写任务，不写计划（计划只有一个写者）：盘上还是上次写入时的投影。
+	// spawn 只写任务，不写计划（计划只有一个写者）：状态不落盘，读的时候按任务事实现算。
 	const reloaded = await hubPlans.getPlan(plan.id);
 	const step = reloaded.steps.find((item) => item.id === 'develop');
-	assert.equal(step.status, 'pending', 'spawn 不改计划');
-	assert.equal(step.taskId, null, 'spawn 不替主脑绑定 taskId');
-	// 读路径按任务事实重投影：这一步在跑 → running（不是手写出来的）。
-	const facts = await hubPlans.planTaskFacts(reloaded);
-	const effective = planDerive.planDerivedStatus(reloaded, facts.statuses, facts.stepIds);
-	assert.equal(effective.steps.get('develop').status, 'running', '任务在跑 → 这一步投影成 running');
-	assert.equal(effective.status, 'active', '有步骤在跑，计划是 active');
+	assert.deepEqual(step.taskIds, [result.taskId], '归属在任务侧，读时投影到这一步');
+	assert.equal(step.status, 'running', '任务在跑 → 这一步就是 running（没有记录值可写）');
+	assert.equal(reloaded.status, 'active', '有步骤在跑，计划是 active');
 	// merge 冲突只影响 merge 步：develop 在跑时计划不被一起冻住（recomputeStatus 的既有口径）。
 	const conflicted = await updatePlan(plan.id, { step: 'merge', acceptance: 'rejected', reason: 'PR 冲突' });
 	assert.equal(conflicted.steps.find((item) => item.id === 'merge').status, 'blocked');
