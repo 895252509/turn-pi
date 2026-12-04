@@ -57,8 +57,41 @@ const PATCH_FIELDS = [
 	'activeMs',
 	'pausedMs',
 	'startedAt',
-	'sessionId',
 ] as const;
+
+/**
+ * `patched` **写侧**拒收的字段（`task-store.ts` 的 `appendTaskEvents` 见到就抛 `E_PATCH_FIELD`，**一行都不落盘**）。
+ *
+ * 两类：
+ *  1. **语义事实**：`status` / `outcome` / `debt` / `exec`（情形与落地）/ `closed` / `closedAt`（落地这件事本身）
+ *     —— 只能由 `started` / `froze` / `thawed` / `reported` / `closing` / `closed` 这些事件表达；
+ *  2. **身份越权**：`sessionId`（会话归属走 `started` 事件；`patched` 改它 = 悄悄换一个班次去续跑）。
+ *
+ * 为什么是「拒收」而不是「读的时候丢掉」：丢掉会把假事实留在日志里——下一个人照样读到
+ * 「这条 `patched` 写了 status」，而日志是唯一真相，里面不许出现自己都说不通的字段。
+ */
+export const TASK_PATCH_FORBIDDEN: readonly string[] = [
+	'status',
+	'outcome',
+	'debt',
+	'exec',
+	'closed',
+	'closedAt',
+	'sessionId',
+];
+
+/**
+ * `result`（交卷正文）是唯一允许进 `patched` 的「正文」字段：它只补内容、不推情形，
+ * 而且历史上只能靠它补两种形态——`exhausted + 正文`（预算烧完但稿子在手上）、
+ * `interrupted + 正文`（交过卷又被打断）；首次交卷仍然走 `reported`（带 `by` 与 `ref`，`why` 能引用）。
+ * 因此**不把它放进禁收列表**；回归里用反向断言钉住「它改不动情形」。
+ */
+
+/** 一份 `patched.fields` 里被禁的键（空数组 = 通过）。写侧用它决定「收还是不收」。 */
+export function forbiddenPatchKeys(fields: unknown): string[] {
+	if (!fields || typeof fields !== 'object') return [];
+	return Object.keys(fields).filter((key) => TASK_PATCH_FORBIDDEN.includes(key));
+}
 
 function num(value: unknown): number | undefined {
 	const parsed = Number(value);
@@ -156,7 +189,12 @@ function resultOf(raw: unknown): TaskResult | undefined {
 	return result;
 }
 
-/** `patched` 的字段：白名单外的键**静默丢掉**（它们要么是事件本身，要么是脏数据）。 */
+/**
+ * `patched` 的字段：白名单外的键**静默丢掉**（它们要么是事件本身，要么是脏数据）。
+ *
+ * 读侧兼容历史行（迁移把终态任务的交卷正文写进过 `patched.result`）；
+ * **写侧**另有一道更严的关：`TASK_PATCH_FORBIDDEN` 里的字段见到就抛，不入盘。
+ */
 export function normalizePatch(raw: unknown): TaskPatch | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	const got = raw as Record<string, unknown>;
@@ -227,7 +265,7 @@ export function normalizePatch(raw: unknown): TaskPatch | undefined {
 	if (Number.isFinite(Number(got.activeMs))) patch.activeMs = Math.max(0, Number(got.activeMs));
 	if (Number.isFinite(Number(got.pausedMs))) patch.pausedMs = Math.max(0, Number(got.pausedMs));
 	if ('startedAt' in got) patch.startedAt = optionalNum(got.startedAt) ?? null;
-	if ('sessionId' in got) patch.sessionId = typeof got.sessionId === 'string' ? got.sessionId : null;
+	// `sessionId` 不在这里：它走 `started` 事件（写侧见到会拒收，见 `TASK_PATCH_FORBIDDEN`）。
 	return Object.keys(patch).length ? patch : undefined;
 }
 

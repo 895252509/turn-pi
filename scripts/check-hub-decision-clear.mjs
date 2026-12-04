@@ -234,7 +234,8 @@ await ok('④ 过期：eligible=expired；清除后 deferred + 留痕 + 不叫�
 await ok('④ 请求方任务已终态：eligible=task-ended，摘要写「请求方已结束」', async () => {
 	writeSession('s-ended');
 	const { task, id } = await askFrom('s-ended', { goal: '任务已结束' });
-	await store.transition(task.id, 'done', { endedAt: Date.now(), outcome: 'done' });
+	// `outcome` 不在补丁面里（它是 `closed` 事件自带的）：写进来会被 `E_PATCH_FIELD` 拒收。
+	await store.transition(task.id, 'done', { endedAt: Date.now() });
 	const view = await viewOf(id);
 	assert.equal(view.clear.eligible, true);
 	assert.equal(view.clear.cause, 'task-ended');
