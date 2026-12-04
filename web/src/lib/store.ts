@@ -94,6 +94,8 @@ import type {
 	Usage,
 	CredentialRequest,
 	CredentialTimeout,
+	ArchiveBlockInfo,
+	ArchiveHintInfo,
 } from './types';
 
 const SESSION_KEY = 'turnpi-session';
@@ -852,6 +854,8 @@ export interface ChatStore {
 	openSession: (sessionId: string) => Promise<void>;
 	renameSession: (name: string) => Promise<void>;
 	archiveSession: (sessionId: string, archived: boolean) => Promise<void>;
+	/** 归档被拦时的出路：先按 hint 取消/验收任务，成功后**自动重试归档**。 */
+	runArchiveOutlet: (sessionId: string, hint: ArchiveHintInfo) => Promise<void>;
 	forkCurrent: () => Promise<void>;
 	forkTurn: (turnIndex: number) => Promise<void>;
 	toggleFavorite: (turnIndex: number) => Promise<void>;
@@ -1348,8 +1352,35 @@ export const useStore = create<ChatStore>((set, get) => ({
 				undoArchive,
 			);
 		} catch (error) {
+			// 归档被拦不是纯报错：服务端会带 `hint`（取消 / 验收）。只在用户点了之后才动手，
+			// 成功就自动重试归档；没有 hint（busy / 队列）就只显示原因。
+			const block = (error as { body?: ArchiveBlockInfo }).body;
+			const hint = archived ? block?.hint : undefined;
+			if (hint) {
+				get().showToast(`归档被拦：${(error as Error).message}`, {
+					placement: 'top',
+					timeout: TOAST_ACTION_MS,
+					actionLabel: hint.label,
+					action: () => void get().runArchiveOutlet(sessionId, hint),
+				});
+				return;
+			}
 			get().showToast(`${archived ? '归档' : '恢复'}失败：${(error as Error).message}`);
 		}
+	},
+
+	/** 先做用户点的那个任务动作（取消 / 验收），再重试归档：这就是「出路」的整条链路。 */
+	runArchiveOutlet: async (sessionId, hint) => {
+		try {
+			if (hint.action === 'cancel') await api('/api/hub/cancel', { id: hint.taskId });
+			else if (hint.action === 'accept') await api('/api/hub/accept', { id: hint.taskId });
+			else return;
+		} catch (error) {
+			get().showToast(`处理失败：${(error as Error).message}`);
+			return;
+		}
+		// 动作成功后重试归档；若仍被拦（比如验收后进了收尾的下一档），新的 409 会再带新的出路。
+		await get().archiveSession(sessionId, true);
 	},
 
 	renameSession: async (name) => {

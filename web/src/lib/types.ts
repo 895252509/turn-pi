@@ -844,6 +844,27 @@ export interface SessionSummary {
 	taskId?: string | null;
 	taskStatus?: string | null;
 	taskLocked?: boolean;
+	/** 归档保护命中时的原因与出路（服务端 `archiveBlock` 原样下发；null = 可归档） */
+	archiveBlock?: ArchiveBlockInfo | null;
+}
+
+/**
+ * 归档被拦的原因 + 可执行出路（`server/chat/archive-guard.ts` 的 ArchiveBlock）。
+ * `hint` 在时列表会渲染一个按钮：点了才动作，成功后自动重试归档。
+ */
+export interface ArchiveBlockInfo {
+	error: string;
+	reason: 'busy' | 'queued' | 'task';
+	queue?: { steering: number; followUp: number };
+	task?: { id: string; status: string };
+	hint?: ArchiveHintInfo;
+}
+
+export interface ArchiveHintInfo {
+	action: 'cancel' | 'accept';
+	taskId: string;
+	label: string;
+	then: 'archive';
 }
 
 export interface AgentSummary {

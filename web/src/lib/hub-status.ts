@@ -156,21 +156,30 @@ export function canCancelTask(status: string | null | undefined): boolean {
 /**
  * 归档保护的**本地半边**（真相在 `server/chat/archive-guard.ts`）。
  *
- * 为什么前端也要判一次：归档按钮不该让人点了才发现不行 —— 已知「会自行续跑」的两种事实
- * （本会话在跑、会话挂着 running/waiting/paused 任务）直接置灰并给说明。
+ * 为什么前端也要判一次：归档按钮不该让人点了才发现不行 —— 已知「会自行续跑 / 还没落地」的
+ * 事实（本会话在跑、会话挂着 running/waiting/paused/reported 任务）直接置灰并给说明。
  * 队列里有没有插话**只有服务端知道**（列表快照不带队列），那一条点了会拿到 409，
  * `store.archiveSession` 会把服务端那句中文原样弹成 toast，不会静默失败。
+ *
+ * 出路（取消 / 验收）由服务端 `archiveBlock.hint` 下发，前端只渲染按钮、用户点了才动作。
  */
-export const ARCHIVE_BLOCKING_TASK_STATUSES: readonly string[] = ['running', 'waiting', 'paused'];
+export const ARCHIVE_BLOCKING_TASK_STATUSES: readonly string[] = ['running', 'waiting', 'paused', 'reported'];
 
-/** 禁归档的原因（null = 本地看没有拦路的事实，交给服务端最终判）。 */
+/**
+ * 禁归档的原因（null = 本地看没有拦路的事实，交给服务端最终判）。
+ *
+ * 文案要与服务端的 `archiveBlock.error` 同口径：**说清出路**（取消 / 验收），
+ * 不是只说「不能归档」。真正的按钮由服务端 `hint` 下发。
+ */
 export function archiveBlockedHint(input: {
 	busy?: boolean | null;
 	taskStatus?: string | null;
 	/** 没传 taskStatus 时只按 busy 判；传了未知状态按「不拦」处理。 */
 }): string | null {
-	if (input.busy) return '这一轮还在运行，结束再归档';
+	if (input.busy) return '这一轮还在运行，结束或取消任务后再归档';
 	const status = String(input.taskStatus ?? '');
 	if (!ARCHIVE_BLOCKING_TASK_STATUSES.includes(status)) return null;
-	return `会话还挂着${statusLabel(status)}任务，任务结束或取消后再归档`;
+	if (status === 'paused') return '会话有已暂停的任务（可恢复），先取消任务再归档';
+	if (status === 'reported') return '会话有已交卷的任务，先验收（或取消）再归档';
+	return `会话还挂着${statusLabel(status)}任务，结束或取消任务后再归档`;
 }

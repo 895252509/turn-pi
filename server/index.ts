@@ -80,8 +80,9 @@ import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import { runClosing } from './hub/closing.ts';
+import { acceptTask } from './hub/accept.ts';
 import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim, taskForSession } from './hub/task-store.ts';
-import { applySessionArchive } from './chat/archive-guard.ts';
+import { applySessionArchive, archiveBlock } from './chat/archive-guard.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
 import { HUB_PAGE_DEFAULT, HUB_PAGE_MAX, listPage, pageParam } from './hub/util.ts';
 import { toolNamesWithTag } from './tools.ts';
@@ -1388,6 +1389,21 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			return json(res, 200, { task: taskView(next) });
 		}
 
+		// 验收（归档保护的出路之一）：reported / exhausted → closing → done。
+		// 用户侧入口用派活者的 sessionId 走同一个 ACL（与上面的 cancel 同一套写法）。
+		if (req.method === 'POST' && path === '/api/hub/accept') {
+			const body = await readBody(req);
+			const id = String(body.id ?? '').trim();
+			const task = await getTask(id);
+			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
+			try {
+				const next = await acceptTask(id, { sessionId: task.parent.sessionId });
+				return json(res, 200, { ok: true, task: taskView(next) });
+			} catch (error) {
+				return json(res, 409, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
 		if (req.method === 'POST' && path === '/api/hub/resume') {
 			const body = await readBody(req);
 			const id = String(body.id ?? '').trim();
@@ -1424,11 +1440,20 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			return json(
 				res,
 				200,
-				list.map((s) => ({
-					...s,
-					busy: busyPaths.has(s.path),
-					approvalPending: approvalSessions.has(s.id),
-				})),
+				list.map((s) => {
+					const busy = busyPaths.has(s.path);
+					return {
+						...s,
+						busy,
+						approvalPending: approvalSessions.has(s.id),
+						// 归档保护：列表行上就能看到「为什么不能归档」与出路按钮，不用点了才知道。
+						// 队列那条这里看不到（未打开的会话没有 chat 对象），仍由 POST archive 的 409 兜底。
+						archiveBlock: archiveBlock({
+							busy,
+							task: s.taskId ? { id: s.taskId, status: s.taskStatus ?? '' } : null,
+						}),
+					};
+				}),
 			);
 		}
 

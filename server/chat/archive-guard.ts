@@ -8,8 +8,11 @@
  *   ① 正在运行：`chat.busy`；
  *   ② 不在运行但有插话：`chat.queue()` 的 steering / followUp 非空 —— 这一轮一结束，
  *      队列里的消息就被送进去，等于「马上要续跑」；
- *   ③ 有会自行续跑的任务：该会话的 hub 任务 running（在跑）/ waiting（等决策，答了就续跑）
- *      / paused（安全点冻结，可恢复）。
+ *   ③ 有会自行续跑 / 还没落地的任务：该会话的 hub 任务 running（在跑）/ waiting（等决策，
+ *      答了就续跑）/ paused（安全点冻结，可恢复）/ reported（已交卷待验收：归档会把它藏起来）。
+ *
+ * 光拦不够：用户要的是「先取消/完成，再归档」，所以命中任务那一档时同时给出**可执行的出路**
+ * （`hint.action`）。归档本身仍**不**替用户取消或验收任何任务——动作必须用户点了才发生。
  *
  * 放在 `chat/` 而不是 `hub/`：判定只吃「忙不忙 / 队列几条 / 任务 id + 状态」这三个事实，
  * 不 import hub 的状态机（那会绕出 chat ⇄ hub 的环）；`status` 保持 string，
@@ -17,23 +20,50 @@
  */
 
 /**
- * 会自行续跑的任务状态。
+ * 会自行续跑 / 还没落地的任务状态。
  *
- * 为什么只有这三个：
+ * 为什么是这四个：
  *   - `running`：模型正在跑；归档不会停它；
  *   - `waiting`：交棒中，答案一到就回 `running`（`hub_answer` / 用户点一下）；
- *   - `paused`：安全点冻结，`hub_send` 一句就能恢复。
+ *   - `paused`：安全点冻结，`hub_send` 一句就能恢复（**不是终态**）；
+ *   - `reported`：已交卷待验收，归档会把它藏进「已归档」——用户说的「完成」就是这一档。
  * `queued` 不算：还没起会话，要等前面的活跑完才会被提上来（归档时它自己也动不了）。
  * `blocked` / `exhausted` 不算：它们停下来等的是人，不答就一直不动，跟归档不冲突。
+ * `closing` 不算：验收刚点完正是这个状态，拦它会让「验收后自动重试归档」死循环。
  */
-export const ARCHIVE_BLOCKING_TASK_STATUSES = ['running', 'waiting', 'paused'] as const;
+export const ARCHIVE_BLOCKING_TASK_STATUSES = ['running', 'waiting', 'paused', 'reported'] as const;
 
 /** 任务状态 → 拒绝理由里的一句中文（只在命中时用，不做全量标签表）。 */
 const TASK_STATUS_HINTS: Record<string, string> = {
 	running: '运行中',
 	waiting: '等决策（答了就续跑）',
 	paused: '已暂停（可恢复）',
+	reported: '已交卷待验收',
 };
+
+/**
+ * 命中任务那一档时的「出路」：先做哪个动作、做完再重试归档。
+ *
+ * `cancel`：`POST /api/hub/cancel`（running / waiting / paused 都能取消）；
+ * `accept`：`POST /api/hub/accept`（reported 收尾 → done）。
+ * 动作本身由用户点，服务端不自动做任何任务状态变更。
+ */
+const TASK_OUTLETS: Record<string, { action: 'cancel' | 'accept'; label: string }> = {
+	running: { action: 'cancel', label: '取消任务' },
+	waiting: { action: 'cancel', label: '取消任务' },
+	paused: { action: 'cancel', label: '取消任务' },
+	reported: { action: 'accept', label: '验收后归档' },
+};
+
+export interface ArchiveHint {
+	action: 'cancel' | 'accept';
+	/** 要对哪个任务动手：免去用户自己在任务表里找。 */
+	taskId: string;
+	/** 按钮文案（前端原样渲染）。 */
+	label: string;
+	/** 动作成功后要重试的动作（目前固定 archive）。 */
+	then: 'archive';
+}
 
 export interface ArchiveQueueSnapshot {
 	steering: string[];
@@ -53,6 +83,8 @@ export interface ArchiveBlock {
 	reason: ArchiveBlockReason;
 	queue?: { steering: number; followUp: number };
 	task?: { id: string; status: string };
+	/** 任务那一档的出路（可点：取消 / 验收），其它情形没有。 */
+	hint?: ArchiveHint;
 }
 
 /**
@@ -82,11 +114,16 @@ export function archiveBlock(input: {
 	}
 	const task = input.task;
 	if (task && (ARCHIVE_BLOCKING_TASK_STATUSES as readonly string[]).includes(task.status)) {
-		const hint = TASK_STATUS_HINTS[task.status] ?? task.status;
+		const statusHint = TASK_STATUS_HINTS[task.status] ?? task.status;
+		const outlet = TASK_OUTLETS[task.status];
 		return {
-			error: `会话还挂着任务 ${task.id}（${hint}），任务结束或取消后再归档`,
+			error: outlet
+				? `会话还挂着任务 ${task.id}（${statusHint}），先${outlet.action === 'cancel' ? '取消任务' : '验收通过'}再归档`
+				: `会话还挂着任务 ${task.id}（${statusHint}），任务结束或取消后再归档`,
 			reason: 'task',
 			task: { id: task.id, status: task.status },
+			// 出路只描述「点了会发生什么」，服务端不替用户动任务状态。
+			...(outlet ? { hint: { action: outlet.action, taskId: task.id, label: outlet.label, then: 'archive' as const } } : {}),
 		};
 	}
 	return null;
