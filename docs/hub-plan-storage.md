@@ -95,6 +95,13 @@ node scripts/migrate-hub-plans.mjs --plan <planId>   # 只迁一个
 纪律：默认 dry-run、`--yes` 才写、写前备份、幂等（已是新格式 → `需要迁移 0`）、
 读不懂就停（不留兼容层）。任务侧另有 `scripts/hub-plan-status-migrate.mjs`（只补 `history`）。
 
+部署顺序（顺序错了只能回滚）：
+
+1. **迁移窗口内不许写计划**（主脑 / 收尾流水线都停）——写进来的判断会落在旧文件上，跟翻译抢同一份盘。
+2. `migrate-hub-plans.mjs --yes` 落盘，立刻复跑 dry-run（应为 `需要迁移 0`）。
+3. **必须重启**：plans 只在进程启动时 `loadPlans()` 一次，没有热加载路由。
+4. 重启后先核 `/api/hub` 的计划条数，再恢复写。
+
 ## 5. 回滚
 
 1. 停服务（迁移只在停机窗口跑）；2. 把 `plans/<id>/` 移走，`<id>.bak-<ts>` 改回 `<id>.json`；

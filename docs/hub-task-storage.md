@@ -81,6 +81,16 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 
 `usage` / `turn` / `patched` 是**事实**事件：不推情形，任何时候都能追加。
 
+### 与旧 `E_TRANSITION` 的差别
+
+- 旧表 `TRANSITIONS` 问「status 能不能从 A 跳到 B」：入参是一对状态，**来路与意图都丢了**。
+  两个不同原因（暂停被消化 / 交棒解挂）写出同一对 `(running, paused)` 时，表只能一起放行或一起拒。
+- 新表 `ALLOWED` 问「这个事件在当前情形下讲得通吗」：入参是事件（带载荷），被拒的是**组合**而不是状态。
+- `closed` 再细一层：`CLOSED_ALLOWED` 按情形限定能落成 `done` / `failed` / `cancelled`（`done` 只从 `running` / `closing` 来）。
+- 例：`paused` 只接受 `thawed`（hub_send 恢复）、`session_lost`、`closed`，不接受 `started` ——
+  谁也不能凭空「重新派活」把冻结的班次顶掉（表外组合一律 `E_EVENT_ORDER`，不猜、不静默忽略）。
+- 好处：加一条新路径时只回答「这事件在这情形下意味着什么」，不用去补一张 N×N 的边表。
+
 ## 3. fold 与 why
 
 `foldTask(events, { lines }) → TaskView`。视图 = 身份字段 + 投影（`status` / `debt` / `exec` /
