@@ -69,6 +69,10 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
   `debt` / `exec` / `outcome` 只由状态事件（`started` / `froze` / `reported` / `closing` / `closed`…）推；
   会话归属只由 `started` / `created` 写。`result`（交卷正文）是唯一可补的正文：它只补内容、不改情形，
   首次交卷仍然走 `reported`（带 `by` 与 `ref`，`why` 能引用）。
+- **为什么是写侧拒收而不是读侧丢弃**：读侧丢弃等于先把假事实写进唯一真相、再假装没看见，日志里会留下
+  自己都说不通的字段；写侧在 `appendTaskEvents` 落盘前就抛 `E_PATCH_FIELD`，文件一个字节都不动。
+- **`result` 为什么不在禁列**：它只补正文、不推情形，而且 `exhausted` / `interrupted` 两种情形历史上只能靠它
+  补记（预算烧完但稿子在手上 / 交过卷又被打断）；回归用反向断言钉住「它改不动情形」。
 
 ## 2. 情形 ↔ (debt, exec, outcome)
 
