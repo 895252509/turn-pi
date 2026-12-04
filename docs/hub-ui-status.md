@@ -12,6 +12,9 @@
   才回答「该谁动手、下一步怎么做」。
 - 同一个状态词可能欠不同的人：同样是「等决策」，主脑欠的是「派活者决策」，人欠的是「用户决策」。
   **页面不许按状态词猜 owedBy**（`scripts/check-web-hub-debt.mjs` 有反向断言，会真红）。
+- **零依赖纯函数**：`hub-debt.ts` 不 import 任何模块（不引状态词表、不引颜色、不碰 React），
+  输入只有 `debt` / `exec` / `final`，输出 `{word, who, next}`。所以它能不能在 node 里被
+  `scripts/check-web-hub-debt.mjs` 直接跑、投影表改了会不会跟着漂，都只看这一个文件。
 
 ## 2. 映射（12 个情形 → 徽标文案）
 
