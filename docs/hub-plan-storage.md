@@ -26,7 +26,11 @@ tasks/<taskId>.json            事实（status + history + planId / stepId）—
    两者在同一个串行写队列里。
 
 > 任务侧同构（`task.status` 变成 history 的 fold 输出、事件也只追加）是下一步；本单按任务书
-> **不动任务状态机**，`TaskStatus` 语义与 `transition()` 不变。
+> **不动任务状态机**，`TaskStatus` 语义与 `transition()` 不变。已核对现状（下一阶段的起点）：
+> 写层已经是「history 是唯一写入口」——`server/hub/task-store.ts` 里只有一个地方写 `status`
+> （`transition()` 的 `status: next`，同一次写入必追加 history 条目），`patchTask` 的类型签名
+> 直接排除 `status`，`normalizeTask` 也把 `status` 取成 `history.at(-1).s`。剩下的活是把它
+> **从盘上删掉**（读时 fold）并决定事件是否拆成 `task.jsonl` 行。
 
 ## 1. 布局与写入
 
