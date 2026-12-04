@@ -61,6 +61,7 @@ export const REGISTRY = {
 	'check-hub-evidence': {},
 	'check-hub-evidence-roots': {},
 	'check-hub-exhausted': {},
+	'check-hub-gate-messages': { note: '闸门类错误要给下一步（步骤终态 / 计划已关闭 / 未知岗位 / maxActive=0），动作名必须是真实工具' },
 	'check-hub-inbox': {},
 	'check-hub-metrics': {},
 	'check-hub-pause': {},

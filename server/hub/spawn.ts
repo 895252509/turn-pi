@@ -280,7 +280,15 @@ async function validateSpawnBinding(
 		throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已被移除（${step.removed.reason}）：不能再往它派任务`);
 	}
 	if (step.status === 'done' || step.status === 'skipped') {
-		throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已经是 ${step.status}，不能再派任务`);
+		// 不只说「不行」：终态步接不了活，得说清该往哪儿干（清单 #15，对齐 `:268` / `:98` 的写法）。
+		// 注意这里**不能**建议 dropStep：已 done 的步删不了（`plan-store.ts` 报 `E_PLAN_STEP_DONE`），
+		// 所以出路是「加新步承接」或「换一个还没终态的步」。
+		throw hubError(
+			'E_PLAN_STEP_STATE',
+			`步骤 ${step.id} 已经是 ${step.status}，不能再派任务（这一步已收口，往里派活等于改写历史）；要接着干：` +
+				`hub_plan update plan=${plan.id} step=${step.id} addStep={…} reason=… 加一步新的承接（已完成的步不能 dropStep），` +
+				`或 hub_plan read plan=${plan.id} 看还有哪些未终态的步可以派`,
+		);
 	}
 	return { planId: plan.id, stepId: step.id };
 }
@@ -696,13 +704,27 @@ export async function spawnTask(
 	} else {
 		if (!input.agent) throw hubError('E_ARGS', '要么指定 agent，要么 fork 一个新岗位');
 		card = await readCard(input.agent);
-		if (!card) throw hubError('E_CARD', `未知岗位：${input.agent}`);
+		// 不只说「未知」：模型得知道下一步是去看卡（清单 #15，对齐 `agentBusyMessage` 的写法）。
+		if (!card) {
+			throw hubError(
+				'E_CARD',
+				`未知岗位：${input.agent}；先 hub_roster 看现有卡（按 domain / description 选），` +
+					'没有合适的再从 base fork（hub_spawn fork:{from:\'base\', …}）',
+			);
+		}
 	}
 
 	if (card.kind !== 'domain' && card.kind !== 'variant') {
 		throw hubError('E_CARD', `${card.id} 是 ${card.kind}，不接任务（只有 domain / variant 能开班）`);
 	}
-	if (!(card.maxActive > 0)) throw hubError('E_CARD', `${card.id} 的 maxActive=0，不能开班`);
+	if (!(card.maxActive > 0)) {
+		// 这是卡的配置，不是调用方参数：说清改哪里、或者换卡（清单 #15）。
+		throw hubError(
+			'E_CARD',
+			`${card.id} 的 maxActive=0，不能开班：它的卡配置写着不可激活（runtime/agents/${card.id}/CARD.md 的 maxActive）；` +
+				'要开班得把那张卡的 maxActive 改成 >0（或让主脑改），或者 hub_roster 换一张能开班的卡',
+		);
+	}
 
 	const callerTask = caller.taskId ? await getTask(caller.taskId) : undefined;
 	const depth = callerTask ? callerTask.depth + 1 : 1;
