@@ -139,48 +139,74 @@ export function decisionBatchPartialNote(counts: DecisionBatchCounts): string | 
 	return counts.partial ? '已提交的部分不会被重复发送' : null;
 }
 
-/** 有「续跑」入口的状态（清单 #11：`paused` 之前漏了；服务端 `/api/hub/resume` → `sendToTask` 认 paused）。 */
-const RESUMABLE: readonly string[] = ['interrupted', 'blocked', 'paused'];
-
-export function canResumeTask(task: { status?: string | null; sessionId?: string | null }): boolean {
-	return Boolean(task.sessionId) && RESUMABLE.includes(String(task.status ?? ''));
+/**
+ * 有「续跑」入口吗：还没落地（`outcome` 为空）并且有会话可以唤醒。
+ * 问服务端 fold 的投影，不再列状态字面量（`interrupted` / `blocked` / `paused` 都天然满足）。
+ */
+export function canResumeTask(task: {
+	/** 服务端 fold 的落地结果（`TaskView.final`）；null = 还没落地。 */
+	final?: string | null;
+	sessionId?: string | null;
+}): boolean {
+	return !task.final && Boolean(task.sessionId);
 }
 
-/** 能取消的状态：与 `server/hub/cascade.ts` 的 `CANCELLABLE` 同一份清单。 */
-const CANCELLABLE: readonly string[] = ['queued', 'running', 'waiting', 'blocked', 'exhausted', 'paused'];
+/**
+ * 能取消吗：还没落地，且欠的不是「收尾 / 验收 / 重启续跑」这三件取消会打架的事。
+ * 与 `server/hub/task-fold.ts` 的 `canCancel` 同一口径（服务端是唯一真相，这里只是按钮的置灰）。
+ */
+export function canCancelTask(task: {
+	/** 服务端 fold 的落地结果（`TaskView.final`）；null = 还没落地。 */
+	final?: string | null;
+	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
+}): boolean {
+	if (task.final) return false;
+	const actions = task.debt?.actions ?? [];
+	return !actions.some((action) => ['accept', 'merge', 'cleanup', 'resume'].includes(action));
+}
 
-export function canCancelTask(status: string | null | undefined): boolean {
-	return CANCELLABLE.includes(String(status ?? ''));
+/** fold 的任务投影（服务端 `taskClaim` / `TaskView` 原样下发的那三个字段）。 */
+export interface HubTaskProjection {
+	exec?: string | null;
+	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
 }
 
 /**
  * 归档保护的**本地半边**（真相在 `server/chat/archive-guard.ts`）。
  *
  * 为什么前端也要判一次：归档按钮不该让人点了才发现不行 —— 已知「会自行续跑 / 还没落地」的
- * 事实（本会话在跑、会话挂着 running/waiting/paused/reported 任务）直接置灰并给说明。
- * 队列里有没有插话**只有服务端知道**（列表快照不带队列），那一条点了会拿到 409，
- * `store.archiveSession` 会把服务端那句中文原样弹成 toast，不会静默失败。
+ * 事实直接置灰并给说明。判定读的是**服务端 fold 的投影**（`exec` / `debt`），不是状态清单：
+ *   - `exec` 不是 `none`：在跑 / 冻结着；
+ *   - 欠着 `answer`（答了就续跑）或 `accept`（已交卷待验收）。
+ * 队列里有没有插话**只有服务端知道**（列表快照不带队列），那一条点了会拿到 409。
  *
- * **只拦，不给一键出路**（用户决定）：本地也不渲染「取消任务 / 验收后归档」按钮，
- * 用户自己回任务卡处理完再来归档。
+ * **只拦，不给一键出路**（用户决定）：本地也不渲染「取消任务 / 验收后归档」按钮。
  */
-export const ARCHIVE_BLOCKING_TASK_STATUSES: readonly string[] = ['running', 'waiting', 'paused', 'reported'];
+export function archiveBlockingTask(task: HubTaskProjection | null | undefined): string | null {
+	if (!task) return null;
+	if (task.exec === 'running') return '运行中';
+	const actions = task.debt?.actions ?? [];
+	// 与服务端 `chat/archive-guard.ts` 同序：交棒中 → 可恢复的冻结 → 等验收。
+	// `exhausted` 也是冻结，但它欠的是 `budget`（不加时自己不会动），所以不在「可恢复」这一档。
+	if (actions.includes('answer')) return '等决策（答了就续跑）';
+	if (actions.includes('send')) return '已暂停（可恢复）';
+	if (actions.includes('accept')) return '已交卷待验收';
+	return null;
+}
 
 /**
  * 禁归档的原因（null = 本地看没有拦路的事实，交给服务端最终判）。
  *
- * 文案要与服务端的 `archiveBlock.error` 同口径：**说清原因与归属**（班次会话由中枢的任务状态决定），
- * 不是只说「不能归档」；但只是一个说明，**不带按钮 / 不自动重试**。
+ * 文案要与服务端的 `archiveBlock.error` 同口径：**说清原因与归属**（班次会话由中枢的任务状态决定）。
  */
 export function archiveBlockedHint(input: {
 	busy?: boolean | null;
-	taskStatus?: string | null;
-	/** 没传 taskStatus 时只按 busy 判；传了未知状态按「不拦」处理。 */
+	/** 服务端给的 fold 投影；没有任务就不传。 */
+	task?: HubTaskProjection | null;
 }): string | null {
 	if (input.busy) return '这一轮还在运行，结束或取消任务后再归档';
-	const status = String(input.taskStatus ?? '');
-	if (!ARCHIVE_BLOCKING_TASK_STATUSES.includes(status)) return null;
-	if (status === 'paused') return '这是班次会话（任务已暂停，可恢复），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档';
-	if (status === 'reported') return '这是班次会话（任务已交卷待验收），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档';
-	return `这是班次会话（任务${statusLabel(status)}），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档`;
+	if (!input.task) return null;
+	const why = archiveBlockingTask(input.task);
+	if (!why) return null;
+	return `这是班次会话（任务${why}），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档`;
 }

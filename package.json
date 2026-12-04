@@ -56,6 +56,7 @@
 		"check:hub-plan-judgments": "node scripts/check-hub-plan-judgments.mjs",
 		"check:hub-plan-binding": "node scripts/check-hub-plan-binding.mjs",
 		"check:hub-plan-fold": "node scripts/check-hub-plan-fold.mjs",
+		"check:hub-task-fold": "node scripts/check-hub-task-fold.mjs",
 		"check:hub-blocked-hints": "node scripts/check-hub-blocked-hints.mjs",
 		"check:hub-gate-messages": "node scripts/check-hub-gate-messages.mjs",
 		"check:hub-list-totals": "node scripts/check-hub-list-totals.mjs",

@@ -19,7 +19,16 @@ import { appendInbox } from './inbox.ts';
 import { runClosing, setClosingDelegate } from './closing.ts';
 import { setStepAcceptance } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
-import { HUB_LIMITS, attachSessionHooks, getTask, patchTask, transition } from './task-store.ts';
+import {
+	HUB_LIMITS,
+	attachSessionHooks,
+	awaitsAcceptance,
+	getTask,
+	inClosing,
+	owes,
+	patchTask,
+	transition,
+} from './task-store.ts';
 import { spawnTask } from './spawn.ts';
 import type { SpawnBinding } from './spawn.ts';
 import { isTaskOverBudget } from './spawn.ts';
@@ -70,7 +79,7 @@ async function resumeParentOf(task: Task): Promise<void> {
 	const parentId = task.parent.taskId;
 	if (!parentId) return;
 	const parent = await getTask(parentId);
-	if (!parent || parent.status !== 'closing') return;
+	if (!parent || !inClosing(parent)) return;
 	if (parent.waitingOn?.kind !== 'worker' || parent.waitingOn.ref !== task.id) return;
 	await patchTask(parent.id, { waitingOn: null });
 	await runClosing(parent.id);
@@ -113,9 +122,11 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	assertParent(task, caller);
-	if (task.status === 'done') return task;
-	if (task.status === 'closing') return runClosing(task.id);
-	if (task.status !== 'reported' && task.status !== 'exhausted') {
+	if (task.outcome !== null) return task;
+	// 已经在收尾（欠 merge / cleanup）：接着跑流水线，幂等。
+	if (inClosing(task)) return runClosing(task.id);
+	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported` / `exhausted` 都欠 `accept`）。
+	if (!awaitsAcceptance(task)) {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported / exhausted 能验收`);
 	}
 	try {
@@ -136,7 +147,7 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 		// 再点一次验收 / 重启对账都能接着做。落 failed 是不可逆的，代价太大。
 		const message = clip(error instanceof Error ? error.message : String(error), 300);
 		const current = await getTask(task.id);
-		if (current && current.status === 'closing') {
+		if (current && inClosing(current)) {
 			const patched = await patchTask(task.id, { error: `收尾失败：${message}` }).catch(() => undefined);
 			if (patched) emitTask(patched, 'closing');
 		}
@@ -174,6 +185,7 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 	if (task.status !== 'reported') {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能打回`);
 	}
+	// 打回只认「已交卷、还没进收尾」：`exhausted` 也欠 `accept`，但它还没交卷（见 escalation 文案）。
 	const reason = clip(String(note ?? '').trim() || '验收未通过，按原目标重做', 1_000);
 	if ((task.rejects ?? 0) >= HUB_LIMITS.maxRejects) {
 		// 打回是有成本的：每一轮都重新烧一次模型的上下文。到上限还不说「怎么办」，只会无限返修。

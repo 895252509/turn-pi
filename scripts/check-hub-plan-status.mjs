@@ -27,6 +27,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
+import { readTaskEvents, writeTaskFixture } from './lib/task-fixture.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-plan-status-'));
@@ -156,10 +157,14 @@ await ok('事实层：上限 20 条（丢最旧的、首条常驻），status �
 	assert.equal(after.history[0].s, 'queued', '首条（从哪来）永远留着');
 	assert.equal(after.history.at(-1).s, 'reported');
 	assert.equal(after.status, after.history.at(-1).s);
-	// 磁盘上也是同一份（写盘 = 事实，不是内存里演一遍）。
-	const raw = JSON.parse(readFileSync(join(tasksDir, `${task.id}.json`), 'utf8'));
-	assert.equal(raw.history.length, taskStore.HISTORY_LIMIT);
-	assert.equal(raw.status, raw.history.at(-1).s);
+	// 磁盘上也是同一份（写盘 = 事实，不是内存里演一遍）：事件日志里 reported 行一条不少，
+	// 视图里的 history 只是最近 `HISTORY_LIMIT` 条投影（盘上不截断，读时才按上限展示）。
+	const events = readTaskEvents(tasksDir, task.id);
+	assert.equal(events.filter((event) => event.kind === 'reported').length, 40, '盘上 reported 事件一条不能少');
+	await taskStore.reloadTasks();
+	const reloaded = await taskStore.getTask(task.id);
+	assert.equal(reloaded.history.length, taskStore.HISTORY_LIMIT, '重载后 history 仍按上限投影');
+	assert.equal(reloaded.status, reloaded.history.at(-1).s);
 	await taskStore.transition(task.id, 'cancelled', { error: null });
 });
 
@@ -172,40 +177,41 @@ await ok('事实层：并发 transition 不丢事件（Promise.all × 5）', asy
 	assert.equal(after.history.length, before + 5, `并发迁移要 5 条全在，实际只是 ${after.history.length - before} 条`);
 	assert.equal(after.status, 'reported');
 	assert.equal(after.status, after.history.at(-1).s);
-	// 磁盘上的条数也要对（不能只有内存看到）。
-	const raw = JSON.parse(readFileSync(join(tasksDir, `${task.id}.json`), 'utf8'));
-	assert.equal(raw.history.length, after.history.length);
+	// 磁盘上的条数也要对（不能只有内存看到）：5 条 `reported` 事件都在日志里。
+	const events = readTaskEvents(tasksDir, task.id);
+	assert.equal(events.filter((event) => event.kind === 'reported').length, 5, '并发 5 条都要落盘');
 	await taskStore.transition(task.id, 'cancelled', { error: null });
 });
 
-await ok('事实层：旧任务（无 history）归一成一条 by:migrated，status 取它', async () => {
+await ok('事实层：旧任务（无 history）→ 翻译成事件行，status 由 fold 算出来', async () => {
 	// 旧数据：盘上没有 history / updatedAt，只有 status 与时间戳。
-	writeFileSync(
-		join(tasksDir, 't-legacy0001.json'),
-		JSON.stringify({
-			v: 1,
-			id: 't-legacy0001',
-			title: '旧任务',
-			goal: '旧任务',
-			status: 'done',
-			agent: 'agent-dev',
-			sessionId: null,
-			parent: { sessionId: 'web-main', taskId: null, agent: null, domain: null },
-			createdAt: 1700000000000,
-			completedAt: 1700000009000,
-			endedAt: 1700000009000,
-			budget: { maxMs: 1, maxTokens: 1 },
-			usage: { tokens: null, calls: 0 },
-		}),
-		'utf8',
-	);
+	await writeTaskFixture(tasksDir, {
+		id: 't-legacy0001',
+		title: '旧任务',
+		goal: '旧任务',
+		status: 'done',
+		agent: 'agent-dev',
+		sessionId: null,
+		parent: { sessionId: 'web-main', taskId: null, agent: null, domain: null },
+		createdAt: 1700000000000,
+		completedAt: 1700000009000,
+		endedAt: 1700000009000,
+		budget: { maxMs: 1, maxTokens: 1 },
+		usage: { tokens: null, calls: 0 },
+	});
 	await taskStore.loadTasks();
 	const legacy = await taskStore.getTask('t-legacy0001');
-	assert.equal(legacy.history.length, 1, '迁移出一条');
-	assert.equal(legacy.history[0].by, 'migrated');
-	assert.equal(legacy.history[0].s, 'done', 'status = 末条');
-	assert.equal(legacy.history[0].t, 1700000009000, 't 用 updatedAt/endedAt，退到 createdAt');
+	// 旧记录没有 history：翻译成一条**能走通的**最短事件序列（created → started → reported → closing → closed），
+	// 合成出来的行记 `by:'migrated'`（底下没有人在那一刻按手印）。
+	const lines = readTaskEvents(tasksDir, 't-legacy0001');
+	assert.deepEqual(lines.map((event) => event.kind), ['created', 'started', 'reported', 'closing', 'closed', 'patched']);
+	// 合成出来的（`patched`：补事实）标 `by:'migrated'`；从 history 翻出来的保留原 `by`。
+	assert.equal(lines.find((event) => event.kind === 'patched').by, 'migrated', '合成出来的字段补丁要标 by:migrated');
+	assert.equal(legacy.history[0].s, 'queued', '首条是 created 的投影（从哪来）');
+	assert.equal(legacy.history.at(-1).s, 'done', 'status = 末条');
+	assert.equal(legacy.history.at(-1).t, 1700000009000, '落地时间用盘上的 endedAt');
 	assert.equal(legacy.status, legacy.history.at(-1).s, '两个字段不打架');
+	assert.equal(legacy.outcome, 'done');
 });
 
 await ok('进度层：四类 outcomeClass + phase 投影（永不返回 ready）', () => {

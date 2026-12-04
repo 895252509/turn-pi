@@ -43,6 +43,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { reportGate } from './lib/gate.mjs';
+import { readTasksFromHub } from './lib/task-read.mjs';
+import { writeTaskFixtures } from './lib/task-fixture.mjs';
 import {
 	applyCleanup,
 	ARCHIVABLE_STATUSES,
@@ -75,23 +77,6 @@ function readJson(file, fallback) {
 	} catch {
 		return fallback;
 	}
-}
-
-function readTasks(hubDir) {
-	const dir = join(hubDir, 'tasks');
-	let names = [];
-	try {
-		names = readdirSync(dir);
-	} catch {
-		return [];
-	}
-	const out = [];
-	for (const name of names) {
-		if (!name.endsWith('.json')) continue;
-		const task = readJson(join(dir, name), null);
-		if (task?.id) out.push(task);
-	}
-	return out;
 }
 
 /** 计划里的步骤：只为认 cleanup 步骤（它名下的任务就是正在跑这次收尾的任务）。 */
@@ -153,7 +138,7 @@ export async function runCheck(options = {}) {
 
 	const registry = readJson(worktreesFile, { version: 1, worktrees: [] });
 	const worktrees = Array.isArray(registry.worktrees) ? registry.worktrees : [];
-	const tasks = readTasks(hubDir);
+	const tasks = await readTasksFromHub(hubDir);
 	const workspace = (readJson(workspacesFile, { workspaces: [] }).workspaces ?? []).find((item) => item.id === workspaceId);
 	const root = workspace?.root ?? null;
 	const remote = options.remote ?? 'origin';
@@ -367,7 +352,7 @@ function ok(name, fn) {
 		});
 }
 
-function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [], plans = [], sessions = [], archived = {} }) {
+async function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [], plans = [], sessions = [], archived = {} }) {
 	const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-clean-'));
 	const hubDir = join(sandbox, 'hub');
 	const tasksDir = join(hubDir, 'tasks');
@@ -378,7 +363,7 @@ function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [], p
 	mkdirSync(plansDir, { recursive: true });
 	mkdirSync(root, { recursive: true });
 	mkdirSync(sessionsDir, { recursive: true });
-	for (const task of tasks) writeFileSync(join(tasksDir, `${task.id}.json`), JSON.stringify(task), 'utf8');
+	await writeTaskFixtures(tasksDir, tasks);
 	for (const plan of plans) writeFileSync(join(plansDir, `${plan.id}.json`), JSON.stringify(plan), 'utf8');
 	writeFileSync(join(sandbox, 'worktrees.json'), JSON.stringify({ version: 1, worktrees }), 'utf8');
 	writeFileSync(join(sandbox, 'workspaces.json'), JSON.stringify({ version: 1, workspaces }), 'utf8');
@@ -418,7 +403,7 @@ async function selftest() {
 	const probeNone = async () => ({ local: false, tracking: false, remote: 'absent', tip: null });
 
 	await ok('检查器：干净（树 removed、分支都没了）→ exit 0', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task()],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 		});
@@ -429,7 +414,7 @@ async function selftest() {
 	});
 
 	await ok('检查器：有活树 + 分支还在 + 任务 reported → exit 1 并逐条点名', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task({ status: 'reported' })],
 			worktrees: [tree()],
 			dirs: ['turn-pi/wt_aaaaaaaa'],
@@ -453,7 +438,7 @@ async function selftest() {
 
 	await ok('检查器：远端已删但本地 tracking ref 残留 → 独立违反项 + 修复命令', async () => {
 		// 这就是 P2c 实战的误报现场：远端分支删掉了，refs/remotes/origin/<branch> 还在。
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task()],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 		});
@@ -472,7 +457,7 @@ async function selftest() {
 	});
 
 	await ok('检查器：--no-network 时远端记 unknown、tracking ref 残留只警告（exit 3）', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task()],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 		});
@@ -491,7 +476,7 @@ async function selftest() {
 	});
 
 	await ok('检查器：注册表与磁盘不一致（幽灵条目 + 未登记目录 + removed 却还在）→ exit 1', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task()],
 			worktrees: [
 				tree({ state: 'removed' }),
@@ -531,7 +516,7 @@ async function selftest() {
 	};
 
 	await ok('检查器：工作区体检（不带 --plan）的归属漂移 → 警告 exit 3', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			worktrees: [tree({ id: 'wt_eeeeeeee', branch: 'pi/turn-pi/eeeeeeee', path: join(tmpdir(), 'x') })],
 		});
 		placeTree(fx, 'wt_eeeeeeee');
@@ -544,7 +529,7 @@ async function selftest() {
 
 	await ok('检查器：同 workspace 别人的漂移树 + 指定 --plan → 只进说明，exit 0', async () => {
 		// 检查 A 计划不该为 B 的漂移树负责；它只是工作区级噪音，不是本计划的账。
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task()],
 			worktrees: [
 				tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' }),
@@ -561,7 +546,7 @@ async function selftest() {
 	});
 
 	await ok('检查器：不同 workspaceId 的漂移树 → 完全不出现', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task()],
 			worktrees: [
 				tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' }),
@@ -591,7 +576,7 @@ async function selftest() {
 	});
 
 	await ok('检查器：cleanup 步骤的任务自身 running → 仍 exit 0，只在说明里排除', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task(), task({ id: 't-aaaaaaaa-9999', status: 'running', stepId: 'cleanup', worktreeId: null })],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 			plans: [planWithCleanup('t-aaaaaaaa-9999')],
@@ -605,7 +590,7 @@ async function selftest() {
 	});
 
 	await ok('检查器：--ignore-task 点名的任务 running → 只进说明，不算违反', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task({ id: 't-aaaaaaaa-0002', status: 'reported' })],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 		});
@@ -623,7 +608,7 @@ async function selftest() {
 	});
 
 	await ok('检查器：非 cleanup 步骤的 running 任务仍算违反（规则不放松）', async () => {
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task(), task({ id: 't-aaaaaaaa-0003', status: 'running', stepId: 'develop' })],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 			plans: [planWithCleanup('t-aaaaaaaa-9999')],
@@ -645,7 +630,7 @@ async function selftest() {
 
 	await ok('检查器：cancelled 任务的会话还在根目录 → 违反 exit 1（点名 taskId + sessionId）', async () => {
 		const sid = sidOf('1');
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task({ id: 't-cancel0001', status: 'cancelled', sessionId: sid })],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 			sessions: triplet(sid),
@@ -660,7 +645,7 @@ async function selftest() {
 
 	await ok('检查器：会话已归档 → exit 0', async () => {
 		const sid = sidOf('2');
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task({ id: 't-failed0002', status: 'failed', sessionId: sid })],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 			archived: { '2026-11': triplet(sid) },
@@ -673,7 +658,7 @@ async function selftest() {
 
 	await ok('检查器：done 任务的会话仍在根目录 → 不算违反（没有过度扩张）', async () => {
 		const sid = sidOf('3');
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task({ id: 't-done0003', status: 'done', sessionId: sid })],
 			worktrees: [tree({ state: 'removed', removedAt: '2026-01-02T00:00:00.000Z' })],
 			sessions: triplet(sid),
@@ -687,7 +672,7 @@ async function selftest() {
 
 	await ok('检查器（工作区体检）：别的计划还剩未归档会话 → 只警告 exit 3', async () => {
 		const sid = sidOf('4');
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks: [task({ id: 't-cancel0004', status: 'cancelled', sessionId: sid, planId: 'p-bbbb0000-0002' })],
 			sessions: triplet(sid),
 		});
@@ -705,7 +690,7 @@ async function selftest() {
 
 	await ok('检查器（工作区体检 --strict）：无主 cancelled 会话在根 → 违反 exit 1，点名 taskId', async () => {
 		const sid = sidOf('7');
-		const fx = makeFixture({ tasks: [orphanTask({ sessionId: sid })], sessions: triplet(sid) });
+		const fx = await makeFixture({ tasks: [orphanTask({ sessionId: sid })], sessions: triplet(sid) });
 		const result = await runCheck({ workspaceId: 'turn-pi', strict: true, ...fx, probe: probeNone });
 		assert.equal(result.exitCode, 1, result.lines.join('\n'));
 		const text = result.lines.join('\n');
@@ -718,7 +703,7 @@ async function selftest() {
 
 	await ok('检查器（工作区体检）：同一现场不带 --strict → 仍是警告 exit 3', async () => {
 		const sid = sidOf('8');
-		const fx = makeFixture({ tasks: [orphanTask({ sessionId: sid })], sessions: triplet(sid) });
+		const fx = await makeFixture({ tasks: [orphanTask({ sessionId: sid })], sessions: triplet(sid) });
 		const result = await runCheck({ workspaceId: 'turn-pi', ...fx, probe: probeNone });
 		assert.equal(result.exitCode, 3, result.lines.join('\n'));
 		assert.deepEqual(result.violations, []);
@@ -728,7 +713,7 @@ async function selftest() {
 
 	await ok('检查器（工作区体检 --strict）：无主会话归档后 → exit 0', async () => {
 		const sid = sidOf('9');
-		const fx = makeFixture({ tasks: [orphanTask({ sessionId: sid })], archived: { '2026-11': triplet(sid) } });
+		const fx = await makeFixture({ tasks: [orphanTask({ sessionId: sid })], archived: { '2026-11': triplet(sid) } });
 		const result = await runCheck({ workspaceId: 'turn-pi', strict: true, ...fx, probe: probeNone });
 		assert.equal(result.exitCode, 0, result.lines.join('\n'));
 		assert.deepEqual(result.violations, []);
@@ -737,7 +722,7 @@ async function selftest() {
 
 	await ok('检查器（工作区体检 --strict）：归属漂移仍只算警告 exit 3（不升级）', async () => {
 		// 归属漂移不是 hub-clean 能自动修的，--strict 也不能把它变成违反。
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			worktrees: [tree({ id: 'wt_eeeeeeee', branch: 'pi/turn-pi/eeeeeeee', path: join(tmpdir(), 'x') })],
 		});
 		placeTree(fx, 'wt_eeeeeeee');
@@ -766,7 +751,7 @@ async function selftest() {
 			resources.notes.some((note) => note.includes('t-planned0002') && note.includes('--plan 模式')),
 			'带 planId 的任务要在说明里点名「归 --plan」',
 		);
-		const fx = makeFixture({ tasks, sessions: [...triplet(orphanSid), ...triplet(planSid)] });
+		const fx = await makeFixture({ tasks, sessions: [...triplet(orphanSid), ...triplet(planSid)] });
 		const plan = planCleanup({
 			resources,
 			facts: {},
@@ -1099,7 +1084,7 @@ async function selftest() {
 		const resources = sessionResources(tasks);
 		const targets = collectSessionTargets(resources);
 		assert.equal(targets.length, 4, '只挑 cancelled/failed 的任务');
-		const fx = makeFixture({
+		const fx = await makeFixture({
 			tasks,
 			sessions: [...triplet(SID), ...triplet('dddd-live')],
 			archived: { '2026-11': triplet(SID2) },
@@ -1144,7 +1129,7 @@ async function selftest() {
 	});
 
 	await ok('会话：archive 里已有同名对象 → 跳过不覆盖（重名不重复移动）', async () => {
-		const fx = makeFixture({ sessions: triplet(SID), archived: { '2026-11': [triplet(SID)[0]] } });
+		const fx = await makeFixture({ sessions: triplet(SID), archived: { '2026-11': [triplet(SID)[0]] } });
 		const name = triplet(SID)[0];
 		writeFileSync(join(fx.sessionsRoot, name), 'root', 'utf8');
 		writeFileSync(join(fx.sessionsRoot, 'archive', '2026-11', name), 'archived', 'utf8');

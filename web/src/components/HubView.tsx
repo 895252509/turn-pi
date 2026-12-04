@@ -50,7 +50,12 @@ interface HubTask {
 	startedAt: number | null;
 	endedAt: number | null;
 	usage: { tokens: number | null; calls: number };
+	/** 活干得怎么样（worker 自述）；判「结束没结束」用下面的 `final`。 */
 	outcome: string | null;
+	/** fold 的投影（服务端现算，不落盘）：执行态 / 欠账 / 落地结果。 */
+	exec?: 'none' | 'running' | 'frozen';
+	debt?: { owedBy: string; actions: string[]; since: number } | null;
+	final?: 'done' | 'failed' | 'cancelled' | null;
 	error: string | null;
 	busy: boolean;
 	approvalPending: boolean;
@@ -1342,7 +1347,7 @@ export function HubView() {
 												续跑
 											</Button>
 										) : null}
-										{canCancelTask(task.status) ? (
+										{canCancelTask(task) ? (
 											<Button
 												variant="unstyled"
 												className="ghost danger"

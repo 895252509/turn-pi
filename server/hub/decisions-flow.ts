@@ -5,7 +5,18 @@
  * 所以它依赖 spawn 的 `wakeSession` 与 task-store，而不反过来。
  */
 import type { Task, TaskOutcome } from './task-store.ts';
-import { HUB_LIMITS, attachSessionHooks, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
+import {
+	HUB_LIMITS,
+	attachSessionHooks,
+	getTask,
+	inClosing,
+	isActive,
+	isTerminal,
+	listTasks,
+	owes,
+	patchTask,
+	transition,
+} from './task-store.ts';
 import { readdir } from 'node:fs/promises';
 import { SESSION_DIR } from '../paths.ts';
 // 计时四态 / 活动时长走纯函数入口（清单 #2/#3），不在渲染里各拼一套。
@@ -68,7 +79,7 @@ export interface RosterEntry {
 export async function roster(query = ''): Promise<RosterEntry[]> {
 	const { listCards } = deps();
 	const cards = await listCards();
-	const active = (await listTasks({ limit: 1000 })).filter((task) => isActive(task.status));
+	const active = (await listTasks({ limit: 1000 })).filter((task) => isActive(task));
 	const needle = query.trim().toLowerCase();
 	const entries: RosterEntry[] = [];
 	for (const card of cards) {
@@ -215,7 +226,7 @@ async function clearFactsFor(request: DecisionRequest): Promise<DecisionClearFac
 		taskId: request.from.taskId,
 		taskStatus: task?.status ?? null,
 		// 任务记录查不到 ≠ 任务结束了：不知道就不给清除。
-		taskTerminal: request.from.taskId ? (task ? isTerminal(task.status) : null) : null,
+		taskTerminal: request.from.taskId ? (task ? isTerminal(task) : null) : null,
 		sessionId: request.from.sessionId,
 		sessionAlive: sessionAliveFrom(names, request.from.sessionId),
 	};
@@ -366,7 +377,7 @@ async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void>
 			}).catch(() => undefined);
 		}
 	}
-	if (task.status !== 'waiting') return;
+	if (!owes(task, 'answer')) return;
 	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null });
 	emitTask(resumed, 'resumed');
 	const chat = await openTaskChat(task);
@@ -449,7 +460,7 @@ export async function askDecisions(
 	if (task && task.sessionId && task.sessionId !== caller.sessionId) {
 		throw hubError('E_FORBIDDEN', '只能替自己的班次提问');
 	}
-	if (task && task.status !== 'running') {
+	if (task && task.exec !== 'running') {
 		throw hubError('E_STATE', `任务在 ${task.status}，现在不能提问（只有 running 能交棒）`);
 	}
 	const to = task ? (input.to ?? 'parent') : 'user';
@@ -534,8 +545,9 @@ export async function answerDecisions(
 		if (requests[0].from.taskId) {
 			// 预算是「人替任务做的决定」：任务在 exhausted，不是等待交棒，走自己的恢复路径。
 			const task = await getTask(requests[0].from.taskId);
-			if (task?.status === 'exhausted') await resumeExhausted(task, requests);
-			else if (task?.status === 'closing') {
+			// 问 fold 的欠账：`exhausted` 欠 `budget`（人替它决定），`closing` 欠 `merge`/`cleanup`。
+			if (task && owes(task, 'budget')) await resumeExhausted(task, requests);
+			else if (task && inClosing(task)) {
 				// 收尾步骤问的问题：答案落定后清掉等待，重跑同一步（P4-3）。
 				await patchTask(task.id, { waitingOn: null });
 				await runClosing(task.id, { answer: requests[0].answer });

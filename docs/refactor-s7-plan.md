@@ -3,6 +3,9 @@
 > 前置：S0–S6 已合并（`public/main`），P3-1 已落（`activeMs` / `turn` 事件）。
 > 本文只改**依赖方向**，不改行为；每一步独立提交、独立验证，任何语义变化必须单列 `expected-diff`。
 > 图：`docs/architecture-layers.svg`。
+>
+> **2026-12 更新**：任务侧已改成「事件日志 + fold」（`docs/hub-task-storage.md`）。
+> 本文描述的分层（`task-store` 只存、派生单独一层）就是那次重写的做法，行号以新文件为准。
 
 ## 0. 目标与非目标
 

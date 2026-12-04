@@ -125,7 +125,14 @@ export function SessionList({
 		 * 用户自己回任务卡处理完再来归档。队列里有没有插话只有服务端知道，那一条靠 409 弹原因。
 		 */
 		const block = archived ? null : (item.archiveBlock ?? null);
-		const blockedHint = block?.error ?? (archived ? null : archiveBlockedHint(item));
+		const blockedHint =
+			block?.error ??
+			(archived
+				? null
+				: archiveBlockedHint({
+						busy: item.busy,
+						task: item.taskId ? { exec: item.taskExec ?? null, debt: item.taskDebt ?? null } : null,
+					}));
 		const actionLabel = archived
 			? pending === item.id
 				? '恢复中…'

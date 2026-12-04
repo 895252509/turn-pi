@@ -36,9 +36,12 @@ function usage(text: string): { kind: 'error'; message: string } {
 }
 
 /** 当前会话在列表快照里的那一行：`busy` 用 store 的实时值，任务状态只能来自快照。 */
-function currentSession(state: ChatStore): { busy: boolean; taskStatus: string | null } {
+function currentSession(state: ChatStore): { busy: boolean; task: { exec?: string | null; debt?: { owedBy?: string | null; actions?: string[] | null } | null } | null } {
 	const summary = state.sessions.find((item) => item.id === state.sessionId);
-	return { busy: state.busy, taskStatus: summary?.taskStatus ?? null };
+	return {
+		busy: state.busy,
+		task: summary?.taskId ? { exec: summary.taskExec ?? null, debt: summary.taskDebt ?? null } : null,
+	};
 }
 
 export const BUILTIN_COMMANDS: readonly CommandDefinition[] = [

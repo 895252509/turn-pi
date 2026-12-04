@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GATE_STATUSES, reportGate } from './lib/gate.mjs';
+import { writeTaskFixtures } from './lib/task-fixture.mjs';
 import { REGISTRY, SUITES, markRegistered, scriptsOnDisk, summarize, runScript } from './gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -190,7 +191,7 @@ await ok('映射：status 语义（passed/warned/failed/skipped）都在合法�
 
 /* --------------------------------------- check-hub-clean 三档（0/3/1 原样保留） */
 
-function hubCleanRuntime({ tasks = [], worktrees = [], dirs = [] }) {
+async function hubCleanRuntime({ tasks = [], worktrees = [], dirs = [] }) {
 	const dir = mkdtempSync(join(tmpdir(), 'turnpi-gate-hubclean-'));
 	mkdirSync(join(dir, 'hub', 'tasks'), { recursive: true });
 	mkdirSync(join(dir, 'hub', 'plans'), { recursive: true });
@@ -198,7 +199,7 @@ function hubCleanRuntime({ tasks = [], worktrees = [], dirs = [] }) {
 	mkdirSync(join(dir, 'sessions'), { recursive: true });
 	writeFileSync(join(dir, 'worktrees.json'), JSON.stringify({ version: 1, worktrees }), 'utf8');
 	writeFileSync(join(dir, 'workspaces.json'), JSON.stringify({ version: 1, workspaces: [] }), 'utf8');
-	for (const task of tasks) writeFileSync(join(dir, 'hub', 'tasks', `${task.id}.json`), JSON.stringify(task), 'utf8');
+	await writeTaskFixtures(join(dir, 'hub', 'tasks'), tasks);
 	for (const sub of dirs) mkdirSync(join(dir, 'worktrees', sub), { recursive: true });
 	return dir;
 }
@@ -207,8 +208,8 @@ function hubClean(runtimeDir, extraArgs = []) {
 	return runScript('check-hub-clean', ['--runtime', runtimeDir, '--no-network', ...extraArgs], { env: cleanEnv() });
 }
 
-await ok('check-hub-clean：干净 → status=passed / exitCode=0', () => {
-	const dir = hubCleanRuntime({});
+await ok('check-hub-clean：干净 → status=passed / exitCode=0', async () => {
+	const dir = await hubCleanRuntime({});
 	const result = hubClean(dir);
 	assert(result.status === 'passed', `status 应该是 passed，实际 ${result.status}（${result.reason}）`);
 	assert(result.exitCode === 0, `exitCode 应该是 0，实际 ${result.exitCode}`);
@@ -216,8 +217,8 @@ await ok('check-hub-clean：干净 → status=passed / exitCode=0', () => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await ok('check-hub-clean：只有警告（归属漂移）→ status=warned / exitCode=3', () => {
-	const dir = hubCleanRuntime({
+await ok('check-hub-clean：只有警告（归属漂移）→ status=warned / exitCode=3', async () => {
+	const dir = await hubCleanRuntime({
 		worktrees: [
 			{
 				id: 'wt_gate0001',
@@ -244,8 +245,8 @@ await ok('check-hub-clean：只有警告（归属漂移）→ status=warned / ex
 	rmSync(dir, { recursive: true, force: true });
 });
 
-await ok('check-hub-clean：有违反（reported 任务）→ status=failed / exitCode=1', () => {
-	const dir = hubCleanRuntime({
+await ok('check-hub-clean：有违反（reported 任务）→ status=failed / exitCode=1', async () => {
+	const dir = await hubCleanRuntime({
 		tasks: [{ id: 't-gate0001', status: 'reported', planId: 'p-gate0001', workspaceId: 'turn-pi' }],
 	});
 	const result = hubClean(dir, ['--plan', 'p-gate0001']);

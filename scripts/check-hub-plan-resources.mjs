@@ -452,7 +452,8 @@ await ok('⑪ 残留会话：cancelled 任务的会话归档进 archive/（只 m
 		planId: plan.id,
 		stepId: 'develop',
 	});
-	const withSession = await taskStore.saveTask({ ...task, sessionId: 's-fixture-1' });
+	// 夹具：给任务补一个会话（`saveTask` 已退役，写侧只剩 patchTask / transition）。
+	const withSession = await taskStore.patchTask(task.id, { sessionId: 's-fixture-1' });
 	await taskStore.transition(withSession.id, 'running', { by: 'system', reason: '夹具' });
 	await taskStore.transition(withSession.id, 'cancelled', { by: 'system', reason: '夹具取消' });
 	const stamp = '2026-01-05T00-00-00-000Z';

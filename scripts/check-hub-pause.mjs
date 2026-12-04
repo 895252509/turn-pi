@@ -372,8 +372,10 @@ await ok('hub_status 单任务：pauseRequestedAt / pausedAt 两个字段都在�
 await ok('hub_send 在 paused 上：回 running、pausedMs 累加、注入【恢复】断点摘要', async () => {
 	const chat = chats.get(pausedTask.sessionId);
 	chat.busy = false;
-	// 造一段真实的冻结时长（不用 sleep 真等）。
-	await hubStore.patchTask(pausedTask.id, { pausedAt: Date.now() - 5_000 });
+	// 造一段真实的冻结时长（不用 sleep 真等）：先解冻、再在 5 秒前重新冻结。
+	// 冻结起点 = `froze` 事件的时间（fold 现算），所以**不能**直接 patch `pausedAt`。
+	await hubStore.transition(pausedTask.id, 'running', {}, Date.now() - 5_001);
+	await hubStore.transition(pausedTask.id, 'paused', {}, Date.now() - 5_000);
 	const sent = await hubSpawn.sendToTask({ task: pausedTask.id, text: '继续把结论补完' }, { sessionId: 'web-pause' });
 	assert.equal(sent.status, 'running');
 	assert.equal(sent.mode, 'prompt');

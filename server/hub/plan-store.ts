@@ -54,7 +54,7 @@ import {
 } from './plan-format.ts';
 import type { PlanStepInput } from './plan-format.ts';
 import type { StepProgress } from './plan-progress.ts';
-import { getTask, isTerminal, listTasks } from './task-store.ts';
+import { getTask, isTerminal, listTasks, owes } from './task-store.ts';
 import type { Task } from './task-store.ts';
 import { appendInbox } from './inbox.ts';
 import { cleanupPlanResources, loadPlanResourceLedger, resourceDryRunText, resourceErrorText } from './plan-resources.ts';
@@ -819,7 +819,7 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 			const live: Task[] = [];
 			for (const taskId of stepView(stepId)?.taskIds ?? []) {
 				const task = await getTask(taskId).catch(() => undefined);
-				if (task && !isTerminal(task.status)) live.push(task);
+				if (task && !isTerminal(task)) live.push(task);
 			}
 			if (live.length) {
 				throw hubError(
@@ -980,11 +980,16 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 				`逐个 hub_plan update step=<id> acceptance=accepted|rejected|waived（rejected / waived 要写 reason）再关计划 ${id}`,
 		);
 	}
-	// ② 事实层还开着（running / reported）就不能关：稿子还在路上，收口等于把它丢了。
+	// ② 事实层还开着就不能关：稿子还在路上，收口等于把它丢了。
+	// 「开着」= 没落地且不是已经停死的那种（问 fold 的 `outcome` / `debt`，不列状态字面量）：
+	// 在跑 / 交棒中 / 等验收 / 收尾中 / 被打断（还要续跑）都算。
 	const openTasks = [...current.steps.flatMap((step) => step.taskIds)].flatMap((taskId) => {
 		const task = allTasks.find((item) => item.id === taskId);
 		if (!task) return [];
-		return task.status === 'running' || task.status === 'reported' ? [`${task.id}(${task.status})`] : [];
+		if (isTerminal(task)) return [];
+		return owes(task, 'execute', 'answer', 'accept', 'merge', 'cleanup', 'resume')
+			? [`${task.id}(${task.status})`]
+			: [];
 	});
 	if (openTasks.length) {
 		throw hubError(

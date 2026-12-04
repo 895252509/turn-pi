@@ -611,7 +611,10 @@ await ok('K11 ③真实形态：B 是 paused、父已终态 → 能取消，paus
 	});
 	// 冻结段从 3 秒前开始；startedAt 更早，K9 的口径才验得出来（否则 elapsedMs 会被扣穿）。
 	const pausedAt = Date.now() - 3_000;
-	await hubStore.patchTask(childB3.id, { startedAt: pausedAt - 60_000, activeMs: 60_000, pausedAt });
+	await hubStore.patchTask(childB3.id, { startedAt: pausedAt - 60_000, activeMs: 60_000 });
+	// 冻结段从 3 秒前开始：解冻再在 3 秒前重新冻结（冻结起点 = `froze` 事件时间，不是可 patch 的字段）。
+	await hubStore.transition(childB3.id, 'running', {}, pausedAt - 1);
+	await hubStore.transition(childB3.id, 'paused', {}, pausedAt);
 	await hubStore.transition(parentA3.id, 'done');
 
 	const cancelled = await hubSpawn.cancelTask(childB3.id, caller);

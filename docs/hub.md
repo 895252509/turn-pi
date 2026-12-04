@@ -33,6 +33,9 @@ interrupted|blocked ──hub_send / resume──▶ running
 ```
 
 - 终态：`done / failed / cancelled`，不可再变。
+- **上面这张图是 fold 的投影，不是磁盘格式**（2026-12 重写，`docs/hub-task-storage.md`）：任务只存
+  `tasks/<taskId>.jsonl` 事件行，`status` / `debt`（欠谁什么）/ `exec` / `outcome` 每次读现算；
+  非法事件顺序由 fold 拒绝（`E_TRANSITION`），没有第二张状态机白名单。
 - 占并发额度（`maxLive`）的只有 `running / waiting`。`blocked / exhausted` **不算**：它们已经停了、等的是人；算进去等于让两个卡住的任务吃光额度，之后任何派活都是 `E_LIMIT_LIVE`（死锁）。
 - `queued → failed` 这条边必须有：建任务和起会话是两步，中间失败是真实路径；缺了它，失败处理里的 `.catch(() => undefined)` 会把 `E_TRANSITION` 吞掉，磁盘上留一个没人跑的 `queued` 僵尸。
 - 等审批（`pendingApprovalSessionIds` 非空）时**不算超时**，并且任务会带上 `waitingOn.kind='approval'`（由 60 秒的心跳补上）：否则它就是一个「停着但说不出在等谁」的 `running`。

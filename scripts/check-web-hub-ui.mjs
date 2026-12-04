@@ -217,16 +217,17 @@ await ok('③ #10 waitingOn 有一句中文，未知 kind 也有兜底', async (
 
 /* ------------------------------ ④ #11 状态标签 ------------------------------ */
 
-await ok('④ #11 状态标签覆盖服务端 TaskStatus 全部值（含 paused），未知状态有中文兜底', async () => {
-	// 真相在服务端：直接从联合类型源码取值，前端漏一个就红（加新状态也会被抓到）。
-	const store = read('server/hub/task-store.ts');
-	const union = store.match(/export type TaskStatus =([\s\S]*?);/);
-	assert.ok(union, '找不到 server/hub/task-store.ts 的 TaskStatus 联合类型');
-	const statuses = [...union[1].matchAll(/'([a-zA-Z_]+)'/g)].map((match) => match[1]);
-	assert.ok(statuses.includes('paused'), `服务端 TaskStatus 里应该还有 paused，实际：${statuses.join(',')}`);
-	assert.ok(statuses.length >= 12, `服务端状态至少 12 个，实际 ${statuses.length}`);
+await ok('④ #11 状态标签覆盖服务端情形表全部值（含 paused），未知状态有中文兜底', async () => {
+	// 真相在服务端：情形（= 投影标签，旧 `TaskStatus`）的**值域**在 `task-fold.ts` 的 `TASK_SITUATIONS`
+	// 里，前端漏一个就红（加新情形也会被抓到）。**不落盘**：这里读的是源码里的那一个数组。
+	const fold = read('server/hub/task-fold.ts');
+	const list = fold.match(/export const TASK_SITUATIONS[^=]*=\s*\[([\s\S]*?)\]/);
+	assert.ok(list, '找不到 server/hub/task-fold.ts 的 TASK_SITUATIONS 值域');
+	const statuses = [...list[1].matchAll(/'([a-zA-Z_]+)'/g)].map((match) => match[1]);
+	assert.ok(statuses.includes('paused'), `服务端情形里应该还有 paused，实际：${statuses.join(',')}`);
+	assert.ok(statuses.length >= 12, `服务端情形至少 12 个，实际 ${statuses.length}`);
 	for (const status of statuses) {
-		assert.ok(hub.TASK_STATUS_LABELS[status], `前端 STATUS_LABELS 缺 ${status}（清单 #11）`);
+		assert.ok(hub.TASK_STATUS_LABELS[status], `前端 TASK_STATUS_LABELS 缺 ${status}（清单 #11）`);
 		assert.match(hub.statusLabel(status), /[\u4e00-\u9fa5]/, `${status} 的标签必须是中文`);
 	}
 	assert.equal(hub.statusLabel('paused'), '已暂停');
@@ -237,10 +238,15 @@ await ok('④ #11 状态标签覆盖服务端 TaskStatus 全部值（含 paused�
 	const view = read('web/src/components/HubView.tsx');
 	assert.match(view, /\{statusLabel\(task\.status\)\}/, '任务行要用 statusLabel，不许回落到生英文');
 	assert.doesNotMatch(view, /\bSTATUS_LABELS\[/, '本地捡一份标签表会漂，删掉');
-	assert.match(view, /canResumeTask\(task\)/, '暂停的班次要能续跑（清单 #11：以前只认 interrupted / blocked）');
-	assert.equal(hub.canResumeTask({ status: 'paused', sessionId: 's-1' }), true);
-	assert.equal(hub.canResumeTask({ status: 'paused', sessionId: null }), false, '没有会话就没法续跑');
-	assert.equal(hub.canCancelTask('paused'), true, '冻结的班次要能取消（与 server/hub/cascade.ts 同一份清单）');
+	// 续跑 / 取消按钮问 fold 的投影（`final` / `debt`），不读状态字面量（与服务端同一份判据）。
+	assert.match(view, /canResumeTask\(task\)/, '暂停的班次要能续跑（清单 #11）');
+	assert.equal(hub.canResumeTask({ final: null, sessionId: 's-1' }), true);
+	assert.equal(hub.canResumeTask({ final: null, sessionId: null }), false, '没有会话就没法续跑');
+	assert.equal(hub.canResumeTask({ final: 'done', sessionId: 's-1' }), false, '落地了不能再续跑');
+	const frozen = { status: 'paused', exec: 'frozen', debt: { owedBy: 'main', actions: ['send'] } };
+	assert.equal(hub.canCancelTask(frozen), true, '冻结的班次要能取消（与 server/hub/task-fold.ts 的 canCancel 同一口径）');
+	assert.equal(hub.canCancelTask({ final: 'done', debt: null }), false, '落地了不能再取消');
+	assert.equal(hub.canCancelTask({ final: null, debt: { owedBy: 'main', actions: ['accept'] } }), false, '等验收的不走取消');
 });
 
 /* ------------------------------ ⑤ #13 收件箱口径 ------------------------------ */

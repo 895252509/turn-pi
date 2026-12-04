@@ -14,7 +14,7 @@ import type { HubChat } from './contracts.ts';
 import { askBatch, batchRequests, closeBatch } from './decisions.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask } from './task-view.ts';
-import { activeMsOf, attachSessionHooks, getTask, patchTask, transition } from './task-store.ts';
+import { activeMsOf, attachSessionHooks, getTask, owes, patchTask, transition } from './task-store.ts';
 import type { Task, TaskBudget, TaskStatus } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -342,7 +342,7 @@ export async function budgetTask(
 
 	const changed = budget.maxTokens !== before.maxTokens || budget.maxMs !== before.maxMs;
 	let current = task;
-	if (task.status === 'exhausted') {
+	if (owes(task, 'budget')) {
 		// 这一手就是并发闸门：running 没有自环边，别人（决策流程 / 另一个 hub_budget）抢先了
 		// 就在这里抛 E_TRANSITION，绝不会第二次加额度。
 		current = await transition(task.id, 'running', {
@@ -363,7 +363,7 @@ export async function budgetTask(
 
 	const summary = notes.join('、') || '未改额度';
 	const reason = clip(String(input.reason ?? '').trim(), 200);
-	if (changed || task.status === 'exhausted') {
+	if (changed || owes(task, 'budget')) {
 		emitTask(current, 'budget');
 	}
 	// 自己的账自己记：主脑不该靠 hub_status 反推「我加了多少、原来是多少」。
