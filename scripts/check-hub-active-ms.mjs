@@ -25,7 +25,7 @@
  *  6. 反向 A：`HubDeps.attachTaskSession` 没注入 → 任务被标成「计时未挂上」
  *     （`timerAttached === false`），不是安静地 `activeMs: 0`；
  *  7. 反向 B：会话没有 `on()`（钩子挂不上）→ 同一条标记；`hub_status` 文字视图显式区分
- *     「计时未挂上」/「活动 Xm」/ detail 模式的「计时=未知|已挂上|未挂上」；
+ *     「计时未挂上」/「活动 Xm」/ detail 模式的「计时=未开始|计时中|已量到|未挂上|未知」；
  *  8. 同一个 chat 只挂一次钩子（重复 `attachSessionHooks` 不会把一轮结算两遍）。
  *
  * 退出码：断言失败 → 1。
@@ -357,14 +357,15 @@ await ok('⑦ 反向 B：会话没有 on()（钩子挂不上）→ 同样标「�
 	assert.equal(after.activeMs, 0);
 	assert.equal(after.timerAttached, false, '挂不上钩子要标出来');
 
-	// 正常量到过的任务：列表视图照旧写「活动 Xm」，detail 模式写「计时=已挂上」。
+	// 正常量到过的任务：列表视图照旧写「活动 Xm」，detail 模式写「计时=已量到」
+	// （0.3.0 #2 起四态分开，旧的「已挂上」被「已量到」取代）。
 	await hubStore.patchTask(task.id, { activeMs: 120_000, timerAttached: true });
 	const tracked = await hubStore.getTask(task.id);
 	const listLine = hubFlow.renderStatus([tracked]);
 	assert.match(listLine, /活动 2m/, `量到过的要照旧显示时长，实际：${listLine}`);
 	assert.doesNotMatch(listLine, /计时未挂上/);
 	const detailLine = hubFlow.renderStatus([tracked], { detail: true });
-	assert.match(detailLine, /计时=已挂上/, `detail 模式要看得出挂没挂上，实际：${detailLine}`);
+	assert.match(detailLine, /计时=已量到/, `detail 模式要看得出量到过，实际：${detailLine}`);
 	// 老任务（没有这个字段）在 detail 模式里读作「未知」，不替它断言。
 	const legacy = { ...tracked, timerAttached: null };
 	assert.match(hubFlow.renderStatus([legacy], { detail: true }), /计时=未知/);

@@ -6,6 +6,8 @@
  */
 import type { Task, TaskOutcome } from './task-store.ts';
 import { HUB_LIMITS, attachSessionHooks, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
+// 计时四态 / 活动时长走纯函数入口（清单 #2/#3），不在渲染里各拼一套。
+import { TIMER_STATE_LABELS, activeMsOf, formatActiveMs, timerStateOf } from './timer.ts';
 import { clip, hubError } from './util.ts';
 // 计量统一入口（K20）：`hub_status` 不再自己读 `task.usage.tokens`。
 import { renderUsage, renderUsageGroup, usageSnapshot } from './usage.ts';
@@ -597,17 +599,30 @@ export function renderStatus(
 			// closing（等子任务/决策）、running+approval（等人点审批）都是「停着但没人知道在等谁」。
 			if (task.waitingOn) parts.push(`等${waitingWho(task.waitingOn)}`);
 			// activeMs 才是「真在跑」的时长；墙钟会把等人、等审批一起算进去（上次那个 108 分钟就是墙钟）。
+			// 口径和预算判定同源（`activeMsOf`：已结算 + 当前在飞这一轮），不是盘上已结算的那一段；
+			// 同一单在 `hub_status` / TaskView / 预算报文里必须是同一个数字（清单 #3）。
 			// 但 0 有两种：真的没跑、和「计时没挂上」（钩子没挂 / turn 没记到）。后者必须显式说出来，
 			// 不然下一轮的人会把「没测到」当成「没花时间」（`budget.ts` 就是拿它判时间预算的）。
-			if (task.timerAttached === false) parts.push('计时未挂上（activeMs 不可信）');
-			else if (task.activeMs) parts.push(`活动 ${Math.round(task.activeMs / 60000)}m`);
+			const timer = timerStateOf(task);
+			const activeMs = activeMsOf(task, at);
+			if (timer === 'unhooked') parts.push('计时未挂上（activeMs 不可信）');
+			else if (activeMs > 0) parts.push(`活动 ${formatActiveMs(activeMs)}`);
 			const snapshot = usages.get(task.id) ?? usageSnapshot({ task }, at);
 			// 列表模式只说总领（老样子）；detail 模式给四项明细 + 读取时刻 + 来源，
 			// 没测到时明写「用量未知」而不是默默不显示（静默的 0 就是上一轮踩过的坑）。
 			if (detail || snapshot.total != null) parts.push(renderUsage(snapshot, { detail }));
 			if (task.rejects) parts.push(`打回 ${task.rejects} 次`);
+			// 四态（清单 #2）：正在跑的这一轮 / 量到过 / 没挂上 / 从没起跑；老任务说「未知」。
+			// `计时中` 带上这一轮已跑多久（要的是「它还在推进」，不是「它在故障」）。
+			if (detail) {
+				const label = TIMER_STATE_LABELS[timer];
+				parts.push(
+					timer === 'running'
+						? `计时=${label}（这一轮 ${formatActiveMs(Math.max(0, at - (task.turnStartedAt ?? at)))}）`
+						: `计时=${label}`,
+				);
+			}
 			// 暂停的两个时间戳：detail 模式一律给（null 就是 null），列表模式只在真有值时提示。
-			if (detail) parts.push(`计时=${task.timerAttached === null ? '未知' : task.timerAttached ? '已挂上' : '未挂上'}`);
 			if (detail || task.pauseRequestedAt || task.pausedAt) {
 				if (detail) {
 					parts.push(`pauseRequestedAt=${task.pauseRequestedAt ?? 'null'}`, `pausedAt=${task.pausedAt ?? 'null'}`);

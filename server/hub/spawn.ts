@@ -6,7 +6,6 @@
  */
 import {
 	HUB_LIMITS,
-	activeMsOf,
 	attachSessionHooks,
 	createTask,
 	endTurn,
@@ -27,6 +26,7 @@ import {
 	startTurn,
 	transition,
 } from './task-store.ts';
+import { activeMsOf, pausedMsOf } from './timer.ts';
 import type {
 	IsolationMode,
 	Task,
@@ -940,7 +940,8 @@ export async function sendToTask(
 			}
 		}
 		const now = Date.now();
-		const pausedMs = Math.max(0, (task.pausedMs ?? 0) + (task.pausedAt ? now - task.pausedAt : 0));
+		// 冻结累计走共享入口（清单 #12）：前端 elapsed() 是同一套口径，两边不许各算一遍。
+		const pausedMs = pausedMsOf(task, now);
 		const reason = task.pauseReason?.trim() || '未说明';
 		body = `${resumeBrief(task, now)}${text}`;
 		await transition(

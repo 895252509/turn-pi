@@ -71,6 +71,7 @@
 		"check:hub-cancel-cascade": "node scripts/check-hub-cancel-cascade.mjs",
 		"check:hub-accept": "node scripts/check-hub-accept.mjs",
 		"check:hub-active-ms": "node scripts/check-hub-active-ms.mjs",
+		"check:hub-state-truth": "node scripts/check-hub-state-truth.mjs",
 		"check:hub-evidence": "node scripts/check-hub-evidence.mjs",
 		"check:hub-evidence-roots": "node scripts/check-hub-evidence-roots.mjs",
 		"check:hub-startup-recover": "node scripts/check-hub-startup-recover.mjs",
