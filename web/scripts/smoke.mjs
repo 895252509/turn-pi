@@ -868,6 +868,11 @@ const providerCardsMock = (customEnabled = providerCustomEnabled) => {
 	return [...custom, ...providerBuiltinCards()];
 };
 
+// 中枢请求的模拟模式：normal（默认）/ hang（挂着不回，验证 loading）/ bad（200 但内容坏，验证报错）。
+let hubMode = 'normal';
+let hubRelease = null;
+let hubPending = null;
+
 globalThis.fetch = async (url, options = {}) => {
 	const raw = String(url);
 	const path = raw.split('?')[0];
@@ -1202,8 +1207,9 @@ globalThis.fetch = async (url, options = {}) => {
 			latencyMs: 12,
 		});
 	if (path === '/api/providers') return json(providerCardsMock());
-	if (path === '/api/hub')
-		return json({
+	if (path === '/api/hub') {
+		// 中枢首屏三态（清单 #7 / #8）：hang = 请求挂着不回；bad = 200 但不是 JSON。
+		const body = {
 			tasks: [
 				{
 					id: 't-mock-1',
@@ -1222,7 +1228,63 @@ globalThis.fetch = async (url, options = {}) => {
 					busy: true,
 					approvalPending: true,
 				},
+				{
+					// 冻结中的班次（清单 #10 / #11）：状态必须是中文「已暂停」，并说出在等谁。
+					id: 't-mock-2',
+					title: '冻结中的班次',
+					status: 'paused',
+					agent: 'agent-ci',
+					sessionId: 'sess-2',
+					parent: { sessionId: 'web-main', taskId: null },
+					depth: 1,
+					createdAt: now - 900_000,
+					startedAt: now - 900_000,
+					endedAt: null,
+					usage: { tokens: 42, calls: 1 },
+					outcome: null,
+					error: null,
+					busy: false,
+					approvalPending: false,
+					pausedMs: 0,
+					pausedAt: now - 300_000,
+					waitingOn: { kind: 'decision', ref: 'batch-mock-1', owner: 'main', since: now - 300_000 },
+				},
+				{
+					// 已交卷的班次（清单 #13）：收件箱列出它，所以徽标必须数得到。
+					id: 't-mock-3',
+					title: '已交卷的班次',
+					status: 'done',
+					agent: 'agent-ci',
+					sessionId: 'sess-3',
+					parent: { sessionId: 'web-main', taskId: null },
+					depth: 1,
+					createdAt: now - 1_800_000,
+					startedAt: now - 1_800_000,
+					endedAt: now - 120_000,
+					usage: { tokens: 99, calls: 2 },
+					outcome: 'done',
+					error: null,
+					busy: false,
+					approvalPending: false,
+				},
 			],
+			decisions: [1, 2, 3].map((index) => ({
+				// 同一批 3 题全 pending（清单 #14）：页面只能诚实地说「全部待答」。
+				id: `d-mock-${index}`,
+				batchId: 'batch-mock-1',
+				to: 'user',
+				question: `第 ${index} 题：选哪个？`,
+				options: [
+					{ id: 'a', label: `选项 A${index}` },
+					{ id: 'b', label: `选项 B${index}` },
+				],
+				multi: false,
+				status: 'pending',
+				from: { taskId: 't-mock-2', agent: 'agent-ci', sessionId: 'sess-2' },
+				path: [],
+				createdAt: now - 300_000,
+				waitedMs: 300_000,
+			})),
 			plans: [
 				{
 					id: 'p-mock-1',
@@ -1316,7 +1378,16 @@ globalThis.fetch = async (url, options = {}) => {
 				},
 			],
 			limits: {},
-		});
+		};
+		if (hubMode === 'hang') {
+			hubPending = new Promise((resolve) => {
+				hubRelease = () => resolve(json(body));
+			});
+			return hubPending;
+		}
+		if (hubMode === 'bad') return new Response('<html>proxy error</html>', { status: 200 });
+		return json(body);
+	}
 	if (path === '/api/sessions')
 		return json([
 			{ id: 'sess-1', path: '/sessions/sess-1.jsonl', name: renamedName, title: '测试会话', created: now, modified: now, messageCount: 2, busy: false, cwd: '/workspace', workspaceId: 'workspace', workspaceLabel: '工作区', workspaceRoot: '/workspace', archived: archivedIds.has('sess-1') },
@@ -3115,6 +3186,47 @@ assert(text('#module-hub').includes('已结算 · 完成 1 / 取消 1'), '计划
 assert(text('#module-hub').includes('待判断'), '计划步骤：事实 settled + 判断 pending 时显式标「待判断」');
 assert(text('#module-hub').includes('t-missing'), '计划步骤：taskIds[] 每个 id 都渲染');
 assert($('#module-hub .hub-plan-step-task code') !== null, '计划步骤：旧数据只有 taskId 时回退成单元素任务行');
+// 清单 #10 / #11：paused 有中文标签，waitingOn 说出了在等谁、等了多久，并且有续跑入口。
+const pausedRow = $('#module-hub .hub-task.status-paused');
+assert(pausedRow !== null, '冻结中的班次单独一行');
+assert(pausedRow.textContent.includes('已暂停'), 'paused 显示中文「已暂停」（清单 #11）');
+assert(!/\bpaused\b/.test(pausedRow.textContent), '任务行不出现生英文 paused');
+assert(pausedRow.textContent.includes('等派活者决策'), 'waitingOn 说出在等谁（清单 #10）');
+assert(pausedRow.textContent.includes('已等 5m'), 'waitingOn 说出等了多久');
+assert(
+	[...pausedRow.querySelectorAll('button')].some((button) => button.textContent.includes('续跑')),
+	'冻结的班次有恢复入口（清单 #11）',
+);
+// 清单 #13：收件箱徽标 = 列表行数（1 条审批 + 1 条有结果的任务），未读消息只作说明。
+assert($('#hub-inbox-title').parentElement.querySelector('.hub-badge')?.textContent === '2', '收件箱徽标数列表里的行（清单 #13）');
+assert(text('#module-hub').includes('父会话还有 1 条未读消息'), '未读消息单独说明，不算进徽标');
+// 清单 #14：不写恒为 0 的「已答 x/N」。
+assert(text('#module-hub').includes('3 题 · 全部待答'), '多题批次说「全部待答」而不是「0/3 已答」');
+assert(!text('#module-hub').includes('已答'), '不再出现「x/N 已答」这种恒为 0 的数字');
+// 首屏 loading（清单 #8）：/api/hub 挂着不返回时，页面必须说「正在读取」，不许说「还没有任务」。
+hubMode = 'hang';
+$('.rail-nav-btn[data-module="chat"]').click();
+await waitFor('离开中枢（准备重进，验 loading 态）', () => $('#module-hub') === null);
+$('.rail-nav-btn[data-module="hub"]').click();
+await waitFor('中枢 loading 态', () => $('#module-hub .hub-loading') !== null);
+assert(text('#module-hub').includes('正在读取中枢状态'), '首屏没数据时显示加载文案（清单 #8）');
+assert(!text('#module-hub').includes('还没有任务'), '首屏没数据时不许渲染空状态（清单 #8）');
+hubMode = 'normal';
+hubRelease?.();
+hubRelease = null;
+await waitFor('松开后中枢加载完成', () => $('.hub-task') !== null, 4000);
+
+// 坏响应（清单 #7）：200 但不是 JSON 必须报错，不许画成「还没有任务」。
+hubMode = 'bad';
+$('.rail-nav-btn[data-module="chat"]').click();
+await waitFor('离开中枢（准备重进，验坏响应）', () => $('#module-hub') === null);
+$('.rail-nav-btn[data-module="hub"]').click();
+await waitFor('中枢错误态', () => $('#module-hub .hub-error') !== null, 4000);
+assert(text('#module-hub .hub-error').includes('响应不是 JSON'), '200 但内容坏的响应要变成可见错误（清单 #7）');
+assert(!text('#module-hub').includes('还没有任务'), '解析失败不许画成「还没有任务」');
+assert(text('#module-hub').includes('读取失败'), '没有快照时说明读取失败，而不是空状态');
+hubMode = 'normal';
+
 $('.rail-nav-btn[data-module="chat"]').click();
 await waitFor('回到对话模块', () => $('.chat') !== null);
 assert($('#module-hub') === null, '离开后中枢卸载');
