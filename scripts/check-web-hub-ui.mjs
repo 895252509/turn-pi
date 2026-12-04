@@ -275,6 +275,79 @@ await ok('⑥ #14 只有 pending 时不说「已答 x/N」；真有已答才说�
 	assert.doesNotMatch(view, /\/\$\{batch\.length\} 已答/, '不再拼「x/N 已答」');
 });
 
+/* ------------------------------ ⑦ C 语义色类别 ------------------------------ */
+
+let tone = null;
+try {
+	tone = await import(join(root, 'web/src/lib/hub-tone.ts'));
+} catch (error) {
+	console.error('找不到 web/src/lib/hub-tone.ts（状态 → 语义类别的唯一映射）：', error.message);
+}
+
+await ok('⑦ 计划状态 → 类别：进行中=强调 / 完成=绿 / 阻塞=红 / 取消=橙 / pending 不上色', async () => {
+	if (!tone) throw new Error('缺少 web/src/lib/hub-tone.ts');
+	assert.equal(tone.planStatusTone('active'), 'accent');
+	assert.equal(tone.planStatusTone('done'), 'ok');
+	assert.equal(tone.planStatusTone('blocked'), 'err');
+	assert.equal(tone.planStatusTone('cancelled'), 'warn');
+	assert.equal(tone.planStatusTone('pending'), 'none', 'pending 不上色');
+	assert.equal(tone.planStatusTone('unknown-status'), 'none', '不认识的状态保持中性，不假装是某种结论');
+});
+
+await ok('⑦ 判断层 → 类别：accepted=绿 / rejected=红 / waived=灰 / pending 不上色', async () => {
+	if (!tone) throw new Error('缺少 web/src/lib/hub-tone.ts');
+	assert.equal(tone.acceptanceTone('accepted'), 'ok');
+	assert.equal(tone.acceptanceTone('rejected'), 'err');
+	assert.equal(tone.acceptanceTone('waived'), 'muted');
+	assert.equal(tone.acceptanceTone('pending'), 'none');
+	assert.equal(tone.acceptanceTone(undefined), 'none');
+});
+
+await ok('⑦ 事实层 → 类别：失败先红、取消次橙、在跑强调、完成绿、idle 灰', async () => {
+	if (!tone) throw new Error('缺少 web/src/lib/hub-tone.ts');
+	assert.equal(tone.stepProgressTone(null), 'none');
+	assert.equal(tone.stepProgressTone({ phase: 'active', counts: { running: 1 } }), 'accent');
+	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1 } }), 'ok');
+	assert.equal(tone.stepProgressTone({ phase: 'idle' }), 'muted');
+	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, cancelledBare: 1 } }), 'warn', '有取消就不整行绿');
+	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, cancelledAfterReport: 1 } }), 'warn');
+	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, failed: 1 } }), 'err', '有失败先红');
+	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, failed: 1, cancelledBare: 1 } }), 'err');
+});
+
+await ok('⑦ 类别只认令牌：不写死十六进制，两套主题都有这些变量', async () => {
+	if (!tone) throw new Error('缺少 web/src/lib/hub-tone.ts');
+	const css = read('web/src/styles/hub.css');
+	const app = read('web/src/styles/app.css');
+	const theme = read('web/src/styles/theme.css');
+	for (const variable of Object.values(tone.HUB_TONE_VARS)) {
+		assert.match(app, new RegExp(`${variable}:\\s*#`), `${variable} 要在 app.css 的 :root 里定义`);
+		assert.match(theme, new RegExp(`${variable}:\\s*#`), `${variable} 要在 theme.css 的亮色块里覆盖`);
+	}
+	const rules = css.match(/[^{}]*\.hub-tone-[^{}]*\{[^}]*\}/g) ?? [];
+	assert.ok(rules.length >= 5, '类别色要真的落在 hub.css 里');
+	for (const rule of rules) {
+		assert.doesNotMatch(rule, /#[0-9a-fA-F]{3,8}\b/, `类别色不许写死十六进制：${rule.trim()}`);
+	}
+	assert.equal(tone.toneClass('none'), '', 'none 不加类');
+	assert.equal(tone.withTone('hub-status', 'none'), 'hub-status');
+	assert.equal(tone.withTone('hub-status', 'ok'), 'hub-status hub-tone-ok');
+	const view = read('web/src/components/HubView.tsx');
+	assert.match(view, /withTone\('hub-status', planStatusTone\(plan\.status\)\)/, '计划状态的颜色来自 planStatusTone');
+	assert.match(view, /withTone\('hub-plan-step-meta', stepProgressTone\(step\.progress\)\)/, '事实层的颜色来自 stepProgressTone');
+	assert.match(view, /acceptanceTone\(judgment\.state\)/, '判断层的颜色来自 acceptanceTone');
+	assert.doesNotMatch(view, /hub-status status-\$\{plan\.status\}/, '计划状态不再走旧的 status-* 上色');
+});
+
+/* ------------------------------ ⑧ A 决策清除入口 ------------------------------ */
+
+await ok('⑧ 清除入口只挂在服务端判定的 clear.eligible 上（活着的 pending 没有）', async () => {
+	const view = read('web/src/components/HubView.tsx');
+	assert.match(view, /decision\.clear\?\.eligible && !locked/, '清除按钮必须判 clear.eligible（旧后端没这个字段就不画）');
+	assert.match(view, /api\('\/api\/hub\/decision', \{ id: decision\.id, clear: true \}\)/, '清除走 clear:true，不复用 defer / answer');
+	assert.match(view, /已清除 · 未回答/, '清除后的摘要要写明「未回答」');
+});
+
 /* ------------------------------ 收尾 ------------------------------ */
 
 if (failures.length) console.error(`\n${failures.length} 项失败，${passed} 项通过`);

@@ -48,6 +48,20 @@ export interface DecisionEvidence {
 	note?: string;
 }
 
+/**
+ * 清除记录（留痕）：清除 = 「不回答」，不是隐藏卡片。
+ *
+ * 为什么单独一个字段而不是只写 `path`：`path` 是转交流水，`note` 是自由文本；
+ * 要回答「这条是谁、因为什么、什么时候清掉的」，结构化字段才查得动（脚本 / 页面 / 审计）。
+ * `status` 仍然是 `deferred` —— 所有「还在等答案」的读侧都按 pending 过滤，清掉的卡不再复现。
+ */
+export interface DecisionClearRecord {
+	at: number;
+	cause: 'expired' | 'task-ended' | 'session-gone' | 'requester-retracted';
+	reason: string;
+	by: { kind: 'user' | 'agent' | 'script'; sessionId: string };
+}
+
 export interface DecisionRequest {
 	v: 1;
 	id: string;
@@ -71,6 +85,8 @@ export interface DecisionRequest {
 	updatedAt: number;
 	/** aging 提醒过的时刻（P3-4）：一张卡只提醒一次。 */
 	nudgedAt?: number;
+	/** 清除（= 留痕的「不回答」）：有值就说明这条不是被回答掉的。 */
+	cleared?: DecisionClearRecord;
 }
 
 /* ------------------------------ 常量与校验 ------------------------------ */
@@ -223,12 +239,31 @@ async function save(request: DecisionRequest): Promise<DecisionRequest> {
 	return snapshot;
 }
 
+/** 磁盘上的清除记录：字段缺一个就整段丢掉（宁可不显示留痕，也不显示半条）。 */
+function normalizeClear(raw: any): DecisionClearRecord | undefined {
+	if (!raw || typeof raw !== 'object') return undefined;
+	const causes = ['expired', 'task-ended', 'session-gone', 'requester-retracted'];
+	if (!causes.includes(raw.cause)) return undefined;
+	const by = raw.by && typeof raw.by === 'object' ? raw.by : {};
+	const kinds = ['user', 'agent', 'script'];
+	return {
+		at: Number(raw.at) || 0,
+		cause: raw.cause,
+		reason: String(raw.reason ?? ''),
+		by: {
+			kind: kinds.includes(by.kind) ? by.kind : 'script',
+			sessionId: typeof by.sessionId === 'string' ? by.sessionId : '',
+		},
+	};
+}
+
 function normalizeRequest(raw: any): DecisionRequest | undefined {
 	if (!raw || typeof raw !== 'object' || !isRequestId(raw.id)) return undefined;
 	const from = raw.from && typeof raw.from === 'object' ? raw.from : {};
 	if (typeof from.sessionId !== 'string') return undefined;
 	const status: DecisionStatus[] = ['pending', 'answered', 'deferred', 'expired', 'stale'];
 	if (!status.includes(raw.status)) return undefined;
+	const cleared = normalizeClear(raw.cleared);
 	return {
 		v: 1,
 		id: raw.id,
@@ -284,6 +319,7 @@ function normalizeRequest(raw: any): DecisionRequest | undefined {
 		createdAt: Number(raw.createdAt) || Date.now(),
 		updatedAt: Number(raw.updatedAt) || Number(raw.createdAt) || Date.now(),
 		...(Number(raw.nudgedAt) ? { nudgedAt: Number(raw.nudgedAt) } : {}),
+		...(cleared ? { cleared } : {}),
 	};
 }
 
@@ -455,6 +491,32 @@ export async function answerRequest(
 		status: 'answered',
 		answer: { ...answer, textBy: by.kind === 'user' ? 'user' : by.kind === 'auto' ? 'auto' : 'agent' },
 		answeredBy: { kind: by.kind, ...(by.kind === 'agent' ? { sessionId: by.sessionId } : {}), at: Date.now() },
+	});
+}
+
+/**
+ * 清除 = 留痕的「不回答」：状态落 `deferred`（所有「还在等」的读侧都不再返回它），
+ * 另外记一条结构化的 `cleared`（谁 / 因为什么 / 什么时候）+ 一条 `path`。
+ *
+ * **只落盘**：不改任何任务状态、不唤醒任何会话（答案投递是 `answerDecisions` 的事，这里不碰）。
+ * 资格（过期 / 任务终态 / 会话不在）由调用方用 `decision-clear.ts` 判好再进来；
+ * 本函数只保证「这条现在还是 pending，且清完不会再被清一次」。
+ */
+export async function clearRequest(
+	id: string,
+	input: { cause: DecisionClearRecord['cause']; reason: string },
+	by: { sessionId: string; kind: 'user' | 'agent' | 'script' },
+): Promise<DecisionRequest> {
+	const request = await getRequest(id);
+	if (!request) throw fail('E_NOT_FOUND', `决策不存在：${id}`);
+	assertPending(request, '清除');
+	const at = Date.now();
+	const reason = safeText(input.reason, DECISION_LIMITS.noteChars, '清除理由');
+	return save({
+		...request,
+		status: 'deferred',
+		cleared: { at, cause: input.cause, reason, by: { kind: by.kind, sessionId: by.sessionId } },
+		path: [...request.path, { sessionId: by.sessionId, at, note: `清除（不回答）：${reason}` }],
 	});
 }
 

@@ -75,7 +75,7 @@ import { initHub } from './hub/contracts.ts';
 import { createAutoSyncJob } from './hub/auto-sync.ts';
 import { countPlans, listPlanViews, nudgeClosablePlans } from './hub/plan-store.ts';
 import { readPlanTree } from './hub/plan-tree.ts';
-import { ageDecisions, answerDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
+import { ageDecisions, answerDecisions, clearDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
 import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
@@ -1360,20 +1360,24 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			const ids = Array.isArray(body.ids) ? body.ids.map(String) : body.id ? [String(body.id)] : [];
 			try {
-				const result = body.forward
-					? await forwardDecisions(
-							{ ids, to: 'user', note: typeof body.note === 'string' ? body.note : undefined },
-							{ sessionId: 'web', taskId: null },
-						)
-					: await answerDecisions(
-							{
-								ids,
-								optionIds: Array.isArray(body.optionIds) ? body.optionIds.map(String) : undefined,
-								text: typeof body.text === 'string' ? body.text : undefined,
-								defer: body.defer === true,
-							},
-							{ sessionId: 'web', kind: 'user' },
-						);
+				// `clear` = 留痕的「不回答」：只对过期 / 请求方任务已终态 / 请求方会话已不在的卡开放。
+				// 不走 answerDecisions：那条路会把答案投递回 origin 并叫醒任务，清除不该叫醒任何人。
+				const result = body.clear === true
+					? await clearDecisions({ ids }, { sessionId: 'web', kind: 'user' })
+					: body.forward
+						? await forwardDecisions(
+								{ ids, to: 'user', note: typeof body.note === 'string' ? body.note : undefined },
+								{ sessionId: 'web', taskId: null },
+							)
+						: await answerDecisions(
+								{
+									ids,
+									optionIds: Array.isArray(body.optionIds) ? body.optionIds.map(String) : undefined,
+									text: typeof body.text === 'string' ? body.text : undefined,
+									defer: body.defer === true,
+								},
+								{ sessionId: 'web', kind: 'user' },
+							);
 				return json(res, 200, { ok: true, ...result });
 			} catch (error) {
 				return json(res, 400, { error: error instanceof Error ? error.message : String(error) });

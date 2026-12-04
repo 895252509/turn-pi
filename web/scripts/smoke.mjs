@@ -870,6 +870,8 @@ const providerCardsMock = (customEnabled = providerCustomEnabled) => {
 
 // 中枢请求的模拟模式：normal（默认）/ hang（挂着不回，验证 loading）/ bad（200 但内容坏，验证报错）。
 let hubMode = 'normal';
+/** 决策卡上的写操作（回答 / 暂不决定 / 清除）都记在这里，断言发出去的是哪一种。 */
+const decisionCalls = [];
 let hubRelease = null;
 let hubPending = null;
 
@@ -1268,23 +1270,48 @@ globalThis.fetch = async (url, options = {}) => {
 					approvalPending: false,
 				},
 			],
-			decisions: [1, 2, 3].map((index) => ({
-				// 同一批 3 题全 pending（清单 #14）：页面只能诚实地说「全部待答」。
-				id: `d-mock-${index}`,
-				batchId: 'batch-mock-1',
-				to: 'user',
-				question: `第 ${index} 题：选哪个？`,
-				options: [
-					{ id: 'a', label: `选项 A${index}` },
-					{ id: 'b', label: `选项 B${index}` },
-				],
-				multi: false,
-				status: 'pending',
-				from: { taskId: 't-mock-2', agent: 'agent-ci', sessionId: 'sess-2' },
-				path: [],
-				createdAt: now - 300_000,
-				waitedMs: 300_000,
-			})),
+			decisions: [
+				...[1, 2, 3].map((index) => ({
+					// 同一批 3 题全 pending（清单 #14）：页面只能诚实地说「全部待答」。
+					// 这批**没有** clear 字段（旧后端 / 活着的卡）：卡片上不许出现清除按钮。
+					id: `d-mock-${index}`,
+					batchId: 'batch-mock-1',
+					to: 'user',
+					question: `第 ${index} 题：选哪个？`,
+					options: [
+						{ id: 'a', label: `选项 A${index}` },
+						{ id: 'b', label: `选项 B${index}` },
+					],
+					multi: false,
+					status: 'pending',
+					from: { taskId: 't-mock-2', agent: 'agent-ci', sessionId: 'sess-2' },
+					path: [],
+					createdAt: now - 300_000,
+					waitedMs: 300_000,
+				})),
+				{
+					// 孤儿请求（A）：请求方任务已结束 → 服务端判成可清除。
+					id: 'd-mock-clear',
+					batchId: 'batch-mock-clear',
+					to: 'user',
+					question: '孤儿问题：要不要清理旧分支？',
+					options: [{ id: 'a', label: '清理' }],
+					multi: false,
+					status: 'pending',
+					from: { taskId: 't-mock-3', agent: 'agent-ci', sessionId: 'sess-3' },
+					path: [],
+					createdAt: now - 4 * 86_400_000,
+					waitedMs: 4 * 86_400_000,
+					clear: {
+						eligible: true,
+						cause: 'task-ended',
+						summary: '已清除 · 未回答 · 请求方已结束',
+						reason: '请求方任务 t-mock-3 已结束（done）',
+						taskStatus: 'done',
+						sessionAlive: true,
+					},
+				},
+			],
 			plans: [
 				{
 					id: 'p-mock-1',
@@ -1387,6 +1414,10 @@ globalThis.fetch = async (url, options = {}) => {
 		}
 		if (hubMode === 'bad') return new Response('<html>proxy error</html>', { status: 200 });
 		return json(body);
+	}
+	if (path === '/api/hub/decision' && method === 'POST') {
+		decisionCalls.push(body);
+		return json({ ok: true });
 	}
 	if (path === '/api/sessions')
 		return json([
@@ -3203,6 +3234,51 @@ assert(text('#module-hub').includes('父会话还有 1 条未读消息'), '未�
 // 清单 #14：不写恒为 0 的「已答 x/N」。
 assert(text('#module-hub').includes('3 题 · 全部待答'), '多题批次说「全部待答」而不是「0/3 已答」');
 assert(!text('#module-hub').includes('已答'), '不再出现「x/N 已答」这种恒为 0 的数字');
+// A 反向断言：活着的 pending 不显示清除按钮（只能回答或转交）。
+const liveCard = [...document.querySelectorAll('#module-hub .hub-decision')].find((card) =>
+	card.textContent.includes('第 1 题'),
+);
+assert(liveCard !== null, '活着的那一批决策还在');
+assert(liveCard.querySelector('.hub-decision-clear') === null, '活着的 pending 不显示清除按钮（只能回答或转交）');
+assert(
+	[...liveCard.querySelectorAll('button')].every((button) => !button.textContent.trim().startsWith('清除')),
+	'活着的 pending 连「清除」文案都不该有',
+);
+// A：可清除的卡（服务端 clear.eligible）有入口；点了走 clear:true，并收起成一行留痕。
+const clearCard = [...document.querySelectorAll('#module-hub .hub-decision')].find((card) =>
+	card.textContent.includes('孤儿问题'),
+);
+assert(clearCard !== null, '可清除的孤儿卡要出现');
+const clearButton = [...clearCard.querySelectorAll('.hub-decision-clear button')].find((button) =>
+	button.textContent.includes('清除'),
+);
+assert(clearButton !== undefined, '可清除的卡有清除入口');
+clearButton.click();
+await waitFor('清除请求', () => decisionCalls.some((call) => call?.clear === true));
+assert(
+	decisionCalls.some((call) => call?.id === 'd-mock-clear' && call?.clear === true),
+	'清除发的是 { id, clear: true }，不是 defer / answer',
+);
+await waitFor('清除后的摘要', () => text('#module-hub').includes('已清除 · 未回答 · 请求方已结束'));
+assert(text('#module-hub').includes('已清除 1 题 · 未回答'), '批次 footer 说清「已清除 1 题 · 未回答」');
+// C：语义色类别。颜色只是第二信号 —— 文字在上面几条里已经单独断言过了。
+assert(
+	$('#module-hub .hub-plan.status-active .hub-status.hub-tone-accent') !== null,
+	'active 计划状态用强调色类别（hub-tone-accent）',
+);
+const factLine = [...document.querySelectorAll('#module-hub .hub-plan-step-layer')].find((layer) =>
+	layer.textContent.includes('已结算 · 完成 1 / 取消 1'),
+);
+assert(factLine !== undefined, '事实层那一行还在');
+assert(
+	factLine.querySelector('.hub-tone-warn') !== null,
+	'有取消的结算事实行染橙（异常先于正常，不许整行绿）',
+);
+const pendingJudgement = [...document.querySelectorAll('#module-hub .hub-plan-step-acceptance')].find((pill) =>
+	pill.textContent.includes('未判断'),
+);
+assert(pendingJudgement !== undefined, '判断层有「未判断」这一格');
+assert(!/hub-tone-/.test(pendingJudgement.className), 'pending 不上色（不挂 hub-tone-*）');
 // 首屏 loading（清单 #8）：/api/hub 挂着不返回时，页面必须说「正在读取」，不许说「还没有任务」。
 hubMode = 'hang';
 $('.rail-nav-btn[data-module="chat"]').click();
