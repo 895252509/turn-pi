@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, GitBranch, Plus, Search, ShieldAlert, X } from 'lucide-react';
 import { storage } from '@/lib/api';
+import { archiveBlockedHint } from '@/lib/hub-status';
 import type { SessionSummary } from '@/lib/types';
 import { useStore } from '@/lib/store';
 
@@ -57,6 +58,7 @@ export function SessionList({
 	const openSession = useStore((s) => s.openSession);
 	const newChatInWorkspace = useStore((s) => s.newChatInWorkspace);
 	const archiveSession = useStore((s) => s.archiveSession);
+	const runArchiveOutlet = useStore((s) => s.runArchiveOutlet);
 
 	const [showArchived, setShowArchived] = useState(false);
 	const [pending, setPending] = useState<string | null>(null);
@@ -104,6 +106,17 @@ export function SessionList({
 		}
 	}
 
+	/** 归档被拦时的出路：用户点才动作（取消 / 验收），成功后 store 里自动重试归档。 */
+	async function runOutlet(sessionIdToToggle: string, hint: { action: 'cancel' | 'accept'; taskId: string; label: string; then: 'archive' }) {
+		if (pending) return;
+		setPending(sessionIdToToggle);
+		try {
+			await runArchiveOutlet(sessionIdToToggle, hint);
+		} finally {
+			setPending(null);
+		}
+	}
+
 	function toggleGroup(groupId: string) {
 		setCollapsed((previous) => {
 			const next = new Set(previous);
@@ -117,15 +130,21 @@ export function SessionList({
 	function renderSession(item: SessionSummary, archived: boolean) {
 		const approvalPending =
 			Boolean(item.approvalPending) || (item.id === sessionId && credentialRequests.length > 0);
+		/**
+		 * 归档保护命中时的原因与出路。服务端在每条会话上直接给 `archiveBlock`（含可点出路）；
+		 * 拿不到（旧服务 / 列表还没刷新）时用本地那份 `archiveBlockedHint` 兼容。
+		 * 队列里有没有插话只有服务端知道，那一条靠 409 弹原因。
+		 */
+		const block = archived ? null : (item.archiveBlock ?? null);
+		const outlet = block?.hint ?? null;
+		const blockedHint = block?.error ?? (archived ? null : archiveBlockedHint(item));
 		const actionLabel = archived
 			? pending === item.id
 				? '恢复中…'
 				: '恢复会话'
-			: item.busy
-				? '生成中，结束再归档'
-				: pending === item.id
-					? '归档中…'
-					: '归档会话';
+			: pending === item.id
+				? '归档中…'
+				: (blockedHint ?? '归档会话');
 		return (
 			<div
 				key={item.id}
@@ -176,7 +195,7 @@ export function SessionList({
 					className="session-action"
 					title={actionLabel}
 					aria-label={actionLabel}
-					disabled={pending !== null || (!archived && Boolean(item.busy))}
+					disabled={pending !== null || Boolean(blockedHint)}
 					onClick={(event) => {
 						event.stopPropagation();
 						void runArchive(item.id, !archived);
@@ -184,6 +203,20 @@ export function SessionList({
 				>
 					{archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
 				</button>
+				{outlet ? (
+					<button
+						type="button"
+						className="session-outlet"
+						title={`${outlet.label}（完成后自动重试归档）`}
+						disabled={pending !== null}
+						onClick={(event) => {
+							event.stopPropagation();
+							void runOutlet(item.id, outlet);
+						}}
+					>
+						{outlet.label}
+					</button>
+				) : null}
 			</div>
 		);
 	}

@@ -2,6 +2,8 @@
 import type { CommandDefinition } from './registry';
 import type { ThemeMode } from '@/lib/theme';
 import { effectiveThinkingLevels } from '@/lib/thinking';
+import { archiveBlockedHint } from '@/lib/hub-status';
+import type { ChatStore } from '@/lib/store';
 import type { ModelInfo } from '@/lib/types';
 
 const THINKING_ALIASES: Record<string, string> = {
@@ -31,6 +33,12 @@ const THEME_ALIASES: Record<string, ThemeMode> = {
 
 function usage(text: string): { kind: 'error'; message: string } {
 	return { kind: 'error', message: text };
+}
+
+/** 当前会话在列表快照里的那一行：`busy` 用 store 的实时值，任务状态只能来自快照。 */
+function currentSession(state: ChatStore): { busy: boolean; taskStatus: string | null } {
+	const summary = state.sessions.find((item) => item.id === state.sessionId);
+	return { busy: state.busy, taskStatus: summary?.taskStatus ?? null };
 }
 
 export const BUILTIN_COMMANDS: readonly CommandDefinition[] = [
@@ -79,12 +87,15 @@ export const BUILTIN_COMMANDS: readonly CommandDefinition[] = [
 		description: '归档当前会话，可在「已归档」中恢复',
 		group: '会话',
 		order: 40,
-		available: (state) => Boolean(state.sessionId) && !state.busy,
+		// 归档保护：在跑、或会话挂着 running/waiting/paused 任务时不提供（与左侧列表同一个判据）。
+		available: (state) => Boolean(state.sessionId) && !archiveBlockedHint(currentSession(state)),
 		run: async (ctx) => {
-			const sessionId = ctx.getState().sessionId;
+			const state = ctx.getState();
+			const sessionId = state.sessionId;
 			if (!sessionId) return usage('当前没有可归档的会话');
-			if (ctx.getState().busy) return usage('生成中不能归档，先 /stop');
-			await ctx.getState().archiveSession(sessionId, true);
+			const blocked = archiveBlockedHint(currentSession(state));
+			if (blocked) return usage(blocked);
+			await state.archiveSession(sessionId, true);
 			return { kind: 'none' };
 		},
 	},
