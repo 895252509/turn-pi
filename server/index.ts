@@ -150,6 +150,7 @@ import { initWakeme, stopWakeme } from './engine/wakeme.ts';
 import { WEB_DIR } from './paths.ts';
 // 版本号唯一真相（清单 #20）：`/api/health` 与 MCP 客户端名字都从 package.json 派生。
 import { APP_VERSION } from './app-version.ts';
+import { healthPayload } from './health.ts';
 
 // 会话引擎：路由与 hub 共用同一个实例（S7-4d 起 registry 已搬进 engine）。
 const chats = createEngine();
@@ -402,14 +403,19 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 		}
 
 		if (req.method === 'GET' && path === '/api/health') {
-			return json(res, 200, {
-				ok: true,
-				port: PORT,
-				appVersion: APP_VERSION,
-				piVersion: PI_VERSION,
-				workspaces: listWorkspaces().length,
-				worktrees: listWorktrees().length,
-			});
+			// 清单 #18：除了探活字段，还要能回答「新代码在跑吗」——启动时刻 + pid + 启动时的代码身份。
+			// 取值全部由 `server/health.ts` 一处算（测试与运维看的是同一个对象）。
+			return json(
+				res,
+				200,
+				healthPayload({
+					port: PORT,
+					appVersion: APP_VERSION,
+					piVersion: PI_VERSION,
+					workspaces: listWorkspaces().length,
+					worktrees: listWorktrees().length,
+				}),
+			);
 		}
 
 		if (req.method === 'GET' && path === '/api/worktrees') {
