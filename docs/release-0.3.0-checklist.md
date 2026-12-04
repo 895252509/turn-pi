@@ -1,0 +1,349 @@
+# 0.3.0 发布前细节巡检清单
+
+> **这份文档说什么**：0.2.0 之后收尾（plan 重构、rev 乐观锁、暂停 / 续跑、计量 activeMs / usage、
+> gate 契约统一、blocked→spawn 解死锁、读侧 hints、假绿灯清理）之后，**还剩下的细节毛刺**。
+> 每条都带 `file:line`，都是读过那一行才写进来的；行号会漂，复核以函数名 / 命令输出为准。
+>
+> **这份文档不说什么**：不是待办、不是路线图（那是 `docs/roadmap.md`），也不重复
+> `docs/hub-known-issues.md` 的现场证据——那边记「哪里有问题」，这边只记「发布前还差哪几刀」。
+>
+> 基线：`public/main` @ `c5c8cf3`。巡检是**只读**的：没改源码、没跑 gate 全量、没重启、没动 runtime 数据。
+
+## 怎么读
+
+- **成本**：`S` = ≤30 行、单文件，看一遍就能改；`M` = 多文件或需要补回归；`L` = 要改架构或要人先定口径。
+- **重启**：`是` = 改了 `server/**`，合并后必须验进程启动时刻（见 `docs/hub-known-issues.md` 的 P12）；
+  `否` = 只改 `web/src` 或文档，但前端改完仍要在 base 里 `npm run build:web`（P11）。
+- **归属**：`0.3.0` = 发布前该做；`roadmap:②` = 等到中期②（fork/merge、合并队列、hub-clean 单树粒度）；
+  `不做` = 需要人先定口径或没有现场样本，这一版明确不碰。
+- **排序**：按「影响 × 频率 ÷ 成本」从高到低；`0.3.0` 的在前，`roadmap` / `不做` 的在后。
+- 上限 25 条，这里 23 条。凡是「理论上可能」但没在现场出现过的一律没写。
+
+## 总表
+
+| # | 维度 | 位置(file:line) | 问题 | 影响 | 成本 | 重启 | 归属 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 6 静默兜底 | `server/hub/spawn.ts:149`、`server/hub/budget.ts:73` | 计时 / 用量没测到时，两个预算维度都恒为「没超」：`usage.tokens ?? 0` 把「没测到」当 0，`activeMsOf` 也只加已结算的那一段 | 钩子没挂上（`timerAttached=false`）或会话从没给过 usage 的任务，硬预算开着也永远不会被停，而 `hub_status` 只是一行「计时未挂上」，没人被叫醒 | S | 是 | 0.3.0 |
+| 2 | 1 状态语义 | `server/hub/decisions-flow.ts:610` | `计时=` 只有三档（未知 / 已挂上 / 未挂上），把「还没起跑」「第一轮正在跑、还没结算」「老任务没这个字段」「钩子没挂上」压进同一个「未知」 | 正在跑第一轮的任务被读成故障，读者会去查一个不存在的 bug；四态（未开始 / 计时中 / 已量到 / 未挂上）分不开 | S | 是 | 0.3.0 |
+| 3 | 1 状态语义 | `server/hub/decisions-flow.ts:603`、`server/hub/task-view.ts:76` | 「活动 / 已跑」只用盘上已结算的 `activeMs`，不含当前这一轮；而预算判定用的是 `activeMsOf`（含在飞） | 同一单两个数字：跑到 40 分钟的任务显示 0m / 上一轮的旧值，预算却按 40 分钟算；`web/src/components/HubView.tsx:1067` 同病 | S | 是 | 0.3.0 |
+| 4 | 2 known issues | `server/hub/budget.ts:299` | K2 未修：`hub_budget` 只认 `running` / `exhausted`，`blocked` 报 `E_STATE` 且不给出路 | 硬预算开着时 blocked 任务既不能加时也不能续跑，只能人工改盘；默认只记账所以平时看不出来 | S | 是 | 0.3.0 |
+| 5 | 6 静默兜底 | `server/hub/task-store.ts:1010` | 重启对账把在飞的那一轮 `turnStartedAt` 直接清成 null，不标 `timerAttached=false`，也不留任何记录 | 每重启一次，`activeMs` 就少一段，界面上却仍写「已量到」；预算按时间判的任务被静默低估 | S | 是 | 0.3.0 |
+| 6 | 2 known issues | `server/hub-tools.ts:905`、`server/hub/plan-derive.ts:163` | 「今天明确没做」里的读侧缺口：`blockedStepHints` 只在步骤派生 `blocked` 时调用，同一步里既有 running 又有 exhausted / interrupted 时，running 优先 | 混合步里停住的任务一条出路都不显示；`plan-hints.ts` 里 exhausted / interrupted 的话术已经写好（`:118`、`:138`），只是没被调到 | M | 是 | 0.3.0 |
+| 7 | 6 静默兜底 | `web/src/lib/api.ts:10` | `res.json().catch(() => ({}))`：解析失败当成空对象，`res.ok` 为真就照常返回 | 200 但内容坏了（代理错误页 / 被截断）时页面拿到 `{}`，中枢整页变成「还没有任务」，没有任何错误提示 | S | 否 | 0.3.0 |
+| 8 | 5 空状态 | `web/src/components/HubView.tsx:489`、`web/src/lib/api.ts:4` | 首屏没有 loading 态：`snapshot` 还是 null 时 `tasks` 就是 `[]`，直接渲染 `:1117` 的「还没有任务」；`api()` 的 `fetch` 也没有超时 | 首次请求没回来（或永远不回来）时，页面看起来像「一单都没有」，用户不会去刷新；同仓的 `JobSettings.tsx:204` 已有 loading / 空 / 错误三态可抄 | S | 否 | 0.3.0 |
+| 9 | 5 空状态 | `server/index.ts:1290`、`server/index.ts:1310`、`web/src/components/HubView.tsx:1045` | `/api/hub` 只给最近 50 单、20 个计划，响应里没有「被截断了 / 一共多少」，前端把 `tasks.length` 当总数显示 | 部署态本次只读计数 224 个任务、89 个计划，页面却写「50 条 / 20 个计划」，老任务和老计划静默消失 | M | 是 | 0.3.0 |
+| 10 | 3 契约漂移 | `server/hub/task-view.ts:26` | `/api/hub` 下发 `waitingOn`（在等谁、为什么停），前端 `HubTask` 里没有这个字段（`web/src/components/HubView.tsx:11-42`） | 中枢页看不出「等决定」在等谁；只有 `hub_status` 的文字版有，人与模型看到的不是同一份事实 | S | 否 | 0.3.0 |
+| 11 | 3 契约漂移 | `web/src/components/HubView.tsx:256` | 前端 `STATUS_LABELS` 只有 11 个状态，服务端有 12 个（`server/hub/task-store.ts:29` 的 `paused` 缺） | 冻结中的班次在页面上直接显示英文 `paused`，没有「已暂停」这类中文标签，也没有恢复入口 | S | 否 | 0.3.0 |
+| 12 | 1 状态语义 | `web/src/components/HubView.tsx:342` | `elapsed()` 只扣已累计的 `pausedMs`，不扣「正在冻结」的 `pausedAt`；服务端摘要用的是 `pausedMs + (now - pausedAt)`（`server/hub/spawn.ts:943`） | 冻结期间「耗时」继续涨，暂停越久数字越离谱——两处各算一套暂停口径 | S | 否 | 0.3.0 |
+| 13 | 1 状态语义 | `web/src/components/HubView.tsx:551`、`web/src/components/HubView.tsx:493` | 收件箱徽标数的是「未读消息条数」（`server/hub/inbox.ts:264`），列表列的却是「审批 + 所有有 outcome 的任务」，且任务一旦有 outcome 就永不离开 | 徽标写 3、列表里找不到那 3 条；收件箱既不能按消息看，也不能标已读 | S | 否 | 0.3.0 |
+| 14 | 3 契约漂移 | `web/src/components/HubView.tsx:638`、`server/index.ts:1309` | 前端算「已答 x/N」，但 `/api/hub` 只返回 `status: 'pending'` 的决策 | `answeredCount` 恒为 0；多题批次答掉一题后分母还会缩水，「已答」这个信息在页面上永远是错的 | S | 否 | 0.3.0 |
+| 15 | 4 错误信息 | `server/hub/spawn.ts:283`、`server/hub/plan-store.ts:1583`、`server/hub/spawn.ts:699` | 闸门类错误只说「不行」：步骤已终态、计划已关闭、未知岗位、`maxActive=0` 都不给下一步；同一文件的 `:268` 和 `:98` 已经给了出路 | 模型收到这类报文只能自己猜（或白试一轮）：该开新计划、该 `hub_roster`、还是该改卡 | S | 是 | 0.3.0 |
+| 16 | 6 静默兜底 | `server/hub/closing.ts:202` | `probeEvidenceFile` 把任何 `stat` 失败都报成「不存在」（EACCES / ENOTDIR 也算），与 `docs/gate.md:27` 的规矩 2 相反 | 证据机检把「读不了」说成「文件不存在」，主脑按这句话去猜是哪个根路径写错——正是这段代码注释里说的那种白跑一轮 | S | 是 | 0.3.0 |
+| 17 | 6 静默兜底 | `server/hub/auto-sync.ts:165`、`server/hub/auto-sync.ts:70` | `rev-list` 失败 `.catch(() => '0')`，`behind` 变 0，于是判成「未落后上游，无需同步」 | git 真出错时自动同步静默停摆，日志还写着「已是最新」——服务跑着旧代码而没人知道（与 P12 同一类假信号） | S | 是 | 0.3.0 |
+| 18 | 2 known issues | `server/index.ts:412` | K10 的读侧缺口：`/api/health` 只有 `ok / port / appVersion / piVersion`，没有进程启动时刻或代码版本 | 「合并了、health 200」仍不能证明新代码在跑；每次合并都要人工 `ss` + `ps -o lstart`（P12） | S | 是 | 0.3.0 |
+| 19 | 2 known issues | `docs/hub-known-issues.md:86` | K26 仍写「smoke 仍量不到（未修）」，但 `web/scripts/mobile-smoke.mjs:72` 已经是 `chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] })`，`grep -rn ignoreDefaultArgs web/scripts` 有 2 处命中（行内自引的 `:44` 也漂了） | 发布说明会照着旧结论写「这一维没守」；实际已有断言，属于文档比代码旧 | S | 否 | 0.3.0 |
+| 20 | 3 契约漂移 | `server/mcp.ts:437`、`package.json:3` | 版本号两处真相：`package.json` 是 `0.2.0`，MCP 客户端名字里硬编码 `'0.2.0'`，`/api/health` 的 `appVersion` 取自前者 | 发版改一处不会同步另一处；用 `appVersion` 判断「部署的是不是新版」也不可靠 | S | 是 | 0.3.0 |
+| 21 | 2 known issues | `server/hub/spawn.ts:77`、`server/hub/spawn.ts:685` | K17 / K18 仍未实现：单卡恒 1（`PER_CARD_CAP = 1`）、`fork.from` 只允许 `base`，没有 fork 深度限制、没有 `retired`、没有合并回父卡 | 需要真并行时只有「换卡」或 `queue:true` 两条路；第三条出路（fork 临时卡）是设计上有、实现上没有 | L | 是 | roadmap:② |
+| 22 | 2 known issues | `scripts/hub-clean.mjs:140`、`server/index.ts:1743` | P6 巡检与「单树粒度」都没做：ticker 只有四个 job + 独立的 `worktree-gc`（默认 `dryRun`），`hub-clean` 只有 `--plan` / `--workspace` 两种模式 | 计划 done 之后还挂着的树没人扫、没人提醒；L1 那种「既无 planId 也无 taskId」的树两头都不在射程里 | M | 是 | roadmap:② |
+| 23 | 2 known issues | `server/hub/metrics.ts:130` | K1（班次没有轮次上限）与 K4（暂停 / 恢复没有上限）都还没修，`grep -rn resumeCount server/hub` 0 命中 | K1 是成本最大的一条，但阈值（「同类失败 ≥2 次或调用 >N 次」）要人先定；K4 至今没有现场样本 | L | 是 | 不做 |
+
+## 逐条详述
+
+### 1. 预算在「没测到」时静默放行（维度 6）
+
+`isTaskOverBudget`（`server/hub/spawn.ts:149`）写的是 `(task.usage.tokens ?? 0) + extraTokens > maxTokens`：`tokens` 为 `null`（这一单没有可信数字）时按 0 算，于是「没测到」被读成「一 token 没花」。
+时间维度同一形态：`budgetOverrun` 的 `activeMs` 来自 `activeMsOf`（`server/hub/budget.ts:72`），而 `activeMsOf` 只加「已结算 + 当前轮」，钩子没挂上时两者都是 0。
+
+为什么算毛刺而不是设计：同一份代码在别的维度上已经明确不许这样——`usage.ts:76` 的 `unknownUsage` 注释就是「**不要**在这里填 0」，`metrics.ts:355` 也写了「`activeMs = 0` 是没测到，不进均值」。偏偏**判定侧**把它当 0 用了，于是「记账不可信」这件事只影响展示，不影响刹车。
+
+建议：把 `timerAttached === false` 或 `usage.tokens == null` 当成「预算不可评估」的显式状态——要么按墙钟兜底，要么落一条 `blocked` / 收件箱提示（机器可读的 `code`），别让任务在无预算状态下无限跑。
+
+证据：`server/hub/spawn.ts:149`、`server/hub/budget.ts:72`、`server/hub/budget.ts:73`、`server/hub/task-store.ts:970`（`markTimerUnhooked`）、`server/hub/usage.ts:76`。
+
+### 2. `计时=` 把四态压成三档（维度 1）
+
+`server/hub/decisions-flow.ts:610` 的渲染是：
+
+```
+计时=${task.timerAttached === null ? '未知' : task.timerAttached ? '已挂上' : '未挂上'}
+```
+
+而 `timerAttached` 的取值含义（`server/hub/task-store.ts:199`）是：`true` = 至少结算过一轮；`false` = 钩子没挂上（0 是没测到）；`null` = 老任务不知道。新建任务就写 `null`（`task-store.ts:741`），第一轮没结算前一直是 `null`，老任务也是 `null`。
+
+于是三类完全不同的现场共用一个「未知」：**还没起跑**、**第一轮正在跑**、**老任务**。读者会把它当成故障（而这恰恰是新任务最常见的形态）。顺带：列表模式（`detail=false`）下 `:603` 的 `else if (task.activeMs)` 为假，整行连计时都不出现，于是「未开始」和「0 秒」也分不开。
+
+建议：渲染从「四个事实」派生四档——`turnStartedAt` 非 null → 「计时中」；`timerAttached === true` → 「已量到（N 轮）」；`timerAttached === false` → 「未挂上」；否则（从未起跑且无历史）→ 「未开始」。`null` 只留给真正读不出来的老任务，并且文案要写「旧任务没记」。
+
+证据：`server/hub/decisions-flow.ts:610`、`server/hub/task-store.ts:199`、`server/hub/task-store.ts:741`。
+
+### 3. 「活动 / 已跑」只算已结算的那一段（维度 1）
+
+`renderStatus`（`server/hub/decisions-flow.ts:603`）用 `task.activeMs`，`TaskView`（`server/hub/task-view.ts:76`）也直接下发 `task.activeMs ?? 0`。而 `activeMs` 的定义是**已结算**累计（`task-store.ts:194` 的注释，`settleTurn` 才并入），当前这一轮记在 `turnStartedAt` 里。
+
+同一单的两个数字因此对不上：预算判定用 `activeMsOf`（`server/hub/budget.ts:72`、`server/hub/spawn.ts:143`，含在飞），展示用 `activeMs`（不含在飞）。一个任务跑到第 40 分钟、还没结算过，展示侧就是 0 或上一轮的旧值，而 60 分钟会真的触发 `exhausted`。前端 `web/src/components/HubView.tsx:1061` 的 `task.activeMs ?` 同病（0 时干脆不显示）。
+
+建议：展示侧也走 `activeMsOf(task, now)`（一处派生，两个视图共用），并把「<1m」显示成秒而不是四舍五入成 `0m`。
+
+证据：`server/hub/decisions-flow.ts:603`、`server/hub/task-view.ts:76`、`server/hub/budget.ts:72`、`server/hub/task-store.ts:922`（`activeMsOf`）。
+
+### 4. K2：`blocked` 任务没有加预算的通道（维度 2，known issues 未修）
+
+`server/hub/budget.ts:299` 抛的是 `E_STATE 任务在 blocked，只有 running / exhausted 能调预算`。而 blocked 恰恰是「停下了、要继续得先有额度」的那一档：开着 `PI_HUB_BUDGET_ENFORCE` 时，`hub_send` 会被 `E_BUDGET` 拦住，`hub_budget` 又被上面这条拦，于是只剩人工改盘。
+
+判：**0.3.0 该修**（成本 S）。范围只到「让 `hub_budget` 接受 blocked，并在回执里写清它把任务拉回了 running」，不动预算语义本体。注意默认 `PI_HUB_BUDGET_ENFORCE` 未开，所以这条只记账不改行为，回归里要显式打开开关造现场。
+
+证据：`server/hub/budget.ts:299`、`server/hub/spawn.ts:149`（软预算拦 `hub_send`）、`docs/hub-known-issues.md:61`（K2 原文）。
+
+### 5. 重启那一刀丢了时长，却仍写「已量到」（维度 6）
+
+`reconcileTasks`（`server/hub/task-store.ts:1010`）对在飞的一轮只做 `patchTask({ turnStartedAt: null })`，注释解释了为什么不能保留（否则停机时间会被算成在干活），但**没有第二个动作**：既不记「这一段丢了」，也不把 `timerAttached` 标成不可信。
+
+后果：`hub_status` 继续显示「活动 Nm」并带「计时=已挂上」，而 N 少算了被打断的那一整轮；按时间预算判的任务因此被低估。这条和 K12 的自动续跑是同一处代码路径，续跑会重新记账，但**丢掉的那一段永远补不回来，也没人知道**。
+
+建议：这一支里同时写 `timerAttached: false`（或者新增一个「已丢一段」的标记 + history 条目），让展示侧说「这段没算清」。
+
+证据：`server/hub/task-store.ts:1010`、`server/hub/task-store.ts:961`（`endTurn` 才把 `timerAttached` 记 true）、`server/hub/decisions-flow.ts:602`（「计时未挂上」的唯一出口）。
+
+### 6. 混合步（running + exhausted）没有读侧出路（维度 2，「今天明确没做」表）
+
+`server/hub-tools.ts:905` 只在 `effective.status === 'blocked'` 时才调 `blockedStepHints`；`deriveStepStatus`（`server/hub/plan-derive.ts:163`）先判 running，所以「同一步绑了两个任务：一个还在跑、一个已经 exhausted / interrupted」时该步派生 running，提示一条都不出。
+
+而话术已经写好了：`plan-hints.ts:118` 的 `interrupted` 分支（`hub_send` 续跑 / 等自动续跑，还会区分末条 history 是不是 `process-restart`）、`:138` 的 `exhausted` 分支（先 `hub_budget` 再 `hub_send`，交过卷的直接 `hub_accept`）。缺的只是**入口**。
+
+判：**0.3.0 该修**（成本 M，要补断言）。修法是给 `hub_plan read` 加一个「停住的步骤」小节：不依赖派生状态，而是扫 `taskStatusMap` 里落在 `STOPPED`（`plan-derive.ts:45`）的任务，逐个走 `actionFor`。别顺手改 `deriveStepStatus` 的语义（那会动派生口径，得单独决定）。
+
+证据：`server/hub-tools.ts:905`、`server/hub/plan-derive.ts:163`、`server/hub/plan-derive.ts:45`、`server/hub/plan-hints.ts:118`、`server/hub/plan-hints.ts:138`。
+
+### 7. 响应体解析失败被当成空对象（维度 6）
+
+`web/src/lib/api.ts:10` 是 `const data = await res.json().catch(() => ({}));`，紧接着 `if (!res.ok) throw`。也就是说：状态码 200、内容却不是 JSON（反代错误页、被截断的响应、旧的 dist 命中不存在的接口）时，调用方拿到的是 `{}` 并且**类型断言成 `T`**。
+
+中枢页的第一跳就是 `api<HubSnapshot>('/api/hub')`，拿到 `{}` 后所有 `?? []` 都变空，页面显示「还没有任务」；`setError(null)` 还会把之前记住的错误清掉。
+
+建议：解析失败按失败处理（抛 `new Error('响应不是 JSON：…')`），只有 `204` 之类确实没有 body 的才允许空。
+
+证据：`web/src/lib/api.ts:10`、`web/src/components/HubView.tsx:444`（`api<HubSnapshot>`）与 `:447`（`setError(null)`）。
+
+### 8. 首屏没有 loading 态，请求也没有超时（维度 5）
+
+`HubView` 的 `snapshot` 初值是 `null`（`web/src/components/HubView.tsx:430`），渲染时 `snapshot?.tasks ?? []`（`:489`），于是第一帧就是 `tasks.length === 0` → 渲染 `:1117` 的空状态「还没有任务。在主脑对话里让它派活，这里就会出现。」；计划 / 团队同样（`:1038`、`:1147`）。`error` 只在 `catch` 里设置（`:448`），请求**挂着不返回**时什么都不会发生。
+
+这不是风格问题：同一仓库里 `JobSettings.tsx` 已经写了三态——`:204` 的「正在读取任务状态…」、`:205` 的空列表、`:197` 的错误块；`skills.ts:156` / `mcp.ts:121` 的 store 也有 `loading` + `error`。中枢页是唯一一个把「还没加载」画成「没有数据」的页面。
+
+建议：`api()` 加 `AbortSignal.timeout`（或在 `refresh` 里加），`HubView` 用 `snapshot === null && !error` 判 loading，文案别和空状态共用。
+
+证据：`web/src/components/HubView.tsx:489`、`web/src/components/HubView.tsx:1117`、`web/src/lib/api.ts:4`、`web/src/components/JobSettings.tsx:204`。
+
+### 9. 列表被截断，却报成总数（维度 5）
+
+`/api/hub` 给的是 `listTasks({ limit: 50 })`（`server/index.ts:1290`）和 `listPlanViews({ limit: 20 })`（`:1310`），响应里没有 `total` / `truncated` 字段；前端把 `tasks.length` 直接当总数渲染（`web/src/components/HubView.tsx:1045` 的 `{tasks.length} 条`、`:775` 的 `{plans.length} 个计划`）。
+
+部署态本次只读计数是 224 个任务 JSON、89 个计划（数量随班次增长），于是页面写「50 条 / 20 个计划」，剩下的既看不见也没有「还有更多」。收件箱的 `reported` 列表也来自同一批 50 单（`HubView.tsx:493`），老结果因此彻底消失。
+
+建议：响应加 `{ total, truncated }`（或 `hasMore`），前端在标题旁写「50 / 223 条（最近 50）」。别动默认 limit——把 223 单一次吐给浏览器是另一个问题。
+
+证据：`server/index.ts:1290`、`server/index.ts:1310`、`web/src/components/HubView.tsx:1045`、`web/src/components/HubView.tsx:493`。
+
+### 10. 服务端下发 `waitingOn`，前端从不消费（维度 3）
+
+`TaskView`（`server/hub/task-view.ts:26`）明确下发 `waitingOn: TaskWaitingOn | null`（在等谁、为什么停），`hub_status` 的文字版据此渲染「等审批 / 等用户决策 / 等预算」（`decisions-flow.ts:598`）；但 `HubView` 的 `HubTask` 接口（`web/src/components/HubView.tsx:11-42`）根本没有这个字段，`grep -rn waitingOn web/src` 0 命中。
+
+影响：中枢页上「等决定」的任务看不出在等谁、等了多久；人看到的是半个事实，模型看到的是全的。
+
+建议：`HubTask` 加 `waitingOn`，任务行渲染一个「等 X」标签（`waitingWho()` 的中文话术可以照搬，或者抽到共享处）。
+
+证据：`server/hub/task-view.ts:26`、`server/hub/decisions-flow.ts:598`、`web/src/components/HubView.tsx:11`。
+
+### 11. `paused` 在前端没有标签（维度 3）
+
+服务端 `TaskStatus` 有 12 个值（`server/hub/task-store.ts:21-41`，含 `paused`），前端 `STATUS_LABELS`（`web/src/components/HubView.tsx:256-269`）只有 11 个，缺 `paused`，渲染时走 `STATUS_LABELS[task.status] ?? task.status` 的兜底，页面上直接出现英文 `paused`。
+
+0.3.0 主打暂停 / 续跑，用户第一次冻结班次就会看到这个。顺带：任务行也没有恢复（`hub_send`）入口——`:1090` 的「续跑」只对 `interrupted` / `blocked` 出现，`paused` 不在列。
+
+证据：`server/hub/task-store.ts:29`、`web/src/components/HubView.tsx:256`、`web/src/components/HubView.tsx:1078`。
+
+### 12. 冻结期间「耗时」继续涨（维度 1）
+
+`web/src/components/HubView.tsx:342`：`const ms = Math.max(0, ended - started - (task.pausedMs ?? 0));`。`pausedMs` 只在**恢复时**累加（`server/hub/spawn.ts:943` 的那一套口径），正在冻结的那一段记在 `pausedAt` 里、还没进 `pausedMs`。
+
+于是冻结 2 小时的班次在页面上显示「已跑 2h+」，而服务端的恢复摘要用的是 `pausedMs + (now - pausedAt)`——同一概念两套算法。服务端已经把 `pausedAt` 下发（`server/hub/task-view.ts:80`），前端接口里没有它（`HubView.tsx:30` 只有 `pausedMs`）。
+
+建议：前端按 `pausedMs + (pausedAt ? Date.now() - pausedAt : 0)` 扣；更彻底的解法是服务端直接下发 `activeMsOf` + `elapsedMs`，别让每个消费方各算一遍（与第 3 条合并做最省）。
+
+证据：`web/src/components/HubView.tsx:342`、`server/hub/spawn.ts:943`、`server/hub/task-view.ts:80`。
+
+### 13. 收件箱徽标与列表不是同一件事（维度 1）
+
+`unread` 来自 `countInbox()`（`server/index.ts:1306` → `server/hub/inbox.ts:264`），统计的是**未读消息条数**；而「收件箱」页里列的两块是审批（`HubView.tsx:557`）和 `tasks.filter((task) => task.outcome)`（`:493`，即所有交过卷的任务，含 `done` / `failed`）。徽标写的是 `unread + approvals.length`（`:551`），列表里根本没有消息。
+
+两个具体后果：① 徽标 3、列表 0 条时用户找不到那 3 条（`server/hub/inbox.ts:155` 的 `peekInbox` 已有，但只被 `server/engine/wire.ts:48` 用来注入唤醒文案，没有任何 HTTP 出口）；② 已交卷的任务永远不会离开这个列表，久了就是一坨历史。
+
+建议（0.3.0 只做便宜的那半）：要么把徽标改成「N 条未读消息（在父会话里读）」，别放在「收件箱」这个标题下当条目数；要么补一个只读的 `GET /api/hub/inbox` 把消息列出来（那一步是 M + 重启）。
+
+证据：`web/src/components/HubView.tsx:551`、`web/src/components/HubView.tsx:493`、`server/hub/inbox.ts:264`、`server/index.ts:1306`、`server/hub/inbox.ts:155`（`peekInbox` 无 HTTP 出口）。
+
+### 14. 「已答 x/N」永远是 0（维度 3）
+
+`web/src/components/HubView.tsx:638`：`const answeredCount = batch.length - pending.length;`，`batch` 来自 `snapshot.decisions`，而 `/api/hub` 取的是 `listDecisionViews({ status: 'pending', limit: 50 })`（`server/index.ts:1309`）——**只有 pending**。所以 `pending.length === batch.length`，`answeredCount` 恒为 0，`:648` 渲染成「N 题 · 0/N 已答」；`:657` 的 `locked`（`status !== 'pending'`）同样恒为假。
+
+部分作答是真实现场：前端「提交」是一题一条 `POST /api/hub/decision` 的循环（`HubView.tsx:747-753`），主脑侧 `hub_answer` 也可以只答其中一条；`batchReadyToResume`（`decisions-flow.ts:172`）要求**整批**都 answered / deferred 才 resume，所以中途失败一次，该批次就会以「N-1 题 · 0/N-1 已答」重新出现——分母缩水、已答信息丢失。连带 `HubView.tsx:717` 那句「已提交的部分不会被重复发送」也永远不会出现（条件是 `answeredCount &&`）。
+
+建议：0.3.0 只做诚实版——只有 pending 时别说「已答」；要真显示已答，得让服务端把整批（含已答）一起返回。
+
+证据：`web/src/components/HubView.tsx:638`、`web/src/components/HubView.tsx:648`、`server/index.ts:1309`。
+
+### 15. 闸门类错误只说「不行」（维度 4）
+
+做得好的样本就在同一个文件里：`server/hub/spawn.ts:268`（「计划已是终态……要接着干请新开计划」）、`:98` 的 `agentBusyMessage`（fork / `queue:true` / `hub_roster` 三条出路）。没对齐的有四处：
+
+- `server/hub/spawn.ts:283`「步骤 X 已经是 done，不能再派任务」——不说该派到哪、也不说重开要 `dropStep` + reason；
+- `server/hub/plan-store.ts:1583`「计划已关闭；关闭后一律只读」——不说新计划 + `supersedes` 这条路；
+- `server/hub/spawn.ts:699`「未知岗位：X」——不说先 `hub_roster` 看有哪些卡；
+- `server/hub/spawn.ts:705`「maxActive=0，不能开班」——不说这是卡的配置、该找谁改。
+
+成本 S（四句文案），影响是真实的：模型收到这类报文只能猜，实跑里就是白跑一轮。回归可照 `scripts/check-hub-plan-binding.mjs` 的做法断言「报文里必须出现关键字」。
+
+证据：`server/hub/spawn.ts:283`、`server/hub/plan-store.ts:1583`、`server/hub/spawn.ts:699`、`server/hub/spawn.ts:705`、对比 `server/hub/spawn.ts:268`、`server/hub/spawn.ts:98`。
+
+### 16. 证据机检把「读不了」当「不存在」（维度 6）
+
+`server/hub/closing.ts:195-204` 的 `probeEvidenceFile`：`catch { return { state: '不存在' } }`。`stat` 的失败有两种性质完全不同的情况——`ENOENT`（真的没有）和 `EACCES` / `ENOTDIR` / `ELOOP`（读不了）。这里合并成一句「不存在」。
+
+`docs/gate.md:27` 的规矩 2 正是为这件事写的：「探到了但不能读（EACCES、ENOTDIR…）仍算 `failed`」。hub 侧的这条检查是同一种判据，却没有同样的区分。影响写在它自己的注释里（`:221`）：「文件不存在」这四个字让主脑花了一整轮去猜是哪个根错了。
+
+建议：按 `error.code` 分档，`ENOENT` → 「不存在」，其它 → 「读不了（code）」，后者在报文里点名。
+
+证据：`server/hub/closing.ts:202`、`server/hub/closing.ts:221`、`docs/gate.md:27`。
+
+### 17. 自动同步把 git 失败读成「已是最新」（维度 6）
+
+`server/hub/auto-sync.ts:165`：`const behind = Number(await git(root, ['rev-list', '--count', ...]).catch(() => '0')) || 0;`。git 报错（超时 / 仓库损坏 / 权限）时 `behind = 0`，随后 `autoSyncDecision`（`:70`）返回 `{ action: 'skip', reason: '未落后上游，无需同步' }`，日志照抄这句话。
+
+这就是「缺席 ≠ 通过」的运行时版：没测到被写成了「测到了，是 0」。它偏危险，因为自动同步是让部署态跟上 `server/**` 的唯一自动路径，静默停摆时表现和「上游确实没动」一模一样。
+
+建议：`rev-list` 失败单独成一条 `action: 'error'`（或 skip + 点名「取不到落后数：<错误>」），别复用 0。
+
+证据：`server/hub/auto-sync.ts:165`、`server/hub/auto-sync.ts:70`。
+
+### 18. K10 的读侧缺口：health 不能证明新代码在跑（维度 2）
+
+K10 的机制（`node --watch` 丢 inotify watch，改过几次的文件静默失去监听）没有便宜的根治办法，但**判断成本**是可以降的：`/api/health`（`server/index.ts:412-420`）只给 `ok / port / appVersion / piVersion / workspaces / worktrees`。
+
+今天要回答「新代码在跑吗」必须 `ss -lptnH 'sport = :44100'` + `ps -o lstart -p <pid>`（P12 的判据），这个动作每次合并都要人工做一遍，而它恰恰是可以机器回答的。
+
+建议（成本 S）：「进程启动时刻」+「启动时 HEAD 短 sha」写进 health（启动时读一次 git / 或从 build 时注入），合并后 `curl /api/health` 就能判断，不用碰进程表。别顺手去改 `--watch` 的实现（那是另一个量级）。
+
+证据：`server/index.ts:412`、`docs/hub-known-issues.md:69`（K10）、`docs/hub-known-issues.md:133`（P12）。
+
+### 19. K26 已修，文档还写「未修」（维度 2）
+
+`docs/hub-known-issues.md:86` 说「smoke 仍量不到（未修）」，并把证据指到 `web/scripts/mobile-smoke.mjs:44`。现状：`web/scripts/mobile-smoke.mjs:72` 已经是 `chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] })`，`:30` 的注释也写着「经典滚动条 lane……≤ 0 直接判失败」，`:627` 会把读数打出来。
+
+另外该行写的「没有脚本守这一条：`grep -rn 'ignoreDefaultArgs' web/scripts` 0 命中」现在也是 2 处命中；引用的 `:44` 早已漂到别的内容（现在是 `let desktopModCount = 0;`）。
+
+判：**0.3.0 只改文档**（成本 S，不重启）。这条必须改，否则发布说明会引用一条已经不成立的结论——和 K21–K25 那批「假绿灯」是同一类问题，只不过这次错在文档。
+
+证据：`docs/hub-known-issues.md:86`、`web/scripts/mobile-smoke.mjs:72`、`web/scripts/mobile-smoke.mjs:30`、`web/scripts/mobile-smoke.mjs:627`。
+
+### 20. 版本号有两处真相（维度 3）
+
+`package.json:3` 是 `"version": "0.2.0"`，`/api/health` 的 `appVersion` 取自它（`server/index.ts:151` 的 `readAppVersion()`）；`server/mcp.ts:437` 另有一处硬编码：
+
+```
+client = new McpClient({ name: 'turn-pi', version: '0.2.0', requestTimeoutMs: timeoutMs });
+```
+
+发版时改 `package.json` 不会带着它走，MCP 客户端对外报的版本会永远停在 0.2.0。这也让「用 appVersion 判断部署版本」（第 18 条）多一个坑：得先保证版本号真的会变。
+
+建议：`mcp.ts` 从 `readAppVersion()` 取，别写字面量；0.3.0 发版时两处一起核（`grep -rn "0\\.2\\.0" --include=*.ts --include=*.json .` 排除 lock 文件后应为 0 命中）。
+
+证据：`server/mcp.ts:437`、`package.json:3`、`server/index.ts:151`、`server/index.ts:416`。
+
+### 21. K17 / K18：fork/merge 生命周期未实现（维度 2 → roadmap:②）
+
+单卡恒 1 已经落地（`server/hub/spawn.ts:77` 的 `PER_CARD_CAP = 1`），卡忙报文给了三条出路（`:98`），但第 ① 条「fork 一张临时卡」在设计上有、实现上没有：`spawn.ts:685` 仍是「本步只允许从 base fork 新岗位」，没有 fork 深度限制、没有 `retired` 拦截、没有合并回父卡。
+
+判：**不在 0.3.0 做**，归 `roadmap:②`（`docs/roadmap.md` 的 ②-1 / ②-2 就是它）。判据仍是「第一次需要在同一个 plan 里并行两个 develop 步」。0.3.0 不修它的前提是：报文里已经把 `queue:true` 这条路说清（`spawn.ts:102` 已写），所以模型不会因为「以为能 fork」而白试。
+
+证据：`server/hub/spawn.ts:77`、`server/hub/spawn.ts:685`、`server/hub/spawn.ts:102`、`docs/hub-known-issues.md:75`（K17）、`docs/hub-known-issues.md:76`（K18）。
+
+### 22. P6 巡检 / `hub-clean` 单树粒度（维度 2 → roadmap:②）
+
+ticker 现在固定四个 job：决策过期、决策 aging、任务 aging、工作区自动同步（`server/index.ts:1743-1753`），外加单独注册的 `worktree-gc`（`:1754`，`defaultDryRun: true` 在 `server/worktree-gc.ts:106`）。没有任何 job 去扫「计划已 done、名下的树还是 ready」这种残留（K16 候选③）。
+
+`scripts/hub-clean.mjs` 也只有两种模式：`--workspace` 或 `--plan`，缺一个就报错（`:140`）。「既无 planId 也无 taskId」的树（L1 的 `wt_59e5efda`）两头都不在射程里。
+
+判：**不在 0.3.0 做**，归 `roadmap:②`（roadmap 的 ②-0b-2 就是「hub-clean 单树粒度」）。理由：它和 fork/merge 的清理路径绑在一起，先做单树粒度再谈自动巡检，否则要写两遍。
+
+证据：`scripts/hub-clean.mjs:140`、`server/index.ts:1743`、`server/index.ts:1754`、`server/worktree-gc.ts:106`。
+
+### 23. K1 / K4：需要人先定阈值（维度 2 → 不做）
+
+K1（班次没有轮次上限）是 known issues 里「影响最大的一条」，但它的修法（「同类失败 ≥2 次或调用 >N 次就停下来报」）本质是**产品阈值**，而且要改引擎侧；轮数唯一可量的字段是 `MetricRow.calls`（`server/hub/metrics.ts:130`）。K4（暂停 / 恢复反复打转没有熔断）至今 `grep -rn "resumeCount" server/hub` 0 命中、也没有现场样本，属于「未验证」。
+
+判：**0.3.0 不做**。理由不是「不重要」，而是这两条都要人先给口径（阈值取多少、超了是拒绝恢复还是转 blocked），代码侧再动只是把猜测写死。真要低成本缓解，可以在 `hub_status` 里把 `usage.calls` 一起显示出来（现在只显示 tokens），让主脑自己看得见轮数——那是一条 S 的读侧改动，不属于这条。
+
+证据：`server/hub/metrics.ts:130`、`docs/hub-known-issues.md:60`（K1）、`docs/hub-known-issues.md:63`（K4）。
+
+## 检查了但没发现问题的维度
+
+这一节是为了让「巡检真的做了」可以核对：写清扫了什么、为什么判没问题。没扫到的地方不在这里假装扫过。
+
+### 计量口径（`server/hub/usage.ts` 全文 + 三个数据源）
+
+`usageSnapshot()` / `unknownUsage()` / `breakdownSnapshot()` / `aggregateUsage()` 逐个读过：`total` 为 null 时四项一律 null，明细四项之和不等于 `total` 时整组降级为 null，聚合只加同一来源（`:204` 的 `known` 过滤掉了没测到的），`renderUsageGroup` 还把「未测到几单」写出来。K20 那套规矩在**展示侧**是守住的；第 1 条是唯一漏到判定侧的缺口（`isTaskOverBudget` 与 `usage.ts` 不共享判据）。
+
+### 状态机与迁移（`server/hub/task-store.ts`）
+
+`TASK_TRANSITIONS`（`:369` 的报错文本会列出允许的目标）、`occupiesSlot` / `isLive` 的口径注释（`:329-335`）、`settleTurn` / `endTurn` / `activeMsOf` 三个时间函数的幂等性（重复 `endTurn` 返回 false 而不是写 0）、`patchTask` 不许改 `id/status/createdAt`——都没发现语义冲突。第 3 / 5 条是**读侧**没跟上，不是状态机本身的问题。
+
+### gate 契约（`scripts/lib/gate.mjs` + 三个被 K22–K25 改过的脚本）
+
+`GATE_STATUSES` 校验（`gate.mjs:79`：「status 缺失或非法 → 不许默认 passed」）、`check-agent-card` 的 `probeDir` 只把 `ENOENT` 当缺席（`check-agent-card.mjs:77`）、`check-e2e` 的跳闸门在 spawn 之前且只认 `PI_GATE_SKIP_E2E=1`（`check-e2e.mjs:35`）——三条规矩与新代码对得上；`check-network.mjs:119` 那处 `docker CLI 不可用 → skipped` 走的是「运行时探依赖 + reason 点名」这条合法路径，不是 blanket skip。`grep -rn "status: 'skipped'" scripts` 的命中里，真正会上报的是 `check-agent-card` / `check-e2e` / `check-network` 三个（其余是注释、夹具和自检脚本的反向断言），三个都在探针之后。
+
+### 暂停 / 续跑（`server/hub/spawn.ts` 的 pause / resume 分支）
+
+`paused` 不占串行写槽（K7）、恢复前现查 `serialWriter` 并报 `E_WORKSPACE_BUSY`（`:933-940`，这条报文给出了「等它结束 / 抢写」两条路）、恢复时 `pausedMs` 按 `+ (now - pausedAt)` 累加（`:943`）、离开 `paused` 但不回 `running`（取消 / 判死 / 重启打断）时也会把冻结段并进去（`server/hub/task-store.ts:874`，K9 的落点）——服务端口径自洽。第 12 条是前端没跟上，第 11 条是标签漏了一个。
+
+### 其余前端模块的空 / loading / 错误三态
+
+抽查了 `JobSettings.tsx`（`:197` 错误块、`:204` 加载中、`:205` 空列表）、`skills.ts`（`:156` loading / `:161` error）、`mcp.ts`（`:121` 起同一套）、`SkillsView` / `McpView` / `AgentsView` / `GitRepoView` 的空状态文案——这几处都有明示。**中枢页（`HubView`）是唯一把「还没加载」画成「没有数据」的页面**，所以第 8 条只列它。
+
+### 决策 / 收件箱的后端
+
+`decisions-flow.ts` 的 `expireDecisions` / `batchReadyToResume` / `status !== 'waiting'` 守卫（`:266`）、`inbox.ts` 的 `id` 去重与 `seq` 单调（v1 旧行归一化不重写文件）、`drainInbox` 的「排空后失败要写回」（`restoreInbox`）都读过，没发现会吞掉消息的分支。第 13 / 14 条是**读侧展示**的语义错位，不是后端丢数据。
+
+### 明确不在这份清单里的东西
+
+- **需要先做 ①B（多租户 / 沙箱）才能做的**：一处都没列。凡是「路径该不该被读」「谁能看谁的会话」这类判断，属于 `docs/roadmap.md` 的 ①A / ①B，不在这里。
+- **纯风格问题**（缩进、命名偏好、注释缺失）：一处都没列。第 15 条虽然是「文案」，但列它的理由是**报文可操作性**（模型据此决定下一步），不是措辞好坏。
+- **只差实测、没有代码毛刺的**：`docs/hub-known-issues.md` 表 2 的 V2（取消级联没在真实三层现场跑过）——那是验收缺口，不是细节毛刺，随 `roadmap:②` 的真实现场一起做，不占本表条目。
+- **已知限制 / 已决定不做的**：表 3（L1–L5）、表 4（D1–D4）逐条看过，都有明确理由与决定人，不重复列（K3 的剩余部分就是 D1 的「不合并、不优化」，已定）。
+
+## 复核命令
+
+```bash
+# 总表里每条 file:line 都可以这样核（示例）
+sed -n '610p' server/hub/decisions-flow.ts
+sed -n '149p' server/hub/spawn.ts
+sed -n '1010p' server/hub/task-store.ts
+
+# 第 11 条：前端状态标签缺 paused
+grep -n "const STATUS_LABELS" -A 14 web/src/components/HubView.tsx
+grep -n "'paused'" server/hub/task-store.ts
+
+# 第 12 条：两处暂停口径
+grep -n "pausedMs" web/src/components/HubView.tsx server/hub/spawn.ts
+
+# 第 14 条：只返回 pending 的决策
+grep -n "listDecisionViews" server/index.ts
+
+# 第 17 条：rev-list 失败当 0
+grep -n "rev-list" -A 1 server/hub/auto-sync.ts
+
+# 第 19 条：K26 的现状与文档是否一致
+grep -rn "ignoreDefaultArgs" web/scripts
+
+# 第 23 条：K4 仍然没有计数
+grep -rn "resumeCount" server/hub
+```
