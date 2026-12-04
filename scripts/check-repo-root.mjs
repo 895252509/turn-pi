@@ -12,15 +12,20 @@
  *  ① `parseMountInfo` 是纯函数：认 `-` 分隔前的定长字段、解八进制转义、坏行只跳过自己；
  *  ② 挂载点 === 本模块目录 → 源路径去掉 `server` 那层就是仓库根（尾斜杠 / `.` 不影响）；
  *  ③ 嵌套挂载点（祖先 / 子孙）也能反推，且「精确挂载」与「祖先挂载」分组不同；
- *  ④ 候选顺序：PI_CODE_ROOT → 精确挂载反推 → REPO_ROOT → 祖先挂载反推 → cwd → cwd 祖先（≤3 层）；
- *     **精确挂载必须排在 REPO_ROOT 之前**，否则镜像里那份同名副本会被 `name` 检查放过去 = 没修；
+ *  ④ 候选清单：PI_CODE_ROOT / 精确挂载反推 / REPO_ROOT / 祖先挂载 / cwd / cwd 祖先都在里面且去重；
+ *     **精确挂载必须赢过 REPO_ROOT**，否则镜像里那份同名副本会被 `name` 检查放过去 = 没修；
+ *     这条按「谁被选中」验（⑩/⑪/⑫），**不按下标验**：base 里 REPO_ROOT 与挂载源是同一个路径，
+ *     去重后位置天然不同——断言下标会变成「开发树绿、base 红」的假回归；
  *  ⑤ 候选成立要 `package.json` 的 `name === "turn-pi"`：只认文件存在会读到别人的版本；
  *  ⑥ 向上查找：先遇到别的 package.json 要跳过，命中 name=turn-pi 才停；
  *  ⑦ 全失败 → `root` / `version` 都是 null + error 里列出试过的根；不许回落成
  *     `"unknown"` / `"0.0.0"` / 空串（那会让人以为测到了）；
  *  ⑧ 用 `PI_MOUNTINFO_PATH` 注入假挂载表，跑一次真实 `readAppVersion()` 走完整链路
  *     （证明「物理来源」这条路真的被读到，而不是绕回 REPO_ROOT）；
- *  ⑨ `/api/health` 把「版本从哪个根读的」吐出去。
+ *  ⑨ `/api/health` 把「版本从哪个根读的」吐出去；
+ *  ⑩ 现场（base / worktree 两种布局）解析出的根 `name === "turn-pi"`，版本等于仓库真实的 `package.json` 版本；
+ *  ⑪ 辨伪：同名旧版本的烘死副本排在候选前面也不许赢（挂载证据必须压过它）；
+ *  ⑫ `PI_CODE_ROOT` 是人的显式意图，压过挂载证据与烘死副本。
  *
  * 退出码：断言失败 → 1。
  */
@@ -147,7 +152,7 @@ try {
 		assert.deepEqual(unrelated, { exact: [], nested: [] }, '与本模块无关的挂载点不许当候选');
 	});
 
-	await ok('④ 候选顺序：PI_CODE_ROOT → 精确挂载反推 → REPO_ROOT → cwd（精确挂载必须赢过 REPO_ROOT）', () => {
+	await ok('④ 候选清单：PI_CODE_ROOT / 挂载源 / REPO_ROOT / cwd 都在里面且不重复（不断言谁排第几）', () => {
 		need(repoRoot, 'repoRootCandidates', '候选根清单');
 		assert.equal(typeof paths.REPO_ROOT, 'string', `缺少 paths.ts 的 REPO_ROOT：${paths.__error ?? ''}`);
 		const mounts = [
@@ -161,17 +166,21 @@ try {
 			moduleDir: '/app/server',
 			moduleDepth: 1,
 		});
-		assert.equal(ordered[0], '/opt/pinned-turn-pi', `PI_CODE_ROOT 必须第一：${ordered.join(' , ')}`);
-		assert.equal(ordered[1], '/workspace/turn-pi', `精确挂载点的源路径排第二（它才是在跑的代码）：${ordered.join(' , ')}`);
-		assert.ok(ordered.includes(paths.REPO_ROOT), `REPO_ROOT 仍在候选里（本地直跑靠它）：${ordered.join(' , ')}`);
-		assert.ok(ordered.indexOf(paths.REPO_ROOT) > 1, `REPO_ROOT 不许排在挂载证据之前（镜像副本会冒充真身）：${ordered.join(' , ')}`);
-		assert.ok(ordered.includes('/app'), `cwd 要进候选：${ordered.join(' , ')}`);
+		for (const expected of ['/opt/pinned-turn-pi', '/workspace/turn-pi', paths.REPO_ROOT, '/app']) {
+			assert.ok(ordered.includes(expected), `候选里缺 ${expected}：${ordered.join(' , ')}`);
+		}
 		assert.equal(new Set(ordered).size, ordered.length, `候选根不许有重复：${ordered.join(' , ')}`);
+		// 故意不断言下标：「精确挂载排在 REPO_ROOT 之前」是**结果**性质，不是位置性质。
+		// base 里 REPO_ROOT 就是挂载源、去重后只剩一个（index 1），worktree 里是两个路径（index 2）——
+		// 同一份代码在两种布局下位置不同，锁下标只会得到「开发树绿、base 红」。
+		// 顺序由 server/repo-root.ts 的注释维护；这里验「谁在候选里」，⑩/⑪/⑫ 验「谁赢」。
 
-		// 没有挂载证据（非 Linux / 读不到）时退回 REPO_ROOT，且不抛。
+		// 没有挂载证据（非 Linux / 读不到）时退回 REPO_ROOT，且不抛；顺序同样用结果验：
+		// 本机的 /app/package.json 也是同名烘死副本（name=turn-pi、版本旧），落到 cwd 就是没修。
 		const plain = repoRoot.repoRootCandidates({ env: {}, cwd: '/app', mountInfo: null });
-		assert.equal(plain[0], paths.REPO_ROOT, `没有挂载证据时 REPO_ROOT 排第一：${plain.join(' , ')}`);
-		assert.equal(plain[1], '/app', `然后是 cwd：${plain.join(' , ')}`);
+		assert.ok(plain.includes(paths.REPO_ROOT), `没有挂载证据时 REPO_ROOT 还要在候选里：${plain.join(' , ')}`);
+		assert.ok(plain.includes('/app'), `cwd 要进候选：${plain.join(' , ')}`);
+		assert.equal(repoRoot.resolveRepoRoot(plain).root, paths.REPO_ROOT, `没有挂载证据时要退回 REPO_ROOT，不是 cwd：${plain.join(' , ')}`);
 
 		// cwd 向上查找有上限：多爬一层就多一次撞到别的仓库的机会。
 		assert.deepEqual(
@@ -180,6 +189,24 @@ try {
 			`cwd 祖先最多 ${repoRoot.REPO_ROOT_MAX_ANCESTORS} 层`,
 		);
 		assert.deepEqual(repoRoot.ancestorRoots('/'), [], '根目录没有祖先（不许死循环）');
+
+		// base 布局：REPO_ROOT 与挂载源是**同一个路径**（去重后只剩一次，位置天然变前）。
+		// 这是本单的病根：旧断言用下标锁「挂载证据在 REPO_ROOT 之前」，这里 index 只到 1 → 直接红。
+		// 换成用注入同步复现这种布局，断言性质（只出现一次、且解析到它）。
+		const samePath = mountLine({ mountPoint: '/app/server', source: join(paths.REPO_ROOT, 'server') });
+		const baseLike = repoRoot.repoRootCandidates({
+			env: {},
+			cwd: '/app',
+			mountInfo: samePath,
+			moduleDir: '/app/server',
+			moduleDepth: 1,
+		});
+		assert.equal(baseLike.filter((p) => p === paths.REPO_ROOT).length, 1, `同一个根只许出现一次：${baseLike.join(' , ')}`);
+		assert.equal(
+			repoRoot.resolveRepoRoot(baseLike).root,
+			paths.REPO_ROOT,
+			`REPO_ROOT 与挂载源同路径（base 布局）时要解析到它：${baseLike.join(' , ')}`,
+		);
 	});
 
 	await ok('⑤ 候选成立要 name === turn-pi：只有文件存在不算，读别人的 package.json 比读不到更糟', () => {
@@ -302,6 +329,72 @@ try {
 			/appVersionRoot: APP_VERSION_ROOT/,
 			'/api/health 要把实际用的根传进去',
 		);
+	});
+
+	await ok('⑩ 结果性质：现场解析出的根 name=turn-pi，版本等于仓库真实的 package.json（两种布局都成立）', () => {
+		need(repoRoot, 'resolveRepoRoot', '按候选顺序解析仓库根');
+		// 信赖源：本测试文件自己所在的仓库（base 里是 /workspace/turn-pi，worktree 里是 checkout 本身）。
+		// 版本号不写死：以后 bump 版本时这条断言跟着仓库走，不会变成一条假绿。
+		const trusted = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+		assert.equal(trusted.name, 'turn-pi', `本仓库的 package.json 名字不对：${JSON.stringify(trusted)}`);
+		assert.equal(typeof trusted.version, 'string', `本仓库的 package.json 没有 version：${JSON.stringify(trusted)}`);
+
+		// ⑧ 注入过的 env 要清掉，否则这里读到的是那张假挂载表里的夹具根（版本 9.9.9）。
+		const savedMountInfo = process.env.PI_MOUNTINFO_PATH;
+		const savedCodeRoot = process.env.PI_CODE_ROOT;
+		delete process.env.PI_MOUNTINFO_PATH;
+		delete process.env.PI_CODE_ROOT;
+		let live;
+		try {
+			live = repoRoot.resolveRepoRoot();
+		} finally {
+			if (savedMountInfo !== undefined) process.env.PI_MOUNTINFO_PATH = savedMountInfo;
+			if (savedCodeRoot !== undefined) process.env.PI_CODE_ROOT = savedCodeRoot;
+		}
+		assert.equal(typeof live.root, 'string', `现场必须解析出仓库根（两种布局都不许 null）：${JSON.stringify(live)}`);
+		// 故意不断言「就是本 checkout / 就是 REPO_ROOT」：那是位置，不是性质。
+		// base 里它等于 REPO_ROOT，部署容器里它是挂载源，两种都是对的——要锁的是「读到的版本是真的」。
+		const resolved = JSON.parse(readFileSync(join(live.root, 'package.json'), 'utf8'));
+		assert.equal(resolved.name, 'turn-pi', `解析出的根不是本仓库：${JSON.stringify(resolved)}`);
+		assert.equal(resolved.version, trusted.version, `版本要等于仓库真实版本 ${trusted.version}：${JSON.stringify(live)}`);
+		assert.equal(live.version, trusted.version, `resolveRepoRoot 报的版本要来自真身：${JSON.stringify(live)}`);
+	});
+
+	await ok('⑪ 辨伪：同名旧版本的烘死副本排在候选前面也不许赢（挂载证据必须压过它）', () => {
+		need(repoRoot, 'repoRootCandidates', '候选根清单');
+		const trustedVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
+		const real = makeRepo({ version: trustedVersion });
+		const stale = makeRepo({ version: '0.0.1' }); // 镜像烘死的副本：同样 name=turn-pi，版本停在构建时刻。
+		// 部署态现场：进程从 stale 副本起（moduleDir = stale/server、cwd = stale），
+		// 但 server/ 实际 bind mount 自 real 仓库 → 只有挂载表能证明真身在哪。
+		const mounts = mountLine({ mountPoint: join(stale, 'server'), source: join(real, 'server') });
+		const ordered = repoRoot.repoRootCandidates({
+			env: {},
+			cwd: stale,
+			mountInfo: mounts,
+			moduleDir: join(stale, 'server'),
+			moduleDepth: 1,
+		});
+		const found = repoRoot.resolveRepoRoot(ordered);
+		assert.equal(found.root, real, `必须解析到挂载源那份真身，不是烘死副本：${JSON.stringify(found)}`);
+		assert.notEqual(found.root, stale, `烘死副本不许冒充真身：${JSON.stringify(found)}`);
+		assert.equal(found.version, trustedVersion, `版本要来自真身 ${trustedVersion}：${JSON.stringify(found)}`);
+		assert.notEqual(found.version, '0.0.1', `读到的还是烘死副本的版本：${JSON.stringify(found)}`);
+	});
+
+	await ok('⑫ PI_CODE_ROOT 是人的显式意图：压过挂载证据与烘死副本', () => {
+		const pinned = makeRepo({ version: '9.9.7' });
+		const real = makeRepo({ version: '9.9.8' });
+		const stale = makeRepo({ version: '0.0.1' });
+		const mounts = mountLine({ mountPoint: join(stale, 'server'), source: join(real, 'server') });
+		const ordered = repoRoot.repoRootCandidates({
+			env: { PI_CODE_ROOT: pinned },
+			cwd: stale,
+			mountInfo: mounts,
+			moduleDir: join(stale, 'server'),
+			moduleDepth: 1,
+		});
+		assert.equal(repoRoot.resolveRepoRoot(ordered).root, pinned, `部署者显式指定的根必须赢：${ordered.join(' , ')}`);
 	});
 } finally {
 	rmSync(scratch, { recursive: true, force: true });
