@@ -9,14 +9,17 @@
  * 那就证明不了「这个进程是什么时候起来的、起来时是哪份代码」。
  *
  * 多根解析（#18b）：容器里 `server/` 单独 bind mount 到 `/app/server`，`/app` 不在任何 git 仓库里，
- * 只认 `REPO_ROOT` 就只能永远报 `commit: null`。所以改成**按候选根顺序尝试**（见 `paths.ts` 的
- * `CODE_ROOT_CANDIDATES`），第一个读到 `HEAD` 的获胜，并把**用到的根**写进 `root`。
+ * 只认 `REPO_ROOT` 就只能永远报 `commit: null`。所以改成**按候选根顺序尝试**（`repo-root.ts` 的
+ * `CODE_ROOT_CANDIDATES`——与版本号同一份顺序），第一个读到 `HEAD` 的获胜，并把**用到的根**写进 `root`。
+ *
+ * 与版本号的分工：候选顺序只有一份（`repo-root.ts`），但胜负的判据不同——版本号认
+ * `package.json` 的 `name === 'turn-pi'`，代码身份认 `.git`；两边都不在别的模块里各拼一遍路径。
  *
  * 硬约束（与清单 #17 同一条红线）：**没测到写 `null` + `error`，不写空串、不猜**。
  * 不是 git 仓库 / git 不可用 / 命令超时，都只是「读不到」，不是「没有 commit」。
  */
 import { execFileSync } from 'node:child_process';
-import { CODE_ROOT_CANDIDATES } from './paths.ts';
+import { CODE_ROOT_CANDIDATES } from './repo-root.ts';
 
 /** 代码身份：哪一份源码在跑。`dirty` 有值 = 工作树当时有未提交改动（commit 不足以唯一标识）。 */
 export interface CodeIdentity {
@@ -86,7 +89,7 @@ export function readCodeIdentity(roots: string | string[] = CODE_ROOT_CANDIDATES
 		if (abs && !candidates.includes(abs)) candidates.push(abs);
 	}
 	if (candidates.length === 0) {
-		return { commit: null, branch: null, dirty: null, root: null, error: '没有候选根（REPO_ROOT / cwd / PI_CODE_ROOT 都没给）' };
+		return { commit: null, branch: null, dirty: null, root: null, error: '没有候选根（PI_CODE_ROOT / mountinfo / REPO_ROOT / cwd 都没给）' };
 	}
 	const reasons: string[] = [];
 	for (const root of candidates) {

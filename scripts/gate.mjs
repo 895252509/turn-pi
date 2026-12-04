@@ -93,6 +93,7 @@ export const REGISTRY = {
 	'check-server-health': { note: '/api/health 要能证明新代码在跑（#18）：启动时刻 + pid + 启动时读到的 commit/branch/dirty' },
 	'check-server-health-roots': { note: '代码身份多根解析（#18b）：按候选根依次试、回退、失败时列出试过的根；PI_CODE_ROOT 覆盖优先' },
 	'check-server-undefined': {},
+	'check-repo-root': { note: '仓库根解析：env / mountinfo 反推 / REPO_ROOT / cwd 依次试，name=turn-pi 才算；' + '容器里读到的是挂载源那份而不是镜像烘死的副本；全失败 → null + 原因' },
 	'check-session-claim': {},
 	'check-shared-sections': {},
 	'check-skills': {},

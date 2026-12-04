@@ -149,7 +149,8 @@ import { wireSessionContext } from './engine/wire.ts';
 import { initWakeme, stopWakeme } from './engine/wakeme.ts';
 import { WEB_DIR } from './paths.ts';
 // 版本号唯一真相（清单 #20）：`/api/health` 与 MCP 客户端名字都从 package.json 派生。
-import { APP_VERSION } from './app-version.ts';
+// 根由 `server/repo-root.ts` 解析（容器里 `/app` 是镜像烘死的副本）。
+import { APP_VERSION, APP_VERSION_ROOT } from './app-version.ts';
 import { healthPayload } from './health.ts';
 
 // 会话引擎：路由与 hub 共用同一个实例（S7-4d 起 registry 已搬进 engine）。
@@ -411,6 +412,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				healthPayload({
 					port: PORT,
 					appVersion: APP_VERSION,
+					appVersionRoot: APP_VERSION_ROOT,
 					piVersion: PI_VERSION,
 					workspaces: listWorkspaces().length,
 					worktrees: listWorktrees().length,
