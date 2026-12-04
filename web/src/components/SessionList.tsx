@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, GitBranch, Plus, Search, ShieldAlert, X } from 'lucide-react';
 import { storage } from '@/lib/api';
+import { archiveBlockedHint } from '@/lib/hub-status';
 import type { SessionSummary } from '@/lib/types';
 import { useStore } from '@/lib/store';
 
@@ -117,15 +118,15 @@ export function SessionList({
 	function renderSession(item: SessionSummary, archived: boolean) {
 		const approvalPending =
 			Boolean(item.approvalPending) || (item.id === sessionId && credentialRequests.length > 0);
+		/** 归档保护命中时置灰并说明原因（队列里有没有插话只有服务端知道，那一条靠 409 弹原因）。 */
+		const blockedHint = archived ? null : archiveBlockedHint(item);
 		const actionLabel = archived
 			? pending === item.id
 				? '恢复中…'
 				: '恢复会话'
-			: item.busy
-				? '生成中，结束再归档'
-				: pending === item.id
-					? '归档中…'
-					: '归档会话';
+			: pending === item.id
+				? '归档中…'
+				: (blockedHint ?? '归档会话');
 		return (
 			<div
 				key={item.id}
@@ -176,7 +177,7 @@ export function SessionList({
 					className="session-action"
 					title={actionLabel}
 					aria-label={actionLabel}
-					disabled={pending !== null || (!archived && Boolean(item.busy))}
+					disabled={pending !== null || Boolean(blockedHint)}
 					onClick={(event) => {
 						event.stopPropagation();
 						void runArchive(item.id, !archived);
