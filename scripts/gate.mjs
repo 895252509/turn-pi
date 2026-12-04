@@ -58,6 +58,9 @@ export const REGISTRY = {
 	'check-hub-cancel-cascade': {},
 	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
 	'check-hub-decisions': {},
+	'check-hub-decision-clear': {
+		note: '清除=留痕的不回答：三条可清除（过期/任务终态/会话不在），活着的 pending 必须拒绝；收回脚本 dry-run + 幂等',
+	},
 	'check-hub-evidence': {},
 	'check-hub-evidence-roots': {},
 	'check-hub-exhausted': {},
