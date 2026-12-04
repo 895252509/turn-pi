@@ -276,6 +276,164 @@
 - **未验证**：landlock 能否覆盖 SDK 起的所有子进程（`bash` 之外还有 git / node / 脚本工具）没有实测（A-13）；
   worker 拆分的实际改动面（多少处直接摸 `chat.*`）没有统计（A-13）；服务对新树 `chown` 的能力（A-10）。
 
+##### ①B-1c 用户数量与运维现实
+
+> 编号说明：`①B-1b` 已被「三条可选路径」占用（本节晚一班追写），按第 1 节「章节号是稳定编号、不改编号」
+> 的规矩，本节排 **①B-1c**，与 ①B-1a / ①B-1b 并列。本节全部数字都是本轮容器内实测（命令见附录 B）。
+
+**核心判断**：用户数不是限制——内核根本没有「用户数」这个参数，`useradd` 的默认区间也够用几个数量级。
+真正的墙只有两面：**每人一份 `$HOME` 状态**（磁盘与初始化成本）与 **uid 必须在容器 / 卷 / 宿主 / 备份之间一致**
+（uid 一漂，文件就变成「数字还在、没人对应」）。第三面 `/etc/passwd` 的线性查找对我们**永远撞不到**，
+写在这里只是为了别再拿它当理由。
+
+**1. 用户数量本身没有实际上限**
+
+- 【实测】内核没有「最大用户数」这个参数：uid 是 32 位整数（`uid_t`），`/proc/sys` 下没有对应项：
+  `sysctl -a | grep '^user\.'` 的 12 项全是「每个 user namespace 能建多少 namespace / inotify 实例」这类**配额**，
+  没有一项是账户数；`sysctl -a | grep -iE 'users|accounts|passwd'` **0 命中**。
+  容易被误当成它的两个量都与 uid 无关：`sysctl kernel.pid_max` = **4194304**（PID 命名空间属性，管 pid 数量）、
+  `sysctl kernel.threads-max` = **510723**（**全局**线程上限，所有 uid 一起算）。**别混**：这两个都不管「几个用户」。
+- 【实测】`useradd` 自动分配 uid 的区间来自 `/etc/login.defs`：`sed -n '172,173p' /etc/login.defs` →
+  `UID_MIN 1000` / `UID_MAX 60000`（`GID_MIN`/`GID_MAX` 同值，在 `:185-186`）→ 默认可用 **59001** 个普通 uid
+  （60000 − 1000 + 1）。
+- 【实测】今天容器里：`id -u` = `0`（root）；`getent passwd | wc -l` = **21**（`wc -l /etc/passwd` 也是 21 行 /
+  1004 字节）；普通用户只有基础镜像的 `node` = 1000，其余 20 个是 `root`(0) + 系统 / 保留账户
+  （1–10、13、33–42、100、998，以及 65534 `nobody`）。
+- 【实测，纠正一条常见说法】`UID_MAX` **不是硬墙**，只是**自动分配的上界**：
+  `useradd -M -s /bin/sh -u 60001 probe_uidrange` → 只打印
+  `useradd warning: probe_uidrange's uid 60001 outside of the UID_MIN 1000 and UID_MAX 60000 range.`，
+  **exit=0，用户照样建出来**（`/etc/passwd` 21 → 22 行）。`userdel` 清掉后文件哈希回到改前的
+  `91c93d85d2b6594a584c551d8cf5d5138200dc86f53f68c89cab78bfcc24631b`（探针没留下痕迹）。
+  所以「6 万」是默认值不是上限：真要更多 uid，改 `login.defs` 或显式 `-u` 都行。
+- **结论**：默认 ~6 万、可调，**在我们这个规模（10 人量级）这个数字永远撞不到**。用户的成本不在「数量」，
+  在下面两条墙。
+
+**2. 墙一：每人一份 `$HOME` 状态（真正的成本）**
+
+会自然长出来的几样，实测体积如下（`du -sh`，MiB）：
+
+| 路径 | 实测 | 今天在哪（`findmnt -T`） | 能不能共享 |
+| --- | --- | --- | --- |
+| `/root/.pi`（`PI_AGENT_DIR`，`docker-compose.yml:36`） | **9.1M**，其中 `/root/.pi/agent/bin` **9.1M** 是 `fd` + `rg` 两个可执行文件；真正的状态只有 `auth.json` / `mcp-auth.json` / `models-store.json` 三个 **2 字节**文件 | overlay（容器文件系统，不在任何卷里） | 二进制可共享；三个 json 是私有凭据，必须 700 |
+| `/root/.npm` | **31M** | overlay | 可共享（只读缓存） |
+| `/root/.m2/repository`（`M2_REPO`，`docker-compose.yml:57`；挂载在 `:84`） | **331M** | 宿主 `/dev/mapper/ubuntu--vg-data[/maven-repo]`（bind；`:83` 注明与 deepseek-harness **共用**） | 可共享，而且今天已经是宿主上唯一一份 |
+| `node_modules` | `/workspace/turn-pi/node_modules` **347M** | 宿主 bind mount | 共享：worktree 里本来就是 symlink（`ls -l <worktree>/node_modules` → `/workspace/turn-pi/node_modules`），见 ①B-1 第一条与 ①B-2 表 |
+| 一棵 worktree | 本树 **6.5M**（`/runtime/worktrees/turn-pi` 两棵共 11M，`node_modules` 不算在内） | 宿主 bind mount（`/runtime`） | 私有（半成品代码），但体积小 |
+| 一个会话 | `/sessions` **2.5G / 993 个 jsonl ≈ 2.58M 一个** | 宿主 bind mount（`/sessions`） | 私有、不可共享、随历史线性长 |
+
+- 【实测算账】若**全私有**：331 + 9.1 + 31 + 347 + 6.5 = **724.6M/人**，10 个同事 = **7.08 GiB**。
+  宿主 `/workspace` 只剩 **18G**（`df -h /workspace`：148G 用 123G，88%），7 GiB 吃掉余量的四成；
+  这还没算会话（2.58M × 会话数，按 10 人各 100 个会话又是 2.5 GiB）。
+- 【共享骨架】「能共享的共享，必须私有的 700」：
+
+  ```
+  /home/<colleague>/.pi            700 私有（auth.json / mcp-auth.json / models-store.json；bin 走共享）
+  /home/<colleague>/work           700 私有（worktree）
+  ~/.m2 / ~/.npm  → 共享只读缓存（符号链接；今天是 bind mount，docker-compose.yml:84）
+  node_modules    → 共享（worktree 里本来就是 symlink，见 ①B-1 / ①B-2）
+  ```
+
+- 【实测算账】同一套骨架下：共享一份 331 + 31 + 347 = **709M**，私有部分 (9.1 + 6.5) × 10 = **156M**
+  （`.pi` 只留 3 个 json 时更小），10 人合计 **≈ 0.84 GiB**，比全私有省 **约 88%**（7.08 GiB → 0.84 GiB）。
+- **前提必须写明**（这套骨架只在「可信同事」前提下成立，见【信任模型】）：
+  - 共享缓存意味着**一个同事能写坏所有人的缓存**：`~/.m2` / `~/.npm` 被谁写乱，所有人的构建一起坏；
+    恢复手段是删掉共享缓存重下（331M + 31M），代价是**全员**一次冷启动，不是一个人；
+  - 并发写有竞态：Maven 3.9 用命名锁（`repository/.locks`），npm 用内容寻址 + `_cacache/tmp`。
+    今天实测 `/root/.m2/repository` 下**没有** `.locks`（`ls /root/.m2/repository/.locks` → No such file），
+    `_cacache` 只有 `tmp` / `content-v2` / `index-v5` 三类——即机制在，但**没在这套环境里验证过「多个 uid 同时写同一份缓存」**
+    （附录 A-15）。所以本节的口径是「**通常安全**，未验证」，不是「安全」；
+  - 共享缓存**只读还是可写**要定死：只读 → 同事第一次跑 `npm ci` 就失败；可写 → 接受上一条的写坏风险。
+
+**3. 墙二：uid 必须四处一致（这条最容易炸）**
+
+四个位置必须同时一致：容器内 `/etc/passwd` ↔ 数据卷里文件的 owner ↔ 宿主（若 bind mount）↔ 备份 / 恢复。
+任何一处换了数字，文件就变成「数字还在、没人对应」。
+
+- 【实测】这个容器的持久化**全是 bind mount，没有 named volume**（`findmnt -no TARGET,SOURCE,FSTYPE -T <路径>`）：
+
+  | 路径 | 来源（实测） | 容器重建后 owner 数字 |
+  | --- | --- | --- |
+  | `/workspace` | `/dev/mapper/ubuntu--vg-ubuntu--lv[/workspace]` ext4 | 留在宿主 inode（`docker-compose.yml:61`） |
+  | `/runtime` | `…[/workspace/turn-pi/runtime]` ext4 | 留在宿主（`:67`） |
+  | `/sessions` | `…[/workspace/turn-pi/runtime/sessions]` ext4 | 留在宿主（`:69`） |
+  | `/root/.m2/repository` | `/dev/mapper/ubuntu--vg-data[/maven-repo]` ext4 | 留在宿主（`:84`） |
+  | `/app/server` | `…[/workspace/turn-pi/server]` ext4 | 留在宿主（`:63`） |
+  | `/etc/passwd`、`/root/.pi`、`/root/.npm` | `/` overlay | **随容器一起没了** |
+
+- 【实测，今天就有无主文件，不是假设】
+  - `ls -lnd /workspace/restful_tools` → `drwxrwxr-x+ 12 10000 10000`；`getent passwd 10000` **exit=2**（没有这个账户），
+    所以 `ls -ld` 只能显示数字 `10000`；
+  - `/root/.pi/agent/bin/fd`、`rg` 的 owner 是 **1001**，`getent passwd 1001` 同样 exit=2。
+  - 两处 owner 数字都不是这个容器今天的 `/etc/passwd` 能解释的：`/workspace` 是 bind mount，owner 跟着**宿主 inode**
+    走（`:61`）；`/root/.pi` 在 overlay 里，是镜像层或早先容器写入的。两处的结论一样：
+    **容器里的账户表没有对应条目，而文件上的数字还在**——「数字还在、没人对应」就是这么长出来的。
+- 于是**运行期 `useradd` 的做法必然是坏的**：账户写进 overlay 的 `/etc/passwd`（上表最后一行），
+  卷里文件的 owner 留在宿主 → **容器一重建，账户没了，owner 还是旧 uid**。
+  （重建本身没实测：不能在跑着的服务上 `docker compose up --force-recreate`，附录 A-18；上面的 overlay / bind
+  划分就是这条判断的全部依据。）
+- **Windows / macOS 宿主上 bind mount 的 uid 根本没有意义**：Docker Desktop 统一映射，容器侧的 chown / 700 是模拟的，
+  上面「宿主 uid 10000 = 容器 uid 10000」这种一致性在 Docker Desktop 上不成立（macOS 常见 501，未验证 A-14）。
+  这条与 ①B-5 是**同一事实**，正文不重复，只留一句：**宿主不是 Linux 时，墙二从「要对齐」变成「没法对齐」**。
+- **备份 / 恢复是第四处**：今天仓库里没有任何备份脚本（`ls scripts | grep -i backup` 0 命中），所以这一处
+  今天还没触发，只是还没做；一旦做，`tar` 不保 uid 或恢复时重映射 uid，就是又一种「数字还在、没人对应」（A-19）。
+- **结论**：同事的 uid **必须声明在镜像里或挂载的 passwd/group 文件里，不能运行期临时建**。两种做法：
+
+  | 做法 | 怎么保证四处一致 | 代价 |
+  | --- | --- | --- |
+  | 写进镜像（`RUN useradd -u 1001 …`） | `/etc/passwd` 跟着镜像版本走；卷里已有的 owner 要改就得**一次性迁移** | 加一个同事 = 重建镜像；而重建容器会打断所有会话（①B-1a：所有会话在同一个 Node 进程里） |
+  | 挂载 `passwd` / `group`（`-v ./passwd:/etc/passwd:ro`） | 文件与卷 owner **两处手写、必须同步**；不重建镜像 | 多一份「真相」，加人要改文件并对齐卷 owner；文件写错 = 全员账户坏掉 |
+
+**4. 墙三：`/etc/passwd` 线性查找（对我们永远撞不到）**
+
+- 【实测】容器里的 NSS 只有一种来源：`grep -n '^passwd' /etc/nsswitch.conf` → `7:passwd: files`，没有 nscd / sssd / LDAP。
+  `getpwnam` 走文件后端就是**把 `/etc/passwd` 从头读到尾**（命中位置决定平均成本）；今天这个文件
+  **21 行 / 1004 字节**（`wc -l -c /etc/passwd`）。
+- `ls -l` 对每个「陌生 uid」查一次名字；一次 `find` 扫一个满是别人的目录 = N 次查找。
+- 规模感受（**估算，不是实测**）：几十人（几百行）无感；几千人（几万行 × 每个文件都要查）才值得上 NSS 缓存
+  （`nscd` / `systemd-userdbd`）或 LDAP。
+- **对我们：永远撞不到**，明确写出来，别提前优化；具体延迟没测、也不必测（A-16）。
+
+**5. 反直觉的好处：per-uid 内核限额从「共享」变「每人一份」**
+
+- 【实测】`sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches fs.inotify.max_queued_events fs.file-max kernel.threads-max`：
+
+  | 参数 | 实测值 | 作用域 | 分 uid 后 |
+  | --- | --- | --- | --- |
+  | `fs.inotify.max_user_instances` | **128** | **per uid** | 每个同事各 128（今天所有会话共用 root 的那 128） |
+  | `fs.inotify.max_user_watches` | **498995** | **per uid** | 每个同事各 498995 |
+  | `fs.inotify.max_queued_events` | **16384** | per inotify 实例 | 不变 |
+  | `fs.file-max` | **9223372036854775807**（= 2^63−1） | 全局（所有 fd） | 不变；等于没有上限 |
+  | `kernel.threads-max` | **510723** | 全局（所有线程） | 不变 |
+  | `kernel.pid_max` | 4194304 | PID 命名空间 | 与 uid 无关（第 1 节已说） |
+
+  （`/proc/sys/user/` 下的 `user.max_inotify_instances` / `user.max_inotify_watches` 是同样两个数的**别名**，
+  实测也是 128 / 498995；它是「每个 user namespace 的配额」，不是账户数——见第 1 节。）
+
+- 【实测】今天这些额度一个都没撞：`find /proc/*/fd -lname 'anon_inode:inotify' | wc -l` = **1** 个 inotify 实例在用；
+  `cat /proc/sys/fs/file-nr` = `5376 0 9223372036854775807`（实测时刻已分配 5376 个 fd，这个数会动）；`ulimit -n` = **524288**、
+  `ulimit -u` = unlimited（`/etc/security/limits.conf` 没有生效条目，没有 per-user `nproc` 限制）。
+- **好处**：分 uid 后 inotify 实例、inotify watch 各是「每人一份」→ **一个同事跑疯不会饿死别人**
+  （inotify 打满、fd 打满只影响他自己的 uid）。
+- **双面性（别把这条读成「分 uid 一定更好」）**：
+  - per-uid 限额是「**每个 uid 各拿到同样的数值**」，不是「总量 ÷ 人数」：分 uid **不会**让某个同事的额度变小，
+    也不会变大——他自己的并行任务照样挤他自己那 128；想给某个人更多，只能调整个 sysctl，**所有 uid 一起变大**；
+  - 真正会「变相变小」的是**服务自己那一侧**：今天服务进程（root）独占整机的 128 / 498995；分 uid 后它如果仍以
+    单个 uid 跑，替所有同事开 inotify 实例的**还是同一份 128**。要拿到「每人一份」，**开 inotify 的进程必须真的按 uid
+    分开**——也就是 ①B-1b 的路径 A / D；只改文件权限（路径 B）不动这条；
+  - **全局**那两项（`fs.file-max`、`kernel.threads-max`）不随人数增加：人数 × 每人额度的总和迟早撞全局池，
+    所以分 uid 只解决「互相饿死」，不解决「容器整体不够」。
+
+**6. 规模表**
+
+| 同事数 | 做法 | 关键约束 | 先撞哪条墙 |
+| --- | --- | --- | --- |
+| 2–10 | ①B-1 分 uid + 本节共享 `$HOME` 缓存骨架 | **今天该做的**：uid 声明在镜像 / 挂载 passwd 里（墙二）；缓存共享（墙一：10 人 0.84 GiB，全私有 7.08 GiB） | 墙二（uid 一致性），不是用户数 |
+| 10–50 | 同上 + 缓存**必须**共享，且只写宿主一处 | 不共享则磁盘线性爆：每人 724.6M → 50 人 ≈ 35 GiB，宿主只剩 18G；共享缓存写坏的**影响面**也随人数涨 | 墙一（磁盘）+ 共享缓存的爆炸半径 |
+| 100+ | 路径 D（worker 进程 + namespace）或每租户容器（①B-1b） | `$HOME` 初始化成本不再值；per-uid 好处只有「进程真按 uid 分开」才拿得到（第 5 节末条） | 墙二第四处：备份 / 恢复要按 uid 复原 |
+| 1000+ | 多租户编排（①B-1b 路径 A 的放大版：每租户一个实例） | 不是这一个服务该解的问题；`/etc/passwd` 到这一步才开始需要 NSS 缓存 | 全部 |
+
+- 三张表合起来的一句话：**用户数从来不是约束；约束是「每人一份状态」的磁盘与初始化，以及「uid 四处一致」的运维**。
+
 #### ①B-2 共享 / 私有边界表
 
 | 资源 | 今天在哪 | 边界 | 为什么 |
@@ -713,6 +871,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 | --- | --- | --- | --- |
 | v0.1 | 2026-12-02 | 首次落盘：四阶段（①/②/③/④0+④A+④B）、依赖图、明确不做、红线 | 用户 2026-12-02 02:07 的口述（`/runtime/sessions/2026-11-27T05-48-58-116Z_01a21b8c-bd83-725a-b59e-0583ad469312.jsonl:2204`）+ 代码基线 `4d49fc1` 逐条核实 |
 | v0.2 | 2026-12-03 | ① 拆成 ①A 授权 / ①B 运行时边界（①B-0 非 root、①B-1 三路径 A/B/D + ①B-1a 进程模型约束、①B-2 共享 / 私有边界、①B-3 合并写入口、①B-4 可执行判据、①B-5 Windows 部署事实）；新增【信任模型】、①A-4 principal 粒度、①A-5「①A 完成 ≠ 多用户」、②-0a 合并队列；明确不做加「每任务容器」与「分布式合并协调」 | 用户 2026-12-03 的目标口述与应用修正（三条路径 + Windows 事实）+ 本文件逐条 `file:line` 复核（附录 B）+ 真实合并实例 `t-mx48nmpi-0dbf` / `p-mx41s3ws-cb9f` + 代码基线 `c186cbb` |
+| v0.3 | 2026-12-03 | 新增 ①B-1c 用户数量与运维现实（内核无用户数上限 / `login.defs` 实测 / 墙一 `$HOME` 体积与共享骨架 / 墙二 uid 四处一致 / 墙三 `passwd` 线性查找 / per-uid inotify 额度 / 规模表）；附录 A 追加 A-14–A-19，附录 B 追加对应命令；**不改已有编号**（①B-1b 已被三条路径占用，故新节排 1c） | 用户 2026-12-03 的任务书 + 本容器内实测（`/etc/login.defs`、`du -sh`、`sysctl`、`findmnt`、`getent`、`useradd -u 60001` 探针）+ 代码基线 `10dd093` |
 
 本文档自己的演进规则：
 
@@ -738,6 +897,12 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 | A-11 | 「PR #159 合并时 base 已前进」这个旧口径 | 按 git 图核对**不成立**：`git merge-base 0645e5f^1 0645e5f^2` = `0645e5f^1`（没有老化）；真正的老化实例是 `t-mx48nmpi-0dbf`（已写进 ②-0a） | `git merge-base 0645e5f^1 0645e5f^2; git rev-parse 0645e5f^1` 两行相同即证 |
 | A-12 | ①B-5「Windows 后端（WSL2/virtiofs、Hyper-V）上 bind mount 的 chmod / 属主是模拟的，700 不可靠」 | 平台事实，本仓没有 Windows 宿主可测；引用的是 Docker Desktop 的挂载语义，没有实测样本 | 在 Windows 11 + Docker Desktop 上分别用 WSL2 / Hyper-V 后端跑同一份 compose，`stat -c '%a %U' /workspace /runtime` + 在容器内 `chmod 700` 后到宿主看 ACL / 另一个容器能否读 |
 | A-13 | ①B-1b 路径 B / D 的两个前提：landlock 能否覆盖 SDK 起的**所有**子进程（bash 之外还有 git / node / 脚本工具）；worker 拆分的实际改动面 | 没有实现，也没有方案验证；landlock 作用于子进程链而不只是 bash 这一点只凭机制推断 | 写一个探针：在 landlock 限制下跑 `bash` → `git` → `node` 三层子进程，看每一层能否越界读；worker 拆分先 `grep -rn 'chat\.' server/hub/ server/index.ts | wc -l` 估改动面 |
+| A-14 | macOS 宿主上 bind mount 的 uid 映射（口述常见 501） | 平台事实，本仓没有 macOS 宿主可测；与 A-12（Windows）同类，但 macOS 的默认映射值不一样 | macOS + Docker Desktop，容器内 `touch /workspace/probe && chown 1000 /workspace/probe`，到宿主 `stat -f '%u' /workspace/probe` 看是不是 1000 还是 501；再另起一个容器看能否 `chown` 到任意 uid |
+| A-15 | 共享 `~/.m2` / `~/.npm` 在**多个 uid 同时写**下安全（「通常安全」不是「安全」） | 只测量到锁机制存在（Maven 3.9 命名锁目录 `repository/.locks`，今天未生成）、npm 内容寻址 + `_cacache/tmp`；没有两个 uid 并发写的实测 | 造两个 uid，同时跑 `mvn -o -q -DskipTests compile`（或 `mvn dependency:resolve`）与 `npm ci`，各 5 轮：看是否出现 `*.lock` 残留 / 半成品 jar / `npm cache verify` 报错 |
+| A-16 | `getpwnam` 在 files 后端上的实际延迟（「几十人无感、几千人要缓存」是估算） | 只有机制（`/etc/nsswitch.conf:7` = `passwd: files`）+ 当前 21 行；没有放大样本 | 测试容器里把 `/etc/passwd` 灌到 1 万 / 10 万行，`time` 循环 1000 次 `ls -l` 一个陌生 uid 的目录；与装 `nscd` 后同操作对比 |
+| A-17 | 分 uid 后单个同事的 inotify 额度是否够用（今天只用 1 个实例 / 0 个 watch 挤到上限） | 今天全在 root 一份额度下跑，没有「按人计」的用量样本；498995 watch 这个值还是宿主调过的、不是镜像自带 | 分 uid 后对一个同事的会话压 `fs.watch` 到 `max_user_watches`，看是先报 `ENOSPC` 还是任务先跑完；同时 `find /proc/*/fd -lname 'anon_inode:inotify' \| wc -l` 数实例 |
+| A-18 | 「运行期 `useradd` 的账户在容器重建后消失，卷里 owner 变无主」 | 只测到机制：`findmnt -T /etc/passwd` = overlay、`/workspace`/`/runtime`/`/sessions`/`/root/.m2/repository` = bind；重建本身没做（不能在跑着的服务上 `--force-recreate`） | 副本环境里 `useradd -u 1500 a && touch /workspace/probe-a` → `docker compose up -d --force-recreate` → `getent passwd 1500`（期望空）与 `ls -ln /workspace/probe-a`（期望 1500） |
+| A-19 | 备份 / 恢复侧的 uid 还原（墙二第四处） | 仓库里没有任何备份脚本（`ls scripts \| grep -i backup` 0 命中），没有样本可看 | 做一版 `tar --numeric-owner -C / -p` 备份 + 恢复到另一个宿主：比 `stat -c '%u'` 在源 / 目标是否一致；故意用一个容器里不存在的 uid 试一次，看 `ls -l` 是否显数字 |
 
 ## 附录 B：复核本文的命令
 
@@ -823,4 +988,24 @@ sed -n '75p;118p' /runtime/hub/tasks/t-mx48nmpi-0dbf.json
 sed -n '446p' /runtime/hub/plans/p-mx41s3ws-cb9f.json
 git log --oneline -1 180cd7a                        # #165 先在开发树合 public/main
 git merge-base 0645e5f^1 0645e5f^2                  # = 0645e5f^1：#159 没有老化（A-11）
+
+# ①B-1c 用户数量与运维现实（全部只读；标 useradd 那一条做过探针，已 userdel 清掉）
+grep -nE '^UID_(MIN|MAX)' /etc/login.defs           # 172-173：1000 / 60000 → 59001 个普通 uid
+id -u; getent passwd | wc -l; wc -l -c /etc/passwd  # 0 / 21 / 21 行 1004 字节
+sysctl kernel.pid_max kernel.threads-max fs.file-max
+sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches fs.inotify.max_queued_events
+find /proc/*/fd -lname 'anon_inode:inotify' | wc -l  # 1（今天只剩一个实例在用）
+cat /proc/sys/fs/file-nr; ulimit -n; ulimit -u
+sha256sum /etc/passwd                               # 探针前 / 后一致：91c93d85…（section 1）
+useradd -M -s /bin/sh -u 60001 probe_uidrange       # 只 warning，exit=0 → UID_MAX 不是硬墙
+getent passwd 10000; getent passwd 1001             # exit=2：/workspace/restful_tools 与 .pi/agent/bin 的 owner 无对应账户
+ls -lnd /workspace/restful_tools; ls -l /root/.pi/agent/bin
+for p in /workspace /runtime /sessions /root/.m2/repository /etc/passwd; do findmnt -no TARGET,SOURCE,FSTYPE -T "$p"; done
+                                                    # bind = 留宿主；overlay = 随容器没
+# 注意：du 一次给多个路径时会把已计入的子目录跳过，下面分两次跑
+du -sh /root/.pi; du -sh /root/.pi/agent/bin        # 9.1M / 9.1M（几乎全是 fd + rg）
+du -sh /root/.m2/repository /root/.npm /workspace/turn-pi/node_modules /sessions
+                                                    # 331M / 31M / 347M / 2.5G
+df -h /workspace                                    # 148G 用 123G，剩 18G
+grep -n '^passwd' /etc/nsswitch.conf                # 7: files（没有 nscd / LDAP）
 ```
