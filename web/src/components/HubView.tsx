@@ -29,6 +29,12 @@ import {
 	statusLabel,
 	waitingLabel,
 } from '@/lib/hub-status';
+import {
+	acceptanceTone,
+	planStatusTone,
+	stepProgressTone,
+	withTone,
+} from '@/lib/hub-tone';
 import { useStore } from '@/lib/store';
 
 /** `/api/hub` 的形状；字段与 server/hub.ts 的 TaskView / RosterEntry 对齐。 */
@@ -274,6 +280,25 @@ interface HubDecision {
 	createdAt: number;
 	/** 已经等了多久（pending 才有；P3-4）。 */
 	waitedMs?: number;
+	/** 清除留痕（已清除的卡才有）：谁 / 因为什么 / 什么时候。 */
+	cleared?: {
+		at: number;
+		cause: 'expired' | 'task-ended' | 'session-gone' | 'requester-retracted';
+		reason: string;
+		by: { kind: 'user' | 'agent' | 'script'; sessionId: string };
+	};
+	/**
+	 * 能不能清除 + 为什么（服务端算好下发）。**旧后端没有这个字段** → 不画清除按钮：
+	 * 判不了就不给入口，比猜一个资格安全。活着的 pending 一定是 eligible:false。
+	 */
+	clear?: {
+		eligible: boolean;
+		cause: 'expired' | 'task-ended' | 'session-gone' | null;
+		summary: string | null;
+		reason: string | null;
+		taskStatus: string | null;
+		sessionAlive: boolean | null;
+	};
 }
 
 interface HubSnapshot {
@@ -514,6 +539,12 @@ export function HubView() {
 	const [busyId, setBusyId] = useState<string | null>(null);
 	/** 决策卡上每题当前的选择与补充输入：reqId -> { optionIds, text }。 */
 	const [draft, setDraft] = useState<Record<string, { optionIds: string[]; text: string }>>({});
+	/**
+	 * 刚清除的题（reqId -> 收起后的那一行摘要）。
+	 * 只活在这一次视图里：清除后**不立刻 refresh**（否则卡会瞬间消失，留痕看不见），
+	 * 下一次 10 秒轮询 / SSE 拿到的 `/api/hub` 只含 pending，这张卡就不再复现。
+	 */
+	const [cleared, setCleared] = useState<Record<string, string>>({});
 	/** 任务 / 计划 / 团队 / 决策 / 收件箱分 tab，别把五块内容堆成一列。 */
 	const [tab, setTab] = useState<'tasks' | 'plans' | 'team' | 'decisions' | 'inbox'>('tasks');
 	const mounted = useRef(true);
@@ -588,6 +619,24 @@ export function HubView() {
 			await work();
 			showToast(done);
 			await refresh();
+		} catch (failure) {
+			showToast(failure instanceof Error ? failure.message : String(failure));
+		} finally {
+			setBusyId(null);
+		}
+	};
+
+	/**
+	 * 清除（= 留痕的「不回答」）：入口只画在服务端判成 `clear.eligible` 的卡上。
+	 * 活着的 pending 没有按钮（只能回答或转交）；旧后端没有 `clear` 字段也不画。
+	 */
+	const clearDecision = async (decision: HubDecision) => {
+		setBusyId(decision.id);
+		try {
+			const summary = decision.clear?.summary ?? '已清除 · 未回答';
+			await api('/api/hub/decision', { id: decision.id, clear: true });
+			setCleared((previous) => ({ ...previous, [decision.id]: summary }));
+			showToast('已清除（未回答）');
 		} catch (failure) {
 			showToast(failure instanceof Error ? failure.message : String(failure));
 		} finally {
@@ -768,10 +817,16 @@ export function HubView() {
 					</div>
 					{Object.entries(decisionBatches).map(([batchId, batch]) => {
 						const pending = batch.filter((item) => item.status === 'pending');
+						// 刚清除的题先从「还在等」里摘掉：不清掉的话「提交 / 暂不决定」会去打一条 deferred 的卡。
+						const clearedCount = batch.filter((item) => cleared[item.id]).length;
+						const liveBatch = batch.filter((item) => !cleared[item.id]);
+						const pendingLive = pending.filter((item) => !cleared[item.id]);
 						// 清单 #14：`/api/hub` 只给 pending，所以不许写「已答 x/N」（它恒为 0，还会随分母缩水）。
 						// 能算的只有「这次响应里还在等几题」：全部 pending 就直说「全部待答」。
-						const counts = decisionBatchCounts(batch);
-						const headline = decisionBatchHeadline(counts);
+						const counts = decisionBatchCounts(liveBatch);
+						const headline = liveBatch.length
+							? decisionBatchHeadline(counts)
+							: `已清除 ${clearedCount} 题 · 未回答`;
 						const partialNote = decisionBatchPartialNote(counts);
 						const target = batch[0].to === 'user' ? '等你拍板' : '等派活者';
 						const waited = pending.length ? Math.round((pending[0].waitedMs ?? 0) / 60_000) : 0;
@@ -792,6 +847,15 @@ export function HubView() {
 									{batch.map((decision, index) => {
 										const current = draft[decision.id] ?? { optionIds: [], text: '' };
 										const locked = decision.status !== 'pending';
+										const clearedLine = cleared[decision.id];
+										if (clearedLine) {
+											// 收起后一行：说清「清掉了、没回答、为什么」；文字本身可读，不靠颜色。
+											return (
+												<li className="hub-decision-item is-cleared" key={decision.id}>
+													<span className="hub-decision-cleared">{clearedLine}</span>
+												</li>
+											);
+										}
 										return (
 											<li className={`hub-decision-item${locked ? ' is-locked' : ''}`} key={decision.id}>
 												<div className="hub-decision-q">
@@ -844,25 +908,46 @@ export function HubView() {
 														}))
 													}
 												/>
+												{/*
+												 * 清除入口：只有服务端判成「可清除」的卡才有（过期 / 请求方任务已终态 /
+												 * 请求方会话已不在）。活着的 pending 一律没有 —— 只能回答或转交。
+												 */}
+												{decision.clear?.eligible && !locked ? (
+													<div className="hub-decision-clear">
+														<span className="hub-muted">清除 = 留痕的「不回答」：不改任务状态、不唤醒任务</span>
+														<Button
+															variant="unstyled"
+															className="ghost"
+															disabled={busyId === decision.id}
+															onClick={() => void clearDecision(decision)}
+														>
+															清除
+														</Button>
+													</div>
+												) : null}
 											</li>
 										);
 									})}
 								</ol>
 								<footer className="hub-decision-foot">
 									<span className="hub-muted">
-										{pending.length ? `${pending.length} 题待答` : '已全部答完'}
+										{pendingLive.length
+											? `${pendingLive.length} 题待答`
+											: clearedCount
+												? `已清除 ${clearedCount} 题 · 未回答`
+												: '已全部答完'}
 										{partialNote && batch[0].to === 'user' ? ` · ${partialNote}` : ''}
 									</span>
 									<div className="hub-actions">
 										<Button
 											variant="unstyled"
 											className="ghost"
-											disabled={busyId === batchId || !pending.length}
+											disabled={busyId === batchId || !pendingLive.length}
 											onClick={() =>
 												void act(
 													batchId,
 													async () => {
-														for (const decision of pending) {
+														for (const decision of pendingLive) {
 															await api('/api/hub/decision', { id: decision.id, defer: true });
 														}
 													},
@@ -875,13 +960,13 @@ export function HubView() {
 										<Button
 											variant="unstyled"
 											className="primary"
-											disabled={busyId === batchId || !pending.length}
+											disabled={busyId === batchId || !pendingLive.length}
 											onClick={() => {
 												// 一批一起答：每题独立提交，落定后只触发一次投递。
 												void act(
 													batchId,
 													async () => {
-														for (const decision of pending) {
+														for (const decision of pendingLive) {
 															await api('/api/hub/decision', {
 																id: decision.id,
 																optionIds: draft[decision.id]?.optionIds ?? [],
@@ -946,7 +1031,8 @@ export function HubView() {
 												</span>
 											</div>
 											<span className="hub-plan-progress">
-												<span className={`hub-status status-${plan.status}`}>
+												{/* 计划状态按语义上色（进行中=强调 / 完成=绿 / 阻塞=红 / 取消=橙）；文字仍是唯一信号。 */}
+												<span className={withTone('hub-status', planStatusTone(plan.status))}>
 													{PLAN_STATUS_LABELS[plan.status] ?? plan.status}
 												</span>
 												<span className="hub-muted">
@@ -997,7 +1083,7 @@ export function HubView() {
 											<div className="hub-plan-close">
 												<div className="hub-plan-close-head">
 													<span className="hub-plan-close-tag">已关闭</span>
-													<span className={`hub-status status-${close.outcome}`}>
+													<span className={withTone('hub-status', planStatusTone(close.outcome))}>
 														{PLAN_STATUS_LABELS[close.outcome] ?? close.outcome}
 													</span>
 													<span className="hub-plan-step-meta">
@@ -1009,7 +1095,9 @@ export function HubView() {
 													<span className="hub-plan-step-meta">关闭证据：{close.evidence.join('；')}</span>
 												) : null}
 												{closedSnapshot ? (
-													<span className="hub-plan-step-meta">关闭时进度：{closedSnapshot}</span>
+													<span className={withTone('hub-plan-step-meta', stepProgressTone(close?.derivedAtClose))}>
+														关闭时进度：{closedSnapshot}
+													</span>
 												) : null}
 												<div className="hub-plan-cleanup">
 													<span className="hub-plan-block-title">
@@ -1072,11 +1160,14 @@ export function HubView() {
 															) : null}
 															<div className="hub-plan-step-layer">
 																<span className="hub-plan-step-layer-tag">事实</span>
-																<span className="hub-plan-step-meta">{progressText ?? '无进度投影'}</span>
+																{/* 事实层按语义上色：失败=红 / 取消=橙 / 在跑=强调 / 完成=绿 / 未开始=灰。 */}
+																<span className={withTone('hub-plan-step-meta', stepProgressTone(step.progress))}>
+																	{progressText ?? '无进度投影'}
+																</span>
 															</div>
 															<div className="hub-plan-step-layer">
 																<span className="hub-plan-step-layer-tag">判断</span>
-																<span className={`hub-plan-step-acceptance state-${judgment.state}`}>
+																<span className={withTone(`hub-plan-step-acceptance state-${judgment.state}`, acceptanceTone(judgment.state))}>
 																	{ACCEPTANCE_STATE_LABELS[judgment.state] ?? judgment.state}
 																</span>
 																{judgment.state === 'waived' ? (
