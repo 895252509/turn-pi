@@ -83,6 +83,7 @@
 		"check:hub-metrics": "node scripts/check-hub-metrics.mjs",
 		"check:server-health": "node scripts/check-server-health.mjs",
 		"check:server-health-roots": "node scripts/check-server-health-roots.mjs",
+		"check:repo-root": "node scripts/check-repo-root.mjs",
 		"check:hub-usage": "node scripts/check-hub-usage.mjs",
 		"check:closing-driver": "node scripts/check-closing-driver.mjs",
 		"check:worktree-merge": "node scripts/check-worktree-merge.mjs",
