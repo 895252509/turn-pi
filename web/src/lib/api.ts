@@ -78,6 +78,26 @@ function serverMessage(parsed: ParsedBody): string | null {
 	return null;
 }
 
+/**
+ * 非 2xx 的 Error：除了人话，还把**结构化 body** 挂上去（`error.body`）。
+ *
+ * 为什么要挂：有些拒绝不是纯报错，而是带出路（归档保护的 `hint.action`）。
+ * 只传 message 的话，调用方只能把中文扔进 toast，用户还得自己去找任务卡。
+ */
+export interface ApiError extends Error {
+	status?: number;
+	path?: string;
+	body?: unknown;
+}
+
+function httpError(message: string, status: number, path: string, parsed: ParsedBody): ApiError {
+	const error = new Error(message) as ApiError;
+	error.status = status;
+	error.path = path;
+	if (parsed.kind === 'json' && parsed.value && typeof parsed.value === 'object') error.body = parsed.value;
+	return error;
+}
+
 export interface ApiOptions {
 	method?: string;
 	/** 本次请求的超时（毫秒）；默认 `DEFAULT_TIMEOUT_MS`。 */
@@ -107,7 +127,7 @@ export async function api<T = any>(path: string, payload?: unknown, options: Api
 	const context = httpContext(res.status, path);
 	const parsed = await readResponseBody(res, context);
 	if (!res.ok) {
-		throw new Error(serverMessage(parsed) ?? fallbackHttpMessage(res, parsed, context));
+		throw httpError(serverMessage(parsed) ?? fallbackHttpMessage(res, parsed, context), res.status, path, parsed);
 	}
 	// 204 / 205 协议上明确没有 body；其它状态空 body 就是坏响应（清单 #7）。
 	if (res.status === 204 || res.status === 205) return undefined as T;
