@@ -86,10 +86,12 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | `PORT` / `HOST` | 监听地址 | `44100` / `0.0.0.0` |
 | `PI_RUNTIME_DIR` | 运行态根（凭据、技能库、workspace 注册表、定时任务） | `/runtime` |
 | `PI_SESSION_DIR` | 会话历史 | `/sessions` |
+| `PI_CODE_ROOT` | 本进程所跑代码的 git 仓库根（`/api/health` 的 `code` 从这里读；容器只挂 `server/` 时用它指回宿主仓库） | 自动：`REPO_ROOT` → `cwd` → 它们的上级 3 层 |
 
 联网搜索（`web_search` / `web_fetch`）零配置可用（走 Exa 托管 MCP，query 会发给 Exa）；
 想自己掌控就配 `PI_SEARXNG_URL`、`TAVILY_API_KEY`、`BRAVE_API_KEY`、`EXA_API_KEY` 之一。
-完整清单见 [`.env.example`](.env.example) 与 [`docs/web-search.md`](docs/web-search.md)。
+完整清单见 [`.env.example`](.env.example) 与 [`docs/web-search.md`](docs/web-search.md)；
+`/api/health` 的 `code` 字段（启动时读到的是哪份代码）见 [`docs/health.md`](docs/health.md)。
 
 ## 能力
 
