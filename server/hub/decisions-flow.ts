@@ -6,6 +6,8 @@
  */
 import type { Task, TaskOutcome } from './task-store.ts';
 import { HUB_LIMITS, attachSessionHooks, getTask, isActive, isTerminal, listTasks, patchTask, transition } from './task-store.ts';
+import { readdir } from 'node:fs/promises';
+import { SESSION_DIR } from '../paths.ts';
 // 计时四态 / 活动时长走纯函数入口（清单 #2/#3），不在渲染里各拼一套。
 import { TIMER_STATE_LABELS, activeMsOf, formatActiveMs, timerStateOf } from './timer.ts';
 import { clip, hubError } from './util.ts';
@@ -32,11 +34,20 @@ import {
 	normalizeAnswer,
 	renderDecisionResume,
 	askBatch,
+	clearRequest,
 } from './decisions.ts';
 import type {
+	DecisionClearRecord,
 	DecisionRequest,
 	DecisionStatus,
 } from './decisions.ts';
+// 清除资格是纯函数（零 import）：事实在这里查，规则在那边。
+import {
+	decisionClearCause,
+	decisionClearReason,
+	decisionClearSummary,
+} from './decision-clear.ts';
+import type { DecisionClearCause, DecisionClearFacts } from './decision-clear.ts';
 
 /* ------------------------------ 查询与目录（S4） ------------------------------ */
 
@@ -86,6 +97,23 @@ export async function roster(query = ''): Promise<RosterEntry[]> {
 /** 只看有没有，不消费；叫醒前先探一下，避免为空的 inbox 起一轮。 */
 /* ------------------------------ 决策（P2） ------------------------------ */
 
+/**
+ * 「清除」的资格与事实。服务端是唯一权威：只有它查得到请求方任务状态和会话还在不在。
+ * 前端只负责「eligible 才画按钮」，不自己拼规则（旧后端没这个字段 → 不画，安全默认）。
+ */
+export interface DecisionClearView {
+	eligible: boolean;
+	cause: DecisionClearCause | null;
+	/** 收起后那一行：「已清除 · 未回答 · 请求方已结束」；没资格时为 null。 */
+	summary: string | null;
+	/** 落盘理由（带任务 id / 状态 / 过期时间），给测试与审计看。 */
+	reason: string | null;
+	/** 事实：请求方任务状态；null = 没有关联任务或查不到。 */
+	taskStatus: string | null;
+	/** 事实：请求方会话还在吗；null = 查不到（待定）。 */
+	sessionAlive: boolean | null;
+}
+
 export interface DecisionView {
 	id: string;
 	batchId: string;
@@ -100,12 +128,29 @@ export interface DecisionView {
 	from: { taskId: string | null; agent: string | null; sessionId: string };
 	path: { sessionId: string; agent?: string | null; at: number; note?: string }[];
 	answer?: { optionIds: string[]; text?: string; textBy?: string };
+	/** 清除留痕（已清除的卡才有；见 `decisions.ts` 的 `DecisionClearRecord`）。 */
+	cleared?: DecisionClearRecord;
+	/** 能不能清除 + 为什么。只有 pending 可能 eligible。 */
+	clear: DecisionClearView;
 	createdAt: number;
 	/** 已经等了多久（pending 才算；给列表排序和卡片文案用，P3-4）。 */
 	waitedMs: number;
 }
 
-export function decisionView(request: DecisionRequest): DecisionView {
+/**
+ * 单条视图。`facts` 不给时只算「时间上能确定」的那一条（过期）：
+ * 任务 / 会话的 IO 由 `listDecisionViews` / `clearDecisions` 查好再传，
+ * 免得 SSE 推一条新卡也去扫目录。
+ */
+export function decisionView(request: DecisionRequest, facts?: DecisionClearFacts): DecisionView {
+	const clearFacts: DecisionClearFacts = {
+		status: request.status,
+		expiresAt: request.expiresAt ?? null,
+		taskId: request.from.taskId,
+		sessionId: request.from.sessionId,
+		...(facts ?? {}),
+	};
+	const cause = decisionClearCause(clearFacts);
 	return {
 		id: request.id,
 		batchId: request.batchId,
@@ -120,8 +165,59 @@ export function decisionView(request: DecisionRequest): DecisionView {
 		from: { taskId: request.from.taskId, agent: request.from.agent, sessionId: request.from.sessionId },
 		path: request.path.map((step) => ({ ...step })),
 		...(request.answer ? { answer: { ...request.answer } } : {}),
+		...(request.cleared ? { cleared: { ...request.cleared, by: { ...request.cleared.by } } } : {}),
+		clear: {
+			eligible: cause !== null,
+			cause,
+			summary: cause ? decisionClearSummary(cause) : null,
+			reason: cause ? decisionClearReason(cause, clearFacts) : null,
+			taskStatus: clearFacts.taskStatus ?? null,
+			sessionAlive: clearFacts.sessionAlive ?? null,
+		},
 		createdAt: request.createdAt,
 		waitedMs: request.status === 'pending' ? Math.max(0, Date.now() - request.createdAt) : 0,
+	};
+}
+
+/** 会话目录扫描的缓存：10 秒内复用一份文件名清单（一次 readdir，不 stat 每个文件）。 */
+const SESSION_SCAN_TTL_MS = 10_000;
+let sessionNamesCache: { at: number; names: string[] } | null = null;
+
+async function sessionFileNames(): Promise<string[] | null> {
+	const now = Date.now();
+	if (sessionNamesCache && now - sessionNamesCache.at < SESSION_SCAN_TTL_MS) return sessionNamesCache.names;
+	try {
+		const names = await readdir(SESSION_DIR);
+		sessionNamesCache = { at: now, names };
+		return names;
+	} catch {
+		// 目录读不到 = 不知道，不是「会话全没了」；宁可不给清除，也不误删一张活卡。
+		return null;
+	}
+}
+
+/**
+ * 请求方会话还在不在：会话文件名为 `<时间戳>_<sessionId>.jsonl`。
+ * 返回 `null` = 判不了（目录空 / 读不到 / 没 id）—— 对应需求里的「待定」，不当成 false。
+ */
+function sessionAliveFrom(names: string[] | null, sessionId: string | null | undefined): boolean | null {
+	if (!names || !names.length || !sessionId) return null;
+	return names.some((name) => name === `${sessionId}.jsonl` || name.endsWith(`_${sessionId}.jsonl`));
+}
+
+/** 一条决策的清除事实：请求方任务状态 + 会话是否还在。 */
+async function clearFactsFor(request: DecisionRequest): Promise<DecisionClearFacts> {
+	const task = request.from.taskId ? await getTask(request.from.taskId) : undefined;
+	const names = request.status === 'pending' ? await sessionFileNames() : null;
+	return {
+		status: request.status,
+		expiresAt: request.expiresAt ?? null,
+		taskId: request.from.taskId,
+		taskStatus: task?.status ?? null,
+		// 任务记录查不到 ≠ 任务结束了：不知道就不给清除。
+		taskTerminal: request.from.taskId ? (task ? isTerminal(task.status) : null) : null,
+		sessionId: request.from.sessionId,
+		sessionAlive: sessionAliveFrom(names, request.from.sessionId),
 	};
 }
 
@@ -130,6 +226,8 @@ export function decisionView(request: DecisionRequest): DecisionView {
  *
  * 以前按创建时间倒序，等于把卡住的往下压；而卡住的才是需要人处理的。
  * pending 之间按创建升序，其余按创建降序；`limit` 先放宽到 200 再切，避免老的那些被丢掉。
+ *
+ * pending 还要带上「能不能清除」：活着的卡不画清除按钮（只能回答或转交）。
  */
 export async function listDecisionViews(options: { status?: DecisionStatus; limit?: number } = {}): Promise<DecisionView[]> {
 	const requests = await listRequests({ status: options.status, limit: 200 });
@@ -139,7 +237,10 @@ export async function listDecisionViews(options: { status?: DecisionStatus; limi
 		if (aPending !== bPending) return aPending ? -1 : 1;
 		return aPending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt;
 	});
-	return ordered.slice(0, Math.max(1, options.limit ?? 50)).map(decisionView);
+	const page = ordered.slice(0, Math.max(1, options.limit ?? 50));
+	return Promise.all(
+		page.map(async (request) => (request.status === 'pending' ? decisionView(request, await clearFactsFor(request)) : decisionView(request))),
+	);
 }
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
@@ -445,6 +546,45 @@ export async function answerDecisions(
 		}
 	}
 	return { ids: answered.map((request) => request.id), batches: [...batches] };
+}
+
+/**
+ * 清除（= 留痕的「不回答」）：只对**过期 / 请求方任务已终态 / 请求方会话已不在**的 pending 开放。
+ *
+ * 三条纪律：
+ *   - 活着的 pending 一律拒绝（`E_NOT_CLEARABLE`）：只能回答或转交，不许把问题抹掉；
+ *   - 只落盘：不改任务状态、不投递、不唤醒 —— 也不 emit `hub_decision`
+ *     （emit 会让页面立刻重拉快照，把刚收起的那行摘要抹掉）；
+ *   - 资格在这里**重算**，不信任前端传来的 cause：前端只决定「画不画按钮」。
+ */
+export async function clearDecisions(
+	input: { ids: string[] },
+	caller: { sessionId: string; kind?: 'user' | 'agent' },
+): Promise<{ ids: string[]; causes: Record<string, DecisionClearCause> }> {
+	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要清除的决策 id');
+	const kind = caller.kind ?? 'user';
+	const ids: string[] = [];
+	const causes: Record<string, DecisionClearCause> = {};
+	for (const id of input.ids) {
+		const request = await getRequest(id);
+		if (!request) throw hubError('E_NOT_FOUND', `决策不存在：${id}`);
+		// 先看状态再看资格：已落定的卡说「不能再清除」，比「还有人在等」准确。
+		if (request.status !== 'pending') {
+			throw hubError('E_DECISION_STATE', `这条决策已经是 ${request.status}，不能再清除`);
+		}
+		const facts = await clearFactsFor(request);
+		const cause = decisionClearCause(facts);
+		if (!cause) {
+			const who = facts.taskStatus
+				? `请求方任务 ${facts.taskId} 还在 ${facts.taskStatus}`
+				: '请求方还在等这张卡';
+			throw hubError('E_NOT_CLEARABLE', `这条决策不能清除：${who}。只能回答或转交`);
+		}
+		await clearRequest(id, { cause, reason: decisionClearReason(cause, facts) }, { sessionId: caller.sessionId, kind });
+		ids.push(id);
+		causes[id] = cause;
+	}
+	return { ids, causes };
 }
 
 /** 转发：原样上浮（不换 id、记 path、可收窄）；没派活者的会话（主脑）直接给用户。 */
