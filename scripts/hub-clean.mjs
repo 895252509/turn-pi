@@ -53,6 +53,7 @@ import {
 	removeViaApi,
 	summarize,
 } from './hub-clean-core.mjs';
+import { readTasksFromHub } from './lib/task-read.mjs';
 
 const DEFAULT_PORT = 44100;
 const DEFAULT_TOKEN_FILE = '/runtime/access-token';
@@ -157,25 +158,6 @@ function readJson(file, fallback) {
 	}
 }
 
-function readTasks(hubDir) {
-	const dir = join(hubDir, 'tasks');
-	if (!existsSync(dir)) return [];
-	// 读失败就当空目录（幂等：反复跑不该炸在枚举上）。
-	let names = [];
-	try {
-		names = readdirSync(dir);
-	} catch {
-		return [];
-	}
-	const out = [];
-	for (const name of names) {
-		if (!name.endsWith('.json')) continue;
-		const task = readJson(join(dir, name), null);
-		if (task?.id) out.push(task);
-	}
-	return out;
-}
-
 async function main(argv) {
 	const options = parseArgs(argv);
 	const runtime = options.runtime;
@@ -185,7 +167,7 @@ async function main(argv) {
 
 	const registry = readJson(worktreesFile, { version: 1, worktrees: [] });
 	const workspaces = readJson(workspacesFile, { version: 1, workspaces: [] });
-	const tasks = readTasks(hubDir);
+	const tasks = await readTasksFromHub(hubDir);
 
 	// 两种模式口径不混（见 docs/hub-clean.md）：
 	//   有 --plan → 计划名下的树 / 分支 / 会话；

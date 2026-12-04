@@ -17,11 +17,19 @@ import { appendInbox } from './inbox.ts';
 import { defaultMaxDepth, getPlan, isPlanClosed, listPlans, updatePlan } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
 import { listTasks, transition } from './task-store.ts';
+import { canCancel, owes } from './task-store.ts';
 import type { Task, TaskStatus } from './task-store.ts';
 import { clip } from './util.ts';
 
 /** 级联可以取消的状态：还在推进 / 还能被推进的活。终态与 `reported` 都不在里面。 */
-const CANCELLABLE: readonly TaskStatus[] = ['queued', 'running', 'waiting', 'blocked', 'exhausted', 'paused'];
+/**
+ * 能级联取消吗：还没落地，且欠的不是「收尾 / 验收 / 重启续跑」这三件取消会打架的事。
+ * 旧 `CANCELLABLE`（queued/running/waiting/blocked/exhausted/paused）的直接改写——
+ * 那六个情形的欠账分别是没有 / execute / answer / decide / budget / send，都不在这个排除表里。
+ */
+function cancellable(task: Task): boolean {
+	return canCancel(task);
+}
 
 /** 级联要碰的会话 / 定时器；由 `spawn.ts` 注入（这个模块不依赖会话注册表）。 */
 export interface CascadeHooks {
@@ -145,8 +153,8 @@ export async function cascadeCancel(root: Task, reason: string, hooks: CascadeHo
 				result.skipped += 1;
 				continue;
 			}
-			if (!CANCELLABLE.includes(task.status)) {
-				if (task.status === 'reported') {
+			if (!cancellable(task)) {
+				if (owes(task, 'accept')) {
 					// 活已经干完了：取消等于把成果扔掉。不动，只提醒——验收时人来决定。
 					warn(`任务 ${task.id} 已交卷待验收（reported）：级联不取消（上游任务 ${root.id} 已取消），请验收时判断；计划 ${plan.id} 不会自动关闭`);
 				}
@@ -158,7 +166,7 @@ export async function cascadeCancel(root: Task, reason: string, hooks: CascadeHo
 				if (task.sessionId) {
 					// running / paused 先把这一轮停掉；其它状态只解锁（没在跑的会话 abort 是空动作）。
 					await hooks
-						.stopSession(task.sessionId, task.status === 'running' || task.status === 'paused')
+						.stopSession(task.sessionId, task.exec !== 'none')
 						.catch(() => undefined);
 				}
 				await transition(task.id, 'cancelled', { error: null }, Date.now(), {

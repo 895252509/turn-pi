@@ -81,14 +81,27 @@ await ok('未知会话：没有归属', async () => {
 await ok('running 任务：算出 taskId + live=true', async () => {
 	const task = await taskWithSession('归属', 's-claim-1');
 	const claim = hubStore.taskClaim('s-claim-1');
-	assert.deepEqual(claim, { taskId: task.id, status: 'running', live: true });
+	// 归属 = 会话层要的那几个事实；`exec` / `debt` 是 fold 的投影（归档保护 / 置灰读它们，不读状态清单）。
+	assert.equal(claim.taskId, task.id);
+	assert.equal(claim.status, 'running');
+	assert.equal(claim.live, true);
+	assert.equal(claim.exec, 'running');
+	assert.deepEqual(claim.debt && { owedBy: claim.debt.owedBy, actions: claim.debt.actions }, {
+		owedBy: 'executor',
+		actions: ['execute'],
+	});
 });
 
 await ok('终态任务：仍然有归属，但 live=false', async () => {
 	await taskWithSession('终态', 's-claim-2');
 	const task = hubStore.taskClaim('s-claim-2').taskId;
 	await hubStore.transition(task, 'cancelled');
-	assert.deepEqual(hubStore.taskClaim('s-claim-2'), { taskId: task, status: 'cancelled', live: false });
+	const settled = hubStore.taskClaim('s-claim-2');
+	assert.equal(settled.taskId, task);
+	assert.equal(settled.status, 'cancelled');
+	assert.equal(settled.live, false);
+	assert.equal(settled.exec, 'none');
+	assert.equal(settled.debt, null, '落地之后不欠任何动作');
 });
 
 await ok('sessionId 改绑：旧会话查不到，新会话命中', async () => {

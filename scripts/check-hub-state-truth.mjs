@@ -28,6 +28,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
+import { writeTaskFixture } from './lib/task-fixture.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const dir = mkdtempSync(join(tmpdir(), 'turnpi-state-truth-'));
@@ -118,10 +119,18 @@ await ok('① #2 四态分开：未开始 / 计时中 / 已量到 / 未挂上', 
 await ok('①b #2 旧任务（盘上没有 timerAttached 字段）仍是「未知」，不硬猜成未挂上', async () => {
 	// 真实现场：老任务的 JSON 里根本没有这个键；新建任务会显式写 null。
 	const legacy = await make('老任务样本', 'running', T - 5 * MIN);
-	const raw = JSON.parse(readFileSync(taskFile(legacy.id), 'utf8'));
-	delete raw.timerAttached;
-	delete raw.timerTracked;
-	writeFileSync(taskFile(legacy.id), `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+	// 老记录：**没有** timerAttached 这个键 → 事件日志里也就没有 `patched.timerTracked`。
+	await writeTaskFixture(join(process.env.PI_HUB_DIR, 'tasks'), {
+		id: legacy.id,
+		goal: '老任务样本',
+		agent: legacy.agent,
+		parent: legacy.parent,
+		status: 'running',
+		sessionId: legacy.sessionId,
+		createdAt: legacy.createdAt,
+		startedAt: legacy.startedAt ?? T - 5 * MIN,
+		history: [{ t: T - 5 * MIN, s: 'running', by: 'system' }],
+	});
 	await hubStore.loadTasks();
 	const loaded = await hubStore.getTask(legacy.id);
 	assert.equal(loaded.timerAttached, null, '读不到就是 null（不知道）');
@@ -184,7 +193,11 @@ await ok('④ #12 冻结期间耗时不再涨：前端 elapsedMs 与后端 pause
 	const spawnSrc = readFileSync(join(root, 'server/hub/spawn.ts'), 'utf8');
 	assert.doesNotMatch(spawnSrc, /\(task\.pausedMs \?\? 0\) \+ \(task\.pausedAt/, 'spawn 里也不许再内联一套公式');
 	assert.match(view, /from '@\/lib\/hub-time'/, '前端 elapsed 要来自共享模块');
-	assert.match(spawnSrc, /pausedMsOf\(/, 'spawn 的暂停累计要走共享入口');
+	// 冻结累计去 2026-12 起由 fold 从 `froze` / `thawed` / 落地三类事件现算（`task-fold.ts`），
+	// spawn 只翻译意图、不再自己累加（旧断言锁的是「spawn 调 pausedMsOf」，那条口径已经搬走）。
+	const foldSrc = readFileSync(join(root, 'server/hub/task-fold.ts'), 'utf8');
+	assert.match(foldSrc, /draft\.pausedMs = Math\.max/, '冻结累计要由 fold 现算（froze / thawed / 落地）');
+	assert.doesNotMatch(spawnSrc, /pausedMsOf\(/, 'spawn 里不该再自己累加冻结时长');
 	assert.ok(webTime, '缺少 web/src/lib/hub-time.ts（前端耗时口径唯一入口）');
 	assert.ok(hubTimer?.pausedMsOf, '缺少 server/hub/timer.ts 的 pausedMsOf（暂停累计唯一入口）');
 	const frozen = {

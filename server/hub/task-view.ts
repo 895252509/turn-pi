@@ -8,7 +8,18 @@
 import { deps } from './contracts.ts';
 // 计时口径从纯函数模块取：不反向 import task-store 的运行期符号（那会成环）。
 import { activeMsOf } from './timer.ts';
-import type { Task, TaskDelivery, TaskIsolation, TaskOutcome, TaskStage, TaskStatus, TaskUsage, TaskWaitingOn } from './task-store.ts';
+import type {
+	Task,
+	TaskDebt,
+	TaskDelivery,
+	TaskExec,
+	TaskIsolation,
+	TaskOutcome,
+	TaskStage,
+	TaskStatus,
+	TaskUsage,
+	TaskWaitingOn,
+} from './task-store.ts';
 
 export interface TaskView {
 	id: string;
@@ -30,7 +41,19 @@ export interface TaskView {
 	startedAt: number | null;
 	endedAt: number | null;
 	usage: TaskUsage;
+	/** 活干得怎么样（worker 交卷时自述的那一栏）；**不是**落地结果，别拿它判「结束没结束」。 */
 	outcome: TaskOutcome | null;
+	/**
+	 * fold 的三个投影（**不落盘**，每次读从事件日志现算）：
+	 *  - `exec`：执行态（`none` / `running` / `frozen`）；
+	 *  - `debt`：欠谁一个动作（零号原则的机器可读形式）；
+	 *  - `final`：落地结果（`done` / `failed` / `cancelled` / null）。判「结束没结束」读它。
+	 */
+	exec: TaskExec;
+	debt: TaskDebt | null;
+	final: 'done' | 'failed' | 'cancelled' | null;
+	/** 依据行：哪几条事件决定了当前 debt / exec / outcome（`event` 是 `.jsonl` 的行号）。 */
+	why: { facts: { event: number; kind: string; effect: string }[]; summary: string };
 	error: string | null;
 	/**
 	 * 真正在跑的累计时长（P3-1）：UI 用它显示「已跑」，不是墙钟。
@@ -78,6 +101,10 @@ export function taskView(task: Task, now = Date.now()): TaskView {
 		endedAt: task.endedAt,
 		usage: { ...task.usage },
 		outcome: task.result?.outcome ?? null,
+		exec: task.exec,
+		debt: task.debt ? { owedBy: task.debt.owedBy, actions: [...task.debt.actions], since: task.debt.since } : null,
+		final: task.outcome,
+		why: { facts: task.why.facts.map((fact) => ({ ...fact })), summary: task.why.summary },
 		error: task.error,
 		activeMs: activeMsOf(task, now),
 		timerAttached: task.timerAttached ?? null,

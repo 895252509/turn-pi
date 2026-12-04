@@ -840,9 +840,12 @@ export interface SessionSummary {
 	worktreePath?: string | null;
 	worktreeState?: string | null;
 	archived?: boolean;
-	/** 班次会话：属于哪个任务、任务状态；未终结时输入框只读 */
+	/** 班次会话：属于哪个任务、任务状态（投影标签，只用于展示）；未终结时输入框只读 */
 	taskId?: string | null;
 	taskStatus?: string | null;
+	/** fold 的两个投影（`exec` / `debt`）：归档保护与按钮置灰读它们，不读状态清单。 */
+	taskExec?: string | null;
+	taskDebt?: { owedBy?: string | null; actions?: string[] | null } | null;
 	taskLocked?: boolean;
 	/** 归档保护命中时的原因（服务端 `archiveBlock` 原样下发；null = 可归档） */
 	archiveBlock?: ArchiveBlockInfo | null;
@@ -856,7 +859,8 @@ export interface ArchiveBlockInfo {
 	error: string;
 	reason: 'busy' | 'queued' | 'task';
 	queue?: { steering: number; followUp: number };
-	task?: { id: string; status: string };
+	/** 命中的任务：只带 fold 的投影（`exec` / `debt`），不带状态字面量。 */
+	task?: { id: string; exec: string; debt: { owedBy: string; actions: string[] } | null };
 }
 
 export interface AgentSummary {

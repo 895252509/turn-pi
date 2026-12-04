@@ -173,8 +173,29 @@ const reasonOf = {
 	done: undefined,
 };
 
+/**
+ * 夹具要给 fold 的投影（`exec` / `debt` / `outcome`），提示层按它们选出路：
+ * 这里只写「某个情形」→ 那一格投影，**不复制** `task-fold.ts` 的业务判断
+ * （判定在 `hintSituationOf` 里，本表只是让夹具摆得出那个情形）。
+ */
+const projectionOf = (status) => ({
+	exec: { queued: 'none', running: 'running', paused: 'frozen', waiting: 'frozen', blocked: 'none', exhausted: 'frozen', reported: 'none', closing: 'none', interrupted: 'none', done: 'none', failed: 'none', cancelled: 'none' }[status] ?? 'none',
+	outcome: ['done', 'failed', 'cancelled'].includes(status) ? status : null,
+	debt:
+		{
+			running: { owedBy: 'executor', actions: ['execute'] },
+			paused: { owedBy: 'main', actions: ['send'] },
+			waiting: { owedBy: 'main', actions: ['answer'] },
+			blocked: { owedBy: 'user', actions: ['decide'] },
+			exhausted: { owedBy: 'budget', actions: ['budget'] },
+			reported: { owedBy: 'main', actions: ['accept'] },
+			closing: { owedBy: 'system', actions: ['merge'] },
+			interrupted: { owedBy: 'system', actions: ['resume'] },
+		}[status] ?? null,
+});
+
 function hintTextFor(status, { task: patch = {}, ...extra } = {}) {
-	const task = { id: 't-hint', status, error: reasonOf[status], ...patch };
+	const task = { id: 't-hint', status, ...projectionOf(status), error: reasonOf[status], ...patch };
 	if (patch.history) task.history = patch.history;
 	else if (status === 'interrupted') task.history = [{ s: 'running' }, { s: 'interrupted', ref: 'process-restart' }];
 	return hints
@@ -441,7 +462,11 @@ await ok('⑧ 判断 rejected：只能再判一次（accepted / waived）', asyn
 	assert.ok(!hintTextFor('done').includes('hub_send'), 'done 是终态，不许提示 hub_send');
 	assert.match(hintTextFor('done'), /任务已经 done，卡在判断/, hintTextFor('done'));
 	// 任务记录查不到：不猜状态，先核对。
-	assert.match(hintTextFor('missing', { tasks: [{ id: 't-gone', status: 'missing' }] }), /任务记录查不到/, '查不到也要给出路');
+	assert.match(
+		hintTextFor('missing', { tasks: [{ id: 't-gone', situation: 'missing', status: 'missing' }] }),
+		/任务记录查不到/,
+		'查不到也要给出路',
+	);
 });
 
 await ok('⑨ hub_plan read：interrupted 已交卷的真实任务，出路指向 hub_accept（不提示 hub_send）', async () => {

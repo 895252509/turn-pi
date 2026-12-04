@@ -25,7 +25,7 @@ import { askBatch } from './decisions.ts';
 import { appendMemoryEntry } from './memory.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
-import { activeTasksInWorktree, getTask, patchTask, transition } from './task-store.ts';
+import { activeTasksInWorktree, awaitsAcceptance, getTask, inClosing, patchTask, transition } from './task-store.ts';
 import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
 import { REPO_ROOT } from '../paths.ts';
 import type { Task } from './task-store.ts';
@@ -529,7 +529,9 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	// reported 是正常入口；exhausted 也能直接验收：预算烧完但稿子已经在手上的任务，
 	// 不该逼人先去点一张预算卡（那张卡此时已经没人会去答了，见 hub_budget）。
 	const history = { by: options.historyBy ?? ('system' as const), reason: options.historyReason };
-	if (task.status === 'reported' || task.status === 'exhausted') {
+	// 等验收的欠账（`reported` = 主脑验收、`exhausted` = 预算烧完但稿子已在手上）都能直接进收尾：
+	// 问 fold 的 `accept`，不再列状态字面量。
+	if (awaitsAcceptance(task)) {
 		task = await transition(
 			task.id,
 			'closing',
@@ -542,7 +544,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		);
 		emitTask(task, 'closing');
 	}
-	if (task.status !== 'closing') throw hubError('E_STATE', `任务在 ${task.status}，不能在收尾`);
+	if (!inClosing(task)) throw hubError('E_STATE', `任务在 ${task.status}，不能在收尾`);
 
 	for (;;) {
 		const cursor = task.closing ?? { step: steps[0].name, retries: 0 };
@@ -654,7 +656,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		return waiting;
 	}
 
-	const done = await transition(task.id, 'done', { waitingOn: null, endedAt: Date.now() }, undefined, history);
+	const done = await transition(task.id, 'done', { waitingOn: null }, undefined, history);
 	emitTask(done, 'done');
 	return done;
 }

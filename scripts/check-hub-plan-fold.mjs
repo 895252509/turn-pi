@@ -23,6 +23,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
+import { writeTaskFixture } from './lib/task-fixture.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-plan-fold-'));
@@ -417,7 +418,7 @@ const e2eHub = join(webFixture, 'hub');
 const e2ePlans = join(e2eHub, 'plans');
 
 /** 端到端夹具：磁盘上只有结构 + 判断（状态一个都不落盘），任务在跑。 */
-function writeE2EFixture() {
+async function writeE2EFixture() {
 	mkdirSync(join(e2ePlans, 'p-e2e-0001'), { recursive: true });
 	mkdirSync(join(e2eHub, 'tasks'), { recursive: true });
 	writeFileSync(
@@ -451,21 +452,18 @@ function writeE2EFixture() {
 		`${JSON.stringify({ kind: 'acceptance', step: 'dispatch', value: 'accepted', by: 'main', at: Date.now() - 30_000, rev: 2 })}\n`,
 		'utf8',
 	);
-	writeFileSync(
-		join(e2eHub, 'tasks', 't-e2e-0001.json'),
-		`${JSON.stringify({
-			id: 't-e2e-0001',
-			// 开机归一会把 running / queued 判成 interrupted（进程重启的现场），夹具用 waiting（在跑）。
-			status: 'waiting',
-			goal: '端到端任务',
-			agent: 'agent-dev',
-			parent: { sessionId: 'web-e2e' },
-			planId: 'p-e2e-0001',
-			stepId: 'develop',
-			createdAt: Date.now() - 20_000,
-		})}\n`,
-		'utf8',
-	);
+	// 任务夹具写成**事件日志**（新布局）：`waiting`（交棒中）在计划派生里算「在跑」。
+	// 开机归一会把 running / queued 判成 interrupted（进程重启的现场），所以夹具不能用它们。
+	await writeTaskFixture(join(e2eHub, 'tasks'), {
+		id: 't-e2e-0001',
+		status: 'waiting',
+		goal: '端到端任务',
+		agent: 'agent-dev',
+		parent: { sessionId: 'web-e2e' },
+		planId: 'p-e2e-0001',
+		stepId: 'develop',
+		createdAt: Date.now() - 20_000,
+	});
 }
 
 async function freePort() {
@@ -522,7 +520,7 @@ async function startServer(port) {
 }
 
 try {
-	writeE2EFixture();
+	await writeE2EFixture();
 	let port = 0;
 	await ok('C1 隔离实例真的起来了（端口不是生产 44100）', async () => {
 		port = await freePort();

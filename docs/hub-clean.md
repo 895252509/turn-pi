@@ -42,7 +42,7 @@ hub_plan close plan=p-xxxx outcome=done reason=... dryRun=true # 只报账：会
 hub_plan close plan=p-xxxx outcome=done reason=... resourcesWaived={reason:"树留给下一个计划"}  # 决定不清
 ```
 
-- 资源账从 `runtime/worktrees.json` + `runtime/hub/tasks/*.json` **现算**（三条归属路径），
+- 资源账从 `runtime/worktrees.json` + `runtime/hub/tasks/*.jsonl`（事件日志，经 `task-fold.ts` 读数）**现算**（三条归属路径），
   不落第二份注册表；每棵树带 `tip` / `merged`（`git merge-base --is-ancestor`）/ `dirty`。
 - 清理动作与 `hub-clean --plan` **同一份实现**（`server/hub/plan-resources.ts`）：
   worktree → 本地分支 → 远端分支 → 会话归档；远端只认 `git ls-remote` 的现查结果。
@@ -72,7 +72,7 @@ hub_plan close plan=p-xxxx outcome=done reason=... resourcesWaived={reason:"树�
 
 `--plan` 名下的资源来自两处（P1.5 起的树有 `planId`，旧树靠任务反查）：
 
-- `runtime/hub/tasks/*.json` 里 `planId` 等于该计划的任务 → 它们的 `worktreeId`；
+- `runtime/hub/tasks/*.jsonl` 里 fold 出来的 `planId` 等于该计划的任务 → 它们的 `worktreeId`；
 - `runtime/worktrees.json` 里 `planId` 等于该计划的树；以及 `taskId` 命中上面任务的树
   （注册表补写归属时的兜底）。
 

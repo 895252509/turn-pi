@@ -29,10 +29,10 @@ async function stepDivergence(step: PlanViewStep): Promise<string[]> {
 			out.push(`${step.id}：绑定的任务 ${id} 查不到（记录可能已清理）`);
 			continue;
 		}
-		if (step.removed && !isTerminal(task.status)) {
+		if (step.removed && !isTerminal(task)) {
 			out.push(`${step.id}：步骤已移除（${step.removed.reason}），但任务 ${task.id} 还在 ${task.status}`);
 		}
-		if (step.acceptance.state === 'accepted' && !isTerminal(task.status) && task.status !== 'done') {
+		if (step.acceptance.state === 'accepted' && task.outcome !== 'done') {
 			out.push(`${step.id}：判了 accepted，但任务 ${task.id} 是 ${task.status}（事实比判断强，生效值不会变 done）`);
 		}
 	}
@@ -54,7 +54,7 @@ export async function planDivergence(plan: HubPlan): Promise<string[]> {
 		for (const step of plan.steps) {
 			for (const id of step.taskIds) {
 				const task = await getTask(id).catch(() => undefined);
-				if (task && !isTerminal(task.status)) live.push(`${task.id}(${task.status})`);
+				if (task && !isTerminal(task)) live.push(`${task.id}(${task.status})`);
 			}
 		}
 		if (live.length) out.push(`计划已按 done 关闭，但名下还有没收口的任务：${live.join('、')}`);

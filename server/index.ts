@@ -1059,7 +1059,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			// 会话列表和输入框的只读态在 S4 接上；这里先把后门关掉。
 			if (chat.taskId) {
 				const task = await getTask(chat.taskId);
-				if (task && !isTerminal(task.status)) {
+				if (task && !isTerminal(task)) {
 					return json(res, 409, {
 						error: `这是 ${task.id} 的班次会话，由任务控制；要干预先在 Hub 取消任务`,
 					});
@@ -1397,7 +1397,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const id = String(body.id ?? '').trim();
 			const task = await getTask(id);
 			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
-			if (isTerminal(task.status)) return json(res, 409, { error: `任务已结束（${task.status}）` });
+			if (isTerminal(task)) return json(res, 409, { error: `任务已结束（${task.status}）` });
 			try {
 				await sendToTask(
 					{ task: id, text: '继续：先检查已完成的部分，再决定下一步；如果已经做完，立即调用 hub_report 收尾。' },
@@ -1438,7 +1438,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 						// 队列那条这里看不到（未打开的会话没有 chat 对象），仍由 POST archive 的 409 兜底。
 						archiveBlock: archiveBlock({
 							busy,
-							task: s.taskId ? { id: s.taskId, status: s.taskStatus ?? '' } : null,
+							// 归档保护只读 fold 的两个投影（`exec` / `debt`）：不再传状态字面量。
+							task: s.taskId ? { id: s.taskId, exec: s.taskExec ?? 'none', debt: s.taskDebt ?? null } : null,
 						}),
 					};
 				}),
@@ -1607,12 +1608,14 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const sessionId = chat?.sessionId ?? id;
 			// 归档保护（先判后写）：这一轮还在跑、队列里还有插话、或者任务还挂着，都不许归档。
 			// 判定复用 chat 的 busy / queue() 与 hub 按会话反查的任务状态，只读事实、不改语义。
+			const claimed = taskForSession(sessionId);
 			const out = await applySessionArchive({
 				sessionId,
 				archived: body.archived !== false,
 				busy: Boolean(chat?.busy),
 				queue: chat?.queue(),
-				task: taskForSession(sessionId) ?? null,
+				// 只传 fold 的投影：判定在 `archive-guard.ts`，它不认识任务的状态字面量。
+				task: claimed ? { id: claimed.id, exec: claimed.exec, debt: claimed.debt } : null,
 				save: setSessionArchived,
 			});
 			return json(res, out.status, out.body);

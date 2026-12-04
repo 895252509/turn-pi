@@ -19,10 +19,54 @@
  */
 import { clip } from './util.ts';
 
+/**
+ * 提示层认的「情形」：**由 fold 的投影推出来**（`exec` / `debt` / `outcome`），不是状态字面量清单。
+ *
+ * 为什么按这个分：出路是由「欠谁一个动作」决定的——欠 `resume` 的只能续跑，欠 `budget` 的必须先加额度，
+ * 终态唤不醒。`missing` 是「记录查不到」，不是任务事实，单独一类。
+ */
+export type HintSituation =
+	| 'interrupted'
+	| 'paused'
+	| 'exhausted'
+	| 'blocked'
+	| 'accept'
+	| 'running'
+	| 'done'
+	| 'failed'
+	| 'cancelled'
+	| 'missing'
+	| 'other';
+
+/** 从 fold 的三个投影推情形。**不读 `status` 字面量**：那是展示标签，判逻辑的真相在这里。 */
+export function hintSituationOf(task: {
+	exec?: string | null;
+	outcome?: string | null;
+	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
+	status?: string | null;
+}): HintSituation {
+	if (task.outcome === 'done') return 'done';
+	if (task.outcome === 'failed') return 'failed';
+	if (task.outcome === 'cancelled') return 'cancelled';
+	const actions = task.debt?.actions ?? [];
+	if (actions.includes('resume')) return 'interrupted';
+	if (actions.includes('send')) return 'paused';
+	if (actions.includes('budget')) return 'exhausted';
+	if (actions.includes('decide') || actions.includes('fix')) return 'blocked';
+	if (actions.includes('accept')) return 'accept';
+	if (task.exec === 'running') return 'running';
+	return 'other';
+}
+
 /** 任务里跟「为什么卡住」有关的最小形状：只读事实，不引入 `task-store` 的整包依赖。 */
 export interface HintTaskLike {
 	id: string;
+	/** 投影标签（只用于文案里的「任务处于 …」）；判定读下面三个 fold 投影。 */
 	status: string;
+	/** fold 的公共投影：执行态 / 欠账 / 落地结果。 */
+	exec?: string | null;
+	outcome?: string | null;
+	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
 	/** 卡住时系统 / 主脑 / 人写下的原因（`transition` 的 `error` 字段）。 */
 	error?: string | null;
 	/** 事实层：每条 = 一次状态迁移；原因只在主脑 / 人的显式动作里必填。 */
@@ -31,9 +75,12 @@ export interface HintTaskLike {
 	result?: { did?: string | null } | null;
 }
 
-/** 一条提示的事实：状态 + 原始原因（没有就是没有，不合成）。 */
+/** 一条提示的事实：情形（fold 投影推出）+ 展示标签 + 原始原因（没有就是没有，不合成）。 */
 export interface HintTaskFact {
 	id: string;
+	/** 情形：分组的键、也是出路分支的键。 */
+	situation: HintSituation;
+	/** 展示用的投影标签（「任务处于 paused」这句话里的那个词）。 */
 	status: string;
 	/** 任务里原文留着的卡住原因（`error` · 该状态最后一次迁移的 `reason` · `ref`）。 */
 	reason?: string;
@@ -58,7 +105,8 @@ export function hintFactOf(task: HintTaskLike): HintTaskFact {
 		if (text && !parts.includes(text)) parts.push(text);
 	}
 	const reason = clip(parts.join(' · '), 200);
-	const fact: HintTaskFact = { id: task.id, status: task.status };
+	const situation = hintSituationOf(task);
+	const fact: HintTaskFact = { id: task.id, situation, status: task.status };
 	if (reason) fact.reason = reason;
 	if (String(task.result?.did ?? '').trim()) fact.reported = true;
 	// 自动续跑是否已经试过 / 还会不会再拉：只读 history 的事实，不按状态猜。
@@ -84,17 +132,31 @@ export interface BlockedHintInput {
 	planBlocked: boolean;
 }
 
-/** 状态分组的展示顺序：越「需要人动」的越靠前，未知状态垫底。 */
-const ORDER = ['blocked', 'exhausted', 'interrupted', 'paused', 'cancelled', 'failed', 'done', 'missing'];
+/**
+ * 情形分组的展示顺序：越「需要人动」的越靠前，未知垫底。
+ * 这是**展示顺序**，不是状态白名单：判定与出路都在 `actionFor` 里按情形分支。
+ */
+const ORDER: readonly HintSituation[] = [
+	'blocked',
+	'exhausted',
+	'interrupted',
+	'accept',
+	'paused',
+	'cancelled',
+	'failed',
+	'done',
+	'missing',
+];
 
-function orderOf(status: string): number {
-	const index = ORDER.indexOf(status);
+function orderOf(situation: HintSituation): number {
+	const index = ORDER.indexOf(situation);
 	return index === -1 ? ORDER.length : index;
 }
 
 /** 「卡住原因」那一行：任务 id（可能多个）+ 状态 + 原始记录（没有就明说没有）。 */
-function describeFacts(status: string, facts: readonly HintTaskFact[]): string {
+function describeFacts(situation: HintSituation, facts: readonly HintTaskFact[]): string {
 	const ids = facts.map((fact) => fact.id).join('、');
+	const status = facts[0]?.status ?? situation;
 	const withReason = facts.filter((fact) => fact.reason);
 	const recorded = withReason.length
 		? facts.length === 1 && withReason.length === 1
@@ -112,10 +174,12 @@ function describeFacts(status: string, facts: readonly HintTaskFact[]): string {
  *  - `exhausted` → 先 `hub_budget`（它自己也带 message 续跑），裸 `hub_send` 会撞 `E_BUDGET`；
  *  - `cancelled` / `failed` / `done` → 终态，`hub_send` 报 `E_TERMINAL`，只能走判断 + 新步 / 软删。
  */
-function actionFor(status: string, facts: readonly HintTaskFact[], input: BlockedHintInput): string {
+function actionFor(situation: HintSituation, facts: readonly HintTaskFact[], input: BlockedHintInput): string {
 	const ids = facts.map((fact) => fact.id).join(',');
+	// 文案里的标签：优先用任务自己的投影标签；`missing` 这种没有任务记录的直接写情形名。
+	const status = situation === 'missing' ? 'missing' : (facts[0]?.status ?? situation);
 	const stepRef = `plan=${input.planId} step=${input.stepId}`;
-	switch (status) {
+	switch (situation) {
 		case 'interrupted': {
 			// 已交卷的那种：报告在 `result.did` 里，续跑迁移写 `result: null` 会把它扔掉；而 `hub_accept`
 			// 只认 `reported` / `exhausted`（`accept.ts` 报 `E_STATE`）——先等启动归一（只补记账、不唤醒会话）。
@@ -180,17 +244,19 @@ function actionFor(status: string, facts: readonly HintTaskFact[], input: Blocke
  */
 export function blockedStepHints(input: BlockedHintInput): string[] {
 	const lines: string[] = [];
-	const grouped = new Map<string, HintTaskFact[]>();
+	const grouped = new Map<HintSituation, HintTaskFact[]>();
 	for (const fact of input.tasks) {
-		const list = grouped.get(fact.status);
+		// 直接构造 `HintTaskFact` 的调用方（纯函数测试）可以只给投影：情形按同一份规则推一次。
+		const situation = fact.situation ?? hintSituationOf(fact);
+		const list = grouped.get(situation);
 		if (list) list.push(fact);
-		else grouped.set(fact.status, [fact]);
+		else grouped.set(situation, [fact]);
 	}
 	const groups = [...grouped.entries()].sort((a, b) => orderOf(a[0]) - orderOf(b[0]) || a[0].localeCompare(b[0]));
-	for (const [status, facts] of groups) {
+	for (const [situation, facts] of groups) {
 		facts.sort((a, b) => a.id.localeCompare(b.id));
-		lines.push(`卡住原因：${describeFacts(status, facts)}`);
-		lines.push(`现在能做：${actionFor(status, facts, input)}`);
+		lines.push(`卡住原因：${describeFacts(situation, facts)}`);
+		lines.push(`现在能做：${actionFor(situation, facts, input)}`);
 	}
 	// 判断层：rejected 也是 blocked 的一个来源（事实全 done 时尤其明显），出路只能是「再判一次」。
 	if (input.judgment === 'rejected') {

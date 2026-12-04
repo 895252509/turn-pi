@@ -72,6 +72,9 @@ export const REGISTRY = {
 	'check-hub-plan': {},
 	'check-hub-plan-binding': {},
 	'check-hub-plan-fold': {},
+	'check-hub-task-fold': {
+		note: '任务侧事件日志 + fold：12 情形映射表 / 只追加（旧行字节不变）/ 迁移 dry-run+幂等+备份+by:migrated / 消费方不再列状态清单 / why 行号 / 隔离实例',
+	},
 	'check-hub-plan-close': {},
 	'check-hub-plan-judgments': {},
 	'check-hub-plan-ownership': {},

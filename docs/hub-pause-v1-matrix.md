@@ -1,5 +1,10 @@
 # hub_pause V1 剩余分支实测矩阵（2026-11-27）
 
+> **2026-12 更新（存储重写）**：本文的实测结论是**当时**的现场，仍然有效；但里面引用的
+> `task-store.ts:NNN` 行号与「`status` 字段」的写法已经过期——现在任务只存事件日志
+> （`tasks/<taskId>.jsonl`），`paused` / `pausedMs` / `pausedAt` 由 `task-fold.ts` 从
+> `froze` / `thawed` / 落地三类事件现算。口径与映射表见 `docs/hub-task-storage.md`。
+
 V1（暂停 = 安全点冻结）此前只验过 `ref=turn-boundary`（`t-mwyksj3s-0099`，见
 `.scratch/hub-pause-e2e/evidence.md`）。本文把剩下的四条边在**运行中的主实例**上真跑：
 

@@ -1,0 +1,137 @@
+# 任务存储：一份事件日志，只追加
+
+2026-12 重写：`server/hub/task-store.ts` 从 1,476 行的「状态机 + 快照」缩成
+「读事件 / 追加事件 / 原子写 / 索引 / 分页与计数」；状态推导整层搬到 `task-fold.ts`（纯函数），
+事件格式与归一搬到 `task-format.ts`。
+
+## 0. 地基：事件是唯一真相
+
+```
+tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / closed …）—— 只追加
+```
+
+以前磁盘上有一份 `status` + `history`：`status` 是「现在是什么」，`history` 是「怎么走到这儿的」。
+两份一起写，迟早对不上（2026-11 真实的 `t-mwyt1ty5-b43f`：`status=cancelled` 但 `pausedAt`
+还挂着、`pausedMs` 没累加）。现在只剩**一份**：事件。
+
+三条硬约束：
+
+1. **只追加**：`open('a') → write → fsync → close`，一行一条 JSON；不「读整份 → 改 → 写回」。
+   修改历史 = 违约。撤销 = 追加补偿事件（`thawed` / `unblocked` / 再判一次），旧行永远留着。
+2. **不落盘快照**：`status` / `debt` / `exec` / `outcome` / `pausedMs` / 收尾游标以外的派生量
+   一个都不写。要提速只能进程内缓存（进程死即失效）。
+3. **合法性由 fold 判**：追加前先把「已有事件 + 这一条」丢给 `foldTask`；它抛 `E_EVENT_ORDER`
+   就拒绝写入（`task-store.ts` 翻成 `E_TRANSITION`，报文同时给人看「意图」和「哪一行讲不通」）。
+   系统里**没有**第二张状态机白名单可写——顺序表就在 `task-fold.ts` 里。
+
+## 1. 事件
+
+| `kind` | 字段 | 谁写 |
+| --- | --- | --- |
+| `created` | `id, goal, title?, agent, parentSessionId, parent{taskId,agent,domain}, depth?, delivery?, stage?, planId?, stepId?, workspaceId?, worktreeId?, isolation?, budget?, sessionId?` | 建任务 |
+| `started` | `sessionId?, at, by` | 派活起会话 / 打回重做 |
+| `froze` | `pauseReason?, at, by` | 安全点冻结（暂停被消化） |
+| `thawed` | `via, at, by` | `hub_send` 恢复 |
+| `asked` | `requestId, owedBy?, waitingOn?, at, by` | 交棒（有未结决策 / 审批） |
+| `answered` | `requestId, at, by` | 答案回来 |
+| `budget_exhausted` | `tokens, limit, at, by` | 预算用尽 |
+| `budget_granted` | `maxTokens, at, by` | 加时 |
+| `reported` | `outcome?, did, how, pitfalls[], tools[], evidence[], cost?, warning?, late?, at, by` | `hub_report` |
+| `blocked` | `reason, owedBy?, actions?, waitingOn?, at, by` | 验收 / 机检挂住、等外部 |
+| `unblocked` | `at, by` | 解挂 |
+| `session_lost` | `ref, at, by` | 进程重启 / 会话没了（`interrupted` 的来源） |
+| `resumed` | `at, by` | 启动自动续跑 |
+| `closing` | `stage, at, by` | 收尾流水线推进 |
+| `closed` | `outcome(done\|failed\|cancelled), reason?, at, by` | 落地 |
+| `usage` | `tokens(可 null), calls, input?, output?, cacheRead?, cacheWrite?, at, by` | 用量对账 |
+| `turn` | `phase(start\|end), at, by` | 一轮开始 / 结束（`activeMs` 的记账点） |
+| `patched` | `fields{…纯字段…}, at, by` | 提醒、收件箱、打回次数、隔离、收尾游标… |
+
+`by`: `system` / `worker` / `main` / `user` / `migrated`（迁移翻译出来的行）。
+`patched.fields` 只收纯事实（`server/hub/task-format.ts` 的白名单）；**状态与时间线不在里面**。
+
+## 2. 情形 ↔ (debt, exec, outcome)
+
+「情形」是 fold 的中间结果，也是**投影标签**（旧 `TaskStatus` 的那 12 个名字，给展示与既有回归读，
+**不落盘**）。`debt` = 欠谁一个动作（零号原则：非终态任务必须答得出「在等谁」），
+`exec` = 执行态，`outcome` = 落地结果。
+
+| 情形（旧状态） | exec | owedBy | outcome | 为什么 |
+| --- | --- | --- | --- | --- |
+| `queued` | `none` | — | — | 等系统起会话：没有欠账，也没人在跑 |
+| `running` | `running` | `executor` | — | 干活的那班该动手 |
+| `paused` | `frozen` | `main` | — | 安全点冻结，等主脑 `hub_send`（欠 `send`） |
+| `waiting` | `frozen` | `main` | — | 交棒中，答案一到就续跑（欠 `answer`；用户决策时 owedBy=`user`） |
+| `blocked` | `none` | `user` | — | 挂住等外部（欠 `decide` / `fix`；主脑侧问题时 owedBy=`main`） |
+| `exhausted` | `frozen` | `budget` | — | 预算烧完，等用户决定加时 / 收尾 / 放弃（欠 `budget`） |
+| `reported` | `none` | `main` | — | 已交卷待验收（欠 `accept`） |
+| `closing` | `none` | `system` | — | 收尾流水线在跑（欠 `merge` / `cleanup`） |
+| `interrupted` | `none` | `system` | — | 会话丢了，等系统续跑 / 补记账（欠 `resume`） |
+| `done` | `none` | — | `done` | 落地 |
+| `failed` | `none` | — | `failed` | 落地 |
+| `cancelled` | `none` | — | `cancelled` | 落地 |
+
+`debt.actions`（具体动作）比 `owedBy` 细一档，消费方按它分支：
+`execute` / `answer` / `send` / `budget` / `accept` / `merge` / `cleanup` / `resume` / `decide` / `fix`。
+
+**合法的下一个事件**由「当前情形」决定（`ALLOWED` 表）；`closed` 还要看落成什么（`CLOSED_ALLOWED`：
+
+- `done` 只能从 `running` / `closing` 来（没人跑过就写 done 是假话）；
+- `failed` 从任何活着的形情都能来；`cancelled` 比它更宽（被打断的也能放弃）。
+
+`usage` / `turn` / `patched` 是**事实**事件：不推情形，任何时候都能追加。
+
+## 3. fold 与 why
+
+`foldTask(events, { lines }) → TaskView`。视图 = 身份字段 + 投影（`status` / `debt` / `exec` /
+`outcome` / `history` / 计时）+ 事实（`usage` / `result` / `closing` / 提醒）。
+
+```
+why.facts = [{ event: 行号, kind, effect: 'debt'|'exec'|'outcome'|… }]
+why.summary = '情形 paused：欠 main 的 send，自 …（started@2 + froze@3）'
+```
+
+- **行号是真的**：store 解析日志时连行号一起记（`parseTaskEvents` 返回 `lines`），追加时续号；
+  `/api/hub` 原样下发 `why`，`hub_status` 可以按它显示「依据 `tasks/<id>.jsonl:12`」。
+- 真实语料（261 个任务）：988 行 cited 全部可读；261/261 个任务有依据行。
+- 只有 `created` 的任务**没有**依据行——「没有依据」本身就是答案，不编。
+
+## 4. 迁移（旧格式 → 事件日志）
+
+```bash
+node scripts/migrate-hub-tasks.mjs                   # dry-run（默认）：只打印会发生什么
+node scripts/migrate-hub-tasks.mjs --yes             # 真落盘（写前逐个备份）
+node scripts/migrate-hub-tasks.mjs --task t-mx9057pl-f876
+```
+
+翻译对照（只翻译盘上**已有**的记录，不凭空造事件；翻译本体在 `scripts/lib/task-migrate-core.mjs`）：
+
+| 旧 | 新 |
+| --- | --- |
+| `tasks/<id>.json`（平铺） | `tasks/<id>.jsonl`（旧文件 rename 成 `<id>.bak-<ts>`） |
+| `status` | 等价事件（`reported`→`reported`；`paused`→`froze`；`waiting`→`asked`；`exhausted`→`budget_exhausted`；`interrupted`→`session_lost`；`done\|failed\|cancelled`→`closed`），合成的那条 `by:'migrated'` |
+| `history[]` | 逐条翻成事件，原 `t` / `by` / `ref` / `reason` 保留（**一条不丢**；被旧代码截到 20 条的只翻这 20 条，盘上就是这样） |
+| `startedAt` | history 里没有 `running` 时补一条 `started`（有 `startedAt` 就是真的起过） |
+| `pausedAt` / `pausedMs` | `froze` 事件的 `at`（冻结区间由 fold 现算）；history 被截断到没有 `froze`/`thawed` 时才把旧 `pausedMs` 写进 `patched` |
+| `pauseReason` / `pauseRequestedAt` | `froze.pauseReason` / `patched.pauseRequestedAt` |
+| `usage` | 一条 `usage` 事件（`tokens:null` **不写**：写了就是「测到 0」） |
+| `result` | `reported` 事件的正文（终态任务随 `patched` 记下来） |
+| `closing`（游标） | `closing` 事件表达「进了收尾」，游标走 `patched.closing` |
+| `turnStartedAt` | `turn:start` 事件（那一轮还在飞） |
+| `status` / `history` 字段本身 | 不落盘 |
+
+纪律：默认 dry-run、`--yes` 才写、写前备份、幂等（已有 `.jsonl` 就 skip）、
+读不懂就停（不留兼容层；`task-store.ts` 看到 `.json` 只吵一声提示跑迁移，不猜着读）。
+
+## 5. 回滚
+
+1. 停服务（迁移只在停机窗口跑）；2. 删 `tasks/<id>.jsonl`，把 `<id>.bak-<ts>` 改回 `<id>.json`；
+3. `git checkout <旧 commit> -- server/hub/ scripts/ docs/`。旧代码只认 `.json`，第 2 步做完即恢复。
+
+## 6. 验证
+
+```bash
+node scripts/check-hub-task-fold.mjs          # 映射表 / 只追加 / 迁移幂等 / 消费方改窄 / why / 隔离实例
+node scripts/hub-task-fold-replay.mjs --runtime /workspace/turn-pi/runtime --old-tree <base HEAD 的树>
+# 旧实现 vs 新 fold 逐条 diff（带 why 行号 + 语料体检 + cited 行可读率）
+```

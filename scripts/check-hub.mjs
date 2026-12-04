@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
+import { writeTaskFixture } from './lib/task-fixture.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 // 必须在 import 之前定好运行态根，hub.ts 的常量是模块级求值。
@@ -76,7 +77,7 @@ await ok('建任务：落 queued、id 合法、文件真的写下去', async () 
 	assert.equal(task.sessionId, null);
 	assert.equal(task.depth, 1);
 	const names = readdirSync(hubPaths.TASKS_DIR);
-	assert.ok(names.includes(`${task.id}.json`), '任务文件应存在');
+	assert.ok(names.includes(`${task.id}.jsonl`), '任务事件日志应存在');
 });
 
 await ok('空目标 / 空岗位 / 空派活会话都被拒绝', async () => {
@@ -190,18 +191,31 @@ await ok('预算：按累计 token 判定，未知用量不误判', async () => 
 });
 
 await ok('派活上限：深度 / 全局并发 / 每会话子数 / 岗位 maxActive', async () => {
-	const tasks = [
-		{ status: 'running', parent: { sessionId: 'web-aaaa1111', taskId: null }, agent: 'agent-a' },
-		// waiting 也占额度：决策答完就接着跑，不能在这个窗口里把额度让出去。
-		{ status: 'waiting', parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' },
-	];
+	// 夹具现在要给 fold 的投影（`exec` / `debt`）：`occupiesSlot` / `isActive` 问的是它们，
+	// 不再读 `status` 字面量（见 `server/hub/task-fold.ts`）。
+	const running = {
+		status: 'running',
+		exec: 'running',
+		debt: { owedBy: 'executor', actions: ['execute'], since: 0 },
+		parent: { sessionId: 'web-aaaa1111', taskId: null },
+		agent: 'agent-a',
+	};
+	const waiting = {
+		status: 'waiting',
+		exec: 'frozen',
+		debt: { owedBy: 'main', actions: ['answer'], since: 0 },
+		parent: { sessionId: 'web-bbbb2222', taskId: null },
+		agent: 'agent-b',
+	};
+	const tasks = [running, waiting];
 	const base = { tasks, parentSessionId: 'web-aaaa1111', agent: 'agent-c', agentMaxActive: 1, depth: 1 };
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 2 }).code, 'live');
 	// blocked / exhausted 不占并发额度：它们已经停了、等的是人。
 	// 把 blocked 算进 live，两个卡住的任务就能吃光 maxLive=2，之后所有派活都是 E_LIMIT_LIVE。
-	const withBlocked = [tasks[0], { status: 'blocked', parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' }];
-	assert.equal(hubSpawn.checkSpawnLimits({ ...base, tasks: withBlocked }, { ...hubStore.HUB_LIMITS, maxLive: 2 }).ok, true);
-	assert.equal(hubSpawn.checkSpawnLimits({ ...base, tasks: [{ ...tasks[0], status: 'exhausted' }] }, { ...hubStore.HUB_LIMITS, maxLive: 1 }).ok, true);
+	const blocked = { status: 'blocked', exec: 'none', debt: { owedBy: 'user', actions: ['decide'], since: 0 }, parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' };
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, tasks: [tasks[0], blocked] }, { ...hubStore.HUB_LIMITS, maxLive: 2 }).ok, true);
+	const exhausted = { ...tasks[0], status: 'exhausted', exec: 'frozen', debt: { owedBy: 'budget', actions: ['budget'], since: 0 } };
+	assert.equal(hubSpawn.checkSpawnLimits({ ...base, tasks: [exhausted] }, { ...hubStore.HUB_LIMITS, maxLive: 1 }).ok, true);
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 9, maxChildren: 1 }).code, 'children');
 	assert.equal(hubSpawn.checkSpawnLimits({ ...base, agent: 'agent-a' }, { ...hubStore.HUB_LIMITS, maxLive: 9 }).code, 'agent-busy');
 	// 默认 2 层：主脑 → 执行者 → 收尾委托；第 3 层才拦。
@@ -1225,24 +1239,21 @@ await ok('P0 取消与新派活并发：队列 FIFO，新任务不插队、不�
 });
 
 await ok('旧任务文件没有 isolation：读出来有默认值，不当成 worktree', async () => {
-	writeFileSync(
-		join(hubPaths.TASKS_DIR, 't-legacy-0001.json'),
-		JSON.stringify({
-			v: 1,
-			id: 't-legacy-0001',
-			title: '老任务',
-			goal: '老任务',
-			status: 'done',
-			agent: 'agent-ci',
-			sessionId: 's-old',
-			parent: { sessionId: 'web-main', taskId: null },
-			depth: 1,
-			workspaceId: 'ws',
-			worktreeId: null,
-			createdAt: 1,
-		}),
-		'utf8',
-	);
+	// 「旧任务」= 旧形状的记录（没有 isolation 字段），交给迁移核心翻成事件行：
+	// 新代码只读 `.jsonl`，但**旧记录的事实**照样能表达（isolation 缺省由 fold 补 shared）。
+	await writeTaskFixture(hubPaths.TASKS_DIR, {
+		id: 't-legacy-0001',
+		title: '老任务',
+		goal: '老任务',
+		status: 'done',
+		agent: 'agent-ci',
+		sessionId: 's-old',
+		parent: { sessionId: 'web-main', taskId: null },
+		depth: 1,
+		workspaceId: 'ws',
+		worktreeId: null,
+		createdAt: 1,
+	});
 	await hubStore.loadTasks();
 	const legacy = await hubStore.getTask('t-legacy-0001');
 	assert.equal(legacy.isolation.mode, 'shared');

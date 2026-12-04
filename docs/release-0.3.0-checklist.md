@@ -7,6 +7,11 @@
 > **这份文档不说什么**：不是待办、不是路线图（那是 `docs/roadmap.md`），也不重复
 > `docs/hub-known-issues.md` 的现场证据——那边记「哪里有问题」，这边只记「发布前还差哪几刀」。
 >
+> **2026-12 更新（存储重写）**：本文里「`TaskStatus` 在 `server/hub/task-store.ts:21-41`」
+> 这类位置已经搬走——情形值域（12 个名字）现在在 `server/hub/task-fold.ts` 的 `TASK_SITUATIONS`，
+> 而且**不落盘**（由事件现算的投影）。前端标签表 / 兜底文案的结论不变，口径见
+> `docs/hub-task-storage.md`。
+>
 > 基线：`public/main` @ `c5c8cf3`。巡检是**只读**的：没改源码、没跑 gate 全量、没重启、没动 runtime 数据。
 >
 > **状态（0.3.0 发布）**：`0.3.0` 那 18 条已全部落地并合入 `public/main`（四个 PR），**已修 17 / 部分 1**

@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
+import { writeTaskFixture } from './lib/task-fixture.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 // 必须在 import 之前定好运行态根：hub 的目录常量是模块级求值。
@@ -66,8 +67,9 @@ await ok('一轮结束：时长并进 activeMs 并落盘', async () => {
 	const after = await hubStore.getTask(task.id);
 	assert.equal(after.activeMs, 600);
 	assert.equal(after.turnStartedAt, null);
-	const raw = JSON.parse(readFileSync(join(sandbox, 'hub', 'tasks', `${task.id}.json`), 'utf8'));
-	assert.equal(raw.activeMs, 600, 'activeMs 必须落盘，否则重启就丢');
+	// 「落盘」= 重新从盘上读一遍事件日志还能算出 600（不是读某个快照字段）。
+	await hubStore.reloadTasks();
+	assert.equal((await hubStore.getTask(task.id)).activeMs, 600, 'activeMs 必须落盘，否则重启就丢');
 });
 
 await ok('两轮累加，不覆盖', async () => {
@@ -154,11 +156,15 @@ await ok('重启对账：保留 activeMs，丢掉停机那一轮', async () => {
 
 await ok('旧任务文件没有字段：按 0 / null 补，不误算', async () => {
 	const task = await running('旧格式');
-	const file = join(sandbox, 'hub', 'tasks', `${task.id}.json`);
-	const raw = JSON.parse(readFileSync(file, 'utf8'));
-	delete raw.activeMs;
-	delete raw.turnStartedAt;
-	writeFileSync(file, JSON.stringify(raw));
+	// 旧记录（没有 activeMs / turnStartedAt 字段）→ 事件日志里就没有对应行：读出来必须是 0 / null。
+	await writeTaskFixture(join(sandbox, 'hub', 'tasks'), {
+		id: task.id,
+		goal: '旧格式',
+		agent: task.agent,
+		parent: task.parent,
+		status: task.status,
+		createdAt: task.createdAt,
+	});
 	await hubStore.loadTasks();
 	const loaded = await hubStore.getTask(task.id);
 	assert.equal(loaded.activeMs, 0);

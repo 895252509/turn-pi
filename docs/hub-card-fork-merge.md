@@ -93,8 +93,9 @@
 
 - `server/hub/accept.ts:75-93` `delegateClosingWorker` 派"收尾执行者"，用的是**父任务那张卡**：
   `:80` `agent: input.agent ?? task.agent`。
-- 但它 `run` 的时候父任务停在 `closing`（`accept.ts:68` 只有 `parent.status === 'closing'` 才继续），
-  而 `closing` **不占槽**（§1.2）→ 按卡计数为 0 → 委托必然放行。
+- 但它 `run` 的时候父任务停在 `closing`（`accept.ts` 问 fold 的 `inClosing()`——欠 `merge` / `cleanup`
+  就是收尾中），而 `closing` **不占槽**（§1.2：`occupiesSlot` 只算 `exec='running'` 或欠 `answer`）
+  → 按卡计数为 0 → 委托必然放行。
 
 **结论：只要单卡限流的口径仍然是 `occupiesSlot`，委托链就不会被自己挡住。**
 反过来说，如果为了"稳妥"把口径改成"卡上有没有活会话"（把 `blocked` / `paused` / `isActive` 都算进去），
