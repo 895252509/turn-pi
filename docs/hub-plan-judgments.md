@@ -21,7 +21,8 @@ runtime/hub/plans/<planId>/judgments.jsonl   一行一条，永不改写、永�
 1. **只追加，不改写、不删除。** 撤回判断 = 再追加一条新判断；第一条原文永远留着。
 2. **没有投影列。** 盘上没有 `step.acceptance`：读的时候 `plan-fold.ts` 的
    `effectiveAcceptance(judgments, stepId)` 现算 `{ state, last, count, by, at, reason, evidence }`。
-3. **对外输出只认日志**：`hub_plan read`、close 前置检查、`/api/hub` 都是同一份 fold 输出。
+3. **对外输出只认日志**：`hub_plan read`、close 前置检查、`/api/hub` 都是同一份 fold 输出；
+   每一步还带 `why`（参与的行号 + 任务事实 + 一句话），见 `docs/hub-plan-storage.md` §3。
 
 ## `hub_plan read` 的判断摘要
 

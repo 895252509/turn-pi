@@ -844,7 +844,11 @@ function renderPlan(
 				`  已移除（理由：${step.removed.reason} · ${new Date(step.removed.at).toISOString().slice(0, 16)}）`,
 			);
 			if (step.acceptance.count) {
-				lines.push(`  判断：${step.acceptance.state}（${step.acceptance.count} 条记录保留，不参与派生 / close）`);
+				const cited = step.why.judgments.at(-1);
+				lines.push(
+					`  判断：${step.acceptance.state}（${step.acceptance.count} 条记录保留，不参与派生 / close` +
+						`${cited ? ` · 依据 judgments.jsonl:${cited.line}` : ''}）`,
+				);
 			}
 			continue;
 		}
@@ -855,16 +859,21 @@ function renderPlan(
 		const deps = step.dependsOn.length ? ` · depends=${step.dependsOn.join(',')}` : '';
 		lines.push(`- [${status}] ${step.id} ${step.title}（${step.kind}/${step.owner}${task}${deps}）`);
 		// 判断摘要走 fold 的 acceptance（append-only 日志为真相）：能看出「判过几次」，不只有最后值。
+		// `why.judgments` 带行号：状态能指回 judgments.jsonl 的具体行（审计视图，不是「算出来的」）。
 		const judgment = step.acceptance;
 		if (judgment.count && judgment.last) {
 			const stamp = new Date(judgment.last.at).toISOString().slice(0, 16);
+			const cited = step.why.judgments.at(-1);
 			lines.push(
 				`  判断：${judgment.state}（by ${judgment.last.by} · ${judgment.count} 条记录 · 最后一条 ${stamp}` +
-					`${judgment.last.reason ? ` · ${judgment.last.reason}` : ''}）`,
+					`${judgment.last.reason ? ` · ${judgment.last.reason}` : ''}` +
+					`${cited ? ` · 依据 judgments.jsonl:${cited.line}` : ''}）`,
 			);
 		} else {
 			lines.push(`  判断：${judgment.state}（还没人下判断）`);
 		}
+		// 状态依据：一句话说清「为什么是现在这个状态」（判断行 + 任务事实），必要时能顺着行号回查。
+		if (step.status !== 'pending' || step.why.facts.length) lines.push(`  依据：${step.why.summary}`);
 		if (step.criteria.length) lines.push(`  验收判据：${step.criteria.join('；')}`);
 		const stepProgress = step.progress;
 		const c = stepProgress.counts;

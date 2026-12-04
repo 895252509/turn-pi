@@ -305,6 +305,36 @@ export interface EffectiveAcceptance {
 	evidence: string[];
 }
 
+/**
+ * 依据行：一条判断在 `judgments.jsonl` 里的位置（1-based）+ 它为什么参与。
+ * **这是「历史是唯一真相」的可验证形式**：任何状态都能指回具体几行，而不是「算出来的」。
+ */
+export interface JudgmentRef {
+	/** `judgments.jsonl` 的行号（1 起；空行不算）。 */
+	line: number;
+	kind: PlanJudgment['kind'];
+	at: number;
+	by: PlanJudgmentBy;
+	/** 这一步 / 这个计划相关的那一句话（判断值、结构动作、关闭结果）。 */
+	summary: string;
+}
+
+/** 一条事实依据：这一步名下的任务现在什么状态（事实层，不是判断）。 */
+export interface FactRef {
+	taskId: string;
+	status: string;
+}
+
+/** 一步（或计划）当前状态的依据：判断行 + 任务事实 + 一句结论。 */
+export interface StatusWhy {
+	/** 参与的判断行（按日志顺序；末条 = 当前生效判断）。没有 = 这一维没有依据。 */
+	judgments: JudgmentRef[];
+	/** 事实依据（任务状态）；没有任务 = 空数组。 */
+	facts: FactRef[];
+	/** 一句话：状态由什么决定（人话，能直接贴进 read / UI）。 */
+	summary: string;
+}
+
 /** 视图里的一步：结构字段 + fold 出来的生效状态 / 判断 / 任务 / 进度。 */
 export interface PlanViewStep extends PlanStepStructure {
 	/** 生效状态：`stepStatusOf` 算出来的，**不是**记录值。 */
@@ -317,6 +347,11 @@ export interface PlanViewStep extends PlanStepStructure {
 	taskIds: string[];
 	/** 进度层：这几个任务 history 的投影（`plan-progress.ts`），不是状态。 */
 	progress: StepProgress;
+	/**
+	 * 审计视图：这一步现在这个状态的**依据行**（哪些 judgment 参与、最后一条是谁 / 何时 / 为什么）
+	 * + 任务事实。前端可以先只渲染末条，但数据必须给全。
+	 */
+	why: StatusWhy;
 }
 
 /** 关闭的投影：判断（outcome / reason / evidence / 豁免）+ 清理账。 */
@@ -363,6 +398,8 @@ export interface PlanView {
 	progress: { done: number; total: number };
 	/** 所有步都是终态但还没关：只提示，绝不自动关。 */
 	needsClose: boolean;
+	/** 计划级依据：`close` / `cleanup` 那两行（没关就是空）。 */
+	why: StatusWhy;
 }
 
 export function isPlanClosed(plan: { close: PlanClose | null }): boolean {
@@ -451,6 +488,62 @@ export interface FoldInput {
 	structure: PlanStructure;
 	judgments: readonly PlanJudgment[];
 	tasks: readonly PlanTaskFact[];
+	/**
+	 * 每条判断在 `judgments.jsonl` 里的行号（与 `judgments` 同序、同长）。
+	 * 给了就能让 `why` 指回具体行（「历史是唯一真相」的可验证形式）；不给就按 1..n 兜底
+	 * （纯函数测试 / 手工构造的场景不需要真文件）。
+	 */
+	judgmentLines?: readonly number[];
+}
+
+/** 判断行号：给了就用调用方给的，没给就按数组下标 +1（纯测试兜底）。 */
+function lineOf(input: FoldInput, index: number): number {
+	const line = input.judgmentLines?.[index];
+	return Number.isFinite(Number(line)) && Number(line) > 0 ? Number(line) : index + 1;
+}
+
+/** 一条判断「说了什么」——审计视图里给人看的一句话（不编，只摘记录里的原文）。 */
+function judgmentSummary(judgment: PlanJudgment): string {
+	if (judgment.kind === 'acceptance') {
+		const reason = judgment.reason ? `：${judgment.reason}` : '';
+		const evidence = judgment.evidence?.length ? `（证据 ${judgment.evidence.length} 条）` : '';
+		return `acceptance=${judgment.value}${reason}${evidence}`;
+	}
+	if (judgment.kind === 'structure') return `structure ${judgment.op === 'add' ? '+' : '-'} ${judgment.step}：${judgment.reason}`;
+	if (judgment.kind === 'close') return `close=${judgment.outcome}：${judgment.reason}`;
+	return `cleanup：removed ${judgment.ledger.removed.length} / skipped ${judgment.ledger.skipped.length} / blocked ${judgment.ledger.blocked.length}`;
+}
+
+function refOf(input: FoldInput, index: number): JudgmentRef {
+	const judgment = input.judgments[index];
+	return {
+		line: lineOf(input, index),
+		kind: judgment.kind,
+		at: judgment.at,
+		by: judgment.by,
+		summary: judgmentSummary(judgment),
+	};
+}
+
+
+/**
+ * 一句话解释「为什么是现在这个状态」：判断行 + 事实，按 `deriveStepStatus` 的优先级说人话。
+ * 不猜：没有判断就写「没有判断」，没有任务就写「没有任务」。
+ */
+function explainStep(
+	status: PlanStepStatus,
+	step: PlanStepStructure,
+	judgment: PlanStepAcceptanceState,
+	basis: readonly JudgmentRef[],
+	facts: readonly FactRef[],
+): string {
+	const last = [...basis].reverse().find((ref) => ref.kind === 'acceptance');
+	const tail = last ? `最后一条 judgments.jsonl:${last.line}（${last.summary} · by ${last.by}）` : '没有任何 acceptance 判断';
+	const factText = facts.length
+		? `任务 ${facts.map((fact) => `${fact.taskId}=${fact.status}`).join('、')}`
+		: '没有绑定任务';
+	const removed = step.removed ? `；已软删（${step.removed.reason}）` : '';
+	return `生效 ${status}${removed}：${tail}；${factText}`;
 }
 
 /**
@@ -475,9 +568,20 @@ export function foldPlan(input: FoldInput): PlanView {
 		const ids = stepTaskIds(step.id, index);
 		const acceptance = effectiveAcceptance(judgments, step.id);
 		const bound = ids.map((id) => byId.get(id)).filter((task): task is PlanTaskFact => Boolean(task));
+		const facts: FactRef[] = bound.map((task) => ({ taskId: task.id, status: task.status }));
+		// 这一步的依据行：所有针对它的 acceptance + 加 / 删它的 structure（按日志顺序）。
+		const basis: JudgmentRef[] = [];
+		for (let i = 0; i < judgments.length; i += 1) {
+			const judgment = judgments[i];
+			const touches =
+				(judgment.kind === 'acceptance' && judgment.step === step.id) ||
+				(judgment.kind === 'structure' && judgment.step === step.id);
+			if (touches) basis.push(refOf(input, i));
+		}
+		const status = stepStatusOf(step, acceptance.state, ids, statuses);
 		return {
 			...step,
-			status: stepStatusOf(step, acceptance.state, ids, statuses),
+			status,
 			acceptance,
 			judgments: judgments.filter(
 				(judgment): judgment is AcceptanceJudgment =>
@@ -485,6 +589,11 @@ export function foldPlan(input: FoldInput): PlanView {
 			),
 			taskIds: ids,
 			progress: stepProgress(bound),
+			why: {
+				judgments: basis,
+				facts,
+				summary: explainStep(status, step, acceptance.state, basis, facts),
+			},
 		};
 	});
 
@@ -505,6 +614,11 @@ export function foldPlan(input: FoldInput): PlanView {
 			}
 		: null;
 
+	// 计划级依据：close / cleanup 那两行（没关就是空数组）。计划状态本身由这两条 + 每步生效值决定。
+	const planBasis: JudgmentRef[] = [];
+	for (let i = 0; i < judgments.length; i += 1) {
+		if (judgments[i].kind === 'close' || judgments[i].kind === 'cleanup') planBasis.push(refOf(input, i));
+	}
 	const allStatuses = steps.map((step) => step.status);
 	const live = steps.filter((step) => !step.removed);
 	const done = live.filter((step) => step.status === 'done' || step.status === 'skipped').length;
@@ -534,5 +648,14 @@ export function foldPlan(input: FoldInput): PlanView {
 		),
 		progress: { done, total: live.length },
 		needsClose: !close && planNeedsClose(allStatuses),
+		why: {
+			judgments: planBasis,
+			facts: steps.flatMap((step) => step.why.facts),
+			summary: planBasis.length
+				? `计划状态 ${derivedStatus(allStatuses, closeJudgment)}：${planBasis
+						.map((ref) => `judgments.jsonl:${ref.line}（${ref.summary}）`)
+						.join(' + ')}`
+				: `计划状态 ${derivedStatus(allStatuses, closeJudgment)}：没关（按每步生效值 ${allStatuses.join('/') || '无步'}）`,
+		},
 	};
 }

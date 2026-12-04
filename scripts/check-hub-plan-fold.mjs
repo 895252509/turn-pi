@@ -210,6 +210,61 @@ await ok('A8 纯函数：plan-fold.ts 里没有 IO / env（读时现算才可重
 	}
 });
 
+await ok('A9 why：每个非 pending 状态都能指回具体判断行（行号 + 一句话）', () => {
+	const judgments = [
+		acceptance('dispatch', 'accepted'),
+		{ kind: 'structure', op: 'add', step: 'verify', reason: '补一次核对', at: 2_100, by: 'main', rev: 3 },
+		acceptance('develop', 'rejected', { reason: '第一次不过' }),
+		acceptance('develop', 'accepted', { evidence: ['commit abc1234'] }),
+	];
+	const view = fold.foldPlan({
+		structure: structureOf(),
+		judgments,
+		// 模拟真实文件：行号不是 1..4（中间有别的计划的判断行也能对得上）。
+		judgmentLines: [7, 8, 9, 10],
+		tasks: tasksOf(['t-1', 'done', 'develop']),
+	});
+	const dispatch = view.steps.find((step) => step.id === 'dispatch');
+	assert.deepEqual(dispatch.why.judgments.map((ref) => ref.line), [7], 'dispatch 只引用它自己的那条判断（真实行号 7）');
+	assert.match(dispatch.why.summary, /judgments\.jsonl:7/, dispatch.why.summary);
+	const develop = view.steps.find((step) => step.id === 'develop');
+	assert.deepEqual(develop.why.judgments.map((ref) => ref.line), [9, 10], '两次判断都列出来，末条是当前依据');
+	assert.deepEqual(develop.why.facts, [{ taskId: 't-1', status: 'done' }], '任务事实也是依据的一部分');
+	assert.equal(develop.status, 'done', '任务 done + 末条 accepted');
+	assert.match(develop.why.summary, /acceptance=accepted/, develop.why.summary);
+	// 结构判断只挂到它涉及的那一步。
+	assert.deepEqual(
+		view.steps.find((step) => step.id === 'accept').why.judgments.map((ref) => ref.kind),
+		[],
+		'这一步没有任何依据',
+	);
+});
+
+await ok('A10 why 的两种「没有依据」：pending 空步 / 只有事实', () => {
+	const empty = fold.foldPlan({ structure: structureOf(), judgments: [], tasks: [] }).steps[0];
+	assert.deepEqual(empty.why.judgments, []);
+	assert.deepEqual(empty.why.facts, []);
+	assert.match(empty.why.summary, /没有任何 acceptance 判断/);
+	assert.match(empty.why.summary, /没有绑定任务/);
+	// 没有判断、但任务在跑：依据全来自事实。
+	const factOnly = fold.foldPlan({
+		structure: structureOf(),
+		judgments: [],
+		tasks: tasksOf(['t-2', 'waiting', 'develop']),
+	}).steps.find((step) => step.id === 'develop');
+	assert.deepEqual(factOnly.why.judgments, []);
+	assert.deepEqual(factOnly.why.facts, [{ taskId: 't-2', status: 'waiting' }]);
+	assert.match(factOnly.why.summary, /任务 t-2=waiting/);
+	// 已软删的步：依据里说明「已软删」，状态是 skipped。
+	const structure = structureOf();
+	structure.steps[1] = { ...structure.steps[1], removed: { at: 3_000, reason: '不做了' } };
+	const removed = fold.foldPlan({ structure, judgments: [acceptance('develop', 'accepted')], tasks: [] }).steps.find(
+		(step) => step.id === 'develop',
+	);
+	assert.equal(removed.status, 'skipped');
+	assert.match(removed.why.summary, /已软删（不做了）/, removed.why.summary);
+});
+
 /* ------------------------------ B. 迁移 ------------------------------ */
 
 const legacyPlan = (id, overrides = {}) => ({
@@ -493,6 +548,18 @@ try {
 		const raw = JSON.parse(readFileSync(join(e2ePlans, 'p-e2e-0001', 'plan.json'), 'utf8'));
 		assert.equal('status' in raw, false);
 		assert.equal('status' in raw.steps[1], false);
+		// 审计视图：/api/hub 下发的每一步都带 why，且 cited 行真的能在 judgments.jsonl 里读到。
+		const judgmentRows = readFileSync(join(e2ePlans, 'p-e2e-0001', 'judgments.jsonl'), 'utf8').split('\n');
+		const dispatchWhy = steps.get('dispatch').why;
+		assert.ok(dispatchWhy, '每步都要带 why');
+		assert.ok(dispatchWhy.judgments.length >= 1, JSON.stringify(dispatchWhy));
+		const cited = JSON.parse(judgmentRows[dispatchWhy.judgments.at(-1).line - 1]);
+		assert.equal(cited.kind, 'acceptance', 'cited 行就是那条判断');
+		assert.equal(cited.step, 'dispatch');
+		assert.match(dispatchWhy.summary, /judgments\.jsonl:\d+/, dispatchWhy.summary);
+		// develop 只有任务事实：why.facts 必须给出任务与状态。
+		const developWhy = steps.get('develop').why;
+		assert.deepEqual(developWhy.facts, [{ taskId: 't-e2e-0001', status: 'waiting' }]);
 	});
 
 	await ok('C3 hub_plan read：同一个状态口径（- [running] develop）', async () => {

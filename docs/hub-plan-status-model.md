@@ -103,6 +103,10 @@ interface PlanStructure {
 **读路径同一套**：`/api/hub` 的 `listPlanViews`、`hub_plan read`、`/api/hub/tree`、
 「计划与任务对不上」清单都吃 `foldPlan` 的输出，没有第二套算法。
 
+**每一步还带依据**：`step.why = { judgments:[{line,kind,at,by,summary}], facts:[{taskId,status}], summary }`
+—— 行号指向 `judgments.jsonl` 的具体行，回答「这步为什么是现在这个状态」（见 `docs/hub-plan-storage.md` §3）。
+计划级 `why` 指回 `close` / `cleanup` 两行。
+
 ## 4. `hub_plan update` 语义
 
 | 传什么 | 结果 |
@@ -148,7 +152,7 @@ node scripts/hub-plan-status-migrate.mjs      # 任务：补 history（默认 dr
 ## 7. 检查
 
 ```bash
-node scripts/check-hub-plan-fold.mjs      # fold 纯函数 + 迁移幂等 + 隔离实例端到端
+node scripts/check-hub-plan-fold.mjs      # fold 纯函数 + why 行号 + 迁移幂等 + 隔离实例端到端
 node scripts/check-hub-plan-status.mjs    # history / 进度 / 判断 + 事实 → 生效状态
 node scripts/check-hub-plan-judgments.mjs # 判断日志 append-only + 盘上没有状态字段
 node scripts/check-hub-plan-structure.mjs # addStep / dropStep + 结构判断

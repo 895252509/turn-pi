@@ -14,7 +14,7 @@
  * 布局与回滚见 `docs/hub-plan-storage.md`；旧格式由 `scripts/migrate-hub-plans.mjs` 迁移，
  * 本层**只认新格式**（读到旧格式就吵一声并跳过：不猜、不兜底）。
  */
-import { appendFile, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PLANS_DIR } from '../paths.ts';
 import { effectiveAcceptance, foldPlan } from './plan-fold.ts';
@@ -217,6 +217,8 @@ function judgmentsPath(id: string): string {
 interface StoredPlan {
 	structure: PlanStructure;
 	judgments: PlanJudgment[];
+	/** 每条判断在 `judgments.jsonl` 里的行号（与 `judgments` 同序）：`why` 靠它指回具体行。 */
+	lines: number[];
 }
 
 let index: Map<string, StoredPlan> | null = null;
@@ -265,13 +267,15 @@ export async function loadPlans(): Promise<void> {
 				continue;
 			}
 			let judgments: PlanJudgment[] = [];
+			let lines: number[] = [];
 			try {
 				const parsed = parseJudgments(await readFile(judgmentsPath(id), 'utf8'));
 				if (parsed === undefined) {
 					warnOnce(`计划 ${id} 的判断日志读不懂`, '有坏行 / 不认识的记录：先修盘上这一行，不要猜');
 					continue;
 				}
-				judgments = parsed;
+				judgments = parsed.judgments;
+				lines = parsed.lines;
 			} catch (error) {
 				const code = (error as NodeJS.ErrnoException).code;
 				// 没有 judgments.jsonl = 还没人下过判断（新建计划的常态）。
@@ -280,7 +284,7 @@ export async function loadPlans(): Promise<void> {
 					continue;
 				}
 			}
-			next.set(id, { structure, judgments });
+			next.set(id, { structure, judgments, lines });
 		} catch (error) {
 			warnOnce(`计划读不出来：${id}`, error);
 		}
@@ -373,6 +377,11 @@ async function commit(
 	const rev = structure.rev + 1;
 	const appended = append.map((entry) => ({ ...entry, rev }) as PlanJudgment);
 	const next: PlanStructure = { ...structure, rev, updatedAt: Date.now() };
+	const before = index?.get(structure.id);
+	const nextLines = [
+		...(before?.lines ?? []),
+		...appended.map((_, i) => (before?.lines.at(-1) ?? 0) + i + 1),
+	];
 	await enqueueWrite(async () => {
 		if (expectedRev !== undefined) {
 			const live = index?.get(structure.id);
@@ -386,18 +395,33 @@ async function commit(
 		}
 		await mkdir(planDir(structure.id), { recursive: true });
 		if (appended.length) {
-			await appendFile(
-				judgmentsPath(structure.id),
-				`${appended.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
-				'utf8',
-			);
+			// **原子追加**：一行一条、只 open('a') + write + fsync，不「读整份→改→写回」
+			// （后者正是 K19 丢更新的根源；历史文件永远只追加）。
+			const handle = await open(judgmentsPath(structure.id), 'a');
+			try {
+				await handle.write(`${appended.map((entry) => JSON.stringify(entry)).join('\n')}\n`);
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
 		}
+		// 结构是**文档**（会被编辑），所以整份写 + 原子换；同样 fsync 之后再 rename。
 		const file = structurePath(structure.id);
 		const tmp = `${file}.${process.pid}.tmp`;
-		await writeFile(tmp, serializeStructure(next), 'utf8');
+		const handle = await open(tmp, 'w');
+		try {
+			await handle.write(serializeStructure(next));
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
 		await rename(tmp, file);
 	});
-	index?.set(structure.id, { structure: next, judgments: [...(index.get(structure.id)?.judgments ?? []), ...appended] });
+	index?.set(structure.id, {
+		structure: next,
+		judgments: [...(index.get(structure.id)?.judgments ?? []), ...appended],
+		lines: nextLines,
+	});
 	return next;
 }
 
@@ -541,7 +565,7 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 		steps: buildSteps(input.delivery, input.steps),
 	};
 	// 先占位（并发 createPlan 会在 commit 里看到 id 已存在）。
-	index!.set(id, { structure, judgments: [] });
+	index!.set(id, { structure, judgments: [], lines: [] });
 	let saved: PlanStructure;
 	try {
 		saved = await commit(structure, []);
@@ -551,7 +575,7 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	}
 	// 子计划建好后给父计划的主脑留一条汇总：**不是决策卡**，不阻塞、不需要回应。
 	if (parent) await announceChildPlan(saved, parent.structure);
-	return foldStored({ structure: saved, judgments: [] }, await planTasks());
+	return foldStored({ structure: saved, judgments: [], lines: [] }, await planTasks());
 }
 
 /**
@@ -592,8 +616,19 @@ async function planTasks(): Promise<readonly Task[]> {
 	return listTasks({ limit: 1000 }).catch(() => [] as Task[]);
 }
 
+/** commit 之后的索引快照（行号也已经记好，`why` 立刻能指回刚写的行）。 */
+function storedAfter(structure: PlanStructure): StoredPlan {
+	return index!.get(structure.id) ?? { structure, judgments: [], lines: [] };
+}
+
 function foldStored(stored: StoredPlan, tasks: readonly Task[]): HubPlan {
-	return foldPlan({ structure: stored.structure, judgments: stored.judgments, tasks });
+	return foldPlan({
+		structure: stored.structure,
+		judgments: stored.judgments,
+		tasks,
+		// 行号是「历史是唯一真相」的定位器：`why` 必须能指回 judgments.jsonl 的具体行。
+		judgmentLines: stored.lines,
+	});
 }
 
 /** 一个计划（含派生状态）。需要任务事实，所以是 async。 */
@@ -705,7 +740,7 @@ export async function setStepAcceptance(
 	const now = input.now ?? Date.now();
 	const judgment = buildAcceptance(input.state, step, { reason: input.reason, acceptanceBy: input.by, evidence: input.evidence }, now);
 	const structure = await commit(stored.structure, [judgment]);
-	return foldStored({ structure, judgments: index!.get(structure.id)?.judgments ?? [] }, await planTasks());
+	return foldStored(storedAfter(structure), await planTasks());
 }
 
 /**
@@ -843,7 +878,7 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 	}
 
 	const structure = await commit({ ...stored.structure, steps }, judgments, expectedRev);
-	return foldStored({ structure, judgments: index!.get(structure.id)?.judgments ?? [] }, await planTasks());
+	return foldStored(storedAfter(structure), await planTasks());
 }
 
 /* ------------------------------------------------------------------ 关计划 */
@@ -1006,7 +1041,7 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 		...(waivedReason ? { resourcesWaived: waivedReason } : {}),
 	});
 	const structure = await commit(stored.structure, judgments, expectedRev);
-	return foldStored({ structure, judgments: index!.get(structure.id)?.judgments ?? [] }, await planTasks());
+	return foldStored(storedAfter(structure), await planTasks());
 }
 
 /* ------------------------------------------------------------------ 提示 */

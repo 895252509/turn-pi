@@ -169,8 +169,25 @@ interface HubPlanStep {
 	acceptance?: HubStepAcceptance;
 	/** 软删（P2）：有值 = 已移除；页面必须划掉并说明理由，且**不算进进度分母**。 */
 	removed?: HubStepRemoved;
-	evidence: string[];
+	/** 状态依据（审计视图）：参与这一步的 judgment 行 + 任务事实；旧后端缺失时整段不显示。 */
+	why?: StepWhy;
+	evidence?: string[];
 	note: string;
+}
+
+/** 依据行：`judgments.jsonl` 的行号 + 一句话摘要（历史是唯一真相的可验证形式）。 */
+interface JudgmentRef {
+	line: number;
+	kind: string;
+	at: number;
+	by: string;
+	summary: string;
+}
+
+interface StepWhy {
+	judgments: JudgmentRef[];
+	facts: { taskId: string; status: string }[];
+	summary: string;
 }
 
 /** 结构变更日志（P2，append-only）：加一步 / 软删一步各一条，读的人不用再猜。 */
@@ -1141,6 +1158,14 @@ export function HubView() {
 																	</span>
 																) : null}
 																<span className="hub-plan-step-judgment-count">{judgmentCountText(judgment.count)}</span>
+																{step.why?.judgments?.length ? (
+																	<span
+																		className="hub-plan-step-meta"
+																		title={step.why.summary}
+																	>
+																		依据 judgments.jsonl:{step.why.judgments[step.why.judgments.length - 1].line}
+																	</span>
+																) : null}
 																{projectedMeta ? <span className="hub-plan-step-meta">{projectedMeta}</span> : null}
 																{needsJudgement ? (
 																	<span className="hub-plan-step-needs-judgement">待判断</span>
@@ -1154,7 +1179,7 @@ export function HubView() {
 															) : lastJudgment?.ref ? (
 																<span className="hub-plan-step-meta">ref：{lastJudgment.ref}</span>
 															) : null}
-															{step.evidence.length ? (
+															{step.evidence?.length ? (
 																<span className="hub-plan-step-meta">证据：{step.evidence.join('；')}</span>
 															) : null}
 															{step.note ? (

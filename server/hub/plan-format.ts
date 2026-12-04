@@ -336,10 +336,18 @@ export function normalizeJudgment(raw: any): PlanJudgment | undefined {
 	return undefined;
 }
 
-export function parseJudgments(raw: string): PlanJudgment[] | undefined {
-	const out: PlanJudgment[] = [];
-	for (const line of raw.split('\n')) {
-		const text = line.trim();
+/**
+ * 解析 `judgments.jsonl`。**行号一起返回**：`why`（审计视图）要能指回具体某一行，
+ * 光有记录数组回答不了「这步为什么是现在这个状态」。
+ *
+ * 坏行 / 不认识的记录 → 整份 `undefined`（不静默丢一行判断：丢一行等于改账本）。
+ */
+export function parseJudgments(raw: string): { judgments: PlanJudgment[]; lines: number[] } | undefined {
+	const judgments: PlanJudgment[] = [];
+	const lines: number[] = [];
+	const rows = raw.split('\n');
+	for (let i = 0; i < rows.length; i += 1) {
+		const text = rows[i].trim();
 		if (!text) continue;
 		let parsed: unknown;
 		try {
@@ -349,9 +357,10 @@ export function parseJudgments(raw: string): PlanJudgment[] | undefined {
 		}
 		const judgment = normalizeJudgment(parsed);
 		if (!judgment) return undefined;
-		out.push(judgment);
+		judgments.push(judgment);
+		lines.push(i + 1);
 	}
-	return out;
+	return { judgments, lines };
 }
 
 export function serializeStructure(structure: PlanStructure): string {

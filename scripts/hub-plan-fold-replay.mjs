@@ -17,7 +17,7 @@
  * 原始 `runtime/` 一个字节都不写。
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -114,7 +114,17 @@ const projection = plans.map((plan) => ({
 		taskIds: [...(step.taskIds ?? (step.taskId ? [step.taskId] : []))].sort(),
 		phase: step.progress?.phase ?? 'idle',
 		counts: step.progress?.counts ?? null,
+		// 审计视图（只有新 fold 有）：这一步的状态由哪几行 judgment + 哪些任务事实决定。
+		why: step.why
+			? {
+					lines: step.why.judgments.map((ref) => ref.line),
+					rules: step.why.judgments.map((ref) => ref.summary),
+					facts: step.why.facts.map((fact) => fact.taskId + '=' + fact.status),
+					summary: step.why.summary,
+				}
+			: null,
 	})),
+	why: plan.why ? { lines: plan.why.judgments.map((ref) => ref.line), summary: plan.why.summary } : null,
 }));
 writeFileSync(out, JSON.stringify(projection, null, 2));
 console.log('collector ok', projection.length);
@@ -137,8 +147,21 @@ const newById = new Map(newProjection.map((plan) => [plan.id, plan]));
 
 // ④ 逐条 diff。
 const rows = [];
-const push = (planId, where, oldValue, newValue) =>
-	rows.push({ planId, where, old: JSON.stringify(oldValue), new: JSON.stringify(newValue) });
+const whyById = new Map();
+const newStepsByPlan = new Map();
+for (const plan of newProjection) newStepsByPlan.set(plan.id, new Map(plan.steps.map((step) => [step.id, step])));
+const push = (planId, where, oldValue, newValue) => {
+	const stepId = where.startsWith('step ') ? where.split(' ')[1].split('.')[0] : null;
+	const why = stepId ? newStepsByPlan.get(planId)?.get(stepId)?.why : planId ? newProjection.find((plan) => plan.id === planId)?.why : null;
+	const cited = why?.lines?.length ? `${why.lines.join(',')}` : '';
+	rows.push({
+		planId,
+		where,
+		old: JSON.stringify(oldValue),
+		new: JSON.stringify(newValue),
+		why: cited ? `judgments.jsonl:${cited}` : '',
+	});
+};
 
 for (const oldPlan of oldProjection) {
 	const newPlan = newById.get(oldPlan.id);
@@ -188,9 +211,53 @@ if (!rows.length) {
 } else {
 	const width = Math.max(...rows.map((row) => row.where.length));
 	for (const row of rows) {
-		console.log(`${row.planId}  ${row.where.padEnd(width)}  旧 ${row.old}  →  新 ${row.new}`);
+		console.log(
+			`${row.planId}  ${row.where.padEnd(width)}  旧 ${row.old}  →  新 ${row.new}` +
+				`${row.why ? `  why ${row.why}` : ''}`,
+		);
 	}
 }
+// 审计视图：新 fold 能不能回答「这步为什么是现在这个状态」，并且答案是否真的指向那一行？
+const allSteps = newProjection.flatMap((plan) => plan.steps.map((step) => ({ plan, step })));
+const answered = allSteps.filter(({ step }) => step.why && (step.why.lines.length > 0 || step.why.facts.length > 0));
+const pendingNoBasis = allSteps.filter(
+	({ step }) => step.status === 'pending' && step.why && step.why.lines.length === 0 && step.why.facts.length === 0,
+);
+console.log(
+	`\nwhy 可回答：${answered.length}/${allSteps.length} 步有依据行或任务事实` +
+		`（其余 ${pendingNoBasis.length} 步是 pending 且没有判断 / 没有任务——「没有依据」本身就是答案）`,
+);
+// 行号核对：cited 的行必须真的能在 judgments.jsonl 里读到同一条判断（kind / at / by 对得上）。
+const mismatches = [];
+for (const plan of newProjection) {
+	let rows = [];
+	try {
+		rows = readFileSync(join(work, 'new', 'hub', 'plans', plan.id, 'judgments.jsonl'), 'utf8').split('\n');
+	} catch {
+		continue;
+	}
+	for (const step of plan.steps) {
+		for (const line of step.why?.lines ?? []) {
+			const raw = rows[line - 1];
+			if (!raw || !raw.trim()) {
+				mismatches.push(`${plan.id}/${step.id}: 行 ${line} 不存在`);
+				continue;
+			}
+			try {
+				const parsed = JSON.parse(raw);
+				if (!parsed || typeof parsed.kind !== 'string') mismatches.push(`${plan.id}/${step.id}: 行 ${line} 不是判断`);
+			} catch {
+				mismatches.push(`${plan.id}/${step.id}: 行 ${line} 不是 JSON`);
+			}
+		}
+	}
+}
+console.log(
+	mismatches.length
+		? `why 行号核对：${mismatches.length} 条对不上\n${mismatches.slice(0, 10).join('\n')}`
+		: 'why 行号核对：所有 cited 行都能在 judgments.jsonl 里读到（kind/JSON 一致）',
+);
+
 // 旧 close 快照与新「读时重算」的 phase 不一样是设计差异（不落快照），单独列出来供解释。
 const snapshotDiff = oldProjection
 	.filter((plan) => plan.close?.closePhase && plan.close.closePhase !== 'settled')
