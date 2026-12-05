@@ -400,6 +400,10 @@ function runningEvent(current: TaskView, patch: TaskTransitionPatch, now: number
 			return { kind: 'unblocked', ...base };
 		case 'interrupted':
 			return { kind: 'resumed', ...base };
+		case 'running':
+			// 进程重启后原地接着跑：**没先写 `session_lost`**，事件就是 `resumed`。
+			// （其它地方不会把 running 再改成 running；这条分支专给启动续跑用。）
+			return { kind: 'resumed', ...base };
 		default:
 			return {
 				kind: 'started',
@@ -484,7 +488,7 @@ function stateEventFor(
 			return { kind: 'closing', ...base, stage: String(patch.closing?.step ?? current.stage) };
 		case 'interrupted':
 			// `ref` 只在**真知道为什么**时写：`meta.ref` 显式给，或者 patch 的 error 里带着
-			// `process-restart`（`reconcileTasks` 就是这么写的）。默认不写——`autoResumable`
+			// `process-restart`（`sessionLost` 就是这么写的）。默认不写——`autoResumable`
 			// 只认 `ref=process-restart`，凭空盖这个 ref 会让「被人为中断的任务」在重启时被拉起来。
 			return {
 				kind: 'session_lost',
@@ -839,12 +843,27 @@ export async function patchTask(id: string, patch: TaskTransitionPatch): Promise
 
 /* ------------------------------ 启动对账 ------------------------------ */
 
-/** 进程退出/重启后对账：在跑的和还没起跑的都落成 `session_lost`，不猜它们有没有跑完。 */
-export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: string[]; closing: string[] }> {
+/**
+ * 启动对账（**最后一步**）：先恢复，恢复不了才记「会话丢了」。
+ *
+ * 顺序是：`recoverInterruptedTasks()`（已交卷的补记账）→ `autoResumeInterrupted()`（没交卷的试续跑）
+ * → 这里。所以同一轮启动里**能接回来的不会留下 `session_lost`**；这里只把剩下那些确实接不回来的
+ * （会话打不开 / 没会话 / 开关关掉 / 槽满等补拉）落成 `session_lost`，并落到明确欠账：
+ * `interrupted` 的形状就是 `owedBy:'system'` / `actions:['resume']`（见 `TASK_SITUATION_SHAPE`）。
+ *
+ * `options.except` = 本轮已经续跑成功的 id：它们也是 `running`，但不能被再判成中断。
+ */
+export async function reconcileTasks(
+	now = Date.now(),
+	options: { except?: Iterable<string> } = {},
+): Promise<{ interrupted: string[]; closing: string[] }> {
 	await ensureLoaded();
+	const except = new Set(options.except ?? []);
 	const interrupted: string[] = [];
 	const closing: string[] = [];
 	for (const task of [...index!.values()].map((stored) => stored.view)) {
+		// 本轮已经续跑起来的：它现在是 running，但不是「丢了的」。
+		if (except.has(task.id)) continue;
 		// 收尾中（P4-6）：没在等谁就接着跑，别让「验收后重启」永远停在 closing。
 		if (inClosing(task)) {
 			if (!task.waitingOn) closing.push(task.id);
@@ -855,29 +874,36 @@ export async function reconcileTasks(now = Date.now()): Promise<{ interrupted: s
 		if (task.status !== 'running' && task.status !== 'queued') continue;
 		// 串行队列里排着的任务从没起过会话，重启后仍然有效：留着，等前一个跑完再提上来。
 		if (task.status === 'queued' && task.isolation.blockedBy) continue;
-		// 停机时正在跑的那一轮没法算清跑了多久：丢掉这一段，保留已经结算的 activeMs，
-		// 但同时要标 `timerAttached=false`：这一段真的丢了，展示侧不能继续写「已量到」。
-		let lostNote = '';
-		if (task.turnStartedAt) {
-			const lostMs = Math.max(0, now - task.turnStartedAt);
-			lostNote = `；丢掉一段未结算计时 ${formatActiveMs(lostMs)}（这段没算进 activeMs）`;
-			process.stderr.write(`[hub] 任务 ${task.id} 重启对账${lostNote}，已标「计时未挂上」\n`);
-		}
-		await transition(
-			task.id,
-			'interrupted',
-			{ timerAttached: false, error: 'process-restart' },
-			now,
-			lostNote ? { reason: `重启打断：${lostNote.replace(/^；/, '')}` } : {},
-		);
+		await sessionLost(task, now, '重启后没能自动续跑');
 		interrupted.push(task.id);
 	}
 	return { interrupted, closing };
 }
 
+/**
+ * 记一笔「会话丢了」：`session_lost` + 明确欠账（`interrupted` 的形状就是 system 欠 `resume`）。
+ *
+ * 只在**确认接不回来**时调用（会话打不开 / 没会话 / 过期不再补记账 / 续跑失败）；
+ * 能续跑成功的不许走这里（否则事件就在说谎）。停机时在飞的那一轮算不清跑了多久：
+ * 丢掉这一段、保留已结算的 `activeMs`，并标 `timerAttached=false`（真的丢了，展示侧不能写「已量到」）。
+ */
+async function sessionLost(task: Task, now: number, reason: string): Promise<void> {
+	const lostNote = task.turnStartedAt
+		? `；丢掉一段未结算计时 ${formatActiveMs(Math.max(0, now - task.turnStartedAt))}（这段没算进 activeMs）`
+		: '';
+	if (lostNote) process.stderr.write(`[hub] 任务 ${task.id} 重启对账${lostNote}，已标「计时未挂上」\n`);
+	await transition(
+		task.id,
+		'interrupted',
+		{ timerAttached: false, error: 'process-restart' },
+		now,
+		{ by: 'system', ref: 'process-restart', reason: `${reason}${lostNote}` },
+	);
+}
+
 /** 启动归一的结算结果：全是 id 列表，方便日志里直接写出来。 */
 export interface StartupRecovery {
-	/** 补记账成功（interrupted → reported）。 */
+	/** 补记账成功（进程重启残留的 running / 旧的 interrupted → reported）。 */
 	reported: string[];
 	/** 过了时效：只打 `staleAt`，情形不动。 */
 	stale: string[];
@@ -890,8 +916,9 @@ export interface StartupRecovery {
 }
 
 /**
- * 启动归一：被重启打断、但其实已经交过卷的任务只补记账（interrupted → reported）。
+ * 启动归一（**第一步**）：被重启打断、但其实已经交过卷的任务只补记账（→ reported）。
  *
+ * 候选有两种：旧数据里已经是 `interrupted` 的，以及进程重启后还停在 `running` 的。
  * 这里**绝不唤醒会话**：不起 turn、不 hub_send、不发消息，只改情形；所以只把「只差记账」的
  * 置成 `reported`。三条门槛（都在调用时现读，不缓存成模块级常量）：
  *   - `PI_HUB_STARTUP_RECOVER`：`off` 关掉；缺省开（它只改盘上的情形，代价最小）；
@@ -907,18 +934,25 @@ export async function recoverInterruptedTasks(now = Date.now()): Promise<Startup
 	}
 	const max = positiveInt(process.env.PI_HUB_STARTUP_RECOVER_MAX, 3);
 	const staleMs = positiveInt(process.env.PI_HUB_STARTUP_RECOVER_STALE_MS, 30 * 60_000);
-	const interrupted = [...index!.values()]
+	const affected = [...index!.values()]
 		.map((stored) => stored.view)
-		.filter((task) => owes(task, 'resume'))
+		// 旧数据可能是 interrupted；新流程里第一步跑在 `reconcileTasks` 之前，残留还是 running。
+		.filter((task) => task.status === 'running' || owes(task, 'resume'))
 		.sort((a, b) => a.createdAt - b.createdAt);
-	for (const task of interrupted) {
+	for (const task of affected) {
 		if (!task.result?.did?.trim()) {
+			// 没交卷的归 `autoResumeInterrupted`（续跑），不在这里改情形。
 			outcome.skipped.push(task.id);
 			continue;
 		}
 		// interrupted 不是终态，`closed` 不会写 endedAt；退回 startedAt（再退 createdAt）。
 		const ended = task.endedAt ?? task.startedAt ?? task.createdAt;
 		if (now - ended > staleMs) {
+			// 进程重启残留的 running：这里就是唯一会再判它的地方——过期不补记账，但也不能假装它还在跑。
+			// 记一条 `session_lost`（欠 system 的 resume），再打 `staleAt`；旧数据已是 interrupted，不重复写。
+			if (task.status === 'running') {
+				await sessionLost(task, now, `重启打断：交卷已过期（>${formatActiveMs(staleMs)}），不再自动补记账（stale）`);
+			}
 			await patchTask(task.id, { staleAt: now });
 			outcome.stale.push(task.id);
 			continue;
@@ -927,6 +961,9 @@ export async function recoverInterruptedTasks(now = Date.now()): Promise<Startup
 			outcome.deferred.push(task.id);
 			continue;
 		}
+		// 进程重启残留的 running：停机时在飞的那一轮算不清了，先按零时长结掉（不把停机算成在干活），
+		// 再补记账；旧数据（interrupted）在 `session_lost` 时已经结过。
+		if (task.status === 'running') await discardInFlightTurn(task);
 		// 只改情形：`process-restart` 那条 ref 是旧原因，补记账后就不成立了（交卷正文保留）。
 		await transition(task.id, 'reported', { error: null, waitingOn: null }, now);
 		outcome.reported.push(task.id);
@@ -949,11 +986,11 @@ export const AUTO_RESUME_PROMPT = '服务重启了，继续执行。';
 export interface AutoResumeOutcome {
 	/** 本次判出的「被打断且没交卷」的任务（口径见 `autoResumable`）。 */
 	interrupted: string[];
-	/** 已经重开会话、注入那一句的。 */
+	/** 已经重开会话、注入那一句的（只写 `resumed`，不写 `session_lost`）。 */
 	resumed: string[];
-	/** 并发槽满：留在 `interrupted`，等 pump 腾槽后补拉。 */
+	/** 并发槽满：先留给对账落成 `interrupted`，等 pump 腾槽后补拉。 */
 	deferred: string[];
-	/** 选了但拉不起来（会话文件没了 / 打不开）：留在 `interrupted`。 */
+	/** 选了但拉不起来（会话文件没了 / 打不开）：当场记 `session_lost`，欠 system 的 `resume`。 */
 	failed: string[];
 	/** `PI_HUB_AUTO_RESUME=off`：这轮什么都没做。 */
 	disabled: boolean;
@@ -983,16 +1020,20 @@ function autoResumeEnabled(): boolean {
 }
 
 /**
- * 被重启打断、且没交过卷：只看三个事实，不猜别的。
+ * 被重启打断、且没交过卷：只看几个事实，不猜别的。
  *
- * 末条 history 的 `ref === 'process-restart'` 是必需的：`reconcileTasks` 写的就是这个 ref，
- * 而 `hub_cancel` / 手动迁移出来的 `interrupted` 不是「被打断」，不能自作主张拉起来。
+ * 两种候选：
+ *  - `running`：新流程里第一步（`recover` / `autoResume`）跑在 `reconcileTasks` 之前，
+ *    进程重启的残留还是 running——它就是「干到一半被打断」；
+ *  - `interrupted` 且末条 history 的 `ref === 'process-restart'`：旧数据 / 槽满后被对账落了 shadow 的那条。
+ *    `hub_cancel` / 手动迁移出来的 `interrupted` 不是「被打断」，不能自作主张拉起来。
  * 已交卷（`result.did` 有正文）的归 `recoverInterruptedTasks`（补成 `reported`），这里不碰。
  */
 function autoResumable(task: Task): boolean {
+	if (task.result?.did?.trim()) return false;
+	if (task.status === 'running') return true;
 	if (task.status !== 'interrupted') return false;
-	if (task.history.at(-1)?.ref !== 'process-restart') return false;
-	return !task.result?.did?.trim();
+	return task.history.at(-1)?.ref === 'process-restart';
 }
 
 /** 还剩几个并发槽：与派活同一把尺子（`occupiesSlot` + `PI_HUB_MAX_LIVE`）。 */
@@ -1033,8 +1074,34 @@ export function markSessionHooked(chat: HubChat): boolean {
 }
 
 /**
+ * 重启前那一轮：算不清跑了多久 → 按**零时长**结掉（不把停机时间算成干活）。
+ * 不这样做的话 `turnStartedAt` 还挂着旧值：`startTurn` 会拒写新的起跑点，`endTurn` 又会把停机算进 `activeMs`。
+ */
+async function discardInFlightTurn(task: Task): Promise<void> {
+	if (task.turnStartedAt === null) return;
+	await serialize(async () => {
+		await ensureLoaded();
+		const current = index!.get(task.id)?.view;
+		if (!current || current.turnStartedAt === null) return;
+		await appendTaskEvents(task.id, [
+			{
+				kind: 'turn',
+				phase: 'end',
+				at: current.turnStartedAt,
+				by: 'system',
+				ref: 'process-restart',
+				reason: '重启打断：这一轮没结算的时长已丢失（不把停机时间算成干活）',
+			},
+			// 和结账写在同一个 append：即使后面的续跑迁移失败，也不会留下「已量到」的假象。
+			{ kind: 'patched', at: current.turnStartedAt, by: 'system', fields: { timerAttached: false } },
+		]);
+	});
+}
+
+/**
  * 拉起来一条：按 `sessionId` 重开会话 → 注入那一句 → `resumed` 事件（`ref=auto-resume`）。
  *
+ * **先恢复、后记丢失**：能打开会话就不写 `session_lost`；打不开就抛出去，由调用方记丢失。
  * `prompt` **不 await**：它要挂到这一轮跑完（可能几分钟），启动序列不能被它拖住。
  */
 async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
@@ -1054,6 +1121,8 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
 			sessionId,
 		});
 		wire(chat);
+		// 重启前残留的那一轮先结掉（零时长 + 标计时不可信），否则 `startTurn` 不会写新的起跑点。
+		await discardInFlightTurn(task);
 		// 钩子必须挂在发话**之前**：`prompt` 同步就 emit `turn`，晚挂会漏掉这一轮的起跑时间。
 		attachSessionHooks(task, chat);
 		chat.prompt(AUTO_RESUME_PROMPT, 'prompt').catch((error) => {
@@ -1061,13 +1130,28 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
 				`[hub] 自动续跑发话失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
 			);
 		});
-		// 先发话再迁移：会话都打不开的时候，任务必须留在 `interrupted`（不能说它又在跑了）。
-		const running = await transition(task.id, 'running', { error: null }, now, { by: 'system', ref: 'auto-resume' });
+		// `resumed`（by=system / reason=process-restart）：**不先写 `session_lost`**。
+		const running = await transition(task.id, 'running', { error: null }, now, {
+			by: 'system',
+			ref: 'auto-resume',
+			reason: 'process-restart',
+		});
 		emitTask(running, 'resumed');
 		return true;
 	} finally {
 		resuming.delete(task.id);
 	}
+}
+
+/**
+ * 续跑失败 = 会话打不开 / 起不来：**这时候才记「会话丢了」**，并落到明确欠账（system 的 resume）。
+ * 已经在 `interrupted` 的（槽满后补拉失败）不重复写：那条 `session_lost` 已经在了。
+ */
+async function markResumeFailed(task: Task, now: number, error: unknown): Promise<void> {
+	const current = index!.get(task.id)?.view;
+	if (!current || current.status !== 'running') return;
+	const why = error instanceof Error ? error.message : String(error);
+	await sessionLost(current, now, `自动续跑失败（会话打不开 / 起不来）：${why}`);
 }
 
 /**
@@ -1122,8 +1206,11 @@ async function notifyOrchestrators(
 }
 
 /**
- * 启动自动续跑：把「干到一半被重启打断」的任务拉起来接着跑（K12）。规则见 `autoResumable`。
- * 不加任何次数上限（用户明确说不要），但**必须尊重 `PI_HUB_MAX_LIVE`**：槽满的先记 `deferred`。
+ * 启动自动续跑（**第二步**）：把「干到一半被重启打断」的任务拉起来接着跑（K12）。规则见 `autoResumable`。
+ *
+ * 成功 = `resumed`（by:system / reason:process-restart），**不写 `session_lost`**；
+ * 失败当场记丢失（`markResumeFailed`）。槽满的先记 `deferred`（任务留给对账落成 interrupted），
+ * 等 pump 腾槽后补拉。不加任何次数上限（用户明确说不要），但**必须尊重 `PI_HUB_MAX_LIVE`**。
  */
 export async function autoResumeInterrupted(now = Date.now()): Promise<AutoResumeOutcome> {
 	await ensureLoaded();
@@ -1156,6 +1243,12 @@ export async function autoResumeInterrupted(now = Date.now()): Promise<AutoResum
 			if (await resumeInterrupted(task, now)) outcome.resumed.push(task.id);
 		} catch (error) {
 			outcome.failed.push(task.id);
+			// 打不开就现在记丢失（明确欠账 system/resume）；不能让它继续假装在跑。
+			await markResumeFailed(task, now, error).catch((writeError) => {
+				process.stderr.write(
+					`[hub] 自动续跑失败后记会话丢失也失败 ${task.id}：${writeError instanceof Error ? writeError.message : String(writeError)}\n`,
+				);
+			});
 			process.stderr.write(
 				`[hub] 自动续跑失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
 			);
@@ -1187,6 +1280,7 @@ export async function retryDeferredResumes(now = Date.now()): Promise<string[]> 
 		try {
 			if (await resumeInterrupted(task, now)) resumed.push(id);
 		} catch (error) {
+			// 补拉失败：任务已经是 interrupted（对账早记过 session_lost），不重复写。
 			process.stderr.write(
 				`[hub] 自动续跑（补拉）失败 ${id}：${error instanceof Error ? error.message : String(error)}\n`,
 			);

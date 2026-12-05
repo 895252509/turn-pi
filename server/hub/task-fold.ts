@@ -40,7 +40,13 @@ export interface TaskDebt {
 	owedBy: TaskDebtOwner;
 	/** 具体动作（`execute` / `answer` / `send` / `budget` / `accept` / `merge` / `cleanup` / `resume` / `decide` / `fix`）。 */
 	actions: string[];
-	/** 这笔欠账从哪条事件开始（ms）。 */
+	/**
+	 * **开账时刻**（ms）：开启这笔欠账的那条事件的 `at`。
+	 *
+	 * 它回答「这件事从什么时候开始欠着」，**不回答「上次重启是什么时候」**：
+	 * `usage` / `patched` / `turn` 这类事实事件不改债，一次成功的重启续跑（`resumed`）也不重开账，
+	 * 所以 `since` 不会被重启次数推着往前走。只有「欠谁 / 欠什么」真的换了才刷新（见 `nextDebt`）。
+	 */
 	since: number;
 }
 
@@ -441,7 +447,8 @@ export const FACT_EVENT_KINDS: readonly TaskEventKind[] = ['usage', 'turn', 'pat
 const ALLOWED: Record<TaskSituation, readonly TaskEventKind[]> = {
 	// 刚建好：等系统起会话；起身失败 / 建了没起就是 closed。
 	queued: ['started', 'session_lost', 'closed'],
-	running: ['froze', 'asked', 'reported', 'blocked', 'budget_exhausted', 'session_lost', 'closed'],
+	// 做着的：`resumed` = 进程重启后原地接着跑（能恢复就不先记 `session_lost`）。
+	running: ['froze', 'asked', 'reported', 'blocked', 'budget_exhausted', 'resumed', 'session_lost', 'closed'],
 	paused: ['thawed', 'session_lost', 'closed'],
 	waiting: ['answered', 'session_lost', 'closed'],
 	// 挂住的能解挂、能直接进收尾（验收）、能放弃；`interrupted` 不认（那时会话早就没了）。
@@ -759,8 +766,8 @@ function trimHistory(history: readonly TaskHistoryEntry[]): TaskHistoryEntry[] {
 	return [history[0], ...history.slice(history.length - (HISTORY_LIMIT - 1))];
 }
 
-/** 事件带来的欠账（情形默认值 + 事件里更具体的那部分）。 */
-function debtOf(event: TaskEvent, situation: TaskSituation, now: number): TaskDebt | null {
+/** 事件带来的欠账（情形默认值 + 事件里更具体的那部分）；`since` 由 `nextDebt` 定。 */
+function debtOf(event: TaskEvent, situation: TaskSituation): TaskDebt | null {
 	const shape = situationShape(situation);
 	if (!shape.owedBy) return null;
 	// 事件能细化「欠谁 / 欠什么」：交棒看 owner，挂住看运维者，收尾看 stage。
@@ -780,7 +787,35 @@ function debtOf(event: TaskEvent, situation: TaskSituation, now: number): TaskDe
 		// 一律归 `merge`——`inClosing()` 与 UI 只关心「这是收尾」，不需要认识每个步骤名。
 		actions = [event.stage === 'cleanup' ? 'cleanup' : 'merge'];
 	}
-	return { owedBy, actions, since: now };
+	return { owedBy, actions, since: event.at };
+}
+
+/** 两笔欠账是不是「同一笔」（欠谁、欠什么；不看 `since`）。 */
+function sameObligation(a: TaskDebt, b: TaskDebt): boolean {
+	return a.owedBy === b.owedBy && a.actions.length === b.actions.length && a.actions.every((action, i) => action === b.actions[i]);
+}
+
+/**
+ * `debt.since` = **开账时刻**（不是「上次重启」）。
+ *
+ * - 欠的人 / 欠的事变了 = 开了一笔新账 → `since` 就是这条事件的 `at`；
+ * - 没变 = 同一笔账，沿用旧 `since`（连对象一起沿用：`why.facts` 不把「什么都没改」的事件记成依据）；
+ * - 两个例外**不算**新账：`resumed`（进程重启后接着干同一件事，账没换人）与
+ *   `closing → closing`（同一条收尾流水线往下一步走）。
+ *
+ * 事实事件（`usage` / `patched` / `turn`）根本不进这里（它们不推情形），所以刷不动 `since`。
+ */
+function nextDebt(
+	previous: TaskDebt | null,
+	next: TaskDebt | null,
+	kind: TaskEventKind,
+	previousSituation: TaskSituation,
+): TaskDebt | null {
+	if (!next) return null;
+	if (!previous) return next;
+	if (sameObligation(previous, next)) return previous;
+	const continues = kind === 'resumed' || (kind === 'closing' && previousSituation === 'closing');
+	return continues ? { ...next, since: previous.since } : next;
 }
 
 /**
@@ -795,6 +830,7 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 	};
 	draft.updatedAt = Math.max(draft.updatedAt, event.at);
 	const happen = (situation: TaskSituation): void => {
+		const previousSituation = draft.status;
 		// 离开冻结（不是恢复）时把这一段并进 pausedMs；恢复也一样，只是同时回 running。
 		if (draft.pausedAt !== null && situation !== 'paused') {
 			draft.pausedMs = Math.max(0, draft.pausedMs + Math.max(0, event.at - draft.pausedAt));
@@ -804,7 +840,7 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 		const shape = situationShape(situation);
 		draft.exec = shape.exec;
 		draft.outcome = shape.outcome;
-		draft.debt = debtOf(event, situation, event.at);
+		draft.debt = nextDebt(draft.debt, debtOf(event, situation), event.kind, previousSituation);
 		if (shape.exec === 'running' && draft.startedAt === null) draft.startedAt = event.at;
 		if (shape.exec === 'frozen' && situation === 'paused') draft.pausedAt = event.at;
 		// 进终态 / 进冻结 / 等答案时，暂停请求都要作废：那一轮的边界永远不会来了。
@@ -826,6 +862,9 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 		case 'unblocked':
 		case 'budget_granted':
 		case 'thawed': {
+			// `resumed` 可能是「重启后从 running 原地接着跑」（没先写 `session_lost`）：
+			// 停机前那一轮由 store 在重开前按零时长结掉，这里不碰 `turnStartedAt`
+			// （续跑的 prompt 会同步写一条新的 turn:start，不能被折叠回去）。
 			happen('running');
 			// 这一组只差在附带事实：`thawed`（暂停恢复）不清 error（冻结前那条错还要给人看），
 			// `started` 只在重启续跑（`ref=auto-resume`）时清，其余一律清掉。

@@ -1735,18 +1735,7 @@ initHub({
 	isApprovalPending: (sessionId) => pendingApprovalSessionIds().includes(sessionId),
 	emit: (event, payload) => broadcast('hub', event, payload),
 });
-// 重启后先对账：在跑/还没起跑的任务标 interrupted，不猜它们有没有跑完。
-const reconciled = await reconcileTasks();
-// 收尾没在等谁的任务：开机接着跑（步骤幂等，重启不会重复执行已完成的步骤）。
-for (const taskId of reconciled.closing) {
-	void runClosing(taskId).catch((error) => {
-		process.stderr.write(`[hub] 重启后续做收尾失败 ${taskId}：${error instanceof Error ? error.message : String(error)}\n`);
-	});
-}
-if (reconciled.interrupted.length) {
-	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务在重启时中断（auto-resume 会拉没交卷的）\n`);
-}
-// 启动归一（只记账、绝不唤醒会话）：已经交过卷的被重启打断 → 补回 reported；
+// 启动归一（第一步，只记账、绝不唤醒会话）：已经交过卷的被重启打断 → 补回 reported；
 // 阈值/上限每次启动现读。
 const recovered = await recoverInterruptedTasks();
 process.stdout.write(
@@ -1813,9 +1802,10 @@ try {
 } catch (error) {
 	process.stderr.write(`[providers] 初始化失败：${error instanceof Error ? error.message : String(error)}\n`);
 }
-// 启动自动续跑（K12）：把「干到一半被重启打断」的重开会话 + 一句「续跑」拉起来。
+// 启动自动续跑（K12，第二步）：把「干到一半被重启打断」的重开会话 + 一句「续跑」拉起来。
 // 放在凭据 / 自定义 provider 就绪**之后**：续跑会立刻起一轮，模型得能解析出来；
-// 放在 reconcile + recoverInterruptedTasks 之后：有交卷正文的已经被补成 reported，这里只碰没交卷的。
+// 放在 recoverInterruptedTasks 之后：有交卷正文的已经被补成 reported，这里只碰没交卷的。
+// 能续跑成功 → `resumed`，**不写 `session_lost`**；打不开的当场记丢失（`failed`）。
 // 没有配额上限，但尊重 PI_HUB_MAX_LIVE：槽满的等 pump 腾槽后补拉（`retryDeferredResumes`）。
 const autoResumed = await autoResumeInterrupted();
 process.stdout.write(
@@ -1825,6 +1815,18 @@ process.stdout.write(
 );
 if (autoResumed.interrupted.length) {
 	process.stdout.write(`[hub] 重启打断（auto-resume）：${autoResumed.interrupted.join('、')}\n`);
+}
+// 启动对账（第三步）：**先恢复、后记丢失**——前两步能接回来的不再写 `session_lost`；
+// 这里只把剩下确实接不回来的（没会话 / 开关关掉 / 槽满等补拉）落成 interrupted + system 的 resume。
+const reconciled = await reconcileTasks(undefined, { except: autoResumed.resumed });
+// 收尾没在等谁的任务：开机接着跑（步骤幂等，重启不会重复执行已完成的步骤）。
+for (const taskId of reconciled.closing) {
+	void runClosing(taskId).catch((error) => {
+		process.stderr.write(`[hub] 重启后续做收尾失败 ${taskId}：${error instanceof Error ? error.message : String(error)}\n`);
+	});
+}
+if (reconciled.interrupted.length) {
+	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务接不回来，记为会话丢失（欠 system 的 resume）\n`);
 }
 // 启动后台刷新工具发现：不阻塞 listen；失败会退回磁盘缓存 / 静态段。
 // 这样"能不能看见扩展工具"不再取决于有没有人打开过 Agent 页。

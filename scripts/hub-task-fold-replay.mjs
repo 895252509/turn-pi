@@ -236,6 +236,15 @@ for (const oldRow of oldSide.rows) {
 	if (expected && !newRow.debt && expected.owedBy !== null) {
 		push(oldRow.id, 'debt', expected, null, '迁移翻译遗漏必须修');
 	}
+	// `debt.since` = 开账时刻（本次修的重启语义）：不参与上面的 owedBy/actions 对表，单独比，
+	// 否则「续跑把 since 刷成 resumed 时刻」这种差异会静默漏掉。
+	if (oldRow.debt && newRow.debt && oldRow.debt.since !== newRow.debt.since) {
+		push(oldRow.id, 'debt.since', oldRow.debt.since, newRow.debt.since, '新 fold 更准');
+	}
+	// `why.summary` 是给人看的那句话（带 since）：只比文案，依据行在 ③.6 里另验。
+	if ((oldRow.why?.summary ?? null) !== (newRow.why?.summary ?? null)) {
+		push(oldRow.id, 'why.summary', oldRow.why?.summary ?? null, newRow.why?.summary ?? null, '新 fold 更准');
+	}
 	for (const field of [
 		'pausedAt',
 		'pausedMs',
@@ -308,6 +317,38 @@ for (const row of newSide.rows) {
 }
 const answerable = newSide.rows.filter((row) => (row.why?.lines?.length ?? 0) > 0).length;
 
+/**
+ * ③.7 中间态回放：`debt.since` 在**最终视图**上常常看不见——真实语料里「session_lost 之后又 resumed」
+ * 的任务全都已经落地（`debt = null`）。所以把它们折叠到每条 `resumed` 那一刻，用旧 / 新 fold 各算一次，
+ * 逐条列出 `since` 的变化。这才是本次重启语义修改在历史语料上的直接证据。
+ */
+const oldFold = await import(`${oldTree}/server/hub/task-fold.ts`);
+const newFold = await import(`${root}/server/hub/task-fold.ts`);
+const resumedSince = [];
+for (const name of readdirSync(join(work, 'new/hub/tasks'))) {
+	if (!name.endsWith('.jsonl')) continue;
+	const id = name.slice(0, -'.jsonl'.length);
+	const events = readFileSync(join(work, 'new/hub/tasks', name), 'utf8')
+		.split('\n')
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+	if (!events.some((event) => event.kind === 'session_lost') || !events.some((event) => event.kind === 'resumed')) continue;
+	events.forEach((event, index) => {
+		if (event.kind !== 'resumed') return;
+		const prefix = events.slice(0, index + 1);
+		let before;
+		let after;
+		try {
+			before = oldFold.foldTask(prefix);
+			after = newFold.foldTask(prefix);
+		} catch {
+			return;
+		}
+		if (!before.debt || !after.debt || before.debt.since === after.debt.since) return;
+		resumedSince.push({ id, line: index + 1, old: before.debt.since, new: after.debt.since });
+	});
+}
+
 // ④ 报告：逐条 + 分类计数 + 新高置信度自检。
 const byCategory = new Map();
 for (const row of rows) byCategory.set(row.category, (byCategory.get(row.category) ?? 0) + 1);
@@ -339,6 +380,12 @@ console.log(
 	`why 依据行：${answerable}/${newSide.rows.length} 个任务有依据行；cited ${whyChecked.cited} 行，可读 ${whyChecked.readable} 行` +
 		(whyChecked.bad.length ? `，坏行 ${whyChecked.bad.length}（${whyChecked.bad.slice(0, 5).join('；')}）` : '，坏行 0'),
 );
+console.log(`\n中间态回放（session_lost → resumed，since 变化）：${resumedSince.length} 条`);
+for (const row of resumedSince) {
+	console.log(
+		`  ${row.id} @jsonl:${row.line}  since ${new Date(row.old).toISOString()} → ${new Date(row.new).toISOString()}`,
+	);
+}
 const bad = rows.filter((row) => row.category === '迁移翻译遗漏必须修' || row.category === '需人工判断');
 console.log(
 	`\nSUMMARY ${JSON.stringify({

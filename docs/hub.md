@@ -172,26 +172,30 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 续跑会重置 `nudgedAt`，给一次重新收尾的机会。
 
-### 4.1.1 重启打断怎么自愈（只记账，绝不唤醒）
+### 4.1.1 重启打断怎么自愈（先恢复，恢复不了才记丢失）
 
-改 `server/**` 会触发 node --watch 重启，正在跑的班次当场死掉，任务停在 `interrupted`。以前只能靠主脑 `hub_send` 续跑或 `hub_cancel`（后者把会话永久钉在 `interrupted`）。
+改 `server/**` 会触发 node --watch 重启，正在跑的班次当场死掉。启动时三步走（`server/index.ts`）：
 
-启动流程在 `reconcileTasks()` 之后跑一遍 `recoverInterruptedTasks()`（`server/hub/task-store.ts`）：
+1. `recoverInterruptedTasks()`：**已经交过卷**（`result.did` 有正文）只差记账 → 补回 `reported`，走正常验收；这一步绝不唤醒会话。
+2. `autoResumeInterrupted()`：**没交卷**的 → 重开会话 + 注入一句「服务重启了，继续执行。」→ 追加 `resumed`（`by:'system'` / `reason:'process-restart'`），**不写 `session_lost`**。打不开 / 起不来才写 `session_lost` + 明确欠账（`owedBy:'system'` / `actions:['resume']`）。
+3. `reconcileTasks(now, { except })`：前两步没接住的（没会话 / 开关关掉 / 槽满等补拉）才落成 `interrupted`（同样欠 system 的 `resume`）。
 
-- **已经交过卷的**（`result.did` 有正文）只差记账 → 补回 `reported`，走正常验收（`interrupted → reported` 是状态机里唯一新增的边）。
-- **没有 report 正文的**（干到一半被打断）一律不动，只在启动日志里列出来：续不续跑由主脑决定。
-- **过了时效的**（`now - (endedAt ?? startedAt)` > 阈值，`interrupted` 没有 `endedAt` 就看 `startedAt`）→ 连状态都不改，只打 `task.staleAt`：旧的打断是噪音，不该在每次重启时复活。
-- **数量上限**：单次启动最多处理 N 条，其余只记日志。
+**顺序的理由**：先记丢失再恢复等于让日志说假话（「会话丢了」），每重启一次就多一条、`debt.since` 也被刷成重启时刻；反过来才是「接回来了 = `resumed`，接不回来才叫丢了」。停机前在飞的那一轮算不清跑了多久 → 续跑 / 补记账前按零时长结掉（`turn:end` 落在旧起跑点）+ `timerAttached=false`。
+
+- **过了时效的**（`now - (endedAt ?? startedAt)` > 阈值）→ 不补记账，只打 `task.staleAt`；残留 `running` 同时落 `session_lost`（不能假装还在跑）。
+- **数量上限**：`recoverInterruptedTasks` 单次最多处理 N 条，其余只记日志。
+- **自动续跑**尊重 `PI_HUB_MAX_LIVE`：槽满的留给对账先落 `interrupted`，由 pump 路径的 `retryDeferredResumes()` 补拉；开关 `PI_HUB_AUTO_RESUME`（缺省开，`off` 回到「只判不拉」）。
 
 | 项 | 默认 | 环境变量 |
 |---|---|---|
-| 开关 | 开（`off` 关掉） | `PI_HUB_STARTUP_RECOVER` |
+| 恢复开关 | 开（`off` 关掉） | `PI_HUB_STARTUP_RECOVER` |
 | 单次处理上限 | 3 | `PI_HUB_STARTUP_RECOVER_MAX` |
 | 时效阈值 | 30 分钟 | `PI_HUB_STARTUP_RECOVER_STALE_MS` |
+| 自动续跑 | 开（`off` 只判不拉） | `PI_HUB_AUTO_RESUME` |
 
-三个值都在启动时**现读**。日志是一行可核对的计数：`[hub] 启动归一：reported=x stale=y skipped=z`（有超出上限的会多一个 `deferred=n`）。
+三个恢复值都在启动时**现读**。日志是三行可核对的计数：`[hub] 启动归一：reported=x stale=y skipped=z`、`[hub] 自动续跑：resumed=x deferred=y failed=z`、以及接不回来的 `[hub] … 个任务接不回来，记为会话丢失`。
 
-为什么绝不自动续跑：续跑意味着起一轮会话、再烧一遍预算；被重启打断的活是不是还要接着做、按哪条判据接着做，只有主脑/用户知道。归一只负责把「已经干完、只差记账」的从 `interrupted` 里救出来；其余全部留给人看。
+为什么要自动续跑：干到一半被打断的班次上下文还在会话文件里，人工捞不现实（主脑自己也可能被打断）。续跑只注入一句，不重述目标 / 判据；要不要停下由预算与主人决定。
 
 ## 4.2 任务 aging
 

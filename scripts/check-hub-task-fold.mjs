@@ -8,6 +8,7 @@
  *
  *  A. fold 是纯函数、零 IO：12 个情形 ↔ (exec, debt, outcome) 的映射表逐行对得上；
  *     非法事件顺序抛 `E_EVENT_ORDER`（`queued → froze` / `done → started` / `exhausted → done`）；
+ *     `debt.since` = 开账时刻：`usage` / `patched` / `turn` 不刷新，`resumed` 不重开账（A6–A9）；
  *  B. 磁盘上**没有 status 字段**：只追加（旧行字节不变）、重载后视图一致、非法迁移不落盘；
  *  C. 迁移：默认 dry-run、`--yes` 才写、幂等、备份 `<id>.bak-<ts>`、合成行 `by:'migrated'`、
  *     旧的 status / history / pause / usage / closing **一条事实不丢**；
@@ -219,6 +220,53 @@ await ok('A5 计时由事件现算：turn 起止 / 冻结区间 / 落地结算',
 	assert.equal(view.pausedAt, null, '恢复后不再挂着冻结时间戳');
 	assert.equal(view.turnStartedAt, null);
 	assert.equal(view.startedAt, 1_100);
+});
+
+/* ---------------------- A6–A9. debt.since = 开账时刻 ---------------------- */
+
+await ok('A6 since = 开账时刻：后续 usage / patched / turn 事件不刷新它', () => {
+	const view = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('asked', { requestId: 'b-1' }, 1_200),
+		ev('usage', { tokens: null, calls: 1 }, 1_300),
+		ev('patched', { fields: { nudgedAt: 1_400 } }, 1_400),
+		ev('turn', { phase: 'start' }, 1_500),
+	]);
+	assert.equal(view.status, 'waiting');
+	assert.equal(view.debt.since, 1_200, 'since 该是 asked 的开账时刻');
+	assert.match(view.why.summary, /自 1970-01-01T00:00:01\.200Z/, `summary 要按开账时刻说，实际：${view.why.summary}`);
+});
+
+await ok('A7 重新开账：budget_exhausted → reported，since 变成 reported 的 at', () => {
+	const view = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('budget_exhausted', { tokens: 10, limit: 10 }, 1_200),
+		ev('reported', { did: '写完了', how: 'h', pitfalls: [], tools: [], evidence: [] }, 1_300),
+	]);
+	assert.equal(view.status, 'reported');
+	assert.equal(view.debt.owedBy, 'main');
+	assert.deepEqual(view.debt.actions, ['accept']);
+	assert.equal(view.debt.since, 1_300, 'reported 是新的一笔账（等主脑验收），since 就是它');
+});
+
+await ok('A8 重启续跑不重开账：running --resumed--> since 仍是第一次起跑', () => {
+	const view = fold.foldTask([base, ev('started', { sessionId: 's-1' }, 1_100), ev('resumed', {}, 1_700)]);
+	assert.equal(view.status, 'running');
+	assert.equal(view.debt.since, 1_100, 'resumed 只是接着干，不是新账');
+	assert.deepEqual(view.why.facts.map((fact) => fact.event), [2], '没改任何一维的事件不该进依据行');
+});
+
+await ok('A9 会话丢了再续跑：since 停在 session_lost 那一刻（不是 resumed 时刻）', () => {
+	const view = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('session_lost', { ref: 'process-restart' }, 1_200),
+		ev('resumed', { ref: 'auto-resume' }, 1_300),
+	]);
+	assert.equal(view.status, 'running');
+	assert.equal(view.debt.since, 1_200, 'session_lost 开了这笔账，resumed 不重开');
 });
 
 /* ------------------------------ B. store 只追加 ------------------------------ */

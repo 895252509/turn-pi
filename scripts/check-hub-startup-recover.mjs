@@ -28,6 +28,13 @@
  *      任务只发**一条**；
  *  13. ⑧ 两个不同的派活会话 → 各发各的（没记 domain 的回落 general）；
  *  14. ⑨ `parent.sessionId` 就是任务自己的 `sessionId`（不该发生）→ 跳过，不发提示。
+ *  15. ⑩ 重启残留 `running` + 会话能重开 → **只记 `resumed`，一条 `session_lost` 都没有**；
+ *      `debt.since` 仍是第一次起跑时刻（续跑不重开账）。
+ *  16. ⑩b 残留 running + 停机时在飞的那一轮 → 零时长结掉（`startTurn` 能写新起点，`activeMs` 不吃停机）。
+ *  17. ⑪ 重启残留 `running` + 会话打不开 → 记 `session_lost` + 明确欠账（system 的 resume），不写 `resumed`。
+ *  18. ⑫ 槽满的残留 → 对账先落 `session_lost`，腾槽后补拉成 `resumed`（不多写丢失）。
+ *  19. ⑬ 残留 running + 已交卷 + 超时效 → 不续跑，记 `session_lost` + `staleAt`。
+ *  20. ⑭ 残留 running + 已交卷 + 新鲜 → 补成 `reported`，同时结掉在飞那一轮（不写 `session_lost`）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -78,6 +85,10 @@ hubContracts.initHub({
 		},
 		open: async (options) => {
 			opened.push({ ...options });
+			// 构造「会话打不开」的现场（会话文件没了 / 损坏）：这是「无法恢复」的唯一入口。
+			if (String(options.sessionId ?? '').includes('missing')) {
+				throw new Error(`ENOENT：会话文件不存在（${options.sessionId}）`);
+			}
 			return {
 				id: options.clientId,
 				sessionId: options.sessionId,
@@ -120,7 +131,7 @@ async function ok(name, fn) {
 	}
 }
 
-/** 造一个「被重启打断」的任务：running → 可选写 result → interrupted。 */
+/** 造一个「被重启打断」的任务：running → 可选写 result → interrupted（旧数据 / 对账已落盘的形状）。 */
 async function interruptedTask(goal, { result = null, startedAgo = 60_000, parent = { sessionId: 's-parent' } } = {}) {
 	const started = Date.now() - startedAgo;
 	const task = await hubStore.createTask({
@@ -132,6 +143,18 @@ async function interruptedTask(goal, { result = null, startedAgo = 60_000, paren
 	await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` }, started);
 	if (result) await hubStore.patchTask(task.id, { result });
 	await hubStore.transition(task.id, 'interrupted', { error: 'process-restart' }, Date.now());
+	return task.id;
+}
+
+/**
+ * 造一个「进程重启后残留」的任务：还在 running，**没有** `session_lost`（新流程第一步之前的现场）。
+ * 以前 `reconcileTasks` 一启动就把它写成 interrupted；现在要先尝试续跑，失败才记丢失。
+ */
+async function restartLeftover(goal, { sessionId = null, result = null, startedAgo = 60_000, parent = { sessionId: 's-parent' } } = {}) {
+	const started = Date.now() - startedAgo;
+	const task = await hubStore.createTask({ goal, agent: 'agent-recover', parent, now: started });
+	await hubStore.transition(task.id, 'running', { sessionId: sessionId ?? `s-${task.id}` }, started);
+	if (result) await hubStore.patchTask(task.id, { result });
 	return task.id;
 }
 
@@ -265,10 +288,14 @@ await ok('① 无正文 interrupted → 重开会话 + 只注入一句 + 回 run
 	const after = await hubStore.getTask(id);
 	assert.equal(after.status, 'running', '拉起来后该回 running');
 	assert.equal(after.error, null, '续跑后 process-restart 那条原因就不成立了');
+	// 续跑成功不写 session_lost：旧数据那一条保留，不能因为「又续跑了」再多一条。
+	const events = await hubStore.getTaskEvents(id);
+	assert.equal(events.filter((event) => event.kind === 'session_lost').length, 1, '不许追加新的 session_lost');
 	const last = after.history.at(-1);
 	assert.equal(last.s, 'running');
 	assert.equal(last.by, 'system');
 	assert.equal(last.ref, 'auto-resume');
+	assert.equal(last.reason, 'process-restart', 'resumed 的 reason 要说清是进程重启');
 
 	// 末条 history 不是 process-restart 的 interrupted（手动 / 别的原因打断）不归这里管：
 	// 不能把「不是重启弄断的」任务自作主张拉起来。
@@ -339,11 +366,15 @@ await ok('③ PI_HUB_AUTO_RESUME=off → 零动作（状态保持 interrupted）
 await ok('④ 槽满 → 留 interrupted + deferred，腾槽后由 pump 路径补拉', async () => {
 	await settleLeftovers();
 	resetCalls();
-	// 占满并发槽：只有 running / waiting 占（occupiesSlot）。
+	// 占满并发槽：只有 running / waiting 占（occupiesSlot）。用 `waiting` 占位而不是 `running`：
+	// 新流程里「重启残留的 running」本身就是待续跑的候选，拿它当纯占位会把「谁真的槽满」搅浑。
 	const fillers = [];
 	for (let index = 0; index < hubStore.HUB_LIMITS.maxLive; index += 1) {
 		const filler = await hubStore.createTask({ goal: `占槽 ${index}`, agent: 'agent-fill', parent: { sessionId: 's-fill' } });
 		await hubStore.transition(filler.id, 'running', { sessionId: `s-fill-${index}` });
+		await hubStore.transition(filler.id, 'waiting', {
+			waitingOn: { kind: 'decision', ref: `batch-${index}`, owner: 'main', since: Date.now() },
+		});
 		fillers.push(filler.id);
 	}
 	const id = await interruptedTask('槽满时先等着');
@@ -472,12 +503,175 @@ await ok('⑨ parent.sessionId 就是任务自己的 sessionId → 跳过，不�
 	assert.equal(prompted[0].text, hubStore.AUTO_RESUME_PROMPT);
 });
 
-await ok('启动日志带可核对的计数行', async () => {
+await ok('⑩ 重启残留 running + 会话能重开 → 只记 resumed，不写 session_lost；对账也不再记丢失', async () => {
+	await settleLeftovers();
+	resetCalls();
+	const started = Date.now() - 60_000;
+	const id = await restartLeftover('干到一半被重启（会话还能打开）');
+	const autoOut = await hubStore.autoResumeInterrupted();
+	assert.deepEqual(autoOut.interrupted, [id]);
+	assert.deepEqual(autoOut.resumed, [id], `残留 running 该被拉起，实际 ${JSON.stringify(autoOut)}`);
+
+	// 事件层：只有 resumed，**一条 session_lost 都没有**（事件不能说话）。
+	const events = await hubStore.getTaskEvents(id);
+	assert.equal(events.filter((event) => event.kind === 'session_lost').length, 0, '续跑成功不许写 session_lost');
+	const resumed = events.filter((event) => event.kind === 'resumed');
+	assert.equal(resumed.length, 1, '只追加一条 resumed');
+	assert.equal(resumed[0].by, 'system');
+	assert.equal(resumed[0].reason, 'process-restart', 'reason 要说清是进程重启');
+	assert.equal(resumed[0].ref, 'auto-resume');
+
+	// `debt.since` = 第一次起跑的时刻：续跑不重开账。
+	const after = await hubStore.getTask(id);
+	assert.equal(after.status, 'running');
+	assert.equal(after.debt.since, after.startedAt, 'since 仍是第一次起跑时刻，不是重启时刻');
+	assert.ok(Math.abs(after.startedAt - started) < 5_000, '确实是用旧现场造的');
+
+	// 第三步对账：本轮已续跑的不能又被判成丢了。
+	const reconciled = await hubStore.reconcileTasks(undefined, { except: autoOut.resumed });
+	assert.equal(reconciled.interrupted.includes(id), false, '已续跑的不该再落 session_lost');
+	assert.equal((await hubStore.getTaskEvents(id)).filter((event) => event.kind === 'session_lost').length, 0);
+});
+
+await ok('⑩b 残留 running + 停机时在飞的那一轮 → 零时长结掉（startTurn 能写新起点，activeMs 不吃停机）', async () => {
+	await settleLeftovers();
+	resetCalls();
+	const id = await restartLeftover('停机时正跑到一半', { startedAgo: 10 * 60_000 });
+	const turnAt = Date.now() - 5 * 60_000;
+	await hubStore.startTurn(id, turnAt);
+	assert.equal((await hubStore.getTask(id)).turnStartedAt, turnAt);
+
+	const autoOut = await hubStore.autoResumeInterrupted();
+	assert.deepEqual(autoOut.resumed, [id]);
+	const after = await hubStore.getTask(id);
+	assert.equal(after.turnStartedAt, null, '停机前那一轮要结掉，不能挂旧起跑点');
+	assert.equal(after.activeMs, 0, '停机时间不能算成在干活');
+	assert.equal(after.timerAttached, false, '丢了一段计时 → 不能再写「已量到」');
+
+	// 结掉的那个 turn:end 落在旧起跑点（零时长），不是「重启时刻」。
+	const events = await hubStore.getTaskEvents(id);
+	const turnEnd = events.filter((event) => event.kind === 'turn' && event.phase === 'end');
+	assert.equal(turnEnd.length, 1);
+	assert.equal(turnEnd[0].at, turnAt, '旧的 beginning 就结束，不把停机算进去');
+	assert.match(String(turnEnd[0].reason), /重启|丢掉/, '事件要说清这一段丢了');
+
+	// 清掉旧起点后，新的一轮才能真的记到起跑：这是 startTurn 的前置条件。
+	await hubStore.startTurn(id, Date.now());
+	assert.ok((await hubStore.getTask(id)).turnStartedAt > 0, '续跑后必须能写新的 turn:start');
+});
+
+await ok('⑪ 重启残留 running + 会话打不开 → session_lost + 明确欠账（system 的 resume），不写 resumed', async () => {
+	await settleLeftovers();
+	resetCalls();
+	const id = await restartLeftover('会话文件没了，续跑不起来', { sessionId: 's-missing-restart' });
+	const autoOut = await hubStore.autoResumeInterrupted();
+	assert.deepEqual(autoOut.failed, [id], `打不开该记 failed，实际 ${JSON.stringify(autoOut)}`);
+	assert.deepEqual(autoOut.resumed, []);
+
+	const events = await hubStore.getTaskEvents(id);
+	assert.equal(events.filter((event) => event.kind === 'resumed').length, 0, '恢复失败就不能写 resumed');
+	const lost = events.filter((event) => event.kind === 'session_lost');
+	assert.equal(lost.length, 1, '失败时记**恰好一条** session_lost');
+	assert.equal(lost[0].ref, 'process-restart');
+	assert.match(String(lost[0].reason), /自动续跑失败|会话/, `事件要写清为什么接不回来，实际：${lost[0].reason}`);
+
+	const after = await hubStore.getTask(id);
+	assert.equal(after.status, 'interrupted', '接不回来就要落到明确欠账，不能继续假装在跑');
+	assert.equal(after.debt.owedBy, 'system', '归系统（续跑 / 补记账）');
+	assert.deepEqual(after.debt.actions, ['resume'], '动作要写清：resume');
+	assert.equal(after.debt.since, lost[0].at, 'since 就是这条 session_lost 的开账时刻');
+
+	// 第三步对账幂等：已经记过丢失的不再写第二条。
+	const reconciled = await hubStore.reconcileTasks(undefined, { except: autoOut.resumed });
+	assert.equal(reconciled.interrupted.includes(id), false);
+	assert.equal((await hubStore.getTaskEvents(id)).filter((event) => event.kind === 'session_lost').length, 1);
+});
+
+await ok('⑫ 槽满的残留 → 先落 session_lost，腾槽后补拉成 resumed（不多写丢失）', async () => {
+	await settleLeftovers();
+	resetCalls();
+	const fillers = [];
+	for (let index = 0; index < hubStore.HUB_LIMITS.maxLive; index += 1) {
+		const filler = await hubStore.createTask({ goal: `占槽 ${index}`, agent: 'agent-fill', parent: { sessionId: 's-fill' } });
+		await hubStore.transition(filler.id, 'running', { sessionId: `s-fill-${index}` });
+		// 同上：用 waiting 占槽，别把「本进程里真在跑的」当成重启残留。
+		await hubStore.transition(filler.id, 'waiting', {
+			waitingOn: { kind: 'decision', ref: `batch-${index}`, owner: 'main', since: Date.now() },
+		});
+		fillers.push(filler.id);
+	}
+	const id = await restartLeftover('槽满时先等着');
+	const autoOut = await hubStore.autoResumeInterrupted();
+	assert.deepEqual(autoOut.deferred, [id]);
+	assert.equal((await hubStore.getTask(id)).status, 'running', '续跑还没发生：它仍是 running');
+	assert.equal((await hubStore.getTaskEvents(id)).filter((event) => event.kind === 'session_lost').length, 0);
+
+	// 第三步对账：槽满没拉起来的，此刻确实接不回来 → 落成 interrupted（system 的 resume）。
+	const reconciled = await hubStore.reconcileTasks(undefined, { except: autoOut.resumed });
+	assert.ok(reconciled.interrupted.includes(id), `槽满的该被对账记丢失，实际 ${JSON.stringify(reconciled)}`);
+	const waiting = await hubStore.getTask(id);
+	assert.equal(waiting.status, 'interrupted');
+	assert.equal(waiting.debt.owedBy, 'system');
+	assert.deepEqual(waiting.debt.actions, ['resume']);
+
+	for (const filler of fillers) await hubStore.transition(filler, 'cancelled', { error: null });
+	const pumped = await hubStore.retryDeferredResumes();
+	assert.deepEqual(pumped, [id], `腾槽后该补拉，实际 ${JSON.stringify(pumped)}`);
+	assert.equal((await hubStore.getTask(id)).status, 'running');
+	assert.equal((await hubStore.getTaskEvents(id)).filter((event) => event.kind === 'session_lost').length, 1, '补拉成功不多写丢失');
+});
+
+await ok('⑬ 残留 running + 已交卷 + 超时效 → 不续跑，记 session_lost + staleAt', async () => {
+	await settleLeftovers();
+	resetCalls();
+	process.env.PI_HUB_STARTUP_RECOVER_STALE_MS = '1000';
+	try {
+		const id = await restartLeftover('残留但早就交过卷', { result: reportResult('旧结论'), startedAgo: 120_000 });
+		const recovered = await hubStore.recoverInterruptedTasks();
+		assert.ok(recovered.stale.includes(id), `该标 stale，实际 ${JSON.stringify(recovered)}`);
+		const events = await hubStore.getTaskEvents(id);
+		assert.equal(events.filter((event) => event.kind === 'resumed').length, 0, '过期的不能再拉起来');
+		assert.equal(events.filter((event) => event.kind === 'session_lost').length, 1, '过期不补记账，但也不能假装还在跑');
+		const after = await hubStore.getTask(id);
+		assert.equal(after.status, 'interrupted');
+		assert.equal(after.debt.owedBy, 'system');
+		assert.equal(typeof after.staleAt, 'number');
+		assert.equal(opened.length, 0, '归一绝不唤醒会话');
+	} finally {
+		delete process.env.PI_HUB_STARTUP_RECOVER_STALE_MS;
+	}
+});
+
+await ok('⑭ 残留 running + 已交卷 + 新鲜 → reported（先结掉在飞那一轮，不写 session_lost）', async () => {
+	await settleLeftovers();
+	resetCalls();
+	const id = await restartLeftover('干完交卷了但进程重启了', { result: reportResult('写完了') });
+	const turnAt = Date.now() - 1000;
+	await hubStore.startTurn(id, turnAt);
+	const recovered = await hubStore.recoverInterruptedTasks();
+	assert.ok(recovered.reported.includes(id), `该补成 reported，实际 ${JSON.stringify(recovered)}`);
+	const after = await hubStore.getTask(id);
+	assert.equal(after.status, 'reported');
+	assert.equal(after.result.did, '写完了');
+	assert.equal(after.turnStartedAt, null, '停机前的在飞一轮要结掉（否则会永远显示「计时中」）');
+	assert.equal(after.timerAttached, false, '丢了一段计时就不能再写「已量到」');
+	assert.equal((await hubStore.getTaskEvents(id)).filter((event) => event.kind === 'session_lost').length, 0, '只差记账不算会话丢失');
+});
+
+await ok('启动日志带可核对的计数行，且序列是「先恢复、后记丢失」', async () => {
 	const source = readFileSync(join(root, 'server/index.ts'), 'utf8');
 	assert.match(source, /\[hub\] 启动归一：reported=\$\{recovered\.reported\.length\} stale=/, '启动时要落一行计数日志');
 	assert.match(source, /\[hub\] 自动续跑：resumed=\$\{autoResumed\.resumed\.length\}/, '自动续跑也要落一行计数日志');
 	const store = readFileSync(join(root, 'server/hub/task-store.ts'), 'utf8');
 	assert.match(store, /PI_HUB_AUTO_RESUME/, '开关名要能被 env 覆盖');
+
+	// 顺序：recover（补记账）→ autoResume（试续跑）→ reconcile（剩下的才记丢失）。
+	const recoverAt = source.indexOf('await recoverInterruptedTasks()');
+	const autoAt = source.indexOf('await autoResumeInterrupted()');
+	const reconcileAt = source.indexOf('await reconcileTasks(');
+	assert.ok(recoverAt > 0 && autoAt > recoverAt, '启动序列该先补记账、再尝试续跑');
+	assert.ok(reconcileAt > autoAt, '只有续跑没接住的才允许落 session_lost（对账在续跑之后）');
+	assert.match(source, /except: autoResumed\.resumed/, '对账要排除本轮已续跑的，不能再判成丢失');
 });
 
 rmSync(dir, { recursive: true, force: true });
