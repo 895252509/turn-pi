@@ -41,8 +41,8 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 | `reported` | `outcome?, did, how, pitfalls[], tools[], evidence[], cost?, warning?, late?, at, by` | `hub_report` |
 | `blocked` | `reason, owedBy?, actions?, waitingOn?, at, by` | 验收 / 机检挂住、等外部 |
 | `unblocked` | `at, by` | 解挂 |
-| `session_lost` | `ref, at, by` | 进程重启 / 会话没了（`interrupted` 的来源） |
-| `resumed` | `at, by` | 启动自动续跑 |
+| `session_lost` | `ref, reason?, at, by` | 确认接不回来时（会话打不开 / 没会话 / 续跑失败 / 过期不补记账） |
+| `resumed` | `ref, reason?, at, by` | 进程重启后接着跑（`ref=auto-resume` / `reason=process-restart`）；成功续跑不写 `session_lost` |
 | `closing` | `stage, at, by` | 收尾流水线推进 |
 | `closed` | `outcome(done\|failed\|cancelled), reason?, at, by` | 落地 |
 | `usage` | `tokens(可 null), calls, input?, output?, cacheRead?, cacheWrite?, at, by` | 用量对账 |
@@ -102,6 +102,37 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 
 `debt.actions`（具体动作）比 `owedBy` 细一档，消费方按它分支：
 `execute` / `answer` / `send` / `budget` / `accept` / `merge` / `cleanup` / `resume` / `decide` / `fix`。
+
+### `debt.since` = 开账时刻，不是「上次重启」
+
+`since` 回答「这件事从什么时候开始欠着」，**不回答「上次重启是什么时候」**（实现：`task-fold.ts` 的 `nextDebt`）：
+
+- **开账**：欠的人 / 欠的事变了 = 新的一笔账 → `since` 就是那条事件的 `at`。
+  例：`started`（第一次起跑）、`froze`（等主脑 `send`）、`asked`（等答案）、`budget_exhausted`、
+  `reported`（等验收）、`blocked`、`session_lost`（等系统接回来）、第一次进 `closing`。
+- **不刷新**：`usage` / `patched` / `turn` 是事实事件，根本不推情形；`resumed`（重启后接着干）
+  与 `closing → closing`（收尾流水线往下一步）不算新账，沿用旧 `since`。同一笔欠账连对象都复用
+  （`why.facts` 不把「没改任何一维」的事件记成依据）。
+- 所以重启次数不会把 `since` 往前推：能续跑成功的重启只追加 `resumed`（不写 `session_lost`），
+  欠账没换人，`since` 纹丝不动。只有真的接不回来（`session_lost`）才开新账。
+
+### `session_lost` / `resumed`：谁写、什么时候写
+
+启动序列是「**先恢复、后记丢失**」（`server/index.ts`）：
+
+1. `recoverInterruptedTasks()`：进程重启残留的 `running` / 旧数据里的 `interrupted`，只要
+   `result.did` 有正文 → 补成 `reported`（不写 `session_lost`）。
+2. `autoResumeInterrupted()`：没交卷的 → 重开会话 + 注入一句续跑提示 → 追加
+   `resumed`（`by:'system'`, `ref:'auto-resume'`, `reason:'process-restart'`）。**能续跑成功就不写
+   `session_lost`**；打不开（会话文件没了 / 起不来）才当场写 `session_lost` + 落到明确欠账。
+3. `reconcileTasks(now, { except })`：前两步没接住的（没会话 / 开关关掉 / 槽满等补拉）才在这里
+   落成 `interrupted`（`session_lost` + `owedBy:'system'` / `actions:['resume']`）。
+   `except` = 本轮已续跑的 id：它们也是 `running`，不能再判成「丢了」。
+
+为什么是这个顺序：先记 `session_lost` 再恢复，等于让日志说一句假话（「会话丢了」）——每重启一次
+就多一条，`debt.since` 也跟着刷成重启时刻。**顺序反过来**，事件才与事实一致：接回来了就是
+`resumed`，接不回来才叫丢了。停机前在飞的那一轮算不清跑了多久：恢复 / 补记账前按**零时长**结掉
+（`turn:end` 落在旧起跑点），并标 `timerAttached=false`，不把停机算成在干活。
 
 **合法的下一个事件**由「当前情形」决定（`ALLOWED` 表）；`closed` 还要看落成什么（`CLOSED_ALLOWED`：
 
