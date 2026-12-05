@@ -510,8 +510,8 @@
    写 `waitingOn: approval`（`server/hub/spawn.ts:1460`–`:1463`，字段在 `server/hub/task-store.ts:186`）。
    拆进程后要先定：挂起表在哪个进程、超时归谁、会话崩了谁 reject（今天的 `revokeSessionCredentials` 在 `server/credentials.ts:1115`）。
 5. **`hub_*` 工具 + `serialize()` 队列 —— 进程内调用**。今天 hub 工具是塞进会话工具表的普通函数：`server/custom-tools.ts:464`
-   把 `createHubTools(host)`（`server/hub-tools.ts:943`）并进会话；任务写入靠一条进程内队列 `mutationQueue`（`server/hub/task-store.ts:797`）
-   + `serialize()`（`:812`），工作区写权靠 `withWorkspaceGate`（`server/hub/spawn.ts:385`，表在 `:379`）。
+   把 `createHubTools(host)`（`server/hub-tools.ts:943`）并进会话；任务写入靠两条进程内串行队列（`util.ts` 的 `serialQueue()` 实例：`enqueueWrite` 管落盘、`serialize` 管整段读改写，
+   都在 `server/hub/task-store.ts`），工作区写权靠 `withWorkspaceGate`（`server/hub/spawn.ts:385`，表在 `:379`）。
    跨进程后「进程内串行」变成「跨进程锁」——而 K19 的教训正是：只串行化落盘串不住「读-改-写」（`docs/hub-known-issues.md:78`）。
 6. **token 流 → 前端 SSE —— 进程内 fan-out**。SDK 事件 `subscribe`（`server/engine/session.ts:850`）→ `forward` →
    `host.emit('delta')`（`server/engine/forward.ts:104`）→ `chat.on('delta')`（`server/index.ts:195`）→ `fanout` / `broadcast`
@@ -1161,7 +1161,7 @@ sed -n '471p;485p;491p;512p;515p;644p' server/hub/spawn.ts   # attachTaskLifecyc
 sed -n '1370p;1386p;1487p;1488p;1596p' server/hub/spawn.ts  # sweepHubTimeouts / syncUsage / ticker 60s
 sed -n '1062p' server/engine/session.ts                     # stats()
 sed -n '172p' server/hub/usage.ts                           # 计量唯一入口 usageSnapshot()
-sed -n '797p;812p;942p;961p;1161p' server/hub/task-store.ts  # mutationQueue / serialize / settleTurn / attachSessionHooks
+sed -n '797p;812p;942p;961p;1161p' server/hub/task-store.ts  # serialize / settleTurn / attachSessionHooks（行号是当时快照，现已漂）
 sed -n '379p;385p' server/hub/spawn.ts                      # 工作区闸门 workspaceGates / withWorkspaceGate
 sed -n '1030p;1115p;1153p;1229p;1344p;1383p' server/credentials.ts  # cred_use 审批在进程内 await
 sed -n '464p' server/custom-tools.ts                        # hub_* 工具与 worker 同进程

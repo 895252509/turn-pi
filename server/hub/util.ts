@@ -1,7 +1,7 @@
 /**
- * 中枢的叶子工具：错误、任务 id、截断。
+ * 中枢的叶子工具：错误、任务 id、截断、行级 JSON 解析、串行队列。
  *
- * 抽出来是因为 memory / inbox 都要用，而它们不能反过来 import hub.ts
+ * 抽出来是因为 memory / inbox / 事件日志 / 判断日志都要用，而它们不能反过来 import hub.ts
  * （hub.ts 会把整台状态机拉进来，形成环）。
  */
 import { randomBytes } from 'node:crypto';
@@ -41,6 +41,60 @@ export function hubError(code: string, message: string): Error {
 export function positiveInt(value: unknown, fallback: number): number {
 	const number = Number(value);
 	return Number.isFinite(number) && number > 0 ? Math.floor(number) : fallback;
+}
+
+/** 字符串字面量联合的运行时守卫（`isTaskSituation` / `isPlanStepKind` … 的共同内核）。 */
+export function oneOf<T extends string>(values: readonly T[], value: unknown): value is T {
+	return typeof value === 'string' && (values as readonly string[]).includes(value);
+}
+
+/**
+ * 逐行 JSON 解析：`tasks/<id>.jsonl` 与 `plans/<id>/judgments.jsonl` 共用这一条骨架。
+ *
+ * 空行跳过、坏行 = **整份不收**（不静默丢一行：丢了就是改历史）、行号一起返回
+ * （行号是「历史是唯一真相」的定位器：`why` 要能指回具体某一行，而不是「算出来的」）。
+ */
+export function parseJsonLines<T>(
+	raw: string,
+	normalize: (value: unknown) => T | undefined,
+): { items: T[]; lines: number[] } | undefined {
+	const items: T[] = [];
+	const lines: number[] = [];
+	const rows = raw.split('\n');
+	for (let i = 0; i < rows.length; i += 1) {
+		const text = rows[i].trim();
+		if (!text) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(text);
+		} catch {
+			return undefined;
+		}
+		const item = normalize(parsed);
+		if (!item) return undefined;
+		items.push(item);
+		lines.push(i + 1);
+	}
+	return { items, lines };
+}
+
+/** 第 i 条记录在源文件里的行号：调用方给了真行号就用，否则按 1..n 兜底（纯测试 / 手工构造）。 */
+export function lineNumberAt(lines: readonly number[] | undefined, index: number): number {
+	const line = lines?.[index];
+	return Number.isFinite(Number(line)) && Number(line) > 0 ? Number(line) : index + 1;
+}
+
+/**
+ * 一条串行队列：同一个队列上的工作按入队顺序跑完（并发两次「读 + 改 + 写」不能读到同一份旧值）。
+ * 某一次失败只影响它自己，队列继续（`queue` 上挂的是 catch 过的链）。
+ */
+export function serialQueue(): <T>(work: () => Promise<T>) => Promise<T> {
+	let queue: Promise<unknown> = Promise.resolve();
+	return <T>(work: () => Promise<T>): Promise<T> => {
+		const next = queue.then(work, work);
+		queue = next.catch(() => undefined);
+		return next;
+	};
 }
 
 /**

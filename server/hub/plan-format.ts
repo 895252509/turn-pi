@@ -27,8 +27,8 @@ import type {
 	PlanStructure,
 	StructureJudgment,
 } from './plan-fold.ts';
-import { isPlanDelivery, isPlanOutcome, isPlanStepKind, isPlanStepOwner } from './plan-fold.ts';
-import { clip, hubError, isPlanId, isTaskId, positiveInt } from './util.ts';
+import { STEP_KINDS, isPlanDelivery, isPlanOutcome, isPlanStepKind, isPlanStepOwner } from './plan-fold.ts';
+import { clip, hubError, isPlanId, isTaskId, parseJsonLines, positiveInt } from './util.ts';
 
 /** 建 / 加一步的入参（工具层与模板共用）。 */
 export interface PlanStepInput {
@@ -44,18 +44,6 @@ export interface PlanStepInput {
 	criteria?: string[];
 	verify?: string;
 }
-
-const STEP_KINDS: readonly PlanStepKind[] = [
-	'dispatch',
-	'develop',
-	'accept',
-	'merge',
-	'cleanup',
-	'review',
-	'investigate',
-	'verify',
-	'spike',
-];
 
 /** 固定工作流模板：只是数据（结构），判断和状态都不在里面。 */
 export const PLAN_TEMPLATES: Record<
@@ -169,16 +157,18 @@ export function normalizeRemoved(raw: any): PlanStepStructure['removed'] | undef
 	return { at: Number(raw.at) || 0, reason };
 }
 
+/** 没给 owner 时按 kind 定：开发 / 合并归干活的班次，其余归主脑（读盘归一与新建步骤共用这一条）。 */
+function ownerOf(kind: PlanStepKind, raw: unknown): PlanStepOwner {
+	if (isPlanStepOwner(raw)) return raw;
+	return kind === 'develop' || kind === 'merge' ? 'worker' : 'main';
+}
+
 export function normalizeStructureStep(raw: any, fallbackId: string): PlanStepStructure | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	for (const marker of LEGACY_STEP_MARKERS) if (marker in raw) return undefined;
 	if (!isPlanStepKind(raw.kind)) return undefined;
 	const id = typeof raw.id === 'string' && STEP_ID_RE.test(raw.id) ? raw.id : fallbackId;
-	const owner: PlanStepOwner = isPlanStepOwner(raw.owner)
-		? raw.owner
-		: raw.kind === 'develop' || raw.kind === 'merge'
-			? 'worker'
-			: 'main';
+	const owner: PlanStepOwner = ownerOf(raw.kind, raw.owner);
 	const removed = normalizeRemoved(raw.removed);
 	return {
 		id,
@@ -343,24 +333,8 @@ export function normalizeJudgment(raw: any): PlanJudgment | undefined {
  * 坏行 / 不认识的记录 → 整份 `undefined`（不静默丢一行判断：丢一行等于改账本）。
  */
 export function parseJudgments(raw: string): { judgments: PlanJudgment[]; lines: number[] } | undefined {
-	const judgments: PlanJudgment[] = [];
-	const lines: number[] = [];
-	const rows = raw.split('\n');
-	for (let i = 0; i < rows.length; i += 1) {
-		const text = rows[i].trim();
-		if (!text) continue;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(text);
-		} catch {
-			return undefined;
-		}
-		const judgment = normalizeJudgment(parsed);
-		if (!judgment) return undefined;
-		judgments.push(judgment);
-		lines.push(i + 1);
-	}
-	return { judgments, lines };
+	const parsed = parseJsonLines(raw, normalizeJudgment);
+	return parsed ? { judgments: parsed.items, lines: parsed.lines } : undefined;
 }
 
 export function serializeStructure(structure: PlanStructure): string {
@@ -426,11 +400,7 @@ export function buildSteps(
 			id: explicitId || uniqueStepId(raw.kind, used),
 			title,
 			kind: raw.kind,
-			owner: isPlanStepOwner(raw.owner)
-				? raw.owner
-				: raw.kind === 'develop' || raw.kind === 'merge'
-					? 'worker'
-					: 'main',
+			owner: ownerOf(raw.kind, raw.owner),
 			dependsOn: stringList(raw.dependsOn, 10, 30),
 			criteria: stringList(raw.criteria ?? raw.acceptance, 10, 200),
 			verify: clip(String(raw.verify ?? ''), 500),

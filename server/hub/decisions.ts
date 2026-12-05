@@ -18,6 +18,7 @@ import { SECRET_RE } from '../secrets.ts';
 
 export { DECISIONS_DIR } from '../paths.ts';
 import { DECISIONS_DIR } from '../paths.ts';
+import { serialQueue } from './util.ts';
 
 export type DecisionTo = 'parent' | 'user' | `session:${string}`;
 export type DecisionStatus = 'pending' | 'answered' | 'deferred' | 'expired' | 'stale';
@@ -208,13 +209,8 @@ function normalizeQuestions(questions: AskQuestionInput[]): {
 
 /* ------------------------------ 落盘 ------------------------------ */
 
-let writeQueue: Promise<void> = Promise.resolve();
-
-function enqueueWrite(work: () => Promise<void>): Promise<void> {
-	const run = writeQueue.then(work, work);
-	writeQueue = run.catch(() => undefined);
-	return run;
-}
+/** 决策卡的写入串行化（并发的同一张卡不能读到同一份旧快照）；队列算法与两个 store 共用一份。 */
+const enqueueWrite = serialQueue();
 
 function requestPath(id: string): string {
 	return join(DECISIONS_DIR, `${id}.json`);

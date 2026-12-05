@@ -16,7 +16,7 @@
  * 旧格式（`tasks/<id>.json`）由 `scripts/migrate-hub-tasks.mjs` 迁移，本层**只认 `.jsonl`**
  * （看到 `.json` 就吵一声并跳过：不猜、不兜底）。
  */
-import { mkdir, open, readFile, readdir } from 'node:fs/promises';
+import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { TASKS_DIR } from '../paths.ts';
 import { recordMetric } from './metrics.ts';
@@ -41,7 +41,8 @@ import type {
 	TaskView,
 } from './task-fold.ts';
 import { forbiddenPatchKeys, parseTaskEvents, serializeTaskEvent } from './task-format.ts';
-import { HUB_PAGE_DEFAULT, clip, hubError, isTaskId, newTaskId, pageLimit, pageOffset, positiveInt } from './util.ts';
+import { warner, writeAndSync } from './store-io.ts';
+import { HUB_PAGE_DEFAULT, clip, hubError, isTaskId, newTaskId, pageLimit, pageOffset, positiveInt, serialQueue } from './util.ts';
 
 /* ------------------------------ 类型面（对外形状不变） ------------------------------ */
 
@@ -134,14 +135,9 @@ let index: Map<string, StoredTask> | null = null;
 let loading: Promise<void> | null = null;
 /** 同一毫秒建多个任务时，createdAt 必须严格递增：串行队列靠它排 FIFO。 */
 let createdAtFloor = 0;
-let writeQueue: Promise<void> = Promise.resolve();
-const warned = new Set<string>();
-
-function warnOnce(key: string, error: unknown): void {
-	if (warned.has(key)) return;
-	warned.add(key);
-	process.stderr.write(`[hub] ${key}：${error instanceof Error ? error.message : String(error)}\n`);
-}
+/** 串行写：并发 `hub_spawn` 不能把同一个文件写成半截，也不能两次读同一份旧日志。 */
+const enqueueWrite = serialQueue();
+const warnOnce = warner();
 
 /** 扫目录重建索引。旧格式（平铺的 `<id>.json`）只吵一次，提示跑迁移，不猜着读。 */
 export async function loadTasks(): Promise<void> {
@@ -242,13 +238,6 @@ export function taskClaim(sessionId: string): {
 
 /* ------------------------------ 写（只追加） ------------------------------ */
 
-/** 串行写：并发 `hub_spawn` 不能把同一个文件写成半截，也不能两次读同一份旧日志。 */
-function enqueueWrite(work: () => Promise<void>): Promise<void> {
-	const next = writeQueue.then(work, work);
-	writeQueue = next.catch(() => undefined);
-	return next;
-}
-
 function storedOrThrow(id: string): StoredTask {
 	const stored = index?.get(id);
 	if (!stored) throw hubError('E_NOT_FOUND', `任务不存在：${id}`);
@@ -301,13 +290,7 @@ export async function appendTaskEvents(id: string, events: readonly TaskEvent[])
 	if (view.id !== id) throw hubError('E_EVENT_ORDER', `created 事件的 id（${view.id}）与文件名（${id}）不一致`);
 	await enqueueWrite(async () => {
 		await mkdir(TASKS_DIR, { recursive: true });
-		const handle = await open(taskPath(id), 'a');
-		try {
-			await handle.write(`${events.map((event) => serializeTaskEvent(event)).join('\n')}\n`);
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
+		await writeAndSync(taskPath(id), `${events.map((event) => serializeTaskEvent(event)).join('\n')}\n`, 'a');
 	});
 	const lastLine = stored?.lines.at(-1) ?? 0;
 	const lines = [...(stored?.lines ?? []), ...events.map((_, i) => lastLine + i + 1)];
@@ -703,8 +686,6 @@ export interface TransitionMeta {
 	reason?: string;
 }
 
-let mutationQueue: Promise<unknown> = Promise.resolve();
-
 /**
  * 任务变更**整段**串行化（读 + 改 + 追加），不只串行写盘。
  *
@@ -715,11 +696,7 @@ let mutationQueue: Promise<unknown> = Promise.resolve();
  *
  * 注意：入队的这段里**不能**再 await 别的入队变更（会自己等自己）。
  */
-function serialize<T>(run: () => Promise<T>): Promise<T> {
-	const next = mutationQueue.then(run, run);
-	mutationQueue = next.catch(() => undefined);
-	return next;
-}
+const serialize = serialQueue();
 
 /**
  * 改情形。`patch` 不能覆盖 id / status / createdAt / 派生的计时与 history。

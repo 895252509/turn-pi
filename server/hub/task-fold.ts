@@ -19,7 +19,7 @@
  * 存储侧据此拒绝写入（`task-store.ts` 的 `appendTaskEvent` 先 fold 再落盘）。
  * 因此系统里**没有**「状态机白名单表」这种东西——表就是上面这句：事件顺序。
  */
-import { clip, hubError } from './util.ts';
+import { clip, hubError, lineNumberAt, oneOf } from './util.ts';
 
 /* ------------------------------------------------------------------ 枚举 */
 
@@ -52,22 +52,9 @@ export type TaskOutcome = 'done' | 'partial' | 'blocked' | 'failed';
  *
  * 名字沿用旧 `TaskStatus`（web / 回归 / 文案都在读），但语义现在是 fold 的中间结果：
  * 一个情形 ↔ 一组 (debt, exec, outcome)，映射表见 `TASK_SITUATION_SHAPE`。
+ * 值域只写这一处：`TaskSituation` 由这个数组推出，不再手写一份联合类型。
  */
-export type TaskSituation =
-	| 'queued'
-	| 'running'
-	| 'paused'
-	| 'waiting'
-	| 'blocked'
-	| 'exhausted'
-	| 'reported'
-	| 'closing'
-	| 'done'
-	| 'failed'
-	| 'cancelled'
-	| 'interrupted';
-
-export const TASK_SITUATIONS: readonly TaskSituation[] = [
+export const TASK_SITUATIONS = [
 	'queued',
 	'running',
 	'paused',
@@ -80,10 +67,12 @@ export const TASK_SITUATIONS: readonly TaskSituation[] = [
 	'failed',
 	'cancelled',
 	'interrupted',
-];
+] as const;
+
+export type TaskSituation = (typeof TASK_SITUATIONS)[number];
 
 export function isTaskSituation(value: unknown): value is TaskSituation {
-	return typeof value === 'string' && (TASK_SITUATIONS as readonly string[]).includes(value);
+	return oneOf(TASK_SITUATIONS, value);
 }
 
 /** 一个情形的形状：exec / 谁欠 / 欠什么 / 是否落地。挂在情形上的默认值，事件可以细化。 */
@@ -434,7 +423,7 @@ export const TASK_EVENT_KINDS: readonly TaskEventKind[] = [
 ];
 
 export function isTaskEventKind(value: unknown): value is TaskEventKind {
-	return typeof value === 'string' && (TASK_EVENT_KINDS as readonly string[]).includes(value);
+	return oneOf(TASK_EVENT_KINDS, value);
 }
 
 /** 事实事件：不改变情形，随时可以追加（`usage` / `turn` / `patched`）。 */
@@ -757,11 +746,6 @@ export interface FoldOptions {
 
 interface Draft extends TaskView {}
 
-function lineAt(options: FoldOptions, index: number): number {
-	const line = options.lines?.[index];
-	return Number.isFinite(Number(line)) && Number(line) > 0 ? Number(line) : index + 1;
-}
-
 /** 情形 → 旧标签同名的 history 条目。 */
 function historyEntry(event: TaskEvent, situation: TaskSituation): TaskHistoryEntry {
 	const entry: TaskHistoryEntry = { t: event.at, s: situation, by: event.by };
@@ -836,35 +820,19 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 			// 只有第一行能是 created（fold 在入口检查），这里只补身份字段。
 			break;
 		}
-		case 'started': {
-			happen('running');
-			if (typeof event.sessionId === 'string') draft.sessionId = event.sessionId;
-			if (event.ref === 'auto-resume') draft.error = null;
-			break;
-		}
-		case 'resumed': {
-			happen('running');
-			draft.error = null;
-			break;
-		}
+		case 'started':
+		case 'resumed':
+		case 'answered':
+		case 'unblocked':
+		case 'budget_granted':
 		case 'thawed': {
 			happen('running');
-			break;
-		}
-		case 'answered': {
-			happen('running');
-			draft.error = null;
-			break;
-		}
-		case 'budget_granted': {
-			happen('running');
-			draft.error = null;
-			draft.budget = { ...draft.budget, maxTokens: Math.max(0, Math.round(Number(event.maxTokens) || 0)) };
-			break;
-		}
-		case 'unblocked': {
-			happen('running');
-			draft.error = null;
+			// 这一组只差在附带事实：`thawed`（暂停恢复）不清 error（冻结前那条错还要给人看），
+			// `started` 只在重启续跑（`ref=auto-resume`）时清，其余一律清掉。
+			if (event.kind !== 'thawed' && (event.kind !== 'started' || event.ref === 'auto-resume')) draft.error = null;
+			if (event.kind === 'started' && typeof event.sessionId === 'string') draft.sessionId = event.sessionId;
+			if (event.kind === 'budget_granted')
+				draft.budget = { ...draft.budget, maxTokens: Math.max(0, Math.round(Number(event.maxTokens) || 0)) };
 			break;
 		}
 		case 'froze': {
@@ -891,7 +859,6 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 		}
 		case 'budget_exhausted': {
 			happen('exhausted');
-			draft.pauseRequestedAt = null;
 			break;
 		}
 		case 'reported': {
@@ -922,7 +889,6 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 			happen('blocked');
 			if (event.reason) draft.error = clip(event.reason, 500);
 			if (event.waitingOn) draft.waitingOn = event.waitingOn;
-			draft.pauseRequestedAt = null;
 			break;
 		}
 		case 'session_lost': {
@@ -1125,7 +1091,7 @@ export function foldTask(events: readonly TaskEvent[], options: FoldOptions = {}
 	const facts: TaskFactRef[] = [];
 	for (let i = 1; i < events.length; i += 1) {
 		const event = events[i];
-		const line = lineAt(options, i);
+		const line = lineNumberAt(options.lines, i);
 		const situation = draft.status;
 		// 事实事件不推情形，任何时候都能追加；状态事件必须在这张情形表里。
 		if (!eventAllowed(situation, event.kind, event.kind === 'closed' ? event.outcome : undefined)) {
