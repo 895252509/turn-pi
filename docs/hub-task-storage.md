@@ -18,6 +18,8 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 
 1. **只追加**：`open('a') → write → fsync → close`，一行一条 JSON；不「读整份 → 改 → 写回」。
    修改历史 = 违约。撤销 = 追加补偿事件（`thawed` / `unblocked` / 再判一次），旧行永远留着。
+   这条纪律与判断日志（`judgments.jsonl`）共用**同一份实现**：`server/hub/store-io.ts` 的 `writeAndSync`
+   （两份只追加的账本各写一遍 open / try / finally 就会漂，一处漏 fsync 就没人看得出来）。
 2. **不落盘快照**：`status` / `debt` / `exec` / `outcome` / `pausedMs` / 收尾游标以外的派生量
    一个都不写。要提速只能进程内缓存（进程死即失效）。
 3. **合法性由 fold 判**：追加前先把「已有事件 + 这一条」丢给 `foldTask`；它抛 `E_EVENT_ORDER`

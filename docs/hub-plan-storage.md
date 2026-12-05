@@ -23,7 +23,7 @@ tasks/<taskId>.json            事实（status + history + planId / stepId）—
    要提速只能进程内缓存（进程死即失效）。
 3. **原子追加**：`judgments.jsonl` 是 `open('a') → write → fsync → close`，不「读整份 → 改 → 写回」
    （那样并发必丢更新，K19 的根源）。`plan.json` 是文档，`write tmp → fsync → rename` 整份换；
-   两者在同一个串行写队列里。
+   两者在同一个串行写队列里，且写盘那一步与任务事件日志共用 `server/hub/store-io.ts` 的 `writeAndSync`。
 
 > **任务侧同构已完成**（2026-12，`docs/hub-task-storage.md`）：`tasks/<taskId>.jsonl` 只追加事件，
 > `status` / `debt` / `exec` / `outcome` 全部由 `task-fold.ts` 现算，盘上没有 `status` 字段。

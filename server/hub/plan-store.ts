@@ -14,7 +14,7 @@
  * 布局与回滚见 `docs/hub-plan-storage.md`；旧格式由 `scripts/migrate-hub-plans.mjs` 迁移，
  * 本层**只认新格式**（读到旧格式就吵一声并跳过：不猜、不兜底）。
  */
-import { mkdir, open, readFile, readdir, rename } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PLANS_DIR } from '../paths.ts';
 import { effectiveAcceptance, foldPlan } from './plan-fold.ts';
@@ -54,11 +54,12 @@ import {
 } from './plan-format.ts';
 import type { PlanStepInput } from './plan-format.ts';
 import type { StepProgress } from './plan-progress.ts';
+import { warner, writeAndSync } from './store-io.ts';
 import { getTask, isTerminal, listTasks, owes } from './task-store.ts';
 import type { Task } from './task-store.ts';
 import { appendInbox } from './inbox.ts';
 import { cleanupPlanResources, loadPlanResourceLedger, resourceDryRunText, resourceErrorText } from './plan-resources.ts';
-import { HUB_PAGE_DEFAULT, clip, hubError, isPlanId, isTaskId, newPlanId, pageLimit, pageOffset, positiveInt } from './util.ts';
+import { HUB_PAGE_DEFAULT, clip, hubError, isPlanId, isTaskId, newPlanId, pageLimit, pageOffset, positiveInt, serialQueue } from './util.ts';
 
 export {
 	isPlanDelivery,
@@ -223,14 +224,9 @@ interface StoredPlan {
 
 let index: Map<string, StoredPlan> | null = null;
 let loading: Promise<void> | null = null;
-let writeQueue: Promise<void> = Promise.resolve();
-const warned = new Set<string>();
-
-function warnOnce(key: string, error: unknown): void {
-	if (warned.has(key)) return;
-	warned.add(key);
-	process.stderr.write(`[hub] ${key}：${error instanceof Error ? error.message : String(error)}\n`);
-}
+/** 串行写：并发两次写不能读到同一份旧结构（否则 id / 行号会重）。 */
+const enqueueWrite = serialQueue();
+const warnOnce = warner();
 
 /* ------------------------------------------------------------------ 加载 / 索引 */
 
@@ -345,12 +341,6 @@ function hasCloseJudgment(judgments: readonly PlanJudgment[]): boolean {
 
 /* ------------------------------------------------------------------ 写（原子 + rev） */
 
-function enqueueWrite(work: () => Promise<void>): Promise<void> {
-	const next = writeQueue.then(work, work);
-	writeQueue = next.catch(() => undefined);
-	return next;
-}
-
 /** 追加判断时调用方给的形状：rev 由 store 统一盖（它就是「这次写入的版本号」）。 */
 export type NewJudgment =
 	| Omit<AcceptanceJudgment, 'rev'>
@@ -395,26 +385,17 @@ async function commit(
 		}
 		await mkdir(planDir(structure.id), { recursive: true });
 		if (appended.length) {
-			// **原子追加**：一行一条、只 open('a') + write + fsync，不「读整份→改→写回」
-			// （后者正是 K19 丢更新的根源；历史文件永远只追加）。
-			const handle = await open(judgmentsPath(structure.id), 'a');
-			try {
-				await handle.write(`${appended.map((entry) => JSON.stringify(entry)).join('\n')}\n`);
-				await handle.sync();
-			} finally {
-				await handle.close();
-			}
+			// **只追加**：一行一条，不「读整份→改→写回」（后者正是 K19 丢更新的根源）。
+			await writeAndSync(
+				judgmentsPath(structure.id),
+				`${appended.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+				'a',
+			);
 		}
 		// 结构是**文档**（会被编辑），所以整份写 + 原子换；同样 fsync 之后再 rename。
 		const file = structurePath(structure.id);
 		const tmp = `${file}.${process.pid}.tmp`;
-		const handle = await open(tmp, 'w');
-		try {
-			await handle.write(serializeStructure(next));
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
+		await writeAndSync(tmp, serializeStructure(next), 'w');
 		await rename(tmp, file);
 	});
 	index?.set(structure.id, {

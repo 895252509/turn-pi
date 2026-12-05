@@ -22,12 +22,12 @@ import type {
 	TaskWaitingOn,
 } from './task-fold.ts';
 import { isTaskEventKind } from './task-fold.ts';
-import { clip, isTaskId } from './util.ts';
+import { clip, isTaskId, oneOf, parseJsonLines } from './util.ts';
 
 const EVENT_BY: readonly TaskEventBy[] = ['system', 'worker', 'main', 'user', 'migrated'];
 
 export function isTaskEventBy(value: unknown): value is TaskEventBy {
-	return typeof value === 'string' && (EVENT_BY as readonly string[]).includes(value);
+	return oneOf(EVENT_BY, value);
 }
 
 /** `patched` 能带的字段：状态 / 计时时间线不在这里（那是事件本身的事）。 */
@@ -421,25 +421,10 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
  * 而历史是唯一真相。调用方（store）吵一声并跳过这个任务，提示跑迁移 / 修那一行。
  */
 export function parseTaskEvents(raw: string): { events: TaskEvent[]; lines: number[] } | undefined {
-	const events: TaskEvent[] = [];
-	const lines: number[] = [];
-	const rows = raw.split('\n');
-	for (let i = 0; i < rows.length; i += 1) {
-		const text = rows[i].trim();
-		if (!text) continue;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(text);
-		} catch {
-			return undefined;
-		}
-		const event = normalizeTaskEvent(parsed);
-		if (!event) return undefined;
-		events.push(event);
-		lines.push(i + 1);
-	}
-	if (!events.length) return undefined;
-	return { events, lines };
+	const parsed = parseJsonLines(raw, normalizeTaskEvent);
+	// 空日志（连 created 都没有）同样不收：没有第一行就没有任务。
+	if (!parsed || !parsed.items.length) return undefined;
+	return { events: parsed.items, lines: parsed.lines };
 }
 
 /** 一行事件的字节：字段顺序由归一定下来，同一份事件永远序列化成同一行。 */

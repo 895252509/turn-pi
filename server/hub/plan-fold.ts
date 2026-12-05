@@ -22,6 +22,7 @@ import type { TaskStatusLookup } from './plan-derive.ts';
 import { stepProgress } from './plan-progress.ts';
 import type { StepPhase, StepProgress } from './plan-progress.ts';
 import type { TaskHistoryEntry } from './task-store.ts';
+import { lineNumberAt, oneOf } from './util.ts';
 
 /* ------------------------------------------------------------------ 枚举与校验 */
 
@@ -38,16 +39,6 @@ export type PlanClosedBy = 'main' | 'user' | 'worker';
  * 任务事实推不出来，硬造一个 ready 只会让「可以开工」变成假信号（P1 起的约定）。
  */
 export type PlanStepStatus = 'pending' | 'ready' | 'running' | 'awaiting_accept' | 'done' | 'blocked' | 'skipped';
-export type PlanStepKind =
-	| 'dispatch'
-	| 'develop'
-	| 'accept'
-	| 'merge'
-	| 'cleanup'
-	| 'review'
-	| 'investigate'
-	| 'verify'
-	| 'spike';
 export type PlanStepOwner = 'main' | 'worker' | 'system';
 /** 判断层的结论：pending = 没人下过判断（默认）；rejected / waived 必须写 reason。 */
 export type PlanStepAcceptanceState = 'pending' | 'accepted' | 'rejected' | 'waived';
@@ -72,7 +63,8 @@ const STEP_STATUSES: readonly PlanStepStatus[] = [
 	'blocked',
 	'skipped',
 ];
-const STEP_KINDS: readonly PlanStepKind[] = [
+/** 步骤种类。值域只写这一处：`PlanStepKind` 由它推出，别再手写一份联合类型。 */
+export const STEP_KINDS = [
 	'dispatch',
 	'develop',
 	'accept',
@@ -82,31 +74,32 @@ const STEP_KINDS: readonly PlanStepKind[] = [
 	'investigate',
 	'verify',
 	'spike',
-];
+] as const;
+export type PlanStepKind = (typeof STEP_KINDS)[number];
 const STEP_OWNERS: readonly PlanStepOwner[] = ['main', 'worker', 'system'];
 
 export function isPlanDelivery(value: unknown): value is PlanDelivery {
-	return typeof value === 'string' && (DELIVERIES as readonly string[]).includes(value);
+	return oneOf(DELIVERIES, value);
 }
 
 export function isPlanStatus(value: unknown): value is PlanStatus {
-	return typeof value === 'string' && (PLAN_STATUSES as readonly string[]).includes(value);
+	return oneOf(PLAN_STATUSES, value);
 }
 
 export function isPlanOutcome(value: unknown): value is PlanOutcome {
-	return typeof value === 'string' && (PLAN_OUTCOMES as readonly string[]).includes(value);
+	return oneOf(PLAN_OUTCOMES, value);
 }
 
 export function isPlanStepStatus(value: unknown): value is PlanStepStatus {
-	return typeof value === 'string' && (STEP_STATUSES as readonly string[]).includes(value);
+	return oneOf(STEP_STATUSES, value);
 }
 
 export function isPlanStepKind(value: unknown): value is PlanStepKind {
-	return typeof value === 'string' && (STEP_KINDS as readonly string[]).includes(value);
+	return oneOf(STEP_KINDS, value);
 }
 
 export function isPlanStepOwner(value: unknown): value is PlanStepOwner {
-	return typeof value === 'string' && (STEP_OWNERS as readonly string[]).includes(value);
+	return oneOf(STEP_OWNERS, value);
 }
 
 export function isPlanStepJudgmentValue(value: unknown): value is PlanStepJudgmentValue {
@@ -496,12 +489,6 @@ export interface FoldInput {
 	judgmentLines?: readonly number[];
 }
 
-/** 判断行号：给了就用调用方给的，没给就按数组下标 +1（纯测试兜底）。 */
-function lineOf(input: FoldInput, index: number): number {
-	const line = input.judgmentLines?.[index];
-	return Number.isFinite(Number(line)) && Number(line) > 0 ? Number(line) : index + 1;
-}
-
 /** 一条判断「说了什么」——审计视图里给人看的一句话（不编，只摘记录里的原文）。 */
 function judgmentSummary(judgment: PlanJudgment): string {
 	if (judgment.kind === 'acceptance') {
@@ -517,7 +504,7 @@ function judgmentSummary(judgment: PlanJudgment): string {
 function refOf(input: FoldInput, index: number): JudgmentRef {
 	const judgment = input.judgments[index];
 	return {
-		line: lineOf(input, index),
+		line: lineNumberAt(input.judgmentLines, index),
 		kind: judgment.kind,
 		at: judgment.at,
 		by: judgment.by,
