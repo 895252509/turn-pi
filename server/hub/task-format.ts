@@ -384,8 +384,15 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 			return { kind, ...base };
 		case 'session_lost':
 			return { kind, ...base, ref: String(got.ref ?? 'process-restart') };
-		case 'resumed':
-			return { kind, ...base };
+		case 'resumed': {
+			// `lostMs`：这次重启没结算进 `activeMs` 的时长（语义见 `task-fold.ts` 的 `ResumedEvent`）。
+			// 只收「有限非负数」；`null` = 不知道；缺省 = 历史事件没记（不当 0 读）。
+			// 坏值（负数 / 字符串 / NaN）落成 `null`（**不知道**），绝不走 `Number(x) || 0` 变成 0——
+			// 0 会声称「这一轮没丢时间」，而日志里根本没有这个数。
+			const raw = got.lostMs;
+			const lostMs = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
+			return { kind, ...base, ...(raw === undefined ? {} : { lostMs }) };
+		}
 		case 'closing':
 			return { kind, ...base, stage: String(got.stage ?? 'merge') };
 		case 'closed': {
