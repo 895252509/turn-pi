@@ -35,6 +35,29 @@ export interface AgentCard {
 	external: boolean;
 	maxActive: number;
 	status: string;
+	/**
+	 * 临时卡（fork / 合并生命周期）的元数据。
+	 *
+	 * 为什么不复用已有的 `parent` / `status`：
+	 *  - `parent` 对 `base → domain` 也成立，而那种卡是**新岗位**、永不合并回 base；
+	 *  - `status` 已被 `active` / 线上禁用语义占用，`retired` 是「合并完退役」，两套语义会打架。
+	 * 所以独立落这几个字段；老卡没有它们 = `null` / `false`，不需要迁移。
+	 */
+	/** 从哪张已有的卡 fork 出来的（`base` fork 出来的新岗位留 `null`：它的父子关系在 `parent` 里）。 */
+	forkOf: string | null;
+	/** 临时卡：任务收尾后要把记忆合并回父卡并退役。 */
+	ephemeral: boolean;
+	/** fork 出来那张卡承载的任务 id（派活时才知道，建卡后补写）。 */
+	forkTaskId: string | null;
+	/** 合并去向（父卡 id）；`mergedAt` 是幂等锚点（存在 = 已经合并过，别再来一遍）。 */
+	mergedInto: string | null;
+	mergedAt: string | null;
+	/** 触发这次合并的任务 id：从哪一单的记忆合过来的。 */
+	mergedFrom: string | null;
+	/** 被取消收尾的合并没有完整交接：记忆只是片段。 */
+	mergedPartial: boolean;
+	/** 已退役：卡留在 roster 可查，但派活报 `E_AGENT_RETIRED` 并指向 `mergedInto`。 */
+	retired: boolean;
 	/** CARD 正文 = 岗位说明 = 追加到系统提示词的片段 */
 	prompt: string;
 	path: string;
@@ -47,6 +70,21 @@ export interface AgentCard {
  * `excludeTools` 不在 `AgentCard` 里：它只影响 SDK 的 allowlist，不进 CARD 的 spec 指纹。
  */
 export type AgentCardSpec = Partial<AgentCard> & { id: string; excludeTools?: string[] };
+
+/**
+ * 只改 fork / 合并元数据的补丁（`patchCardMeta` 的入参）。
+ *
+ * 单独一个类型而不是 `Partial<AgentCard>`：合并是系统记账，不许顺手改工具、模型、正文这些
+ * 需要人 review 的字段（这就是「只 append 记忆、不改父卡 CARD.md」的写侧约束）。
+ */
+export interface CardMetaPatch {
+	forkTaskId?: string | null;
+	mergedInto?: string | null;
+	mergedAt?: string | null;
+	mergedFrom?: string | null;
+	mergedPartial?: boolean;
+	retired?: boolean;
+}
 
 export interface AgentToolInfo {
 	name: string;

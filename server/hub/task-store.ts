@@ -104,6 +104,11 @@ export const HUB_LIMITS = {
 	maxLive: positiveInt(process.env.PI_HUB_MAX_LIVE, 2),
 	maxChildren: positiveInt(process.env.PI_HUB_MAX_CHILDREN, 5),
 	maxAgents: positiveInt(process.env.PI_HUB_MAX_AGENTS, 50),
+	/**
+	 * 存活临时卡（fork 出来的 `ephemeral` 且未 `retired`）上限。
+	 * `maxAgents=50` 太宽：临时卡没人合就会长出一堆没人认识的岗位（`hub_roster` guidelines 的同一条面）。
+	 */
+	maxEphemeral: positiveInt(process.env.PI_HUB_MAX_EPHEMERAL, 5),
 	/** 同一个任务最多被打回几次：超过还是不过，说明目标写错了，该换做法而不是再返修一轮。 */
 	maxRejects: positiveInt(process.env.PI_HUB_MAX_REJECTS, 3),
 	taskMaxMs: positiveInt(process.env.PI_HUB_TASK_MAX_MS, 30 * 60_000),

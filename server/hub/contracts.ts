@@ -7,6 +7,7 @@
 import { hubError } from './util.ts';
 import { initInbox } from './inbox.ts';
 import type { Task } from './task-store.ts';
+import type { CardMetaPatch } from '../agent-types.ts';
 
 /* ------------------------------ 运行时（S2） ------------------------------ */
 
@@ -47,6 +48,18 @@ export interface HubCard {
 	domain?: string;
 	maxActive: number;
 	tools: string[];
+	/**
+	 * fork / 合并元数据（临时卡生命周期，见 `docs/hub-card-fork-merge.md`）。
+	 * 可选：离线检查的假 deps 只给前五个字段也能跑——缺 = 老卡（不是临时卡、没退役）。
+	 */
+	forkOf?: string | null;
+	ephemeral?: boolean;
+	forkTaskId?: string | null;
+	mergedInto?: string | null;
+	mergedAt?: string | null;
+	mergedFrom?: string | null;
+	mergedPartial?: boolean;
+	retired?: boolean;
 }
 
 export interface HubDeps {
@@ -54,7 +67,22 @@ export interface HubDeps {
 	wire(chat: HubChat): void;
 	readCard(id: string): Promise<HubCard | undefined>;
 	listCards(): Promise<HubCard[]>;
-	forkCard(input: { from: 'base'; name: string; domain: string; description: string; prompt: string }): Promise<HubCard>;
+	/**
+	 * `from` 是**任意已有卡 id**（默认 base）：非 base 的 fork 出临时卡（`forkOf` / `ephemeral`），
+	 * base 的 fork 出新岗位（永不合并回 base）。
+	 */
+	forkCard(input: {
+		from: string;
+		name: string;
+		domain: string;
+		description: string;
+		prompt: string;
+	}): Promise<HubCard>;
+	/**
+	 * 写卡的 fork / 合并元数据（只碰 frontmatter 这几项，不碰正文）：由 `index.ts` 落到 `patchCardMeta`。
+	 * 可选：假 deps 不给时合并路径只跳过（旧用例里没有临时卡，不该为此改 40 个脚本）。
+	 */
+	patchCardMeta?(id: string, patch: CardMetaPatch): Promise<HubCard | undefined>;
 	countAgents(): Promise<number>;
 	/** 不给 id = 默认工作区。 */
 	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean; root?: string } | undefined;
