@@ -26,6 +26,41 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
    就拒绝写入（`task-store.ts` 翻成 `E_TRANSITION`，报文同时给人看「意图」和「哪一行讲不通」）。
    系统里**没有**第二张状态机白名单可写——顺序表就在 `task-fold.ts` 里。
 
+### 顺序：按追加顺序处理，`at` 不单调
+
+**fold 只认行序，不认 `at`。** `foldTask`（`server/hub/task-fold.ts:1147`）从第 2 行起逐行迭代，全文无
+`sort`、无按 `at` 比较；判断日志同一份规矩（`server/hub/plan-fold.ts` 读 `plans/<id>/judgments.jsonl`，
+同样没有 `sort`）。所以「末条事件」= **最后追加的那一行**，不是 `at` 最大的那一行。
+
+`at` 会倒挂：它是**计算时刻**，不是落盘次序。实测 `runtime/hub/tasks/t-mxckzset-3859.jsonl`：
+
+```
+line 12  {"kind":"turn","phase":"start","at":1796606496476,…}
+line 13  {"kind":"resumed","at":1796606496406,…,"lostMs":212956}
+```
+
+`resumed.at` 比它**后面**那行的 `turn:start.at` 早 70ms。来源是重启路径 `resumeInterrupted`
+（`server/hub/task-store.ts:1150`）：进来先拿那个 `now` 量 `lostMsOf`（`:1132`）、`discardInFlightTurn`
+补一条 `turn:end`（`:1092`，`at` 用旧起跑点），再挂钩子 + `prompt` 同步 emit 新的 `turn:start`
+（此刻再取一次 `Date.now()`），最后才 `transition('running', …, now, {lostMs})` 写 `resumed`——
+它的 `at` 还是**进来时**那个较早的 `now`。先算后写，于是落盘顺序与 `at` 顺序相反。
+（`lostMs` 口径见下面 §「`resumed.lostMs`」。）
+
+**纪律：取「末条」按行序（`events[events.length - 1]`），不要 `sort((a, b) => b.at - a.at)[0]`。**
+按 `at` 取，在倒挂行上取到的不是最后追加的那条，而且不报错。
+
+当下核查结论（base `65b9644`，2026-12）——**没有服务期消费方依赖 `at` 单调**：
+
+| 消费方 | 怎么排序 / 怎么取末条 | 是否依赖 `at` 单调 |
+| --- | --- | --- |
+| `server/hub/task-fold.ts` | 逐行 fold，全文无 `sort`、无 `at` 比较 | 否，按行序（安全） |
+| `server/hub/inbox.ts:109`、`:178` | `sort((a, b) => a.seq - b.seq \|\| a.at - b.at)` | 否，先 `seq`；`at` 只做同 `seq` 内兜底 |
+| `scripts/migrate-hub-plans.mjs:281` | `judgments.sort((a, b) => a.at - b.at)` | 是，但那是**一次性迁移脚本**（计划侧），不在服务路径上 |
+
+（`server/skill-market.ts` 也有按 `at` 排的，排的是市场索引，不是事件账本。）
+
+新增「取最新事件」的代码按行序写；真要按 `at` 排，先照上面的例子想想倒挂。
+
 ## 1. 事件
 
 | `kind` | 字段 | 谁写 |
