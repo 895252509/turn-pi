@@ -114,6 +114,7 @@ import {
 	listAgents,
 	mergeApply,
 	mergeDiff,
+	patchCardMeta,
 	PINNED_TOOLS,
 	previewAgent,
 	promoteSectionToShared,
@@ -1716,10 +1717,15 @@ initHub({
 	wire,
 	readCard: (id) => cardById(id),
 	listCards: () => listAgents(),
-	forkCard: async (input) => {
-		const card = await forkAgent('base', { name: input.name, domain: input.domain });
-		return saveAgent({ ...card, description: input.description, prompt: input.prompt });
-	},
+	forkCard: async (input) =>
+		forkAgent(input.from, {
+			name: input.name,
+			domain: input.domain,
+			description: input.description,
+			prompt: input.prompt,
+		}),
+	// 临时卡生命周期（fork / 合并）：只改 fork / 合并元数据，不碰正文 —— 见 `hub/fork-merge.ts`。
+	patchCardMeta: (id, patch) => patchCardMeta(id, patch),
 	countAgents: async () => (await listAgents()).filter((card) => card.kind !== 'environment').length,
 	workspaceInfo: (id) => {
 		const workspace = id ? getWorkspace(id) : defaultWorkspace();

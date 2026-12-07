@@ -1,12 +1,34 @@
 # 卡（agent card）fork / 合并机制 —— 设计稿
 
-**状态**：设计稿，**未实现**（只描述规则与落点，不含任何代码改动）。
-**基线**：`public/main` @ `9e714a0`（2026-11-28 逐行核过；行号会漂，定位以函数名为准）。
-**关联**：`docs/hub-known-issues.md` 的 **K17**（这条设计要解决的问题）、`docs/hub.md`（任务状态机）、
+**状态**：**A+B 已实现**（临时卡生命周期：fork 任意父卡 + 合并回父卡），commit `bbb377b`（2026-12-07）。
+**不包含**：C 部分「单卡恒 1」的限流语义（`maxActive` 那套判定一行未动，见 §7）；临时卡自动过期回收也没做。
+**基线**：设计稿写于 `public/main` @ `9e714a0`；实现在 `65b9644` 之上落地，**§1 的现状已按当前代码重核**——
+失效的条目逐条列在 §1.0，别按旧稿的行号去读代码（任务侧已重写成「事件日志 + fold」）。
+**关联**：`docs/hub-known-issues.md` 的 **K17 / K18**（这条设计要解决的问题）、`docs/hub.md`（任务状态机）、
 `docs/hub-workflow-playbook.md`（派活模板）。
 
 一句话：**能靠 fork 解决的排队就拒绝；不能靠 fork 解决的排队才排队。**
 下面第 3 节把这句话拆成两类，那是这份稿子里最容易做错的地方。
+
+---
+
+## 1.0 重核（实现前按当前 base 逐条核过）
+
+| 设计稿 §1 说的现状 | 当前 base（`65b9644`）的实况 | 还成立吗 | 本单怎么处理 |
+| --- | --- | --- | --- |
+| `occupiesSlot` 在 `task-store.ts:335` = `running \|\| waiting` | 已搬到 `server/hub/task-fold.ts:688`（问 fold）：`exec === 'running' \|\| 欠 answer`；语义等价 | **成立（位置变了）** | 不动；本单的合并判定用 `isTerminal`，不碰占槽口径 |
+| 按卡闸门读卡自己的 `maxActive`（`agent-cards.ts:152`） | 已改成 `PER_CARD_CAP = 1`（`spawn.ts:78`），`maxActive` 只剩 `=0 不可激活` 的语义 | **不成立（已实现）** | C 部分不在本单：`PER_CARD_CAP` / `checkSpawnLimits` 一行未改（§7 有 diff 证明） |
+| 卡忙报文不给三条出路 | 已给三条路，但第 ① 条写着「fork/merge 生命周期尚未实现」 | 部分成立 | 本单把那条文案改成「实现已落地」，并补 fork/深度/退役的报文 |
+| `queue:true` 不存在 | 已存在（`SpawnInput.queue` + `checkSpawnLimits.cardQueue`） | **不成立（已实现）** | 不动 |
+| `cancelTask` 在 `task-store.ts:1256`，直接 `transition(...,'cancelled')` | 在 `spawn.ts:1411`；**级联取消不走 `cancelTask`**：`cascade.ts:173` 自己对每个子任务 `transition` | 位置不成立，结构也不成立 | 合并钩子挂**三处**（`closing.memoryStep` / `cancelTask` / `cascade.ts`），靠 `mergedAt` 幂等 |
+| `closing.ts:80-100` 的 `memoryStep` 是唯一写记忆的地方 | 它仍是「验收后收尾」的唯一入口；但 `spawn.ts` 在交卷 blocked/failed 时也 append（`:1889`），所以「唯一」不准确 | 部分成立 | done 路径的钩子还是挂在 `memoryStep`（append 之后） |
+| `agent-cards.ts` 的 `parseCard` / `serializeCard` 成对 | 成对（`parseCard:138` / `serializeCard:99`），老卡缺键有默认值 | 成立 | 本单加的 8 个字段两处同时加，并让 `normalizeForWrite` 透传（否则页面保存一次就抹掉合并记录） |
+| `contracts.ts:44-50` `HubCard` 只有 id/kind/domain/maxActive/tools；`HubDeps.forkCard` 的 `from: 'base'` | 现在 `HubCard` 多了 fork/合并元数据（全部可选，假 deps 不用改），`forkCard.from: string`，另加 `patchCardMeta?` | 不成立（已扩） | 见 §4 ② |
+| fork 卡可指定的父卡只有 base（hub 侧写死，`index.ts:1681`） | 仍写死 base | 成立 | 改成透传 `input.from`，并落 `forkOf` / `ephemeral` / `forkTaskId` |
+| `agent-cards.ts:384` `forkAgent` 本来就能指定任意父卡 | 成立（`domain/variant → variant`） | 成立 | 在它上面加深度 1 / 退役拦截，HTTP 直调也挡住 |
+
+**结论**：稿子里的「单卡恒 1 / `queue:true` / 卡忙报文」已经落地（C 部分），本单只做 A+B；
+**最要紧的失效点是「级联取消不走 `cancelTask`」**——按稿子在 `cancelTask` 一处挂钩子会漏掉级联。
 
 ---
 
@@ -264,3 +286,46 @@ for a,v in by.items():
 print('total running-overlaps:',n)
 PY
 ```
+
+---
+
+## 7 实现对照（A+B 已落地，C 不做）
+
+### 7.1 §4 接入点 → 实际落点
+
+| §4 条目 | 落点 |
+| --- | --- |
+| fork.from 放宽 + 深度限 1 + 存活临时卡 ≤5 + 退役拦截 | `server/hub/spawn.ts` 的 `spawnTask` fork 分支（`E_FORK` / `E_AGENT_FORK_DEPTH` / `E_AGENT_FORK_LIMIT` / `E_AGENT_RETIRED`、`retiredMessage`） |
+| 存活上限 5 | `HUB_LIMITS.maxEphemeral`（`server/hub/task-store.ts`，`PI_HUB_MAX_EPHEMERAL`，默认 5） |
+| 卡字段（forkOf / ephemeral / forkTaskId / mergedInto / mergedAt / mergedFrom / mergedPartial / retired） | `server/agent-types.ts`（`AgentCard` + `CardMetaPatch`）、`server/agent-cards.ts` 的 `parseCard` / `serializeCard` **成对**、`normalizeForWrite` 透传、`forkAgent` 落值、`patchCardMeta` 只改元数据的写入口 |
+| hub 侧读写的契约 | `server/hub/contracts.ts` 的 `HubCard`（新字段全可选）与 `HubDeps.patchCardMeta?`；`index.ts` 注入真实现 |
+| fork 分支不再写死 base | `server/index.ts` 的 `forkCard` 透传 `input.from` |
+| 合并（done / cancelled / 级联取消） | 新模块 `server/hub/fork-merge.ts` 的 `mergeForkCard`；三个调用点：`closing.ts` 的 `memoryStep`、`spawn.ts` 的 `cancelTask`、`cascade.ts` 的级联取消 |
+| hub_roster 标注 | `server/hub/decisions-flow.ts` 的 `RosterEntry` / `roster()` / `renderRoster`（`临时（fork of 父卡，N 分钟）` / `retired · 已合并 → 父卡`，retired 不隐藏、排最后） |
+| schema / guidelines | `server/hub-tools.ts`：`fork.from` 改 `Type.String`、`description` 必填语义、卡忙三条出路与 roster 的 retired 提示 |
+
+**回归**：`node scripts/check-hub-fork-merge.mjs`（12 项，覆盖本节全部行为；用真 `agent-cards` / `memory`
+落盘，「父卡 `CARD.md` 字节不变」按 md5 核）。旧树（`65b9644`）上这 12 项全红。
+
+### 7.2 两条实现时定死的口径（稿子没写透的地方）
+
+1. **从 base fork 出来的卡不是临时卡**：`forkOf: null` / `ephemeral: false` / `forkTaskId: null`，
+   父子关系留在已有的 `parent: base` 里。理由：`base → domain` 是**新建长期岗位**，
+   若算临时卡，它第一单收尾就会被 `retired`，而且要把记忆合并进 `base` 这个只读原型——
+   与 `agent-cards.ts` 一直以来的口径（base 永不作为合并目标）冲突。
+   由此「fork 深度限 1」的判据是 `parent.ephemeral === true || parent.forkOf != null`：
+   新岗位还能再分化出一次临时卡，临时卡不能再 fork。
+2. **`mergedFrom` 记「触发合并的任务 id」（写在临时卡上）**：父卡**一个字节都不改**（只 append journal），
+   所以三个字段只能落在临时卡上；`mergedInto` = 父卡、`mergedAt` = 幂等锚点、
+   `mergedFrom` = 哪一单的记忆合过来的（比再抄一遍自己的 id 有用）。
+   取消路径另落 `mergedPartial: true`，同一条记忆的 `outcome` 也是 `partial`、头里写 `cancelled · partial`。
+
+### 7.3 不包含（本单明确不做）
+
+- **C 部分：单卡恒 1 的限流语义**。`PER_CARD_CAP = 1` / `checkSpawnLimits` / `agentBusyMessage`
+  的判定**一行未改**（本单只改了 `agentBusyMessage` 里「尚未实现」那句话）。理由见 §1.6：
+  它会改变派活成功率，而收尾委托（`accept.ts` 的 `delegateClosingWorker`）靠 `closing` 不占槽才不被卡住，
+  是独立的风险面，另开一单验。
+- **临时卡自动过期回收**：`expiresAt` 早就有（variant 24h），但「到点自动退役 / 自动合并」没有做——
+  合并只发生在「最后一个任务收尾」那一刻。
+- **配置合并（`mergeDiff` / `mergeApply`）不动**：那是人 review 的「能力」合并，与本单的「经验 append」是两件事。

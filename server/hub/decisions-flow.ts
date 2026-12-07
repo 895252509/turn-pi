@@ -69,17 +69,32 @@ export interface RosterEntry {
 	description: string;
 	maxActive: number;
 	tools: number;
-	/** 能不能接任务（domain/variant 且 maxActive>0）。主脑/原型会带 false。 */
+	/** 能不能接任务（domain/variant 且 maxActive>0 且未退役）。主脑/原型会带 false。 */
 	spawnable: boolean;
 	active: number;
+	/**
+	 * `active` 用的是 `isActive`（还在流程里、没落地：queued/running/paused/waiting/blocked/
+	 * exhausted/closing），**不是**限流用的 `occupiesSlot`（只看 running 与欠 answer 的）。
+	 * 两个数不一样是故意的：roster 回答「这张卡上还有几个活」，闸门回答「还能不能再塞一个」。
+	 */
 	lastMemory: { taskId: string; outcome: TaskOutcome; did: string; at: number } | null;
+	/** 临时卡（fork 出来的）：`ephemeral` + `forkOf` 让 roster 能标「临时（fork of 父卡）」。 */
+	ephemeral: boolean;
+	forkOf: string | null;
+	/** 已合并退役：卡留在 roster 可查，但派活报 `E_AGENT_RETIRED`。 */
+	retired: boolean;
+	mergedInto: string | null;
+	mergedAt: string | null;
+	/** 这张卡上最近一单的工作分钟数（`activeMsOf`，与预算/展示同一把尺子）；没有任务 = null。 */
+	workMinutes: number | null;
 }
 
 /** 团队目录：卡 + 最近一条记忆 + 在岗数。读盘但不建会话，Hub 面板和 hub_roster 共用。 */
 export async function roster(query = ''): Promise<RosterEntry[]> {
 	const { listCards } = deps();
 	const cards = await listCards();
-	const active = (await listTasks({ limit: 1000 })).filter((task) => isActive(task));
+	const tasks = await listTasks({ limit: 1000 });
+	const active = tasks.filter((task) => isActive(task));
 	const needle = query.trim().toLowerCase();
 	const entries: RosterEntry[] = [];
 	for (const card of cards) {
@@ -88,6 +103,10 @@ export async function roster(query = ''): Promise<RosterEntry[]> {
 		if (needle && !haystack.includes(needle)) continue;
 		const memories = await readMemoryEntries(card.id);
 		const last = memories.at(-1);
+		// 工作分钟数取这张卡上最近的一单：临时卡就一个任务，已合并的卡也只需要一个能回看的数字。
+		const latest = tasks
+			.filter((task) => task.agent === card.id)
+			.sort((a, b) => b.createdAt - a.createdAt)[0];
 		entries.push({
 			id: card.id,
 			kind: card.kind,
@@ -95,14 +114,27 @@ export async function roster(query = ''): Promise<RosterEntry[]> {
 			description: String((card as any).description ?? ''),
 			maxActive: card.maxActive,
 			tools: card.tools.length,
-			spawnable: (card.kind === 'domain' || card.kind === 'variant') && card.maxActive > 0,
+			spawnable:
+				(card.kind === 'domain' || card.kind === 'variant') && card.maxActive > 0 && card.retired !== true,
 			active: active.filter((task) => task.agent === card.id).length,
 			lastMemory: last
 				? { taskId: last.taskId, outcome: last.outcome, did: last.did, at: last.ts }
 				: null,
+			ephemeral: card.ephemeral === true,
+			forkOf: card.forkOf ?? null,
+			retired: card.retired === true,
+			mergedInto: card.mergedInto ?? null,
+			mergedAt: card.mergedAt ?? null,
+			workMinutes: latest ? Math.max(0, Math.round(activeMsOf(latest) / 60_000)) : null,
 		});
 	}
-	return entries.sort((a, b) => Number(b.spawnable) - Number(a.spawnable) || a.id.localeCompare(b.id));
+	// 能派活的先、已退役的**排最后但不隐藏**（设计要「留在 roster 可查」）。
+	return entries.sort(
+		(a, b) =>
+			Number(b.spawnable) - Number(a.spawnable) ||
+			Number(a.retired) - Number(b.retired) ||
+			a.id.localeCompare(b.id),
+	);
 }
 
 /** 只看有没有，不消费；叫醒前先探一下，避免为空的 inbox 起一轮。 */
@@ -803,14 +835,26 @@ export function renderStatus(
 
 export function renderRoster(entries: readonly RosterEntry[]): string {
 	if (!entries.length) return '没有岗位。先从 base fork 一个。';
-	return entries
-		.slice(0, 20)
-		.map((entry) => {
-			const parts = [`${entry.id} · ${entry.kind} · ${entry.domain || 'general'}`];
-			parts.push(entry.spawnable ? `${entry.tools} 工具` : '不可派活');
-			if (entry.active) parts.push(`在岗 ${entry.active}`);
-			const memory = entry.lastMemory ? `最近：${clip(entry.lastMemory.did, 100)}` : '还没有记忆';
-			return `- ${parts.join(' · ')}  ${entry.description || '（无描述）'}  ${memory}`;
-		})
-		.join('\n');
+	// 已合并退役的卡**不隐藏**（还能回查它干过什么），但排到最后并显式标 `retired`。
+	const live = entries.filter((entry) => !entry.retired);
+	const retired = entries.filter((entry) => entry.retired);
+	const lines = [...live.slice(0, 20), ...retired.slice(0, 10)].map((entry) => {
+		const parts = [`${entry.id} · ${entry.kind} · ${entry.domain || 'general'}`];
+		parts.push(entry.spawnable ? `${entry.tools} 工具` : '不可派活');
+		if (entry.retired) {
+			// 「已合并 → 父卡」= 这个岗位的活儿去哪了；没有 `mergedInto`（老数据）退回 `forkOf`。
+			parts.push(`retired · 已合并 → ${entry.mergedInto ?? entry.forkOf ?? '父卡'}`);
+		} else if (entry.ephemeral) {
+			parts.push(`临时（fork of ${entry.forkOf ?? '父卡'}，${entry.workMinutes ?? 0} 分钟）`);
+		}
+		if (entry.active) parts.push(`在岗 ${entry.active}`);
+		const memory = entry.lastMemory ? `最近：${clip(entry.lastMemory.did, 100)}` : '还没有记忆';
+		return `- ${parts.join(' · ')}  ${entry.description || '（无描述）'}  ${memory}`;
+	});
+	const hiddenLive = Math.max(0, live.length - 20);
+	const hiddenRetired = Math.max(0, retired.length - 10);
+	if (hiddenLive || hiddenRetired) {
+		lines.push(`（还有 ${hiddenLive} 张在岗卡、${hiddenRetired} 张 retired 卡未列出）`);
+	}
+	return lines.join('\n');
 }

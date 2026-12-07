@@ -23,6 +23,7 @@ import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
 import { appendMemoryEntry } from './memory.ts';
+import { mergeForkCard } from './fork-merge.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, awaitsAcceptance, getTask, inClosing, patchTask, transition } from './task-store.ts';
@@ -96,6 +97,12 @@ export const memoryStep: ClosingStep = {
 			evidence: task.result.evidence,
 			...(task.result.cost ? { cost: task.result.cost } : {}),
 		}).catch(() => undefined);
+		// 临时卡（fork 出来的）的最后一个任务在这里收尾：把这单的记忆 append 回父卡并退役。
+		// 顺序在「自己的 journal 已经写完」之后：就算合并不成，记忆也不会丢。
+		const merged = await mergeForkCard({ cardId: task.agent, task, outcome: 'done' });
+		if (merged.reason === 'failed') {
+			process.stderr.write(`[hub] 临时卡 ${task.agent} 合并回父卡失败（任务 ${task.id}），下一次收尾再试\n`);
+		}
 		return { kind: 'done' };
 	},
 };

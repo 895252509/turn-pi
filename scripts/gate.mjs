@@ -62,6 +62,9 @@ export const REGISTRY = {
 		note: '清除=留痕的不回答：三条可清除（过期/任务终态/会话不在），活着的 pending 必须拒绝；收回脚本 dry-run + 幂等',
 	},
 	'check-hub-evidence': {},
+	'check-hub-fork-merge': {
+		note: '临时卡生命周期：fork.from 任意已有卡 / description 必填 / 深度限 1 / 合并回父卡（done+cancelled+partial，幂等，父卡正文不变）/ retired 拦截 / roster 标注 / 存活临时卡上限 5',
+	},
 	'check-hub-evidence-roots': {},
 	'check-hub-exhausted': {},
 	'check-hub-gate-messages': { note: '闸门类错误要给下一步（步骤终态 / 计划已关闭 / 未知岗位 / maxActive=0），动作名必须是真实工具' },

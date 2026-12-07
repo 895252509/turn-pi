@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import { AGENTS_DIR, MAIN_AGENT_DIR } from './paths.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
-import { ENV_AGENT_ID, type AgentCard, type AgentKind } from './agent-types.ts';
+import { ENV_AGENT_ID, type AgentCard, type AgentKind, type CardMetaPatch } from './agent-types.ts';
 import { DEFAULT_CUSTOM_TOOLS, SECTION_NAME_RE } from './agent-spec.ts';
 import {
 	deleteSharedSection,
@@ -119,6 +119,16 @@ function serializeCard(card: AgentCard): string {
 		`external: ${card.external}`,
 		`maxActive: ${card.maxActive}`,
 		`status: ${yamlScalar(card.status)}`,
+		// fork / 合并元数据：与 `parseCard` 成对（漏一处就是「写进去读不回来」）。
+		// 老卡没有这些键也能读：`parseCard` 的缺省是 `null` / `false`，不需要迁移。
+		`ephemeral: ${card.ephemeral}`,
+		`forkOf: ${card.forkOf ? yamlScalar(card.forkOf) : 'null'}`,
+		`forkTaskId: ${card.forkTaskId ? yamlScalar(card.forkTaskId) : 'null'}`,
+		`mergedInto: ${card.mergedInto ? yamlScalar(card.mergedInto) : 'null'}`,
+		`mergedAt: ${card.mergedAt ? yamlScalar(card.mergedAt) : 'null'}`,
+		`mergedFrom: ${card.mergedFrom ? yamlScalar(card.mergedFrom) : 'null'}`,
+		`mergedPartial: ${card.mergedPartial}`,
+		`retired: ${card.retired}`,
 		'---',
 		'',
 	];
@@ -151,6 +161,15 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		external: asBool(frontmatter.external),
 		maxActive: asNumber(frontmatter.maxActive, kind === 'orchestrator' ? 3 : 1),
 		status: asString(frontmatter.status) || 'active',
+		// 与 `serializeCard` 成对：缺省 `null` / `false`，老卡不需要迁移。
+		forkOf: asString(frontmatter.forkOf) || null,
+		ephemeral: asBool(frontmatter.ephemeral),
+		forkTaskId: asString(frontmatter.forkTaskId) || null,
+		mergedInto: asString(frontmatter.mergedInto) || null,
+		mergedAt: asString(frontmatter.mergedAt) || null,
+		mergedFrom: asString(frontmatter.mergedFrom) || null,
+		mergedPartial: asBool(frontmatter.mergedPartial),
+		retired: asBool(frontmatter.retired),
 		prompt: body.trim(),
 		path,
 		writable: kind !== 'base',
@@ -233,6 +252,15 @@ export async function environmentCard(): Promise<AgentCard> {
 		external: false,
 		maxActive: 0,
 		status: 'active',
+		// 环境卡不是 fork 出来的，也不参与合并。
+		forkOf: null,
+		ephemeral: false,
+		forkTaskId: null,
+		mergedInto: null,
+		mergedAt: null,
+		mergedFrom: null,
+		mergedPartial: false,
+		retired: false,
 		prompt: '',
 		path: cardPath(ENV_AGENT_ID),
 		writable: true,
@@ -314,6 +342,15 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		external: asBool(input.external),
 		maxActive: isEnvironment ? 0 : asNumber(input.maxActive, kind === 'orchestrator' ? 3 : 1),
 		status: asString(input.status) || 'active',
+		// fork / 合并元数据：页面保存一张卡时不能把它们抹掉（否则「写一次就退役/合并记录消失」）。
+		forkOf: asString(input.forkOf ?? existing?.forkOf) || null,
+		ephemeral: asBool(input.ephemeral, existing?.ephemeral ?? false),
+		forkTaskId: asString(input.forkTaskId ?? existing?.forkTaskId) || null,
+		mergedInto: asString(input.mergedInto ?? existing?.mergedInto) || null,
+		mergedAt: asString(input.mergedAt ?? existing?.mergedAt) || null,
+		mergedFrom: asString(input.mergedFrom ?? existing?.mergedFrom) || null,
+		mergedPartial: asBool(input.mergedPartial, existing?.mergedPartial ?? false),
+		retired: asBool(input.retired, existing?.retired ?? false),
 		prompt: String(input.prompt ?? existing?.prompt ?? '').trim(),
 		path: cardPath(id),
 		writable: true,
@@ -366,6 +403,35 @@ export async function saveAgent(input: Partial<AgentCard> & { id: string }): Pro
 	return card;
 }
 
+/**
+ * 只改 fork / 合并元数据的写入口（系统记账用，不给人用的编辑面）。
+ *
+ * 为什么不用 `saveAgent`：后者走 `normalizeForWrite`（补默认 model / thinking、查工具注册表），
+ * 一次合并会把这张卡上别人手写的字段顺手「规范化」掉。这里只读原卡、只覆盖 `CardMetaPatch`
+ * 里那几个键，其余字节原样写回。
+ *
+ * 写盘用同目录临时文件 + rename（和 `saveAgent` 一样）：半截 CARD 比旧版本更糟。
+ * 卡不存在时返回 `undefined`（合并路径不报错：卡被删了也轮不到我们停任务）。
+ */
+export async function patchCardMeta(id: string, patch: CardMetaPatch): Promise<AgentCard | undefined> {
+	const card = await cardById(id);
+	if (!card) return undefined;
+	const next: AgentCard = {
+		...card,
+		...(patch.forkTaskId !== undefined ? { forkTaskId: patch.forkTaskId || null } : {}),
+		...(patch.mergedInto !== undefined ? { mergedInto: patch.mergedInto || null } : {}),
+		...(patch.mergedAt !== undefined ? { mergedAt: patch.mergedAt || null } : {}),
+		...(patch.mergedFrom !== undefined ? { mergedFrom: patch.mergedFrom || null } : {}),
+		...(patch.mergedPartial !== undefined ? { mergedPartial: Boolean(patch.mergedPartial) } : {}),
+		...(patch.retired !== undefined ? { retired: Boolean(patch.retired) } : {}),
+	};
+	await mkdir(card.path.replace(/\/CARD\.md$/, ''), { recursive: true });
+	const tmp = `${card.path}.tmp-${process.pid}-${Date.now()}`;
+	await writeFile(tmp, serializeCard(next), 'utf8');
+	await rename(tmp, card.path);
+	return { ...next, path: card.path };
+}
+
 function slug(value: string): string {
 	return value
 		.toLowerCase()
@@ -377,11 +443,17 @@ function slug(value: string): string {
 /**
  * fork 一个新岗位。
  *
- * - `base` → `domain`：新岗位，**永不合并回 base**（base 必须保持为空原型）
- * - `domain` / `variant` → `variant`：临时工，可以合并回父模板
- * - `main` 不可 fork（E_MAIN_NOT_FORKABLE），`orchestrator` 也不 fork
+ * - `base` → `domain`：新岗位，**永不合并回 base**（base 必须保持为空原型）；`forkOf` 留 `null`、
+ *   `ephemeral: false`——它是长期岗位，不是一次性的临时工（父子关系已有 `parent: base`）；
+ * - `domain` / `variant` → `variant`：临时卡（`ephemeral: true`、`forkOf` = 父卡），
+ *   最后一个任务收尾时把记忆合并回父卡并 `retired`；
+ * - `main` 不可 fork（E_MAIN_NOT_FORKABLE），`orchestrator` 也不 fork；
+ * - **fork 深度限 1**：临时卡不能再 fork（临时工只做一件事）。
  */
-export async function forkAgent(id: string, options: { name?: string; domain?: string } = {}): Promise<AgentCard> {
+export async function forkAgent(
+	id: string,
+	options: { name?: string; domain?: string; description?: string; prompt?: string } = {},
+): Promise<AgentCard> {
 	const parent = await cardById(id);
 	if (!parent) throw Object.assign(new Error(`模板不存在：${id}`), { status: 404 });
 	if (parent.kind === 'environment') {
@@ -391,6 +463,20 @@ export async function forkAgent(id: string, options: { name?: string; domain?: s
 		// 允许，但目标 kind 是 domain
 	} else if (parent.kind === 'orchestrator') {
 		throw Object.assign(new Error('主脑（orchestrator）不 fork：要分化就 fork 出一个 agent-<domain>'), { status: 400 });
+	}
+	// 退役卡与临时卡都不能再 fork：前者已经合并回去，后者是「只干一件事」的临时工。
+	// 中枢侧（`spawn.ts`）先抛 `E_AGENT_RETIRED` / `E_AGENT_FORK_DEPTH`，这里挡住 HTTP 直调那条路。
+	if (parent.retired) {
+		throw Object.assign(
+			new Error(`${id} 已退役（retired）：记忆已合并回 ${parent.mergedInto ?? '父卡'}，去父卡派活`),
+			{ status: 400 },
+		);
+	}
+	if (parent.ephemeral || parent.forkOf) {
+		throw Object.assign(
+			new Error(`fork 深度限 1：${id} 本身就是 fork 出来的临时卡（forkOf=${parent.forkOf ?? '—'}），不能再 fork`),
+			{ status: 400 },
+		);
 	}
 	const targetKind: AgentKind = parent.kind === 'base' ? 'domain' : 'variant';
 	const baseName = slug(options.name || options.domain || parent.domain || parent.id) || 'agent';
@@ -404,6 +490,8 @@ export async function forkAgent(id: string, options: { name?: string; domain?: s
 		id: candidate,
 		kind: targetKind,
 		domain: options.domain ? slug(options.domain) : parent.domain,
+		description: options.description ? String(options.description).replace(/\s+/g, ' ').trim() : parent.description,
+		...(options.prompt !== undefined ? { prompt: String(options.prompt).trim() } : {}),
 		parent: parent.kind === 'base' ? 'base' : parent.id,
 		forkedAt: new Date().toISOString(),
 		forkOffset: 0,
@@ -411,6 +499,16 @@ export async function forkAgent(id: string, options: { name?: string; domain?: s
 		maxActive: parent.kind === 'base' ? 1 : parent.maxActive,
 		expiresAt: targetKind === 'variant' ? new Date(Date.now() + 24 * 3600 * 1000).toISOString() : null,
 		status: 'active',
+		// 临时卡的 fork / 合并元数据：从父卡展开过来的那几项必须清掉，否则新卡一出生就是
+		// 「已退役 / 已合并」—— `forkTaskId` 要等派活建完任务才补写。
+		forkOf: parent.kind === 'base' ? null : parent.id,
+		ephemeral: parent.kind !== 'base',
+		forkTaskId: null,
+		mergedInto: null,
+		mergedAt: null,
+		mergedFrom: null,
+		mergedPartial: false,
+		retired: false,
 		path: cardPath(candidate),
 		writable: true,
 		warnings: [],

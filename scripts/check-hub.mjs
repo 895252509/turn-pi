@@ -272,6 +272,7 @@ await ok('派活：起班次、任务转 running、首条消息带任务 id 与�
 		},
 		wire() {},
 		readCard: async (id) => cards[id],
+		listCards: async () => Object.values(cards),
 		forkCard: async (input) => ({ id: `agent-${input.name}`, kind: 'domain', domain: input.domain, maxActive: 1, tools: ['read'] }),
 		countAgents: async () => 2,
 		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),

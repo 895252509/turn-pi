@@ -50,7 +50,8 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
 	'hub_spawn 必须带 planId + stepId：不带 planId 报 E_PLAN_REQUIRED（报文列最近 3 个 active 计划），带了 planId 缺 stepId 报 E_PLAN_STEP_REQUIRED（列该计划所有未终态步骤）。运行期不再自动建计划、也不默认绑第一个步骤——缺什么就按报文补齐，别猜。',
-	'hub_spawn 的卡忙（同一张卡已有活班次，单卡恒 1）一律报 E_LIMIT_AGENT-BUSY，报文给三条出路：fork 一张临时卡（fork/merge 生命周期尚未实现，见 docs/hub-card-fork-merge.md）/ queue:true 显式排队 / hub_roster 换一张已有卡。工作区写锁忙是另一回事：那种排队仍然自动发生，不报错。',
+	'hub_spawn 的卡忙（同一张卡已有活班次，单卡恒 1）一律报 E_LIMIT_AGENT-BUSY，报文给三条出路：fork 一张临时卡（`fork:{from:<那张卡>}`，最后一个任务收尾时记忆自动合并回父卡并 retired）/ queue:true 显式排队 / hub_roster 换一张已有卡。工作区写锁忙是另一回事：那种排队仍然自动发生，不报错。',
+	'hub_spawn 的 fork.from 可以是任意已有卡：非 base 的 fork 出**临时卡**（ephemeral，fork 深度限 1，最后一个任务收尾——done 或 cancelled 都算——自动把记忆 append 回父卡并 retired）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_roster，退役卡（retired）不能派活，去它的父卡。',
 ];
 
 const SAY_GUIDELINES = [
@@ -103,7 +104,7 @@ const hubSpawnMeta = {
 	name: 'hub_spawn',
 	label: 'Delegate a task to a worker agent',
 	description:
-		'Spawn a worker agent session for one task, or fork a new agent from base first. Returns a taskId and sessionId immediately; the worker runs in the background.',
+		'Spawn a worker agent session for one task. fork creates a temporary card (from base or any existing card): it merges its memory back to the parent card and retires when its last task settles. Returns a taskId and sessionId immediately; the worker runs in the background.',
 	promptSnippet: 'spawn a worker agent session for one task',
 	promptGuidelines: SPAWN_GUIDELINES,
 	parameters: Type.Object({
@@ -112,10 +113,18 @@ const hubSpawnMeta = {
 		agent: Type.Optional(Type.String({ description: 'Existing agent card id. Mutually exclusive with fork.' })),
 		fork: Type.Optional(
 			Type.Object({
-				from: Type.Optional(Type.Literal('base')),
+				from: Type.Optional(
+					Type.String({
+						description:
+							"Any existing card id to fork from (default 'base'). Non-base forks create a temporary card: ephemeral, fork depth 1, memory merged back to the parent and retired after its last task settles.",
+					}),
+				),
 				name: Type.String({ description: 'Slug for the new agent id (agent-<name>).' }),
 				domain: Type.String({ description: 'Short domain label, e.g. ci, docs, frontend.' }),
-				description: Type.String({ description: 'One line shown in the roster; this is how the next task finds it.' }),
+				description: Type.String({
+					description:
+						'Required. Why this fork exists and the one thing it does; it becomes the roster line and is carried into the parent card memory when it retires.',
+				}),
 				prompt: Type.String({ description: 'Role instructions appended to the new agent system prompt.' }),
 			}),
 		),
@@ -556,6 +565,8 @@ const STATUS_GUIDELINES = [
 const ROSTER_GUIDELINES = [
 	'hub_roster 派活前先看：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多。',
 	'hub_roster 里的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
+	'hub_roster 里标 `临时（fork of <父卡>）` 的是一次性卡：最后一个任务收尾时记忆自动合并回父卡并 retired，不要拿它当长期岗位。',
+	'hub_roster 里标 `retired · 已合并 → <父卡>` 的卡不能派活（会报 E_AGENT_RETIRED）：它的经验已经在父卡，去父卡派活。',
 ];
 
 const hubStatusMeta = {
@@ -575,7 +586,8 @@ const hubStatusMeta = {
 const hubRosterMeta = {
 	name: 'hub_roster',
 	label: 'List agent roster',
-	description: 'List agent cards with domain, description, active task count and the last thing they learned.',
+	description:
+		'List agent cards with domain, description, active task count, whether a card is a temporary fork (and its parent) or retired, and the last thing they learned.',
 	promptSnippet: 'list the agent roster and what each one has done',
 	promptGuidelines: ROSTER_GUIDELINES,
 	parameters: Type.Object({
