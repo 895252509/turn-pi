@@ -26,7 +26,8 @@
  *     （`timerAttached === false`），不是安静地 `activeMs: 0`；
  *  7. 反向 B：会话没有 `on()`（钩子挂不上）→ 同一条标记；`hub_status` 文字视图显式区分
  *     「计时未挂上」/「活动 Xm」/ detail 模式的「计时=未开始|计时中|已量到|未挂上|未知」；
- *  8. 同一个 chat 只挂一次钩子（重复 `attachSessionHooks` 不会把一轮结算两遍）。
+ *  8. 同一个 chat 只挂一次钩子（重复 `attachSessionHooks` 不会把一轮结算两遍）；
+ *  9. 重启续跑把“丢了多少”记进 `resumed.lostMs`：算得出来写数字，计时不可信写 `null`（**不是 0**）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -427,6 +428,62 @@ await ok('⑨ 所有「重开会话」的路径都走 attachSessionHooks（源�
 	assert.match(read('server/hub/accept.ts'), /attachSessionHooks\(task, chat\)/, '验收重开的班次会话要挂钩子');
 	assert.match(read('server/hub/budget.ts'), /attachSessionHooks\(task, chat\)/, '加额度重开的班次会话要挂钩子');
 	assert.match(read('server/hub/decisions-flow.ts'), /attachSessionHooks\(task, chat\)/, '决策投递重开的班次会话要挂钩子');
+});
+
+/**
+ * 重启续跑要记下「丢了多少没结算的计时」（`resumed.lostMs`）：
+ *  - 算得出来（在飞的那一轮有 `turn:start` 锚点）→ 数字 = 恢复时刻 - 锚点；
+ *  - 计时不可信（钩子没挂上 / 老任务没记计时状态）→ `null`；**不许是 0**（0 是「没丢」的断言）；
+ *  - 没有未结算的一轮（`measured`）→ `0`（这是真 0，不是占位）。
+ * 另外：这条字段不进 `facts`，所以 `why` 一个字都不该变。
+ */
+await ok('⑩ 重启续跑记下 `lostMs`：算得出来写数字，计时不可信写 null（不是 0），不进 why', async () => {
+	await settleLeftovers();
+	// ① 算得出来：turn:start 落在 T1，恢复时刻 T2 = T1 + 7m，`lostMs` 就是 420000。
+	const anchor = Date.now() - 60_000;
+	const known = await hubStore.createTask({ goal: `丢了多久 ${(seq += 1)}`, agent: 'agent-ms', parent });
+	await hubStore.transition(known.id, 'running', { sessionId: `s-lost-${known.id}` }, anchor - 1_000);
+	await hubStore.startTurn(known.id, anchor);
+	reopenable.set(`s-lost-${known.id}`, fakeChat(`s-lost-${known.id}`, { turnAt: Date.now() }));
+	const beforeWhy = (await hubStore.getTask(known.id)).why;
+	const recoveredAt = anchor + 420_000;
+	assert.deepEqual((await hubStore.autoResumeInterrupted(recoveredAt)).resumed, [known.id]);
+	const resumedEvent = (await hubStore.getTaskEvents(known.id)).filter((event) => event.kind === 'resumed').at(-1);
+	assert.ok(resumedEvent, '续跑要写一条 resumed');
+	assert.equal(resumedEvent.lostMs, 420_000, `lostMs 该 = 恢复时刻 - 起跑锚点，实际 ${resumedEvent.lostMs}`);
+	assert.equal(resumedEvent.reason, 'process-restart');
+	assert.equal(resumedEvent.ref, 'auto-resume');
+	const afterKnown = await hubStore.getTask(known.id);
+	assert.deepEqual(afterKnown.why, beforeWhy, 'lostMs 不进 facts：why 一个字都不该变');
+	assert.equal(
+		(afterKnown.history.at(-1).ref ?? null),
+		'auto-resume',
+		'历史里仍是 resumed 那条（lostMs 不改情形）',
+	);
+
+	// ② 计时不可信（timerAttached=false = 钩子没挂上）：不知道丢了多少 → null，**不是 0**。
+	await settleLeftovers();
+	const unknown = await hubStore.createTask({ goal: `不知道丢多少 ${(seq += 1)}`, agent: 'agent-ms', parent });
+	await hubStore.transition(unknown.id, 'running', { sessionId: `s-unhooked-${unknown.id}` });
+	await hubStore.patchTask(unknown.id, { timerAttached: false });
+	reopenable.set(`s-unhooked-${unknown.id}`, fakeChat(`s-unhooked-${unknown.id}`, { turnAt: Date.now() }));
+	assert.deepEqual((await hubStore.autoResumeInterrupted(Date.now())).resumed, [unknown.id]);
+	const unknownEvent = (await hubStore.getTaskEvents(unknown.id)).filter((event) => event.kind === 'resumed').at(-1);
+	assert.ok(unknownEvent, '续跑要写一条 resumed');
+	assert.ok('lostMs' in unknownEvent, '不知道也要显式写 null（不省略、不写成 0）');
+	assert.equal(unknownEvent.lostMs, null, `计时不可信时 lostMs 必须是 null，实际 ${JSON.stringify(unknownEvent.lostMs)}`);
+	assert.notEqual(unknownEvent.lostMs, 0, '0 会声称「没丢」，而我们只是不知道');
+
+	// ③ 没有未结算的一轮（量到过一轮、停机时不在跑）：0 是真的。
+	await settleLeftovers();
+	const settled = await hubStore.createTask({ goal: `没在跑 ${(seq += 1)}`, agent: 'agent-ms', parent });
+	await hubStore.transition(settled.id, 'running', { sessionId: `s-settled-${settled.id}` }, Date.now() - 10_000);
+	await hubStore.startTurn(settled.id, Date.now() - 9_000);
+	await hubStore.endTurn(settled.id, Date.now() - 8_000);
+	reopenable.set(`s-settled-${settled.id}`, fakeChat(`s-settled-${settled.id}`, { turnAt: Date.now() }));
+	assert.deepEqual((await hubStore.autoResumeInterrupted(Date.now())).resumed, [settled.id]);
+	const settledEvent = (await hubStore.getTaskEvents(settled.id)).filter((event) => event.kind === 'resumed').at(-1);
+	assert.equal(settledEvent.lostMs, 0, 'fold 证明停机时没有未结算的一轮 → 0 是真 0');
 });
 
 rmSync(dir, { recursive: true, force: true });
