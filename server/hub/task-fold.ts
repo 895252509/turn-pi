@@ -341,9 +341,24 @@ export interface SessionLostEvent extends EventBase {
 	ref: string;
 }
 
-/** 重启自动续跑。 */
+/**
+ * 重启自动续跑。
+ *
+ * `lostMs` = **这次重启丢掉多少没结算的计时**（ms，那一段没进 `activeMs`）。口径与锚点见
+ * `server/hub/task-store.ts` 的 `lostMsOf`，一句话：`恢复时刻 - 最近一条 turn:start 的 at`
+ * （`activeMs` 的结算算式就是 `event.at - turnStartedAt`，重启把在飞的那一轮按零时长结掉，丢的就是这一段）。
+ *
+ * 两条写死：
+ *  - **不进 `facts`、不参与投影**：`why` 回答「为什么欠着」，而重启不改变谁欠谁（`resumed` 不重开账），
+ *    所以 `debt` / `exec` / `outcome` / `why` 一个都不读它——fold 的 `case 'resumed'` 故意不碰这个字段。
+ *    它只是留给对账的审计值：日后发现 `activeMs` 少算了，日志里答得出「为什么少」。
+ *  - **不知道就 `null`，绝不写 0**：`0` 是「这一轮没丢时间」的断言，而我们只是不知道；
+ *    只有 fold 能证明停机时没有未结算的一轮（`timerStateOf` 的 `measured` / `idle`）才写 0。
+ *    字段缺省 = 历史事件没记（同样按「不知道」读），不补写历史行。
+ */
 export interface ResumedEvent extends EventBase {
 	kind: 'resumed';
+	lostMs?: number | null;
 }
 
 /** 收尾流水线推进（每步一条）。 */
@@ -865,6 +880,7 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 			// `resumed` 可能是「重启后从 running 原地接着跑」（没先写 `session_lost`）：
 			// 停机前那一轮由 store 在重开前按零时长结掉，这里不碰 `turnStartedAt`
 			// （续跑的 prompt 会同步写一条新的 turn:start，不能被折叠回去）。
+			// `resumed.lostMs` 也**故意不读**：它是审计值，不是情形依据（见 `ResumedEvent` 的注释）。
 			happen('running');
 			// 这一组只差在附带事实：`thawed`（暂停恢复）不清 error（冻结前那条错还要给人看），
 			// `started` 只在重启续跑（`ref=auto-resume`）时清，其余一律清掉。

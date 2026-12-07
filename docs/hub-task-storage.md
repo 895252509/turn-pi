@@ -42,7 +42,7 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 | `blocked` | `reason, owedBy?, actions?, waitingOn?, at, by` | 验收 / 机检挂住、等外部 |
 | `unblocked` | `at, by` | 解挂 |
 | `session_lost` | `ref, reason?, at, by` | 确认接不回来时（会话打不开 / 没会话 / 续跑失败 / 过期不补记账） |
-| `resumed` | `ref, reason?, at, by` | 进程重启后接着跑（`ref=auto-resume` / `reason=process-restart`）；成功续跑不写 `session_lost` |
+| `resumed` | `ref, reason?, lostMs?, at, by` | 进程重启后接着跑（`ref=auto-resume` / `reason=process-restart`）；成功续跑不写 `session_lost`；`lostMs` 见 §「`resumed.lostMs`」 |
 | `closing` | `stage, at, by` | 收尾流水线推进 |
 | `closed` | `outcome(done\|failed\|cancelled), reason?, at, by` | 落地 |
 | `usage` | `tokens(可 null), calls, input?, output?, cacheRead?, cacheWrite?, at, by` | 用量对账 |
@@ -133,6 +133,27 @@ tasks/<taskId>.jsonl   事件（created / started / froze / asked / reported / c
 就多一条，`debt.since` 也跟着刷成重启时刻。**顺序反过来**，事件才与事实一致：接回来了就是
 `resumed`，接不回来才叫丢了。停机前在飞的那一轮算不清跑了多久：恢复 / 补记账前按**零时长**结掉
 （`turn:end` 落在旧起跑点），并标 `timerAttached=false`，不把停机算成在干活。
+
+### `resumed.lostMs`：这次重启丢掉多少没结算的计时
+
+`resumed`（`reason:'process-restart'`）带 `lostMs`（ms）：**这次重启有多少计时没结算进 `activeMs`**。
+修前这条信息只以文字写在 `session_lost` 的 `reason` 里；能续跑成功的重启不再写 `session_lost`，
+所以由 `resumed` 自己记下来（**历史 `session_lost` 的 `reason` 文本原样保留**，那是历史事实）。
+
+- **锚点**：fold 视图里的 `turnStartedAt`（= 最近一条 `turn:start` 的 `at`），`lostMs = 恢复时刻 - 锚点`。
+  为什么是它：`activeMs` 只在 `turn:end` / `froze` / `closed` 结算，算式一律 `event.at - turnStartedAt`；
+  重启把在飞的那一轮按零时长结掉，丢的就是这一段——「丢了多少」只能是「这一段从哪儿起算」。
+  不拿 `usage.at` 当锚点：用量事件不驱动计时（一轮里可以有好几条、结算才落盘），拿它会把损失算少。
+- **是上界**：进程具体在哪一刻死掉我们不知道，口径里含停机时长——宁多说、不少说。
+- **不知道就写 `null`**（`unhooked` / `unknown`：钩子没挂上、老任务没记计时状态、时钟倒退）。
+  **从不写 0 兜底**：0 是「这一轮没丢时间」的断言，`Number(null) === 0` 会把「不知道」静默变成
+  「没丢」。只有 fold 能证明停机时没有未结算的一轮（`timerStateOf` 的 `measured` / `idle`）才写 `0`。
+  字段**缺省** = 历史事件没记（同样按「不知道」读，不补写历史行）。
+- **为什么不进 `facts`**：`why` 回答「为什么欠着」；重启不改变谁欠谁（`resumed` 不重开账，`debt.since`
+  也不动），所以这条字段不参与投影——`debt` / `exec` / `outcome` / `why.facts` / `why.summary` 一个都不读它
+  （fold 的 `case 'resumed'` 故意不碰它）。它只是给对账的审计值：日后 `activeMs` 少算了，日志里答得出原因。
+  回归：`scripts/check-hub-task-fold.mjs` 的 A10（带 / 不带 `lostMs` 投影完全相同）、
+  `scripts/check-hub-active-ms.mjs` 的 ⑩（已知 → 数字；计时不可信 → `null`，不是 0）。
 
 **合法的下一个事件**由「当前情形」决定（`ALLOWED` 表）；`closed` 还要看落成什么（`CLOSED_ALLOWED`：
 

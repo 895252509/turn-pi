@@ -25,7 +25,7 @@ import type { UsageSnapshot } from './usage.ts';
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { emitTask } from './task-view.ts';
-import { formatActiveMs } from './timer.ts';
+import { formatActiveMs, timerStateOf } from './timer.ts';
 import { foldTask, inClosing, isTaskSituation, isTerminal, occupiesSlot, owes } from './task-fold.ts';
 import type {
 	CreatedEvent,
@@ -399,11 +399,11 @@ function runningEvent(current: TaskView, patch: TaskTransitionPatch, now: number
 		case 'blocked':
 			return { kind: 'unblocked', ...base };
 		case 'interrupted':
-			return { kind: 'resumed', ...base };
+			return { kind: 'resumed', ...base, ...lostMsField(meta) };
 		case 'running':
 			// 进程重启后原地接着跑：**没先写 `session_lost`**，事件就是 `resumed`。
 			// （其它地方不会把 running 再改成 running；这条分支专给启动续跑用。）
-			return { kind: 'resumed', ...base };
+			return { kind: 'resumed', ...base, ...lostMsField(meta) };
 		default:
 			return {
 				kind: 'started',
@@ -688,6 +688,18 @@ export interface TransitionMeta {
 	by?: TaskEventBy;
 	ref?: string;
 	reason?: string;
+	/**
+	 * 这次重启**丢掉多少没结算的计时**（ms）：只写进 `resumed` 事件（`lostMs`），**不参与情形**。
+	 * `null` = 不知道（计时器不可信 / 没有可信锚点），**不是 0**；口径见 `lostMsOf`。
+	 */
+	lostMs?: number | null;
+}
+
+/** `resumed` 才有的审计字段：`lostMs`（不知道 = `null`，坏值也不允许变成 0）。其余事件不带。 */
+function lostMsField(meta: TransitionMeta): { lostMs?: number | null } {
+	if (meta.lostMs === undefined) return {};
+	const value = meta.lostMs;
+	return { lostMs: typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null };
 }
 
 /**
@@ -1099,6 +1111,37 @@ async function discardInFlightTurn(task: Task): Promise<void> {
 }
 
 /**
+ * 这次重启**丢掉多少没结算的计时**（ms）：`resumed.lostMs` 的口径。
+ *
+ * **锚点 = fold 视图里的 `turnStartedAt`**（= 最近一条 `turn:start` 的 `at`），
+ * `lostMs = 恢复时刻(now) - 锚点`。为什么是它：`activeMs` 只在 `turn:end` / `froze` / `closed` 结算，
+ * 算式一律 `event.at - turnStartedAt`；重启时 `discardInFlightTurn` 把在飞的那一轮按**零时长**结掉，
+ * 于是这一整段永久丢失。所以「丢了多少」就是「这一段从哪儿起算」——锚点只能是它，
+ * 终点只能是恢复时刻（也就是 `resumed` 事件的 `at`）。
+ * 不拿 `usage.at` 当锚点：用量事件不驱动计时（一轮里可以有好几条、结算才落盘），拿它会把损失算
+ * **少**。
+ *
+ * 口径本身含停机时长（我们不知道进程具体在哪一刻死的）：所以它是**上界**，宁多说、不少说。
+ *
+ * 拿不到可信锚点就写 `null`（不知道），**绝不用 0 兜底**：
+ *  - `running`（`turnStartedAt` 非空）：算得出来，就是 `now - turnStartedAt`（时钟倒退 → `null`）；
+ *  - `measured` / `idle`：fold 自己证明停机时没有未结算的一轮，`0` 是真的（不是占位）；
+ *  - `unhooked` / `unknown`（钩子没挂上 / 老任务没记计时状态）：不知道丢了多少 → `null`。
+ *    `Number(null) === 0` 那一类坑会把「不知道」静默变成「没丢」，日后对账就查不出原因。
+ */
+function lostMsOf(task: Task, now: number): number | null {
+	const state = timerStateOf(task);
+	if (state === 'running') {
+		const startedAt = task.turnStartedAt;
+		if (startedAt === null) return null;
+		const lost = now - startedAt;
+		return lost < 0 ? null : Math.round(lost);
+	}
+	if (state === 'measured' || state === 'idle') return 0;
+	return null;
+}
+
+/**
  * 拉起来一条：按 `sessionId` 重开会话 → 注入那一句 → `resumed` 事件（`ref=auto-resume`）。
  *
  * **先恢复、后记丢失**：能打开会话就不写 `session_lost`；打不开就抛出去，由调用方记丢失。
@@ -1112,6 +1155,8 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
 		const { registry, wire, readCard } = deps();
 		const sessionId = task.sessionId;
 		if (!sessionId) throw new Error('任务没有会话（从没起过，没法续跑）');
+		// 先量「丢了多少」：`discardInFlightTurn` 会把在飞的那一轮按零时长结掉，之后就没人记得它了。
+		const lostMs = lostMsOf(task, now);
 		// domain 只是会话的默认上下文：读不到卡就用 general，不能因为读卡失败就续不了。
 		const card = await readCard(task.agent).catch(() => undefined);
 		const chat = await registry.open({
@@ -1131,11 +1176,16 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
 			);
 		});
 		// `resumed`（by=system / reason=process-restart）：**不先写 `session_lost`**。
+		// 带 `lostMs`：这次重启丢掉多少没结算的计时（不知道就 `null`，**不是 0**）。
 		const running = await transition(task.id, 'running', { error: null }, now, {
 			by: 'system',
 			ref: 'auto-resume',
 			reason: 'process-restart',
+			lostMs,
 		});
+		process.stderr.write(
+			`[hub] 自动续跑 ${task.id}：丢掉未结算计时 ${lostMs === null ? '未知（计时器不可信，写 null 不写 0）' : formatActiveMs(lostMs)}（不进 activeMs）\n`,
+		);
 		emitTask(running, 'resumed');
 		return true;
 	} finally {

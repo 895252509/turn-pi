@@ -9,6 +9,7 @@
  *  A. fold 是纯函数、零 IO：12 个情形 ↔ (exec, debt, outcome) 的映射表逐行对得上；
  *     非法事件顺序抛 `E_EVENT_ORDER`（`queued → froze` / `done → started` / `exhausted → done`）；
  *     `debt.since` = 开账时刻：`usage` / `patched` / `turn` 不刷新，`resumed` 不重开账（A6–A9）；
+ *     `resumed.lostMs` 只是审计值：不进 `facts`、不改任何一维投影，未知时 `null` 不是 0（A10–A11）；
  *  B. 磁盘上**没有 status 字段**：只追加（旧行字节不变）、重载后视图一致、非法迁移不落盘；
  *  C. 迁移：默认 dry-run、`--yes` 才写、幂等、备份 `<id>.bak-<ts>`、合成行 `by:'migrated'`、
  *     旧的 status / history / pause / usage / closing **一条事实不丢**；
@@ -269,6 +270,62 @@ await ok('A9 会话丢了再续跑：since 停在 session_lost 那一刻（不�
 	assert.equal(view.debt.since, 1_200, 'session_lost 开了这笔账，resumed 不重开');
 });
 
+await ok('A10 `lostMs` 不进投影：带数字 / 带 null 与不带，情形、欠账、依据行、历史完全相同', () => {
+	const events = (lostMs) => [
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('turn', { phase: 'start' }, 1_150),
+		ev(
+			'resumed',
+			{ ref: 'auto-resume', reason: 'process-restart', ...(lostMs === undefined ? {} : { lostMs }) },
+			1_300,
+		),
+	];
+	// 对比面按验收要求来：debt / exec / outcome / why.summary / why.facts（再加 status 与 history）。
+	const projection = (view) => ({
+		status: view.status,
+		exec: view.exec,
+		outcome: view.outcome,
+		debt: view.debt,
+		why: view.why,
+		history: view.history,
+	});
+	const without = projection(fold.foldTask(events(undefined)));
+	for (const [label, lostMs] of [
+		['数字', 420_000],
+		['null', null],
+	]) {
+		const view = fold.foldTask(events(lostMs));
+		assert.deepEqual(projection(view), without, `lostMs=${label} 不该改任何一维投影`);
+		// 审计值只活在事件行里：视图里没有这个字段（否则展示层会拿它当事实）。
+		assert.ok(!('lostMs' in view), `视图里不该出现 lostMs（lostMs=${label}）`);
+	}
+	assert.equal(without.status, 'running');
+	assert.deepEqual(without.why.facts.map((fact) => fact.event), [2], 'resumed 没改哪一维，不进依据行');
+});
+
+await ok('A11 格式层：`lostMs` 收非负数与 null；坏值一律落成 null（绝不 0）；缺省不补字段', () => {
+	const resumed = (extra = {}) =>
+		format.normalizeTaskEvent({ kind: 'resumed', at: 1_300, by: 'system', ref: 'auto-resume', reason: 'process-restart', ...extra });
+	assert.equal(resumed({ lostMs: 420_000 }).lostMs, 420_000, '数字原样读回');
+	assert.equal(resumed({ lostMs: null }).lostMs, null, '`null` = 不知道，要能读回（不是 0）');
+	assert.ok(!('lostMs' in resumed()), '历史行没这个字段就不补（缺省 = 不知道）');
+	for (const bad of [-1, '420000', 'abc', Number.NaN, Number.POSITIVE_INFINITY]) {
+		const got = resumed({ lostMs: bad });
+		assert.equal(got.lostMs, null, `坏值 ${JSON.stringify(bad)} 该落成 null（不知道），实际 ${got.lostMs}`);
+		assert.notEqual(got.lostMs, 0, `坏值 ${JSON.stringify(bad)} 绝不许变成 0（那会声称「没丢」）`);
+	}
+	// 读回一整份日志时字段也得在（不静默丢一行的事实）。
+	const raw = [
+		JSON.stringify({ ...base }),
+		JSON.stringify({ kind: 'started', at: 1_100, by: 'system', sessionId: 's-1' }),
+		JSON.stringify({ kind: 'resumed', at: 1_300, by: 'system', ref: 'auto-resume', reason: 'process-restart', lostMs: null }),
+	].join('\n');
+	const parsed = format.parseTaskEvents(raw);
+	assert.ok(parsed, '一份带 lostMs:null 的日志要能读');
+	assert.equal(parsed.events.at(-1).lostMs, null, 'null 不能被读成 0');
+});
+
 /* ------------------------------ B. store 只追加 ------------------------------ */
 
 const fileOf = (id) => join(tasksDir, `${id}.jsonl`);
@@ -517,6 +574,18 @@ await ok('E1 docs/hub-task-storage.md 在，且映射表与 TASK_SITUATION_SHAPE
 		const row = new RegExp(`\\|\\s*\`?${status}\`?\\s*\\|\\s*\`?${shape.exec}\`?\\s*\\|\\s*\`?${shape.owedBy ?? '—'}\`?\\s*\\|\\s*\`?${shape.outcome ?? '—'}\`?`);
 		assert.match(doc, row, `文档表格里 ${status} 那一行要跟 TASK_SITUATION_SHAPE 一致`);
 	}
+});
+
+await ok('E2 文档写清 `resumed.lostMs`：定义 / 锚点 / 为何不进 facts / 为何未知写 null 而不是 0', () => {
+	const doc = read('docs/hub-task-storage.md');
+	const at = doc.indexOf('### `resumed.lostMs`');
+	assert.ok(at > 0, '文档要有「resumed.lostMs」一节');
+	const section = doc.slice(at, at + 3000);
+	for (const token of ['turnStartedAt', 'turn:start', 'activeMs', 'facts', 'why', '`null`']) {
+		assert.ok(section.includes(token), `文档要提到 \`${token}\``);
+	}
+	assert.ok(section.includes('Number(null) === 0'), '文档要说清「为什么未知写 null 而不是 0」那个坑');
+	assert.ok(section.includes('历史'), '文档要说清历史 `session_lost` 的 reason 保留原样');
 });
 
 /* ------------------------------ G. `patched` 的能力边界 ------------------------------ */
