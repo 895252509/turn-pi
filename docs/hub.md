@@ -47,7 +47,7 @@ interrupted|blocked ──hub_send / resume──▶ running
 
 | 工具 | 谁有 | 说明 |
 |---|---|---|
-| `hub_spawn` | 主脑 | 建任务 + 起班次；可 `fork:{from:'base',...}` 造新岗位；**必须**带 `planId+stepId`（归属类型层必填）；卡忙可 `queue:true` |
+| `hub_spawn` | 主脑 | 建任务 + 起班次；可 `fork:{from:<任意已有卡>,...}`（非 base 出**临时卡**，最后一个任务收尾时记忆合并回父卡并 retired）；**必须**带 `planId+stepId`（归属类型层必填）；卡忙可 `queue:true` |
 | `hub_plan` | 主脑 | 建 / 读 / 显式更新计划；计划状态的唯一写入口 |
 | `hub_send` | 主脑 | 给自己派出的班次发话；忙时默认排队 |
 | `hub_status` | 主脑 | 最近 20 个任务，或单个任务 |
@@ -95,7 +95,8 @@ interrupted|blocked ──hub_send / resume──▶ running
   - **「默认绑第一个同 stage 未决步骤」的推定已删除**：哪怕只有一个候选步也不替你选。
   - 内部委派（`closing` 的 `needs-worker` → `accept.ts` 的 `delegateClosingWorker`）**继承**父任务的 `planId/stepId`，不新建计划；退役前没有归属的老任务才走 `{direct:true}`。
 - **adhoc 计划已退役**：`hub_spawn` 不再自动建计划（`ADHOC_STEP_ID` / `createAdhocPlan` / `adhocReason` 写入路径全删）。老计划里的 `adhoc` / `adhocReason` / `template:'adhoc'` **只读兼容**：读得出来、`hub_plan read` 会标「自动生成（adhoc，已退役写法）」，`E_PLAN_ADHOC_LOCKED` 仍然拒它们加步骤。
-- **单卡恒 1**：同一张卡同时只允许 1 个占槽任务（`occupiesSlot` = running/waiting），`CARD.md` 的 `maxActive` 不再决定上限（只剩 `maxActive=0 = 不可激活` 的语义）。卡忙时默认 `E_LIMIT_AGENT-BUSY`，报文给三条出路：**fork 一张临时卡**（生命周期未实现，见 [`hub-card-fork-merge.md`](./hub-card-fork-merge.md)）/ **`queue:true` 显式排队** / **`hub_roster` 换一张已有卡**。
+- **单卡恒 1**：同一张卡同时只允许 1 个占槽任务（`occupiesSlot` = running/waiting），`CARD.md` 的 `maxActive` 不再决定上限（只剩 `maxActive=0 = 不可激活` 的语义）。卡忙时默认 `E_LIMIT_AGENT-BUSY`，报文给三条出路：**fork 一张临时卡**（已实现，见 [`hub-card-fork-merge.md`](./hub-card-fork-merge.md)）/ **`queue:true` 显式排队** / **`hub_roster` 换一张已有卡**。
+- **临时卡（fork）生命周期**：`fork.from` 可以是任意已有卡（默认 base）。非 base 的 fork 出 `ephemeral` 卡（`forkOf` / `forkTaskId`），**fork 深度限 1**（临时卡不能再 fork → `E_AGENT_FORK_DEPTH`），存活临时卡上限 5（`HUB_LIMITS.maxEphemeral` → `E_AGENT_FORK_LIMIT`）；最后一个任务收尾（`done` 或 `cancelled`，取消标 `partial`）时把记忆 **append** 到父卡 journal（带 `来自 <卡>（<taskId>，工作 N 分钟，<终态>）` 的头），写 `mergedInto` / `mergedAt` / `mergedFrom` 并 `retired`——**只 append，不改父卡 `CARD.md`**，幂等锚点是 `mergedAt`（级联取消会重复走到）。退役卡派活 → `E_AGENT_RETIRED` 并指向父卡；`hub_roster` 里标 `临时（fork of 父卡，N 分钟）` / `retired · 已合并 → 父卡`（retired 不隐藏、排最后）。
 - **「卡忙」和「工作区锁忙」是两件事**：卡忙**始终**检查（不因排队而跳过），报 `E_LIMIT_AGENT-BUSY`；工作区写锁忙是物理约束（fork 也绕不过去），照旧**排队**（`queued` + `pumpSerialWorkspace`），不报错。串行 pump 提队列时**跳过卡忙的排队任务**（否则单卡闸门会被队列绕过），等那张卡空出来再提（卡在别的工作区时由 60 秒心跳兜）。
 - **派活时会注入两样主脑以前只能手抄的东西**：`step.criteria`（验收判据，worker 看不到计划；旧计划里这个列表还叫 `acceptance`，读时自动搬过来）和**现场快照**（base 的 HEAD / 脏文件 / 与 upstream 的左右计数 / 开发树与分支，读不到就省掉那一行）。快照只陈述事实，不替执行者下结论——「能不能 ff」由执行者按实际状态判断。
 - `evidence` 是主脑手写的证据清单；`step.verify` 是可执行的验收判据（`closing.verifyStep` 优先用它）。`develop` / `merge` 步骤判 `acceptance=accepted` 必须带 `evidence` 或 `note`，否则 `E_PLAN_EVIDENCE`。
