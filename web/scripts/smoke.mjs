@@ -1989,6 +1989,7 @@ assert($('#settings-notify-preview') !== null, '通用设置提供试听按钮')
 assert($('#settings-approval-sound')?.checked === true, '审核提示音默认开启');
 assert($('#settings-approval-preview') !== null, '审核提示音提供试听');
 assert($('#settings-compress-reminder') !== null, '通用设置包含压缩提醒百分比');
+assert($('#settings-proxy-port') !== null, '通用设置包含网页代理端口');
 assert($('#settings-compress-reminder').value === '30', '压缩提醒默认 30%');
 $('#settings-approval-sound')?.click();
 await waitFor('关闭审核提示音', () => $('#settings-approval-sound')?.checked === false);
@@ -2334,9 +2335,10 @@ const fileRow = (name) =>
 assert($('.app.no-panel') === null, '桌面端右栏默认可见');
 assert($('#panel') !== null, '右栏挂载');
 assert($('.guide') !== null, '默认显示 Guide，而不是文件树');
-assert($$('.guide-card').length === 2, 'Guide 有文件/检索两个入口');
+assert($$('.guide-card').length === 3, 'Guide 有文件/检索/网页代理三个入口');
 assert(guideCard('文件') !== undefined, 'Guide 卡片标题');
 assert(guideCard('检索') !== undefined, 'Guide 里有检索入口');
+assert(guideCard('网页代理') !== undefined, 'Guide 里有网页代理入口');
 assert($('.guide-icon.guide-icon-files') !== null && $('.guide-icon.files') === null, 'Guide 文件图标不再与文件树 .files 样式冲突');
 assert($('#toggle-panel')?.textContent?.trim() === '', '右栏按钮只显示图标');
 assert($('.panel-tab.panel-tab-guide .panel-tab-close') === null, 'Guide 唯一时没有关闭按钮');

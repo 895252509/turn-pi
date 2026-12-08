@@ -10,6 +10,19 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolveSecretByName } from '../credentials.ts';
 import { raw } from '../files.ts';
+import { proxyOrigin } from './proxy.ts';
+import {
+	normalizeProxyPort,
+	readPreviewProxyConfig,
+	type PreviewProxyConfig,
+} from './proxy-config.ts';
+import { proxyState, rebindProxy } from './proxy-server.ts';
+import {
+	deletePreviewTarget as delTarget,
+	listPreviewTargets,
+	savePreviewTarget,
+	type PreviewTargetInput,
+} from './targets.ts';
 import {
 	dispatchCommand,
 	findPreviewByToken,
@@ -150,7 +163,46 @@ export async function handlePreview(req: IncomingMessage, res: ServerResponse, u
 					...(session.version ? { v: session.version } : {}),
 					pt: session.token,
 				}).toString()}`,
+				// 第二步（URL 代理）：代理源的绝对地址，面板拿它拼 iframe 基址。
+				proxyOrigin: await proxyOrigin(req.headers),
 			});
+		}
+
+		// —— 代理监听端口：设置页读写 ——
+		// 只影响 node 在哪个端口 listen；容器 / 反代把端口发布出去是部署的事。
+		// POST 走 server/index.ts 的统一同源校验（非 GET 都要过 sameOrigin）。
+		if (url.pathname === '/api/preview/proxy-config' && method === 'GET') {
+			const [config, origin] = await Promise.all([readPreviewProxyConfig(), proxyOrigin(req.headers)]);
+			return sendJson(res, 200, { ...proxyState(), origin, configured: config });
+		}
+
+		if (url.pathname === '/api/preview/proxy-config' && method === 'POST') {
+			const body = await readBody(req);
+			const current: PreviewProxyConfig = await readPreviewProxyConfig();
+			const port = normalizeProxyPort(body.port);
+			// 没传 origin 就沿用旧值（设置页目前只改端口，origin 留给反代部署的接口）。
+			const originInput = 'origin' in body ? body.origin : current.origin;
+			const result = await rebindProxy({ port, origin: originInput });
+			const origin = await proxyOrigin(req.headers);
+			if (!result.ok) return sendJson(res, 409, { ok: false, ...result, origin });
+			return sendJson(res, 200, { ok: true, ...result, origin });
+		}
+
+		// —— 代理目标管理：只收用户显式配置，agent 不接触 URL（SSRF 防线）——
+		if (url.pathname === '/api/preview/targets' && method === 'GET') {
+			return sendJson(res, 200, { targets: await listPreviewTargets() });
+		}
+
+		if (url.pathname === '/api/preview/targets' && method === 'POST') {
+			const body = (await readBody(req)) as PreviewTargetInput;
+			const target = await savePreviewTarget(body);
+			return sendJson(res, 200, { target });
+		}
+
+		if (url.pathname === '/api/preview/targets/delete' && method === 'POST') {
+			const body = await readBody(req);
+			const deleted = await delTarget(asString(body.id));
+			return sendJson(res, deleted ? 200 : 404, { ok: deleted });
 		}
 
 		if (method === 'GET' && url.pathname === '/api/preview/list') {

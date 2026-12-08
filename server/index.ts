@@ -58,6 +58,7 @@ import {
 import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
 import { handlePreview } from './preview/routes.ts';
+import { startProxy, stopProxy } from './preview/proxy-server.ts';
 import { setPreviewBroadcaster, findPreviewByToken } from './preview/broker.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
@@ -1892,6 +1893,14 @@ const server = createServer((req, res) => {
 	handler(req, res).catch((error) => json(res, 500, { error: String(error) }));
 });
 
+// 预览代理监听：同 host 不同 port（same-site），iframe 及其子资源照常带 pi_access
+// Cookie，所以鉴权直接复用 tokenValid；页面与主应用不同 origin，彼此隔离。
+// 端口可在「设置 → 通用 → 网页代理」里改（改完立刻重绑，不用重启进程）；
+// PI_PREVIEW_PROXY_PORT=0 仍可在部署层禁用。监听生命周期见 server/preview/proxy-server.ts。
+void startProxy({ host: HOST, appPort: PORT }).catch((error) => {
+	process.stderr.write(`[preview] 网页代理启动失败：${error instanceof Error ? error.message : String(error)}\n`);
+});
+
 server.listen(PORT, HOST, () => {
 	process.stdout.write(`turn-pi listening on http://${HOST}:${PORT}\n`);
 	process.stdout.write(`[web] serving ${WEB_DIR}\n`);
@@ -1921,6 +1930,7 @@ function shutdown() {
 	chats.disposeAll();
 	server.close(() => process.exit(0));
 	server.closeAllConnections?.();
+	stopProxy();
 	setTimeout(() => process.exit(0), 1500).unref();
 }
 

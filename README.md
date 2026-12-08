@@ -84,6 +84,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | `PI_TOOLS` | 启用哪些工具 | `read,grep,find,ls,bash,edit,write,codemode` |
 | `PI_ACCESS_TOKEN` | 固定访问 token（不填则自动生成） | 自动生成 |
 | `PORT` / `HOST` | 监听地址 | `44100` / `0.0.0.0` |
+| `PI_PREVIEW_PROXY_PORT` | 网页代理的独立源端口（同 host 不同 port，代理页面才存得住自己的 Cookie）。也能在「设置 → 通用设置 → 网页代理」里改，改完立刻生效；容器/反代要自己把这个端口发布出去 | `PORT+1`（`44101`） |
 | `PI_RUNTIME_DIR` | 运行态根（凭据、技能库、workspace 注册表、定时任务） | `/runtime` |
 | `PI_SESSION_DIR` | 会话历史 | `/sessions` |
 | `PI_CODE_ROOT` | 本进程所跑代码的 git 仓库根（`/api/health` 的 `code` 从这里读；容器只挂 `server/` 时用它指回宿主仓库） | 自动：`REPO_ROOT` → `cwd` → 它们的上级 3 层 |

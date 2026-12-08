@@ -76,7 +76,7 @@ export function registerPreview(input: {
 		token: randomUUID(),
 		chatId: input.chatId ?? null,
 		sessionId: input.sessionId ?? null,
-		root: input.root || 'workspace',
+		root: input.root ?? 'workspace',
 		path: input.path,
 		...(input.version ? { version: input.version } : {}),
 		createdAt: Date.now(),

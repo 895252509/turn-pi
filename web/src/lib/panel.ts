@@ -30,10 +30,12 @@ export type FileKind =
 	| 'unknown';
 
 export interface PanelTabSpec {
-	kind: 'files' | 'file' | 'guide' | 'search';
+	kind: 'files' | 'file' | 'guide' | 'search' | 'proxy';
 	path?: string;
 	root?: string;
 	line?: number;
+	/** proxy tab 的目标 id（见 server/preview/targets.ts）。 */
+	targetId?: string;
 }
 
 export type DiffTab = {
@@ -55,6 +57,15 @@ export type PanelTab =
 			line?: number;
 			nav: number;
 	  }
+	| {
+			id: `proxy:${string}`;
+			kind: 'proxy';
+			/** 缺省为「选择器」形态：展示目标列表 + 新建表单。 */
+			targetId?: string;
+			/** 目标内的路径（缺省为根）；只影响 iframe 地址，不参与身份去重。 */
+			path?: string;
+			nav: number;
+	  }
 	| DiffTab;
 
 /**
@@ -73,7 +84,7 @@ export interface GuideEntry {
 	id: string;
 	title: string;
 	description?: string;
-	icon: 'files' | 'search';
+	icon: 'files' | 'search' | 'proxy';
 	order: number;
 	badge?: number;
 	multiple?: boolean;
@@ -97,6 +108,14 @@ export const GUIDE_ENTRIES: GuideEntry[] = [
 		order: 15,
 		open: () => ({ kind: 'search' }),
 	},
+	{
+		id: 'proxy',
+		title: '网页代理',
+		description: '把自部署的页面接进预览，可交互、可标定',
+		icon: 'proxy',
+		order: 20,
+		open: () => ({ kind: 'proxy' }),
+	},
 ];
 
 export function guideEntry(id: string): GuideEntry | undefined {
@@ -109,6 +128,12 @@ export function createGuideTab(): PanelTab {
 
 export function fileTabId(root: string, path: string): `file:${string}` {
 	return `file:${root}:${path}`;
+}
+
+/** proxy tab 身份：按目标去重（同一目标重复打开只切 tab）；无目标 = 选择器单例。 */
+export function proxyTabId(targetId?: string): `proxy:${string}` {
+	const clean = String(targetId ?? '').trim();
+	return clean ? `proxy:${clean}` : 'proxy:new';
 }
 
 /** diff tab 身份：来源 + 仓库 + sha/path；同一文件重复打开只切 tab。 */
@@ -147,6 +172,16 @@ export function createPanelTab(spec: PanelTabSpec): PanelTab {
 	if (spec.kind === 'guide') return createGuideTab();
 	if (spec.kind === 'files') return { id: 'files', kind: 'files' };
 	if (spec.kind === 'search') return { id: 'search', kind: 'search' };
+	if (spec.kind === 'proxy') {
+		const targetId = String(spec.targetId ?? '').trim();
+		return {
+			id: proxyTabId(targetId || undefined),
+			kind: 'proxy',
+			...(targetId ? { targetId } : {}),
+			...(spec.path ? { path: spec.path } : {}),
+			nav: 1,
+		};
+	}
 	const root = spec.root || 'workspace';
 	const path = normalizeWorkspacePath(spec.path ?? '') ?? '';
 	return {
@@ -159,9 +194,10 @@ export function createPanelTab(spec: PanelTabSpec): PanelTab {
 	};
 }
 
-/** files 是单例；文件按 root + path 去重 */
+/** files 是单例；文件按 root + path 去重；proxy 按 targetId 去重 */
 export function sameTabKind(tab: PanelTab, spec: PanelTabSpec): boolean {
 	if (tab.kind !== spec.kind) return false;
+	if (tab.kind === 'proxy') return (tab.targetId ?? '') === String(spec.targetId ?? '').trim();
 	if (tab.kind !== 'file') return true;
 	const root = spec.root || 'workspace';
 	const path = normalizeWorkspacePath(spec.path ?? '');
@@ -219,6 +255,17 @@ function validTab(raw: any): PanelTab | null {
 	if (raw.kind === 'guide') return createGuideTab();
 	if (raw.kind === 'files') return { id: 'files', kind: 'files' };
 	if (raw.kind === 'search') return { id: 'search', kind: 'search' };
+	if (raw.kind === 'proxy') {
+		const targetId = typeof raw.targetId === 'string' ? raw.targetId.trim() : '';
+		const path = typeof raw.path === 'string' && raw.path.trim() ? raw.path.trim() : undefined;
+		return {
+			id: proxyTabId(targetId || undefined),
+			kind: 'proxy',
+			...(targetId ? { targetId } : {}),
+			...(path ? { path } : {}),
+			nav: Number.isFinite(Number(raw.nav)) ? Math.max(1, Math.floor(Number(raw.nav))) : 1,
+		};
+	}
 	if (raw.kind === 'file') {
 		const root = typeof raw.root === 'string' && raw.root ? raw.root : 'workspace';
 		const path = normalizeWorkspacePath(typeof raw.path === 'string' ? raw.path : '');

@@ -900,6 +900,12 @@ export interface ChatStore {
 	noteChars: (count: number) => void;
 	showToast: (text: string, options?: ToastOptions) => void;
 	dismissToast: () => void;
+	/**
+	 * 网页代理端口变更计数：+1 后所有已打开的代理预览会重新注册，
+	 * iframe 换成新 origin（设置页保存端口后调它，不用手动刷新）。
+	 */
+	proxyEpoch: number;
+	bumpProxyEpoch: () => void;
 	toggleNotify: () => Promise<void>;
 	setNotifySound: (sound: boolean) => void;
 	previewNotifySound: () => void;
@@ -921,6 +927,8 @@ export interface ChatStore {
 	togglePanel: () => void;
 	openGuide: () => void;
 	openGuideEntry: (id: string) => void;
+	/** 代理预览：从选择器 tab 进入某个目标（无代理 tab 时新建）。 */
+	openProxyTarget: (targetId: string, path?: string) => void;
 	openFile: (path: string, options?: { root?: string; line?: number }) => void;
 	/** 按 pi-resource:// 地址打开右栏文件；跨会话时先走 /api/files/resolve */
 	openAddress: (address: string) => Promise<void>;
@@ -2294,6 +2302,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 		set({ tps: Math.max(1, Math.round(tpsChars / 4 / seconds)) });
 	},
 
+	proxyEpoch: 0,
+	bumpProxyEpoch: () => set((state) => ({ proxyEpoch: state.proxyEpoch + 1 })),
+
 	showToast: (text, options = {}) => {
 		const timeout = options.timeout ?? (options.actionLabel ? TOAST_ACTION_MS : TOAST_PLAIN_MS);
 		const placement = options.placement ?? (options.actionLabel ? 'top' : 'bottom');
@@ -2486,6 +2497,24 @@ export const useStore = create<ChatStore>((set, get) => ({
 		if (guideIndex >= 0) tabs[guideIndex] = tab;
 		else tabs.push(tab);
 		set({ panelVisible: true, panelTabs: tabs, activeTabId: tab.id });
+	},
+
+	openProxyTarget: (targetId, path) => {
+		const clean = String(targetId ?? '').trim();
+		if (!clean) return;
+		const spec = { kind: 'proxy', targetId: clean, ...(path ? { path } : {}) } as const;
+		const tabs = [...get().panelTabs];
+		const existingIndex = tabs.findIndex((tab) => sameTabKind(tab, spec));
+		if (existingIndex >= 0) {
+			set({ panelVisible: true, activeTabId: tabs[existingIndex].id });
+			return;
+		}
+		const target = createPanelTab(spec);
+		// 从选择器（或任意代理 tab）进入目标：替换第一个代理 tab，保持 tab 条不膨胀。
+		const pickerIndex = tabs.findIndex((tab) => tab.kind === 'proxy');
+		if (pickerIndex >= 0) tabs[pickerIndex] = target;
+		else tabs.push(target);
+		set({ panelVisible: true, panelTabs: tabs, activeTabId: target.id });
 	},
 
 	openFile: (path, options = {}) => {
