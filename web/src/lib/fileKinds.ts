@@ -3,6 +3,7 @@
 import type { FileKind } from './types';
 
 const MARKDOWN = new Set(['md', 'markdown']);
+const HTML = new Set(['html', 'htm']);
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif']);
 const TEXT = new Set([
 	'txt',
@@ -45,8 +46,6 @@ const TEXT = new Set([
 	'r',
 	'swift',
 	'xml',
-	'html',
-	'htm',
 	'css',
 	'scss',
 	'less',
@@ -64,6 +63,7 @@ export function extensionOf(name: string): string {
 export function kindFromName(name: string): FileKind {
 	const ext = extensionOf(name);
 	if (MARKDOWN.has(ext)) return 'markdown';
+	if (HTML.has(ext)) return 'html';
 	if (ext === 'svg') return 'svg';
 	if (IMAGE.has(ext)) return 'image';
 	if (ext === 'pdf') return 'pdf';
@@ -72,7 +72,7 @@ export function kindFromName(name: string): FileKind {
 }
 
 export function isTextLike(kind: FileKind): boolean {
-	return kind === 'markdown' || kind === 'text' || kind === 'svg' || kind === 'unknown';
+	return kind === 'markdown' || kind === 'text' || kind === 'html' || kind === 'svg' || kind === 'unknown';
 }
 
 export function formatBytes(size: number): string {

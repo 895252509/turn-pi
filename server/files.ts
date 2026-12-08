@@ -6,13 +6,16 @@
  */
 
 import { createReadStream } from 'node:fs';
-import { open, readdir, realpath, stat } from 'node:fs/promises';
+import { open, readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { getWorkspace, listWorkspaces } from './workspaces.ts';
 import { listWorktrees } from './worktrees.ts';
 import { parseFileRef, resolveFileRefTarget } from './file-ref.ts';
 import { sessionCwd } from './session-lookup.ts';
+import { RAW_HTML_CSP, buildPreviewCsp, buildPreviewHtml, requestOrigin } from './preview/render.ts';
+import { findPreviewByToken } from './preview/broker.ts';
 
 function positiveInt(name: string, fallback: number): number {
 	const value = Number(process.env[name]);
@@ -24,7 +27,7 @@ const MAX_TEXT_LINES = positiveInt('PI_FILE_MAX_TEXT_LINES', 20_000);
 const MAX_ENTRIES = positiveInt('PI_FILE_MAX_ENTRIES', 2000);
 const MAX_RAW_BYTES = positiveInt('PI_FILE_MAX_RAW_BYTES', 64 * 1024 * 1024);
 
-type FileKind = 'markdown' | 'text' | 'image' | 'svg' | 'pdf' | 'binary' | 'unknown';
+type FileKind = 'markdown' | 'text' | 'html' | 'image' | 'svg' | 'pdf' | 'binary' | 'unknown';
 type EntryType = 'directory' | 'file' | 'other';
 
 interface FileEntry {
@@ -36,11 +39,12 @@ interface FileEntry {
 
 const MARKDOWN = new Set(['md', 'markdown']);
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif']);
+const HTML = new Set(['html', 'htm']);
 const TEXT = new Set([
 	'txt', 'log', 'json', 'jsonl', 'yml', 'yaml', 'toml', 'ini', 'conf', 'env',
 	'sh', 'bash', 'zsh', 'py', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'vue',
 	'svelte', 'sql', 'java', 'kt', 'kts', 'go', 'rs', 'c', 'h', 'cc', 'cpp',
-	'hpp', 'cs', 'php', 'rb', 'lua', 'r', 'swift', 'xml', 'html', 'htm', 'css',
+	'hpp', 'cs', 'php', 'rb', 'lua', 'r', 'swift', 'xml', 'css',
 	'scss', 'less', 'csv', 'tsv',
 ]);
 const BINARY = new Set([
@@ -58,6 +62,17 @@ const IMAGE_MIME: Record<string, string> = {
 	'.bmp': 'image/bmp',
 	'.ico': 'image/x-icon',
 	'.avif': 'image/avif',
+};
+
+/**
+ * Web 资源的标准 MIME：预览页面里 <link rel=stylesheet> 和 ES module 都会校验
+ * 内容类型，text/plain 会被浏览器拒绝应用，所以这几个必须按真实类型下发。
+ * 只影响 content-type；下载/源码预览路径不变。
+ */
+const ASSET_MIME: Record<string, string> = {
+	'.css': 'text/css; charset=utf-8',
+	'.js': 'text/javascript; charset=utf-8',
+	'.mjs': 'text/javascript; charset=utf-8',
 };
 
 class FilesError extends Error {
@@ -293,6 +308,7 @@ function extension(name: string): string {
 function kindOf(name: string): FileKind {
 	const ext = extension(name);
 	if (MARKDOWN.has(ext)) return 'markdown';
+	if (HTML.has(ext)) return 'html';
 	if (ext === 'svg') return 'svg';
 	if (IMAGE.has(ext)) return 'image';
 	if (ext === 'pdf') return 'pdf';
@@ -489,10 +505,12 @@ function parseRange(header: string | undefined, size: number): ByteRange | null 
 
 function contentType(name: string, kind: FileKind): string {
 	const ext = extname(name).toLowerCase();
+	if (ASSET_MIME[ext]) return ASSET_MIME[ext];
 	if (kind === 'pdf') return 'application/pdf';
 	if (kind === 'svg') return 'image/svg+xml';
 	if (kind === 'image') return IMAGE_MIME[ext] ?? 'application/octet-stream';
 	if (kind === 'markdown' || kind === 'text') return 'text/plain; charset=utf-8';
+	if (kind === 'html') return 'text/html; charset=utf-8';
 	return 'application/octet-stream';
 }
 
@@ -505,7 +523,7 @@ function contentDisposition(name: string, attachment: boolean): string {
 	return `${attachment ? 'attachment' : 'inline'}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
-async function raw(req: IncomingMessage, res: ServerResponse, url: URL) {
+export async function raw(req: IncomingMessage, res: ServerResponse, url: URL) {
 	const info = await fileStat(url);
 	if (info.size > MAX_RAW_BYTES)
 		throw new FilesError(413, 'files/too-large', '文件过大，无法直接读取');
@@ -541,6 +559,10 @@ async function raw(req: IncomingMessage, res: ServerResponse, url: URL) {
 		headers['content-security-policy'] =
 			"default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none'";
 	}
+	if (info.kind === 'html') {
+		// 新窗口直开只给静态查看；能跑脚本的只有面板里那个沙箱 iframe（render 端点）。
+		headers['content-security-policy'] = RAW_HTML_CSP;
+	}
 
 	const status = range ? 206 : 200;
 	const start = range?.start ?? 0;
@@ -562,11 +584,90 @@ async function raw(req: IncomingMessage, res: ServerResponse, url: URL) {
 	}).pipe(res);
 }
 
+/**
+ * 路径式 raw：/api/files/raw/<rootId>/<path…>，给渲染页面的相对资源寻址用
+ * （query 形态的 URL 解析不了相对引用）。校验全部复用现有 resolvePath：
+ * root 解析、`..` 拒绝、realpath containment 都是同一套。
+ */
+async function rawByPath(req: IncomingMessage, res: ServerResponse, url: URL) {
+	const segments = url.pathname.slice('/api/files/raw/'.length).split('/').filter(Boolean);
+	if (!segments.length) throw badRequest('缺少 path');
+	const [rootId, ...rest] = segments;
+	const path = rest.map((segment) => {
+		try {
+			return decodeURIComponent(segment);
+		} catch {
+			throw badRequest('路径段编码不合法');
+		}
+	});
+	const synthetic = new URL('http://local/api/files/raw');
+	synthetic.searchParams.set('root', decodeURIComponent(rootId));
+	synthetic.searchParams.set('path', path.join('/'));
+	return raw(req, res, synthetic);
+}
+
+/**
+ * 渲染端点：读 HTML 文本、注入 bridge/base、按 text/html 下发。
+ * 与 readText 的差异：不做行截断（渲染要完整文档），只限字节上限。
+ */
+async function render(req: IncomingMessage, res: ServerResponse, url: URL) {
+	const info = await fileStat(url);
+	if (info.kind !== 'html') throw new FilesError(415, 'files/not-html', '不是 HTML 文件，无法渲染预览');
+	if (info.size > MAX_TEXT_BYTES)
+		throw new FilesError(413, 'files/too-large', '文件过大，无法渲染预览');
+
+	const version = `"${info.version}"`;
+	if (req.headers['if-none-match'] === version) {
+		res.writeHead(304, { etag: version, 'cache-control': 'no-store' });
+		res.end();
+		return;
+	}
+
+	let buffer = await readFile(info.real);
+	if (buffer.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) buffer = buffer.subarray(3);
+	const text = decodeTextBuffer(buffer, false).replace(/^\uFEFF/, '');
+	// pt：面板先通过 /api/preview/register 拿到的令牌，渲染时原样注入 meta，
+	// broker 才能用同一令牌校验命令与结果回传。不合法直接拒绝，避免静默降级。
+	const pt = url.searchParams.get('pt') ?? '';
+	const registered = pt ? findPreviewByToken(pt) : undefined;
+	if (pt && !registered) throw new FilesError(400, 'files/bad-request', '预览令牌无效或已过期');
+	const token = registered?.token ?? randomUUID();
+	const html = buildPreviewHtml(text, { rootId: info.root, rel: info.path, token });
+	const body = Buffer.from(html, 'utf8');
+
+	if (req.method === 'HEAD') {
+		res.writeHead(200, {
+			'content-type': 'text/html; charset=utf-8',
+			'content-length': body.length,
+			'cache-control': 'no-store',
+			etag: version,
+			'content-security-policy': buildPreviewCsp(requestOrigin(req.headers)),
+			'x-content-type-options': 'nosniff',
+		});
+		res.end();
+		return;
+	}
+	res.writeHead(200, {
+		'content-type': 'text/html; charset=utf-8',
+		'content-length': body.length,
+		'cache-control': 'no-store',
+		etag: version,
+		'content-security-policy': buildPreviewCsp(requestOrigin(req.headers)),
+		'x-content-type-options': 'nosniff',
+	});
+	res.end(body);
+}
+
 export async function handleFiles(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
 	try {
+		const method = req.method ?? 'GET';
+		if (url.pathname.startsWith('/api/files/raw/')) {
+			if (method !== 'GET' && method !== 'HEAD')
+				throw new FilesError(405, 'files/method-not-allowed', '只支持 GET/HEAD');
+			return await rawByPath(req, res, url);
+		}
 		const endpoint = url.pathname.slice('/api/files/'.length);
 		if (!endpoint || endpoint.includes('/')) throw badRequest('未知文件接口');
-		const method = req.method ?? 'GET';
 
 		if (endpoint === 'roots') {
 			if (method !== 'GET') throw new FilesError(405, 'files/method-not-allowed', '只支持 GET');
@@ -617,6 +718,11 @@ export async function handleFiles(req: IncomingMessage, res: ServerResponse, url
 		}
 		if (endpoint === 'read') return sendJson(res, 200, await readText(url));
 		if (endpoint === 'raw') return await raw(req, res, url);
+		if (endpoint === 'render') {
+			if (method !== 'GET' && method !== 'HEAD')
+				throw new FilesError(405, 'files/method-not-allowed', '只支持 GET/HEAD');
+			return await render(req, res, url);
+		}
 		throw badRequest('未知文件接口');
 	} catch (error) {
 		sendError(res, error);

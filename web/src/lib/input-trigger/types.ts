@@ -117,5 +117,22 @@ export interface FileReference {
 	symbol?: string;
 }
 
+/** 一条预览页标定引用：用户在右侧 HTML 预览里点选的元素 + 评语。 */
+export interface WebMarkReference {
+	kind: 'web-mark';
+	/** 文件 API 的 root id，标定对象是文件预览时才有；代理页面（第二步）留空字符串。 */
+	root: string;
+	/** root 内相对路径 / 页面标识 */
+	path: string;
+	/** 元素的稳定选择器 */
+	selector: string;
+	/** outerHTML 摘要（截断） */
+	html?: string;
+	/** 可见文本摘要 */
+	text?: string;
+	/** 用户评语 */
+	note?: string;
+}
+
 /** 浏览器通过 @ 引用提交的稳定结构。 */
-export type PromptReference = SessionReference | FileReference;
+export type PromptReference = SessionReference | FileReference | WebMarkReference;

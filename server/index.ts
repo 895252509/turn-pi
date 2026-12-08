@@ -57,6 +57,8 @@ import {
 } from './auth.ts';
 import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
+import { handlePreview } from './preview/routes.ts';
+import { setPreviewBroadcaster, findPreviewByToken } from './preview/broker.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
 import {
@@ -279,6 +281,9 @@ function broadcast(sessionId: string, event: string, data: unknown) {
 	for (const client of clients.get(sessionId) ?? []) send(client, event, data);
 }
 
+// broker 把 agent 工具的命令经会话事件流送进浏览器（preview_command）。
+setPreviewBroadcaster(broadcast);
+
 async function serveStatic(res: ServerResponse, urlPath: string) {
 	const relative = normalize(urlPath === '/' ? '/index.html' : urlPath).replace(/^(\.\.[/\\])+/, '');
 	const file = join(WEB_DIR, relative);
@@ -373,8 +378,23 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			}
 		}
 
+		// 预览能力 URL：bridge 脚本（?pt=）与 /preview/<pt>/ 资产带预览 token，
+		// 免 Cookie 鉴权——沙箱不透明源 iframe 的子资源请求被浏览器记为 cross-site，
+		// Lax Cookie 不会带上；token 是不可猜 UUID，释放预览即失效。
+		// token 无效时照常走下面的 Cookie 鉴权，不另开口子。
+		const previewCapabilityPath = path.startsWith('/preview/') || path === '/api/preview/bridge.js';
+		let capabilityToken = path === '/api/preview/bridge.js' ? (url.searchParams.get('pt') ?? '') : '';
+		if (path.startsWith('/preview/')) {
+			try {
+				capabilityToken = decodeURIComponent(path.slice('/preview/'.length).split('/')[0] ?? '');
+			} catch {
+				capabilityToken = '';
+			}
+		}
+		const previewCapability = Boolean(capabilityToken) && Boolean(findPreviewByToken(capabilityToken));
+
 		// 访问控制：bootstrap token → Cookie；health 与代理已在上方处理。
-		if (authRequiredPath(path)) {
+		if (authRequiredPath(path) && !previewCapability) {
 			const queryToken = url.searchParams.get('token') ?? '';
 			if (queryToken && !tooManyAttempts(req) && tokenValid(queryToken)) {
 				setAccessCookie(res);
@@ -735,6 +755,10 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		// 只读工作区文件 API；必须在静态文件兜底之前。
 		if (path.startsWith('/api/files/')) return handleFiles(req, res, url);
+		// 预览 bridge 脚本与（后续的）预览会话通道；同样在静态文件兕底之前。
+		if (path.startsWith('/api/preview/')) return handlePreview(req, res, url);
+		// 预览能力资产通道（/preview/<pt>/…）；handler 内部会再验一次 token。
+		if (path.startsWith('/preview/')) return handlePreview(req, res, url);
 		// Git 面板：仓库清单 + 只读状态；同样必须在静态文件兜底之前。
 		if (path.startsWith('/api/git/')) return handleGit(req, res, url);
 
@@ -995,6 +1019,31 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 							...(start !== undefined ? { line: start } : {}),
 							...(end !== undefined ? { endLine: end } : {}),
 							...(symbol ? { symbol } : {}),
+						}];
+					}
+					if (
+						ref?.kind === 'web-mark' &&
+						typeof ref.root === 'string' &&
+						/^[A-Za-z0-9._-]*$/.test(ref.root) &&
+						typeof ref.path === 'string' &&
+						ref.path.trim() &&
+						!ref.path.includes('\0') &&
+						typeof ref.selector === 'string' &&
+						ref.selector.trim()
+					) {
+						const clip = (value: unknown, max: number) =>
+							typeof value === 'string' && value.trim() ? { value: value.replace(/\s+/gu, ' ').trim().slice(0, max) } : {};
+						const html = clip(ref.html, 400);
+						const text = clip(ref.text, 200);
+						const note = clip(ref.note, 500);
+						return [{
+							kind: 'web-mark' as const,
+							root: String(ref.root),
+							path: String(ref.path).slice(0, 1024),
+							selector: String(ref.selector).trim().slice(0, 300),
+							...(html.value ? { html: html.value } : {}),
+							...(text.value ? { text: text.value } : {}),
+							...(note.value ? { note: note.value } : {}),
 						}];
 					}
 					return [];

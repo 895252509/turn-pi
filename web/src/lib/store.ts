@@ -57,6 +57,7 @@ import {
 } from './git';
 import { loadRailExpanded, saveRailExpanded } from './rail';
 import { parseFileRef } from './fileRef';
+import { emitPreviewCommand } from './preview/commands';
 import { getFileRoots } from './files';
 import { rememberTurnPatches } from './turnEdits';
 import type {
@@ -2841,6 +2842,12 @@ export const useStore = create<ChatStore>((set, get) => ({
 				};
 			});
 			if (Number.isFinite(request.expiresAt)) scheduleCredentialExpiry(request);
+		});
+
+		// 预览 bridge 命令：不碰会话状态，直接分发给 bridge-client。
+		es.addEventListener('preview_command', (event) => {
+			if (!mine()) return;
+			emitPreviewCommand(parseFrame((event as MessageEvent).data) ?? {});
 		});
 
 		// 搜索来源：只累积当前会话的，倒序展示；上限防长会话把内存堆满。

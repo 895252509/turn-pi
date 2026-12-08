@@ -90,6 +90,7 @@ export interface TurnFiles {
 export type FileKind =
 	| 'markdown'
 	| 'text'
+	| 'html'
 	| 'image'
 	| 'svg'
 	| 'pdf'

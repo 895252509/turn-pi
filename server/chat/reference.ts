@@ -31,7 +31,18 @@ export interface FilePromptReference {
 	symbol?: string;
 }
 
-export type PromptReference = SessionPromptReference | FilePromptReference;
+/** 用户在右侧 HTML 预览里标定的页面元素；标定本身就是材料，不需要再去读文件。 */
+export interface WebMarkPromptReference {
+	kind: 'web-mark';
+	root: string;
+	path: string;
+	selector: string;
+	html?: string;
+	text?: string;
+	note?: string;
+}
+
+export type PromptReference = SessionPromptReference | FilePromptReference | WebMarkPromptReference;
 
 /** 引用上下文硬顶：20k token。按“1 字符 ≤ 1 token”的保守上界换算成字符预算。 */
 export const MAX_REFERENCE_CONTEXT_TOKENS = 20_000;
@@ -318,6 +329,24 @@ async function fileReferenceBlock(ref: FilePromptReference): Promise<string> {
 	].join('\n');
 }
 
+/** 标定引用的展开：页面身份 + 选择器 + HTML 摘要 + 评语。 */
+function webMarkReferenceBlock(ref: WebMarkPromptReference): string {
+	const selector = String(ref.selector ?? '').slice(0, 300);
+	const html = String(ref.html ?? '').replace(/\s+/gu, ' ').trim().slice(0, 400);
+	const text = String(ref.text ?? '').replace(/\s+/gu, ' ').trim().slice(0, 200);
+	const note = String(ref.note ?? '').trim().slice(0, 500);
+	return [
+		'[页面标定]',
+		`页面: ${ref.root}:${ref.path}`,
+		`元素: ${selector}`,
+		...(text ? [`可见文本: ${text}`] : []),
+		...(html ? [`HTML: ${html}`] : []),
+		...(note ? [`用户评语: ${note}`] : []),
+		'（用户在预览页面里点选的元素；可用 browser_snapshot / browser_click 等工具查看与操作同一页面）',
+		'[/页面标定]',
+	].join('\n');
+}
+
 /**
  * 一次发送的完整引用上下文：会话 + 文件共用同一个 20k 字符预算。
  * 文件读不到时生成一段“无法读取”的说明，不让一条过期引用阻断整个发送。
@@ -337,7 +366,9 @@ export async function buildReferenceContext(
 		const key =
 			ref.kind === 'session'
 				? `session\0${ref.id}\0${ref.turn ?? 0}`
-				: `file\0${ref.root}\0${ref.path}\0${ref.line ?? 0}\0${ref.endLine ?? 0}`;
+				: ref.kind === 'web-mark'
+					? `web-mark\0${ref.path}\0${ref.selector}`
+					: `file\0${ref.root}\0${ref.path}\0${ref.line ?? 0}\0${ref.endLine ?? 0}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
 		if (ref.kind === 'session') {
@@ -347,7 +378,9 @@ export async function buildReferenceContext(
 		const block =
 			ref.kind === 'session'
 				? await sessionReferenceBlock(ref, currentSessionId)
-				: await fileReferenceBlock(ref);
+				: ref.kind === 'web-mark'
+					? webMarkReferenceBlock(ref)
+					: await fileReferenceBlock(ref);
 		if (block.length <= remaining) {
 			parts.push(block);
 			remaining -= block.length + 2;

@@ -13,4 +13,10 @@ export {
 	parseFileReferences,
 	parseReferences,
 } from './file';
-export type { FileReference, PromptReference, SessionReference } from '@/lib/input-trigger/types';
+export {
+	formatWebMarkReference,
+	MAX_WEB_MARK_REFERENCES,
+	parseWebMarkReferences,
+	webMarkReferenceLabel,
+} from './webmark';
+export type { FileReference, PromptReference, SessionReference, WebMarkReference } from '@/lib/input-trigger/types';

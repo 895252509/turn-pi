@@ -1,0 +1,287 @@
+/**
+ * HTML 预览 + bridge 的浏览器验证（需要先启动 server，并有 chromium 或一个可连的 CDP 端点）。
+ *
+ *   npx playwright-core install chromium
+ *   npm run build:web && npm start
+ *   BASE_URL=http://127.0.0.1:44100 npm run smoke:preview
+ *   BASE_URL=http://127.0.0.1:44100 TOKEN=xxx npm run smoke:preview
+ *
+ * 前置数据：/tmp/preview-test/form.html + form.css（脚本自己写，root id = tmp）。
+ *
+ * 断言链（对应实施计划任务 2–7 的验收）：
+ *   1. 面板打开 HTML 文件 → iframe 渲染，相对 css 生效（路径式 raw + <base>）；
+ *   2. 沙箱：iframe 内访问 parent.document 必须抛错；
+ *   3. server → SSE → bridge-client → iframe → bridge → POST 全链路：dispatch ping 得 pong；
+ *   4. snapshot 列出可交互元素；click 触发页面计数；fill 写入受控输入；
+ *   5. 标定：点「标定」→ 页面里点元素 → 评语 → 插入 web-mark token 到输入框；
+ *   6. token 语法可被前端 parseReferences 解析（同构校验：用 Node 复刻正则解码）。
+ */
+import { chromium } from 'playwright-core';
+import { mkdir, writeFile } from 'node:fs/promises';
+
+const BASE = process.env.BASE_URL ?? 'http://127.0.0.1:44100';
+const TOKEN = process.env.TOKEN ?? '';
+const ENTRY = TOKEN ? `/?token=${encodeURIComponent(TOKEN)}` : '/';
+const CDP_URL = process.env.CDP_URL ?? '';
+const FIXTURE_DIR = '/tmp/preview-test';
+
+const failures = [];
+let passed = 0;
+const check = (condition, message) => {
+	if (condition) {
+		passed += 1;
+		console.log('ok  :', message);
+	} else {
+		failures.push(message);
+		console.error('FAIL:', message);
+	}
+};
+
+const launchHint = (error) => {
+	const text = String(error);
+	if (/Executable doesn't exist|ENOENT|not found|browserType.launch/i.test(text))
+		return '本机没有 chromium 可执行文件：npx playwright-core install chromium（或用 CDP_URL 连一个已经开着的 Chrome）';
+	return text;
+};
+
+async function writeFixtures() {
+	await mkdir(FIXTURE_DIR, { recursive: true });
+	await writeFile(
+		`${FIXTURE_DIR}/form.css`,
+		'body { background-color: rgb(1, 2, 3); }\n#count-btn { border: 4px solid rgb(250, 0, 0); }\n',
+		'utf8',
+	);
+	await writeFile(
+		`${FIXTURE_DIR}/form.html`,
+		`<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>preview smoke</title><link rel="stylesheet" href="form.css"></head>
+<body>
+<h1 id="title">smoke</h1>
+<button id="count-btn" type="button">0</button>
+<input id="text-input" type="text" value="">
+<input id="pw" type="password">
+<select id="pick"><option value="a">A</option><option value="b">B</option></select>
+<script>
+let n = 0;
+document.getElementById('count-btn').addEventListener('click', () => {
+	n += 1;
+	document.getElementById('count-btn').textContent = String(n);
+});
+<\/script>
+</body>
+</html>`,
+		'utf8',
+	);
+}
+
+/** 与 web/src/lib/references/webmark.ts 的 TOKEN 同构：验证 token 真的可解析。 */
+function parseWebMarkTokenLocally(text) {
+	const TOKEN = /@\[((?:\\.|[^\]])*)\]\(web-mark:([^()\s]+)\)/gu;
+	for (const match of text.matchAll(TOKEN)) {
+		try {
+			const payload = JSON.parse(decodeURIComponent(match[2]));
+			if (payload && payload.selector && payload.path) return payload;
+		} catch {
+			/* 继续找 */
+		}
+	}
+	return null;
+}
+
+async function main() {
+	await writeFixtures();
+
+	const browser = CDP_URL
+		? await chromium.connectOverCDP(CDP_URL)
+		: await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
+	const ownsBrowser = Boolean(CDP_URL);
+	try {
+		const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+		const page = await context.newPage();
+		const api = context.request;
+
+		if (TOKEN) {
+			const boot = await api.get(`${BASE}${ENTRY}`);
+			check(boot.ok() || boot.status() === 302, `访问令牌引导（${boot.status()}）`);
+		}
+
+		// 面板状态直接种进 localStorage：右栏打开 tmp/preview-test/form.html。
+		await page.goto(`${BASE}${ENTRY}`, { waitUntil: 'domcontentloaded' });
+		await page.evaluate(() => {
+			localStorage.setItem(
+				'turnpi-panel-v1',
+				JSON.stringify({
+					visible: true,
+					width: 520,
+					activeTabId: '',
+					tabs: [{ kind: 'file', root: 'tmp', path: 'preview-test/form.html' }],
+				}),
+			);
+		});
+		await page.reload({ waitUntil: 'networkidle' });
+
+		// —— 1. 渲染 + 相对资源 ——
+		const frame = page.frameLocator('iframe.preview-html-frame');
+		await frame.locator('#title').waitFor({ state: 'visible', timeout: 10_000 });
+		check(true, 'iframe 渲染出测试页面');
+		const buttonBorder = await frame
+			.locator('#count-btn')
+			.evaluate((element) => getComputedStyle(element).borderTopWidth);
+		check(buttonBorder === '4px', `相对 css 生效（border=${buttonBorder}，来自 form.css）`);
+
+		// —— 2. 沙箱边界 ——
+		const previewFrame = () => page.frames().find((item) => item.url().includes('/api/files/render'));
+		let sandboxBlocked = false;
+		try {
+			const probe = await previewFrame()?.evaluate(() => {
+				try {
+					return Boolean(window.parent.document);
+				} catch {
+					return 'blocked';
+				}
+			});
+			sandboxBlocked = probe === 'blocked';
+		} catch {
+			sandboxBlocked = true;
+		}
+		check(sandboxBlocked, 'iframe 内访问 parent.document 被同源策略拒绝');
+
+		// —— 3. 全链路 ping/pong ——
+		const listResponse = await api.get(`${BASE}/api/preview/list`);
+		const listBody = await listResponse.json();
+		// 取最新一条：历史运行可能留下未释放的旧会话，dispatch 必须打到活的 iframe。
+		const preview = (listBody.previews ?? [])
+			.filter((item) => item.root === 'tmp' && item.path === 'preview-test/form.html')
+			.at(-1);
+		check(Boolean(preview), '面板注册了预览会话（/api/preview/list 可见）');
+		if (!preview) throw new Error('没有预览会话，后面的链路断言没法跑');
+
+		const ping = await api.post(`${BASE}/api/preview/dispatch`, {
+			data: JSON.stringify({ previewId: preview.id, command: 'ping' }),
+			headers: { 'content-type': 'application/json' },
+		});
+		const pingBody = await ping.json();
+		check(pingBody.ok === true && pingBody.result === 'pong', `server ⇄ 浏览器命令回环（ping → ${pingBody.result}）`);
+
+		// —— 4. snapshot / click / fill ——
+		const snapshot = await api.post(`${BASE}/api/preview/dispatch`, {
+			data: JSON.stringify({ previewId: preview.id, command: 'snapshot', payload: {} }),
+			headers: { 'content-type': 'application/json' },
+		});
+		const snapshotBody = await snapshot.json();
+		const selectors = (snapshotBody.result?.elements ?? []).map((item) => item.selector);
+		check(
+			selectors.includes('#count-btn') && selectors.includes('#text-input') && selectors.includes('#pick'),
+			`snapshot 列出可交互元素（${selectors.length} 个）`,
+		);
+		check(
+			(snapshotBody.result?.elements ?? []).some(
+				(item) => item.selector === '#pw' && item.type === 'password' && item.value === undefined,
+			),
+			'password 字段的值不回传',
+		);
+
+		await api.post(`${BASE}/api/preview/dispatch`, {
+			data: JSON.stringify({ previewId: preview.id, command: 'click', payload: { selector: '#count-btn' } }),
+			headers: { 'content-type': 'application/json' },
+		});
+		const countText = await frame.locator('#count-btn').textContent();
+		check(countText?.trim() === '1', `browser_click 触发页面逻辑（计数=${countText?.trim()}）`);
+
+		await api.post(`${BASE}/api/preview/dispatch`, {
+			data: JSON.stringify({ previewId: preview.id, command: 'fill', payload: { selector: '#text-input', value: '你好 bridge' } }),
+			headers: { 'content-type': 'application/json' },
+		});
+		const inputValue = await frame.locator('#text-input').inputValue();
+		check(inputValue === '你好 bridge', `browser_fill 写入输入框（值=${inputValue}）`);
+
+		await api.post(`${BASE}/api/preview/dispatch`, {
+			data: JSON.stringify({ previewId: preview.id, command: 'fill', payload: { selector: '#pick', value: 'b' } }),
+			headers: { 'content-type': 'application/json' },
+		});
+		const pickValue = await frame.locator('#pick').inputValue();
+		check(pickValue === 'b', `browser_fill 支持 select（值=${pickValue}）`);
+
+		// —— 5. 标定 → web-mark token 进输入框 ——
+		await page.locator('.preview-mark-btn').click();
+		await frame.locator('#title').click();
+		await page.locator('.preview-mark-panel').waitFor({ state: 'visible', timeout: 5_000 });
+		check(true, '标定拾取：点选页面元素后出现评语面板');
+		await page.locator('.preview-mark-panel textarea').fill('这个标题文案要改');
+		await page.locator('.preview-mark-panel button', { hasText: '插入引用' }).click();
+		const draft = await page.locator('#input').inputValue();
+		const parsed = parseWebMarkTokenLocally(draft);
+		check(Boolean(parsed), '标定 token 进入输入框且语法可解析');
+		check(
+			parsed?.selector === '#title' && parsed.note === '这个标题文案要改' && parsed.path === 'preview-test/form.html',
+			`token 载荷完整（selector=${parsed?.selector}）`,
+		);
+
+		// —— 5b. fill_secret：凭据明文不经命令通道（SSE 会被 redact），由面板取密后直接入页 ——
+		const SECRET = 's3cret-preview-pass';
+		const saved = await api.post(`${BASE}/api/credentials`, {
+			data: JSON.stringify({
+				name: 'smoke-preview-secret',
+				kind: 'basic',
+				tier: 'scoped',
+				baseUrl: 'http://127.0.0.1:9/',
+				scopes: ['GET'],
+				allowedHosts: ['127.0.0.1'],
+				secret: SECRET,
+			}),
+			headers: { 'content-type': 'application/json' },
+		});
+		check(saved.ok(), `预置测试凭据（${saved.status()}）`);
+		const savedBody = saved.ok() ? await saved.json() : { credentials: [] };
+		const credentialId = (savedBody.credentials ?? []).find(
+			(item) => item.name === 'smoke-preview-secret',
+		)?.id;
+		const secretDispatch = await api.post(`${BASE}/api/preview/dispatch`, {
+			data: JSON.stringify({
+				previewId: preview.id,
+				command: 'fill_secret',
+				payload: { selector: '#pw', credential: 'smoke-preview-secret' },
+			}),
+			headers: { 'content-type': 'application/json' },
+		});
+		const secretBody = await secretDispatch.json();
+		const pwValue = await frame.locator('#pw').inputValue();
+		check(pwValue === SECRET, 'fill_secret 把凭据写进了 password 输入框');
+		check(
+			!JSON.stringify(secretBody).includes(SECRET),
+			'fill_secret 的返回里没有明文（明文不过模型/日志）',
+		);
+		await api.post(`${BASE}/api/credentials/delete`, {
+			data: JSON.stringify({ id: credentialId }),
+			headers: { 'content-type': 'application/json' },
+		}).catch(() => undefined);
+
+		// —— 6. 关闭释放 ——
+		await page.reload({ waitUntil: 'networkidle' });
+		await page.waitForTimeout(500);
+		const listAfter = await api.get(`${BASE}/api/preview/list`);
+		const afterBody = await listAfter.json();
+		check(
+			!(afterBody.previews ?? []).some((item) => item.id === preview.id),
+			'面板卸载后预览会话被释放',
+		);
+
+		await context.close();
+	} finally {
+		if (ownsBrowser) await browser.close();
+		else await browser.close().catch(() => undefined);
+	}
+
+	console.log(`\n${passed} 项通过，${failures.length} 项失败`);
+	if (failures.length) {
+		for (const failure of failures) console.error(' -', failure);
+		process.exit(1);
+	}
+}
+
+main().catch((error) => {
+	console.error('smoke 失败：', error instanceof Error ? error.message : error);
+	if (/Executable doesn't exist/i.test(String(error))) console.error(launchHint(error));
+	process.exit(1);
+});
