@@ -29,6 +29,14 @@ interface BridgeReply {
 	error?: string;
 }
 
+export interface BridgeMarkData {
+	selector?: string;
+	html?: string;
+	text?: string;
+	rect?: { x: number; y: number; width: number; height: number };
+}
+
+let markListener: ((data: BridgeMarkData) => void) | null = null;
 let started = false;
 
 function start(): void {
@@ -42,6 +50,14 @@ function start(): void {
 	window.addEventListener('message', (event) => {
 		const data = event.data;
 		if (!data || data.source !== 'pi-preview-bridge') return;
+		// 标定结果是 bridge 主动发的事件（非命令应答）：按 token 找到归属后转给监听方。
+		if (data.type === 'mark_result') {
+			const owner = [...handles.values()].find((handle) => handle.token === data.token);
+			if (owner && markListener && data.data && typeof data.data === 'object') {
+				markListener(data.data as BridgeMarkData);
+			}
+			return;
+		}
 		const waiter = typeof data.id === 'string' ? waiters.get(data.id) : undefined;
 		if (!waiter) return;
 		clearTimeout(waiter.timer);
@@ -156,4 +172,23 @@ export function releaseBridge(previewId: string): void {
 export function updateBridgeIframe(previewId: string, iframe: HTMLIFrameElement | null): void {
 	const handle = handles.get(previewId);
 	if (handle) handle.iframe = iframe;
+}
+
+/** 标定结果监听：同一时刻只会有一个预览页在标定，单监听器够用。 */
+export function onBridgeMarkResult(listener: ((data: BridgeMarkData) => void) | null): void {
+	markListener = listener;
+}
+
+/** 开/关页面拾取模式（标定）；结果经 onBridgeMarkResult 回来。 */
+export function enableBridgeMark(previewId: string, on: boolean): boolean {
+	const handle = handles.get(previewId);
+	if (!handle?.iframe?.contentWindow) return false;
+	void sendToBridge(handle.iframe, {
+		source: 'pi-preview-panel',
+		id: `mark-${Date.now()}`,
+		token: handle.token,
+		type: 'mark',
+		payload: { on },
+	});
+	return true;
 }

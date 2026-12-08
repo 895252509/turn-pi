@@ -13,6 +13,7 @@
  */
 import type { FileReference, PromptReference } from '@/lib/input-trigger/types';
 import { MAX_SESSION_REFERENCES, parseSessionReferences } from './session';
+import { MAX_WEB_MARK_REFERENCES, parseWebMarkReferences } from './webmark';
 
 export const MAX_FILE_REFERENCES = 8;
 
@@ -121,29 +122,39 @@ export function parseFileReferences(text: string): FileReference[] {
 	return refs;
 }
 
-/** 从草稿里按出现顺序解析全部引用（会话 + 文件）。 */
+/** 从草稿里按出现顺序解析全部引用（会话 + 文件 + 标定）。 */
 export function parseReferences(text: string): PromptReference[] {
 	const refs: PromptReference[] = [];
 	const seen = new Set<string>();
 	let sessions = 0;
 	let files = 0;
-	for (const match of text.matchAll(/@\[(?:\\.|[^\]])*\]\((?:session|file):[^)]*\)/gu)) {
+	let marks = 0;
+	for (const match of text.matchAll(/@\[(?:\\.|[^\]])*\]\((?:session|file|web-mark):[^)]*\)/gu)) {
 		const token = match[0];
-		const parsed = [...parseSessionReferences(token), ...parseFileReferences(token)];
+		const parsed = [
+			...parseSessionReferences(token),
+			...parseFileReferences(token),
+			...parseWebMarkReferences(token),
+		];
 		for (const ref of parsed) {
 			if (ref.kind === 'session') {
 				if (sessions >= MAX_SESSION_REFERENCES) continue;
+			} else if (ref.kind === 'web-mark') {
+				if (marks >= MAX_WEB_MARK_REFERENCES) continue;
 			} else if (files >= MAX_FILE_REFERENCES) {
 				continue;
 			}
 			const key =
 				ref.kind === 'session'
 					? `session\0${ref.id}\0${ref.turn ?? 0}`
-					: `file\0${ref.root}\0${ref.path}\0${ref.line ?? 0}\0${ref.endLine ?? 0}`;
+					: ref.kind === 'web-mark'
+						? `web-mark\0${ref.path}\0${ref.selector}`
+						: `file\0${ref.root}\0${ref.path}\0${ref.line ?? 0}\0${ref.endLine ?? 0}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
 			refs.push(ref);
 			if (ref.kind === 'session') sessions += 1;
+			else if (ref.kind === 'web-mark') marks += 1;
 			else files += 1;
 		}
 	}

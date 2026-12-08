@@ -6,8 +6,9 @@
  *     父侧每条命令必须带上它，bridge 只应答 token 匹配的 messages；
  *   - 双向消息都用 source 字段区分身份（'pi-preview-panel' / 'pi-preview-bridge'）。
  *
- * 命令：ping / snapshot / click / fill / scroll / focus。
- * 标定（mark）与 fill_secret 在任务 6–7 追加，见
+ * 命令：ping / snapshot / click / fill / scroll / focus / mark。
+ * mark 是拾取模式：用户在页面里点选元素后，bridge 主动发 mark_result 事件（非命令应答）。
+ * fill_secret 在任务 6–7 追加，见
  * docs/superpowers/plans/2026-12-08-html-preview-bridge-phase1.md。
  */
 (() => {
@@ -173,6 +174,79 @@
 		return { ok: true, selector: selectorFor(element), page: pageSummary() };
 	}
 
+	// ---------- mark：用户标定模式 ----------
+
+	const MARK_STYLE_ID = 'pi-preview-mark-style';
+	const HOVER_CLASS = 'pi-preview-mark-hover';
+	let marking = null; // { onOver, onClick, onKeyDown, onStyle }
+
+	function ensureMarkStyle() {
+		if (document.getElementById(MARK_STYLE_ID)) return;
+		const style = document.createElement('style');
+		style.id = MARK_STYLE_ID;
+		style.textContent = `.${HOVER_CLASS}{outline:2px solid #7aa2f7 !important;outline-offset:1px !important;cursor:crosshair !important;}`;
+		document.documentElement.appendChild(style);
+	}
+
+	function stopMarking() {
+		if (!marking) return;
+		document.removeEventListener('mouseover', marking.onOver, true);
+		document.removeEventListener('click', marking.onClick, true);
+		document.removeEventListener('keydown', marking.onKeyDown, true);
+		if (marking.hovered) marking.hovered.classList.remove(HOVER_CLASS);
+		marking = null;
+	}
+
+	function startMarking() {
+		stopMarking();
+		ensureMarkStyle();
+		const onOver = (event) => {
+			const target = event.target instanceof Element ? event.target : null;
+			if (!target || target === document.documentElement || target === document.body) return;
+			if (marking && marking.hovered) marking.hovered.classList.remove(HOVER_CLASS);
+			if (marking) marking.hovered = target;
+			target.classList.add(HOVER_CLASS);
+		};
+		const onClick = (event) => {
+			const target = event.target instanceof Element ? event.target : null;
+			if (!target) return;
+			// 拾取优先：标定不该顺手触发页面自己的交互。
+			event.preventDefault();
+			event.stopPropagation();
+			const rect = target.getBoundingClientRect();
+			const data = {
+				selector: selectorFor(target),
+				html: (target.outerHTML || '').slice(0, 400),
+				rect: {
+					x: Math.round(rect.x), y: Math.round(rect.y),
+					width: Math.round(rect.width), height: Math.round(rect.height),
+				},
+				text: visibleText(target),
+			};
+			stopMarking();
+			// DOM 事件拿不到父窗口引用，直接发给 parent；不透明源下 targetOrigin 只能 '*'，
+			// 机密性由 token 保证（面板只认自己发出去的那张 token）。
+			window.parent.postMessage(
+				{ source: 'pi-preview-bridge', type: 'mark_result', token: token, data: data },
+				'*',
+			);
+		};
+		const onKeyDown = (event) => {
+			if (event.key === 'Escape') stopMarking();
+		};
+		document.addEventListener('mouseover', onOver, true);
+		// click 用 capture 拾取：标定不该顺手触发页面自己的交互；Esc 退出。
+		document.addEventListener('click', onClick, true);
+		document.addEventListener('keydown', onKeyDown, true);
+		marking = { onOver, onClick, onKeyDown, hovered: null };
+	}
+
+	function mark(payload) {
+		if (payload && payload.on) startMarking();
+		else stopMarking();
+		return { ok: true, marking: Boolean(payload && payload.on) };
+	}
+
 	const handlers = {
 		ping: () => 'pong',
 		snapshot: () => snapshot(),
@@ -180,6 +254,7 @@
 		fill: (payload) => fill(payload),
 		scroll: (payload) => scroll(payload),
 		focus: (payload) => focus(payload),
+		mark: (payload) => mark(payload),
 	};
 
 	window.addEventListener('message', (event) => {

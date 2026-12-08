@@ -1004,6 +1004,31 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 							...(symbol ? { symbol } : {}),
 						}];
 					}
+					if (
+						ref?.kind === 'web-mark' &&
+						typeof ref.root === 'string' &&
+						/^[A-Za-z0-9._-]*$/.test(ref.root) &&
+						typeof ref.path === 'string' &&
+						ref.path.trim() &&
+						!ref.path.includes('\0') &&
+						typeof ref.selector === 'string' &&
+						ref.selector.trim()
+					) {
+						const clip = (value: unknown, max: number) =>
+							typeof value === 'string' && value.trim() ? { value: value.replace(/\s+/gu, ' ').trim().slice(0, max) } : {};
+						const html = clip(ref.html, 400);
+						const text = clip(ref.text, 200);
+						const note = clip(ref.note, 500);
+						return [{
+							kind: 'web-mark' as const,
+							root: String(ref.root),
+							path: String(ref.path).slice(0, 1024),
+							selector: String(ref.selector).trim().slice(0, 300),
+							...(html.value ? { html: html.value } : {}),
+							...(text.value ? { text: text.value } : {}),
+							...(note.value ? { note: note.value } : {}),
+						}];
+					}
 					return [];
 				})
 				.slice(0, 8);
