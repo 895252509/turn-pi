@@ -8,7 +8,9 @@
 
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { resolveSecret } from '../credentials.ts';
+import { resolveSecretByName } from '../credentials.ts';
+import { raw } from '../files.ts';
+import { findPreviewByToken } from './broker.ts';
 import {
 	dispatchCommand,
 	listPreviews,
@@ -58,9 +60,58 @@ function asString(value: unknown): string {
 export async function handlePreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
 	const method = req.method ?? 'GET';
 	try {
+		// 能力资产通道：/preview/<pt>/<root>/<path…>。
+		// 沙箱 iframe 的子资源被浏览器记为 cross-site，Lax Cookie 不会带上，
+		// 所以这条通道用预览 token 当凭证（server/index.ts 已按同一 token 免 Cookie 鉴权，
+		// 这里再验一次：双重校验，不依赖调用方）。
+		if (url.pathname.startsWith('/preview/')) {
+			if (method !== 'GET' && method !== 'HEAD') {
+				sendJson(res, 405, { error: '只支持 GET/HEAD', code: 'preview/method-not-allowed' });
+				return;
+			}
+			const segments = url.pathname.slice('/preview/'.length).split('/').filter(Boolean);
+			const [rawToken, rootId, ...rest] = segments;
+			let token = '';
+			try {
+				token = decodeURIComponent(rawToken ?? '');
+			} catch {
+				sendJson(res, 404, { error: '预览不存在', code: 'preview/not-found' });
+				return;
+			}
+			if (!rootId || !findPreviewByToken(token)) {
+				sendJson(res, 404, { error: '预览不存在或已关闭', code: 'preview/not-found' });
+				return;
+			}
+			const path = rest.map((segment) => {
+				try {
+					return decodeURIComponent(segment);
+				} catch {
+					sendJson(res, 400, { error: '路径段编码不合法', code: 'preview/bad-request' });
+					return '';
+				}
+			});
+			if (path.includes('')) return;
+			let root = '';
+			try {
+				root = decodeURIComponent(rootId);
+			} catch {
+				sendJson(res, 400, { error: 'root 编码不合法', code: 'preview/bad-request' });
+				return;
+			}
+			const synthetic = new URL('http://local/api/files/raw');
+			synthetic.searchParams.set('root', root);
+			synthetic.searchParams.set('path', path.join('/'));
+			return raw(req, res, synthetic);
+		}
+
 		if (url.pathname === '/api/preview/bridge.js') {
 			if (method !== 'GET' && method !== 'HEAD') {
 				sendJson(res, 405, { error: '只支持 GET/HEAD', code: 'preview/method-not-allowed' });
+				return;
+			}
+			// bridge.js 同样走能力凭证：注入时带 ?pt=，token 失效即拒。
+			if (!findPreviewByToken(url.searchParams.get('pt') ?? '')) {
+				sendJson(res, 401, { error: '预览令牌无效或已过期', code: 'preview/forbidden' });
 				return;
 			}
 			const script = await bridgeJs();
@@ -140,7 +191,7 @@ export async function handlePreview(req: IncomingMessage, res: ServerResponse, u
 				sendJson(res, 400, { error: '缺少 credential', code: 'preview/bad-request' });
 				return;
 			}
-			const secret = await resolveSecret(credential);
+			const secret = await resolveSecretByName(credential);
 			if (!secret) {
 				sendJson(res, 404, { error: `找不到凭据：${credential}`, code: 'preview/credential-not-found' });
 				return;

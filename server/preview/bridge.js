@@ -256,6 +256,8 @@
 		focus: (payload) => focus(payload),
 		mark: (payload) => mark(payload),
 	};
+	// 存活探针：冒烟脚本用它确认 bridge 真的在跑（没有其它用途）。
+	window.__piPreviewBridge = true;
 
 	window.addEventListener('message', (event) => {
 		const data = event.data;

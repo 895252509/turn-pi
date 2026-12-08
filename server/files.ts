@@ -14,7 +14,7 @@ import { getWorkspace, listWorkspaces } from './workspaces.ts';
 import { listWorktrees } from './worktrees.ts';
 import { parseFileRef, resolveFileRefTarget } from './file-ref.ts';
 import { sessionCwd } from './session-lookup.ts';
-import { PREVIEW_CSP, RAW_HTML_CSP, buildPreviewHtml } from './preview/render.ts';
+import { RAW_HTML_CSP, buildPreviewCsp, buildPreviewHtml, requestOrigin } from './preview/render.ts';
 import { findPreviewByToken } from './preview/broker.ts';
 
 function positiveInt(name: string, fallback: number): number {
@@ -523,7 +523,7 @@ function contentDisposition(name: string, attachment: boolean): string {
 	return `${attachment ? 'attachment' : 'inline'}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
-async function raw(req: IncomingMessage, res: ServerResponse, url: URL) {
+export async function raw(req: IncomingMessage, res: ServerResponse, url: URL) {
 	const info = await fileStat(url);
 	if (info.size > MAX_RAW_BYTES)
 		throw new FilesError(413, 'files/too-large', '文件过大，无法直接读取');
@@ -641,7 +641,7 @@ async function render(req: IncomingMessage, res: ServerResponse, url: URL) {
 			'content-length': body.length,
 			'cache-control': 'no-store',
 			etag: version,
-			'content-security-policy': PREVIEW_CSP,
+			'content-security-policy': buildPreviewCsp(requestOrigin(req.headers)),
 			'x-content-type-options': 'nosniff',
 		});
 		res.end();
@@ -652,7 +652,7 @@ async function render(req: IncomingMessage, res: ServerResponse, url: URL) {
 		'content-length': body.length,
 		'cache-control': 'no-store',
 		etag: version,
-		'content-security-policy': PREVIEW_CSP,
+		'content-security-policy': buildPreviewCsp(requestOrigin(req.headers)),
 		'x-content-type-options': 'nosniff',
 	});
 	res.end(body);

@@ -717,6 +717,24 @@ export async function resolveSecret(name: string): Promise<string | undefined> {
 	return process.env[name];
 }
 
+/**
+ * 按凭据名（name 或 envName）解析明文：预览 fill_secret 这类
+ * 「服务端直接把凭据注入目标」的场景用；scoped 凭据存的是 name，
+ * resolveSecret 只认 envName，两者不能混。
+ */
+export async function resolveSecretByName(name: string): Promise<string | undefined> {
+	await initCredentials();
+	const record = records.find((item) => item.name === name || item.envName === name);
+	if (record) {
+		try {
+			return plaintext(record);
+		} catch {
+			/* 解密失败时退回 process.env */
+		}
+	}
+	return process.env[name];
+}
+
 function secretEnvironmentRef(value: string): string | undefined {
 	const raw = value.trim();
 	if (!raw) return undefined;

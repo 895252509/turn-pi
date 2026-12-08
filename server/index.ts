@@ -58,7 +58,7 @@ import {
 import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
 import { handlePreview } from './preview/routes.ts';
-import { setPreviewBroadcaster } from './preview/broker.ts';
+import { setPreviewBroadcaster, findPreviewByToken } from './preview/broker.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
 import {
@@ -378,8 +378,23 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			}
 		}
 
+		// 预览能力 URL：bridge 脚本（?pt=）与 /preview/<pt>/ 资产带预览 token，
+		// 免 Cookie 鉴权——沙箱不透明源 iframe 的子资源请求被浏览器记为 cross-site，
+		// Lax Cookie 不会带上；token 是不可猜 UUID，释放预览即失效。
+		// token 无效时照常走下面的 Cookie 鉴权，不另开口子。
+		const previewCapabilityPath = path.startsWith('/preview/') || path === '/api/preview/bridge.js';
+		let capabilityToken = path === '/api/preview/bridge.js' ? (url.searchParams.get('pt') ?? '') : '';
+		if (path.startsWith('/preview/')) {
+			try {
+				capabilityToken = decodeURIComponent(path.slice('/preview/'.length).split('/')[0] ?? '');
+			} catch {
+				capabilityToken = '';
+			}
+		}
+		const previewCapability = Boolean(capabilityToken) && Boolean(findPreviewByToken(capabilityToken));
+
 		// 访问控制：bootstrap token → Cookie；health 与代理已在上方处理。
-		if (authRequiredPath(path)) {
+		if (authRequiredPath(path) && !previewCapability) {
 			const queryToken = url.searchParams.get('token') ?? '';
 			if (queryToken && !tooManyAttempts(req) && tokenValid(queryToken)) {
 				setAccessCookie(res);
@@ -742,6 +757,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 		if (path.startsWith('/api/files/')) return handleFiles(req, res, url);
 		// 预览 bridge 脚本与（后续的）预览会话通道；同样在静态文件兕底之前。
 		if (path.startsWith('/api/preview/')) return handlePreview(req, res, url);
+		// 预览能力资产通道（/preview/<pt>/…）；handler 内部会再验一次 token。
+		if (path.startsWith('/preview/')) return handlePreview(req, res, url);
 		// Git 面板：仓库清单 + 只读状态；同样必须在静态文件兜底之前。
 		if (path.startsWith('/api/git/')) return handleGit(req, res, url);
 

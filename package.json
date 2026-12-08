@@ -33,6 +33,7 @@
 		"check:web-hub-ui": "node scripts/check-web-hub-ui.mjs",
 		"check:web-hub-debt": "node scripts/check-web-hub-debt.mjs",
 		"smoke:mobile": "node web/scripts/mobile-smoke.mjs",
+		"smoke:preview": "node web/scripts/preview-smoke.mjs",
 		"check:workspace-tools": "node scripts/check-workspace-tools.mjs",
 		"check:worktree-deps": "node scripts/check-worktree-deps.mjs",
 		"check:worktree-reconcile": "node scripts/check-worktree-reconcile.mjs",

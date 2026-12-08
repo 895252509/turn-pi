@@ -12,7 +12,7 @@
  */
 
 import { Type } from 'typebox';
-import { authorizeCredentialUse, listCredentialCardsForAgent, resolveSecret, type ApprovalRequestEvent } from './credentials.ts';
+import { authorizeCredentialUse, listCredentialCardsForAgent, resolveSecretByName, type ApprovalRequestEvent } from './credentials.ts';
 import { appendReportedFiles, normalizeReported, renderReportText, type ReportPayload } from './file-report.ts';
 import { searchWeb, renderSearchHits, SearchError, type Freshness } from './search.ts';
 import { fetchReadable, renderFetchedPage } from './fetch.ts';
@@ -597,7 +597,7 @@ export function createCustomTools(host: CustomToolHost) {
 			if (!name) throw new Error('credential 不能为空（凭据名用 cred_list 查）');
 			// 先验凭据存在，再碰页面；明文本身不经手：命令里只有名字，
 			// 面板拿 token 换一个鉴权同源响应后直接 postMessage 给 bridge。
-			if (!(await resolveSecret(name))) {
+			if (!(await resolveSecretByName(name))) {
 				return {
 					content: [{ type: 'text', text: `找不到凭据：${name}（用 cred_list 查可用凭据名）` }],
 					details: undefined,

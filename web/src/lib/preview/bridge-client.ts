@@ -64,6 +64,21 @@ function start(): void {
 		waiters.delete(data.id as string);
 		waiter.resolve({ result: data.result, error: typeof data.error === 'string' ? data.error : undefined });
 	});
+
+	// 整页卸载（刷新/关页）时 React 卸载清理不会跑，用 sendBeacon 同步释放，
+	// 避免预览会话泄漏到容量上限才被逐出。
+	window.addEventListener('pagehide', () => {
+		for (const previewId of [...handles.keys()]) {
+			try {
+				navigator.sendBeacon(
+					'/api/preview/release',
+					new Blob([JSON.stringify({ previewId })], { type: 'application/json' }),
+				);
+			} catch {
+				/* 尽力而为；server 侧还有容量逐出兕底 */
+			}
+		}
+	});
 }
 
 async function handleCommand(frame: PreviewCommandFrame): Promise<void> {
