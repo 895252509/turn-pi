@@ -57,6 +57,7 @@ import {
 } from './auth.ts';
 import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
+import { handlePreview } from './preview/routes.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
 import {
@@ -735,6 +736,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		// 只读工作区文件 API；必须在静态文件兜底之前。
 		if (path.startsWith('/api/files/')) return handleFiles(req, res, url);
+		// 预览 bridge 脚本与（后续的）预览会话通道；同样在静态文件兕底之前。
+		if (path.startsWith('/api/preview/')) return handlePreview(req, res, url);
 		// Git 面板：仓库清单 + 只读状态；同样必须在静态文件兜底之前。
 		if (path.startsWith('/api/git/')) return handleGit(req, res, url);
 
