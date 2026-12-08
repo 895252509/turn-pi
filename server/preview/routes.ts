@@ -10,15 +10,15 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolveSecretByName } from '../credentials.ts';
 import { raw } from '../files.ts';
-import { findPreviewByToken } from './broker.ts';
 import {
 	dispatchCommand,
+	findPreviewByToken,
+	getPreview,
 	listPreviews,
 	registerPreview,
 	releasePreview,
 	resolvePreviewResult,
 } from './broker.ts';
-import { getPreview } from './broker.ts';
 
 let bridgeScript: string | null = null;
 

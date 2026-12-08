@@ -134,7 +134,7 @@ export function describeFilesError(error: unknown): string {
 		if (error.code === 'files/worktree-unavailable') return '隔离工作树目录不存在，可能已被手动删除';
 		if (error.code === 'files/not-found') return '文件或目录不存在';
 		if (error.code === 'files/not-text') return '不是 UTF-8 文本，无法预览';
-	if (error.code === 'files/not-html') return '不是 HTML 文件，无法渲染预览';
+		if (error.code === 'files/not-html') return '不是 HTML 文件，无法渲染预览';
 		if (error.code === 'files/too-large') return '文件过大，无法预览';
 		if (error.status === 404)
 			return '文件 API 尚未接入（纯前端阶段），后端提供 /api/files/* 后即可浏览';
