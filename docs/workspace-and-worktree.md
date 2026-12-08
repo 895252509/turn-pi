@@ -280,6 +280,10 @@ interface Worktree {
 
 ### 5.5 创建 / 删除 / 回收
 
+> 删树（收尸）的三层讨论——运行时闸门 / 给模型的 `worktree_remove` 工具 / 与归档的关系——
+> 见 `docs/superpowers/specs/2026-12-08-worktree-cleanup-discussion.md`。一句话：**只有
+> `removeWorktree`（经 API 或工具）会当次更新注册表，裸 `git worktree remove` 会留幽灵条目（K13）。**
+
 创建（串行，带锁）：
 
 ```bash
