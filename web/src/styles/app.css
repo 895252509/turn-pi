@@ -1236,6 +1236,7 @@ button.ghost:hover { border-color: var(--accent); color: var(--accent); }
 .preview-btn.active { color: var(--accent); background: rgba(122, 162, 247, 0.1); }
 .preview-btn.icon { width: 26px; justify-content: center; padding: 4px; }
 .preview-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.preview-html-frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; background: #fff; }
 .preview-banner { flex: 0 0 auto; padding: 5px 12px; background: rgba(122, 162, 247, 0.08); border-bottom: 1px solid var(--line); color: var(--muted); font-size: 11px; }
 .preview-banner.warn { color: var(--warn); background: rgba(224, 175, 104, 0.08); }
 .preview-loading { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--muted); font-size: 12px; }

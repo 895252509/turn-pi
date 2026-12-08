@@ -10,6 +10,7 @@ import {
 	RefreshCw,
 	WrapText,
 } from 'lucide-react';
+import { HtmlPreview } from '@/components/previews/HtmlPreview';
 import { ImagePreview } from '@/components/previews/ImagePreview';
 import { MarkdownPreview } from '@/components/previews/MarkdownPreview';
 import { PdfPreview } from '@/components/previews/PdfPreview';
@@ -180,7 +181,7 @@ export function PreviewView({
 	}, [active, visible, tab.root, tab.path, loadAll]);
 
 	const kind = stat?.kind ?? kindFromName(tab.path);
-	const canSource = kind === 'markdown' || kind === 'svg';
+	const canSource = kind === 'markdown' || kind === 'svg' || kind === 'html';
 	const canWrap = isTextLike(kind) && !notText;
 	const canFit = (kind === 'image' || kind === 'svg') && !(kind === 'svg' && source);
 	const raw = rawFileUrl(tab.root, tab.path, { version: stat?.version });
@@ -249,7 +250,13 @@ export function PreviewView({
 		) : (
 			<MarkdownPreview text={text?.text ?? ''} root={tab.root} path={tab.path} />
 		);
-	} else if (kind === 'text' || kind === 'unknown' || kind === 'html') {
+	} else if (kind === 'html') {
+		content = source ? (
+			<TextPreview text={text?.text ?? ''} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} onReference={onReference} />
+		) : (
+			<HtmlPreview root={tab.root} path={tab.path} version={stat?.version} />
+		);
+	} else if (kind === 'text' || kind === 'unknown') {
 		content = text ? (
 			<TextPreview text={text.text} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} onReference={onReference} />
 		) : (
