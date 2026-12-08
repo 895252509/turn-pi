@@ -18,6 +18,8 @@
  */
 import { chromium } from 'playwright-core';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { gzipSync } from 'node:zlib';
 
 const BASE = process.env.BASE_URL ?? 'http://127.0.0.1:44100';
 const TOKEN = process.env.TOKEN ?? '';
@@ -73,6 +75,53 @@ document.getElementById('count-btn').addEventListener('click', () => {
 </html>`,
 		'utf8',
 	);
+}
+
+/** 内嵌的「容器」测试服务：表单登录 + 受保护页 + 绝对链接 + 根相对 css（gzip）。 */
+function startTestContainer() {
+	return new Promise((resolve) => {
+		const server = createServer((req, res) => {
+			const url = new URL(req.url ?? '/', 'http://x');
+			const gzip = String(req.headers['accept-encoding'] ?? '').includes('gzip');
+			const send = (status, type, body) => {
+				const buf = Buffer.from(body);
+				const headers = { 'content-type': type };
+				if (gzip && type.startsWith('text/')) {
+					headers['content-encoding'] = 'gzip';
+					res.writeHead(status, headers);
+					return res.end(gzipSync(buf));
+				}
+				res.writeHead(status, headers);
+				res.end(buf);
+			};
+			if (url.pathname === '/') {
+				return send(
+					200,
+					'text/html; charset=utf-8',
+					`<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/style.css"></head>\n<body><h1 id="title">Container Home</h1>\n<form method="POST" action="/login"><input name="user" id="user"><input type="password" name="pass" id="pw"><button id="go" type="submit">go</button></form>\n<script>document.title='live-js';</script></body></html>`,
+				);
+			}
+			if (url.pathname === '/style.css')
+				return send(200, 'text/css', 'body{border:4px solid rebeccapurple}');
+			if (url.pathname === '/login' && req.method === 'POST') {
+				// 真实容器常见的写法：Domain 指向自己 + Path=/ —— 代理必须改写这两样。
+				res.writeHead(302, {
+					location: '/secret',
+					'set-cookie': `session=abc123; Path=/; HttpOnly; Domain=${String(req.headers.host ?? 'localhost').split(':')[0]}`,
+				});
+				return res.end();
+			}
+			if (url.pathname === '/secret') {
+				const cookie = String(req.headers.cookie ?? '');
+				if (cookie.includes('session=abc123'))
+					return send(200, 'text/html; charset=utf-8', '<html><body><h1>SECRET PAGE OK</h1></body></html>');
+				return send(200, 'text/html; charset=utf-8', '<html><body><h1>login required</h1></body></html>');
+			}
+			res.writeHead(404);
+			res.end('nope');
+		});
+		server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+	});
 }
 
 /** 与 web/src/lib/references/webmark.ts 的 TOKEN 同构：验证 token 真的可解析。 */
@@ -257,6 +306,112 @@ async function main() {
 			headers: { 'content-type': 'application/json' },
 		}).catch(() => undefined);
 
+		// —— 5c. URL 代理：容器页面 + 表单登录（密码不过模型的登录全程）——
+		const container = await startTestContainer();
+		const targetResponse = await api.post(`${BASE}/api/preview/targets`, {
+			data: JSON.stringify({ label: '冒烟容器', baseUrl: `http://127.0.0.1:${container.port}` }),
+			headers: { 'content-type': 'application/json' },
+		});
+		const targetBody = await targetResponse.json();
+		const targetId = targetBody.target?.id ?? '';
+		check(Boolean(targetId), `创建代理目标（${targetResponse.status()}）`);
+
+		// 面板状态换成 proxy tab → 重新加载 → ProxyFrame 直接挂载。
+		await page.evaluate((id) => {
+			localStorage.setItem(
+				'turnpi-panel-v1',
+				JSON.stringify({
+					visible: true,
+					width: 520,
+					activeTabId: '',
+					tabs: [{ kind: 'proxy', targetId: id }],
+				}),
+			);
+		}, targetId);
+		await page.reload({ waitUntil: 'networkidle' });
+
+		const proxyFrame = () => page.frames().find((item) => item.url().includes(`/t/${targetId}/`));
+		await page
+			.waitForFunction(
+				(url) =>
+					Array.from(document.querySelectorAll('iframe.preview-html-frame')).some((frame) => {
+						try {
+							return frame.contentDocument?.querySelector?.('#title') && frame.src.includes(url);
+						} catch {
+							return false;
+						}
+					}),
+				`/t/${targetId}/`,
+				{ timeout: 10_000 },
+			)
+			.catch(() => undefined);
+		const proxyPage = proxyFrame();
+		check(Boolean(proxyPage), '代理 tab 挂载：iframe 指向代理源');
+		await proxyPage?.locator('#title').waitFor({ state: 'visible', timeout: 10_000 });
+		check(true, '容器页面经代理渲染');
+		check(
+			((await proxyPage?.title().catch(() => '')) ?? '') === 'live-js',
+			'容器页内联脚本执行（bridge 注入不破坏页面自身 JS）',
+		);
+		const proxyBorder = await proxyPage
+			?.locator('body')
+			.evaluate((element) => getComputedStyle(element).borderTopWidth)
+			.catch(() => '');
+		check(
+			proxyBorder === '4px',
+			`根相对 css 经代理生效且带 Cookie 鉴权（border=${proxyBorder}）`,
+		);
+
+		// 代理页的预览会话：root 为空、path 带 proxy: 前缀。
+		const proxyListResponse = await api.get(`${BASE}/api/preview/list`);
+		const proxyListBody = await proxyListResponse.json();
+		const proxyPreview = (proxyListBody.previews ?? [])
+			.filter((item) => item.root === '' && String(item.path).startsWith('proxy:'))
+			.at(-1);
+		check(Boolean(proxyPreview), '代理页注册了预览会话');
+		if (proxyPreview) {
+			const proxyDispatch = (command, payload) =>
+				api.post(`${BASE}/api/preview/dispatch`, {
+					data: JSON.stringify({ previewId: proxyPreview.id, command, payload }),
+					headers: { 'content-type': 'application/json' },
+				});
+			// 表单登录：fill × 2 + click —— 登录就是普通 DOM 操作，没有登录状态机。
+			await proxyDispatch('fill', { selector: '#user', value: 'admin' });
+			await proxyDispatch('fill', { selector: '#pw', value: 'hunter2' });
+			const userValue = await proxyPage?.locator('#user').inputValue();
+			check(userValue === 'admin', `browser_fill 写入代理页表单（值=${userValue}）`);
+			await proxyDispatch('click', { selector: '#go' });
+			await page
+				.waitForFunction(
+					(id) => {
+						const frame = Array.from(document.querySelectorAll('iframe.preview-html-frame')).find((item) =>
+							item.src.includes(`/t/${id}/`),
+						);
+						try {
+							return frame?.contentDocument?.body?.textContent?.includes('SECRET PAGE OK');
+						} catch {
+							return false;
+						}
+					},
+					targetId,
+					{ timeout: 10_000 },
+				)
+				.catch(() => undefined);
+			const secretText = await proxyPage?.locator('body').textContent().catch(() => '');
+			check(
+				(secretText ?? '').includes('SECRET PAGE OK'),
+				'表单登录全程：POST → 302（Location 改写）→ Set-Cookie 落地 → 受保护页可访问',
+			);
+		}
+
+		await api
+			.post(`${BASE}/api/preview/targets/delete`, {
+				data: JSON.stringify({ id: targetId }),
+				headers: { 'content-type': 'application/json' },
+			})
+			.catch(() => undefined);
+		container.server.close();
+
 		// —— 6. 关闭释放 ——
 		await page.reload({ waitUntil: 'networkidle' });
 		await page.waitForTimeout(500);
@@ -266,6 +421,12 @@ async function main() {
 			!(afterBody.previews ?? []).some((item) => item.id === preview.id),
 			'面板卸载后预览会话被释放',
 		);
+		if (proxyPreview) {
+			check(
+				!(afterBody.previews ?? []).some((item) => item.id === proxyPreview.id),
+				'代理预览会话同样被释放',
+			);
+		}
 
 		await context.close();
 	} finally {

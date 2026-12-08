@@ -3271,3 +3271,28 @@ body.drawer-open { overflow: hidden; }
 	.credential-card-actions { justify-content: flex-start; width: 100%; }
 	.credential-import { align-items: flex-start; }
 }
+
+/* —— 网页代理（URL 预览）选择器 —— */
+.proxy-picker { display: flex; flex-direction: column; gap: 10px; padding: 12px; overflow: auto; }
+.proxy-picker-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.proxy-picker-hint { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.proxy-picker-error { color: var(--danger, #d33); font-size: 12px; }
+.proxy-picker-empty { color: var(--muted); font-size: 12px; padding: 8px 0; }
+.proxy-target-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.proxy-target-item { display: flex; align-items: center; gap: 6px; }
+.proxy-target-open {
+	flex: 1 1 auto; display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+	padding: 8px 10px; border: 1px solid var(--border, #ccc); border-radius: 8px;
+	background: transparent; cursor: pointer; text-align: left; color: inherit; font: inherit;
+}
+.proxy-target-open:hover { border-color: var(--accent, #666); }
+.proxy-target-label { font-size: 13px; }
+.proxy-target-url { font-size: 11px; color: var(--muted); word-break: break-all; }
+.proxy-target-cred { font-size: 12px; }
+.proxy-target-delete { flex: 0 0 auto; }
+.proxy-target-form { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px dashed var(--border, #ccc); border-radius: 8px; }
+.proxy-target-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.proxy-target-form input[type='text'], .proxy-target-form input:not([type]), .proxy-target-form select {
+	padding: 6px 8px; border: 1px solid var(--border, #ccc); border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 13px;
+}
+.proxy-target-insecure { flex-direction: row !important; align-items: center; gap: 6px !important; }

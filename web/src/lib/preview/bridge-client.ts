@@ -148,8 +148,8 @@ async function postResult(payload: Record<string, unknown>): Promise<void> {
 }
 
 /**
- * 注册预览会话并返回渲染地址。失败时返回 null——HtmlPreview 会退回
- * 无 token 的渲染地址（能看，只是 agent 操作不了）。
+ * 注册预览会话并返回渲染信息。失败时返回 null——调用方自行退回
+ * （文件预览用无 token 地址，代理预览显示错误态）。
  */
 export async function registerBridge(input: {
 	root: string;
@@ -157,10 +157,10 @@ export async function registerBridge(input: {
 	version?: string;
 	iframe: HTMLIFrameElement | null;
 	sessionKeys: string[];
-}): Promise<{ previewId: string; token: string; renderUrl: string } | null> {
+}): Promise<{ previewId: string; token: string; renderUrl: string; proxyOrigin?: string } | null> {
 	start();
 	try {
-		const data = await api<{ previewId: string; token: string; renderUrl: string }>(
+		const data = await api<{ previewId: string; token: string; renderUrl: string; proxyOrigin?: string }>(
 			'/api/preview/register',
 			{
 				root: input.root,

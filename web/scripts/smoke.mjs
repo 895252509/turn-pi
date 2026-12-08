@@ -2334,9 +2334,10 @@ const fileRow = (name) =>
 assert($('.app.no-panel') === null, '桌面端右栏默认可见');
 assert($('#panel') !== null, '右栏挂载');
 assert($('.guide') !== null, '默认显示 Guide，而不是文件树');
-assert($$('.guide-card').length === 2, 'Guide 有文件/检索两个入口');
+assert($$('.guide-card').length === 3, 'Guide 有文件/检索/网页代理三个入口');
 assert(guideCard('文件') !== undefined, 'Guide 卡片标题');
 assert(guideCard('检索') !== undefined, 'Guide 里有检索入口');
+assert(guideCard('网页代理') !== undefined, 'Guide 里有网页代理入口');
 assert($('.guide-icon.guide-icon-files') !== null && $('.guide-icon.files') === null, 'Guide 文件图标不再与文件树 .files 样式冲突');
 assert($('#toggle-panel')?.textContent?.trim() === '', '右栏按钮只显示图标');
 assert($('.panel-tab.panel-tab-guide .panel-tab-close') === null, 'Guide 唯一时没有关闭按钮');

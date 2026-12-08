@@ -1,8 +1,9 @@
-import { Folder, Globe } from 'lucide-react';
+import { Folder, Globe, MonitorPlay } from 'lucide-react';
 import { GUIDE_ENTRIES } from '@/lib/panel';
 
-function EntryIcon({ icon }: { icon: 'files' | 'search' }) {
+function EntryIcon({ icon }: { icon: 'files' | 'search' | 'proxy' }) {
 	if (icon === 'files') return <Folder aria-hidden="true" />;
+	if (icon === 'proxy') return <MonitorPlay aria-hidden="true" />;
 	return <Globe aria-hidden="true" />;
 }
 
