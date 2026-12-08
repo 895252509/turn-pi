@@ -25,6 +25,7 @@ import {
 } from './content-store.ts';
 import { HUB_TOOL_META, createHubTools } from './hub-tools.ts';
 import { WAKE_LIMITS, scheduleWake } from './wake-store.ts';
+import { dispatchCommand as dispatchPreviewCommand } from './preview/broker.ts';
 import { withToolName, type ToolMeta } from './tool-types.ts';
 
 /** 自定义工具拿到的会话事实。注册表用 stub，真会话由 Session 注入。 */
@@ -219,6 +220,94 @@ const readFetchedMeta = {
 	defaultOn: true,
 } satisfies ToolMeta;
 
+/** 预览页面操作的公共参数：四个 browser_* 工具共用。 */
+const previewIdParam = Type.Optional(
+	Type.String({
+		description:
+			'Preview session id. Omit when this session has exactly one open HTML preview.',
+	}),
+);
+
+// check-tools 要求每条 guideline 都点名自己的工具（rules 平铺，模型靠句子本身判断归属）。
+const browserSnapshotMeta = {
+	name: 'browser_snapshot',
+	label: 'Snapshot preview page',
+	description:
+		'List the interactive elements (selector, tag, text, position) of the HTML page open in the user\'s right panel preview, plus the page title/scroll state. ' +
+		'Use the returned selectors with browser_click / browser_fill / browser_scroll.',
+	promptSnippet: 'list interactive elements of the panel preview page',
+	promptGuidelines: [
+		'browser_snapshot 列出用户右侧面板里打开的 HTML 预览页的可交互元素（selector/文本/位置）；页面必须先在面板里打开，否则 browser_snapshot 会报错。',
+		'browser_click / browser_fill / browser_scroll 之前先用 browser_snapshot 拿 selector 清单；页面变化后重新 browser_snapshot。',
+	],
+	parameters: Type.Object({ previewId: previewIdParam }),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
+const browserClickMeta = {
+	name: 'browser_click',
+	label: 'Click element in preview page',
+	description:
+		'Click an element (by CSS selector from browser_snapshot) in the HTML page open in the user\'s right panel preview. ' +
+		'The element is scrolled into view first; returns the element state and page summary after the click.',
+	promptSnippet: 'click an element in the panel preview page',
+	promptGuidelines: [
+		'browser_click 按 selector 点击右侧面板 HTML 预览页里的元素（DOM 级操作，不是无头浏览器）；页面必须先在面板里打开。',
+		'browser_click 报「未找到元素」时页面可能变了：重新 browser_snapshot 拿最新 selector。',
+		'browser_click 会改变页面状态，用户也可能同时在操作页面：以最新一次 browser_snapshot 为准。',
+	],
+	parameters: Type.Object({
+		previewId: previewIdParam,
+		selector: Type.String({ description: 'CSS selector, e.g. from browser_snapshot.' }),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
+const browserFillMeta = {
+	name: 'browser_fill',
+	label: 'Fill a form field in preview page',
+	description:
+		'Fill a form control (input/textarea/select/checkbox) in the HTML page open in the user\'s right panel preview. ' +
+		'Handles React/Vue controlled components. Never put passwords or other secrets in tool arguments.',
+	promptSnippet: 'fill a form field in the panel preview page',
+	promptGuidelines: [
+		'browser_fill 填写右侧面板 HTML 预览页的表单控件（input/textarea/select/checkbox），兼容 React/Vue 受控组件；页面必须先在面板里打开。',
+		'密码等机密不要作为 browser_fill 的参数：让用户在面板里自己输入，或用 fill_secret 类通道。',
+	],
+	parameters: Type.Object({
+		previewId: previewIdParam,
+		selector: Type.String({ description: 'CSS selector of the form control.' }),
+		value: Type.String({ description: 'Value to type / select / check. For checkbox use "true" or "false".' }),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
+const browserScrollMeta = {
+	name: 'browser_scroll',
+	label: 'Scroll preview page',
+	description:
+		'Scroll the HTML page open in the user\'s right panel preview: to an element (selector), to the bottom (to:"bottom"), or back to the top. Returns the page scroll state.',
+	promptSnippet: 'scroll the panel preview page to an element or the top/bottom',
+	promptGuidelines: [
+		'browser_scroll 滚动右侧面板的 HTML 预览页：给 selector 滚到元素，to:"bottom" 滚到底部，否则回到顶部。',
+		'browser_scroll 找不到 selector 时重新 browser_snapshot 确认页面结构。',
+	],
+	parameters: Type.Object({
+		previewId: previewIdParam,
+		selector: Type.Optional(Type.String({ description: 'Scroll this element into view; omit for page-level scrolling.' })),
+		to: Type.Optional(Type.String({ description: 'Page-level target: "top" (default) or "bottom". Ignored when selector is given.' })),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
 const WAKE_ME_GUIDELINES = [
 	'wake_me 是「到点把一条便条送回本会话」的通用通道：到点起一轮，prompt 就是那一轮的输入。两个典型用法：改 `server/**` 前预约重启后的续跑；模型自己续约的定时任务（每轮末尾再约下一次）。',
 	'wake_me 是最后一个动作，不是第一个：延迟要盖住「从现在到这一轮结束」，不是「重启要多久」（重启本身 1–3 秒）。活没干完就醒等于白醒一次——同会话再调会覆盖，补不回来。',
@@ -260,6 +349,10 @@ const RAW_TOOL_META: ToolMeta[] = [
 	webSearchMeta,
 	webFetchMeta,
 	readFetchedMeta,
+	browserSnapshotMeta,
+	browserClickMeta,
+	browserFillMeta,
+	browserScrollMeta,
 	wakeMeMeta,
 	...HUB_TOOL_META,
 	// 注册表与执行器共用同一份元数据：guideline 的"点名"归一化在这里做一次，
@@ -426,6 +519,65 @@ export function createCustomTools(host: CustomToolHost) {
 		},
 	};
 
+	/** browser_* 的统一执行器：把命令经 broker 送进用户面板里的预览页。 */
+	const runPreviewCommand = async (command: string, payload: Record<string, unknown>, params: any) => {
+		try {
+			const result = await dispatchPreviewCommand({
+				...(typeof params.previewId === 'string' && params.previewId ? { previewId: params.previewId } : {}),
+				chatId: host.chatId,
+				sessionId: host.sessionId ?? undefined,
+				command,
+				payload,
+			});
+			return { content: [{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }], details: undefined };
+		} catch (error) {
+			return {
+				content: [
+					{
+						type: 'text' as const,
+						text: `${command} 失败：${error instanceof Error ? error.message : String(error)}`,
+					},
+				],
+				details: undefined,
+			};
+		}
+	};
+
+	const browserSnapshot = {
+		...browserSnapshotMeta,
+		async execute(_toolCallId: string, params: any) {
+			return runPreviewCommand('snapshot', {}, params);
+		},
+	};
+
+	const browserClick = {
+		...browserClickMeta,
+		async execute(_toolCallId: string, params: any) {
+			return runPreviewCommand('click', { selector: String(params.selector ?? '') }, params);
+		},
+	};
+
+	const browserFill = {
+		...browserFillMeta,
+		async execute(_toolCallId: string, params: any) {
+			return runPreviewCommand(
+				'fill',
+				{ selector: String(params.selector ?? ''), value: String(params.value ?? '') },
+				params,
+			);
+		},
+	};
+
+	const browserScroll = {
+		...browserScrollMeta,
+		async execute(_toolCallId: string, params: any) {
+			const payload: Record<string, unknown> = {};
+			if (typeof params.selector === 'string' && params.selector) payload.selector = params.selector;
+			if (typeof params.to === 'string' && params.to) payload.to = params.to;
+			return runPreviewCommand('scroll', payload, params);
+		},
+	};
+
 	const wakeMe = {
 		...wakeMeMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -461,7 +613,7 @@ export function createCustomTools(host: CustomToolHost) {
 	};
 
 	// 真注册给 SDK 的工具也过一遍归一化：写 guideline 时忘了点名，这里兜住。
-	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, wakeMe, ...createHubTools(host)].map(
+	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserScroll, wakeMe, ...createHubTools(host)].map(
 		withToolName,
 	);
 }
