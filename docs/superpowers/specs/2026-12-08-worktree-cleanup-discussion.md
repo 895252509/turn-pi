@@ -234,3 +234,13 @@
 - ❌ 不改 `hub_plan close` 的清理语义（它是计划语境，继续用同一份资源账）。
 - ❌ 不新增 `worktree_create` / `worktree_merge` 工具（建树走 `hub_spawn(intoWorktree)`、合并在 hub 收尾里，避免多套口径）。
 - ❌ 不做自动 `git worktree prune` 之外的任何 git 破坏性操作（不 `reset --hard`、不 `branch -D` 未合并分支）。
+
+---
+
+## 10. 后续（另案）
+
+把闸门规则做成「用户在页面上配的策略」已单独开稿：
+`docs/superpowers/specs/2026-12-08-tool-policy-gate-design.md`。
+与本文的关系：本文 §2 是**平台纪律（硬编码、不可关闭）**，那份是**用户可配的策略层**，
+两者共用同一个落点（`server/engine/gates.ts` 的 `toolCall`）。落地顺序见那份的 §6
+（先做本文 §2.3 的三条硬规则，验证"拦截文案能否改变模型行为"，再上配置页面）。
