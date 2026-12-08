@@ -30,6 +30,9 @@ runtime/workspaces.json.*.tmp
 runtime/git-repos.json
 runtime/git-repos.json.*.tmp
 runtime/worktrees/
+# 网页代理：目标清单与监听配置（机器状态，PR #197 新增，漏登记）
+runtime/preview-targets.json
+runtime/preview-proxy.json
 runtime/worktrees.json
 runtime/worktrees.json.*.tmp
 runtime/jobs/

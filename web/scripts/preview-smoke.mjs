@@ -117,6 +117,15 @@ function startTestContainer() {
 					return send(200, 'text/html; charset=utf-8', '<html><body><h1>SECRET PAGE OK</h1></body></html>');
 				return send(200, 'text/html; charset=utf-8', '<html><body><h1>login required</h1></body></html>');
 			}
+			if (url.pathname === '/echo-cookie') {
+				// 回显目标实际收到的 Cookie：代理必须剥掉 pi_access（Pi 的访问令牌）。
+				return send(200, 'text/plain; charset=utf-8', `COOKIE=${String(req.headers.cookie ?? '(none)')}`);
+			}
+			if (url.pathname === '/big') {
+				// 超过改写上限的页面：agent 操作不了，但必须照常显示（不能撑内存）。
+				const chunk = `<div>${'x'.repeat(1024)}</div>`;
+				return send(200, 'text/html; charset=utf-8', `<!doctype html><html><body>${chunk.repeat(9216)}</body></html>`);
+			}
 			if (url.pathname === '/admin') {
 				// 另一条登录路径：容器自己要求 basic auth，凭据由代理转发时注入。
 				const expected = `Basic ${Buffer.from('admin:hunter2').toString('base64')}`;
@@ -370,6 +379,22 @@ async function main() {
 			`根相对 css 经代理生效且带 Cookie 鉴权（border=${proxyBorder}）`,
 		);
 
+		// sandbox 不含 allow-top-navigation：代理页改不动宿主的顶层地址（防钓鱼劫持）。
+		{
+			const beforeUrl = page.url();
+			await proxyPage
+				?.evaluate(() => {
+					try {
+						top.location.href = 'about:blank#hijack';
+					} catch {
+						/* 被 sandbox 拦下 */
+					}
+				})
+				.catch(() => undefined);
+			await page.waitForTimeout(300);
+			check(page.url() === beforeUrl, '代理页无法把顶层导航带走（sandbox 不给 allow-top-navigation）');
+		}
+
 		// 代理页的预览会话：root 为空、path 带 proxy: 前缀。
 		const proxyListResponse = await api.get(`${BASE}/api/preview/list`);
 		const proxyListBody = await proxyListResponse.json();
@@ -469,6 +494,42 @@ async function main() {
 				'容器 basic auth 由代理注入凭据通过（密码不进模型/工具结果）',
 			);
 		}
+		// —— 5d. 转发只带目标自己的 cookie；超限页面不改写 ——
+		{
+			const nowConfig = await (await api.get(`${BASE}/api/preview/proxy-config`)).json();
+			const proxyBase = `http://127.0.0.1:${nowConfig.port}`;
+			const probeTarget = await api.post(`${BASE}/api/preview/targets`, {
+				data: JSON.stringify({ label: 'cookie 探针', baseUrl: `http://127.0.0.1:${container.port}` }),
+				headers: { 'content-type': 'application/json' },
+			});
+			const probeId = (await probeTarget.json()).target?.id ?? '';
+			const echo = await api.get(`${proxyBase}/t/${probeId}/echo-cookie`);
+			const echoText = await echo.text();
+			check(
+				!echoText.includes('pi_access='),
+				`代理不把 Pi 的访问令牌转给目标（目标看到：${echoText.replace('COOKIE=', '').slice(0, 40) || '(none)'}）`,
+			);
+
+			// 大页面（> 改写上限）：照常返回，但不注入 bridge（pt 合法也不注）。
+			const bigPreview = await api.post(`${BASE}/api/preview/register`, {
+				data: JSON.stringify({ root: '', path: 'proxy:big' }),
+				headers: { 'content-type': 'application/json' },
+			});
+			const bigToken = (await bigPreview.json()).token;
+			const big = await api.get(`${proxyBase}/t/${probeId}/big?pt=${bigToken}`);
+			const bigText = await big.text();
+			check(
+				big.ok() && bigText.length > 8 * 1024 * 1024 && !bigText.includes('pi-preview-token'),
+				`超过改写上限的页面照常返回、不注入 bridge（${(bigText.length / 1024 / 1024).toFixed(1)}MB）`,
+			);
+			await api
+				.post(`${BASE}/api/preview/targets/delete`, {
+					data: JSON.stringify({ id: probeId }),
+					headers: { 'content-type': 'application/json' },
+				})
+				.catch(() => undefined);
+		}
+
 		await api
 			.post(`${BASE}/api/credentials/delete`, {
 				data: JSON.stringify({ id: credId }),

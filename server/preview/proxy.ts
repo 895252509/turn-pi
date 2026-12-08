@@ -24,6 +24,7 @@ import { createInflate, createBrotliDecompress, createGunzip } from 'node:zlib';
 import type { IncomingMessage as Req, ServerResponse } from 'node:http';
 import { injectionFor, resolveCredentialForInjection } from '../credentials.ts';
 import { findPreviewByToken } from './broker.ts';
+import { filterOutboundCookies } from './cookies.ts';
 import { readPreviewProxyConfig } from './proxy-config.ts';
 import { getPreviewTarget, type PreviewTarget } from './targets.ts';
 
@@ -108,12 +109,16 @@ export async function handleProxyRequest(req: Req, res: ServerResponse): Promise
 	const headers: Record<string, string | string[]> = {};
 	for (const [name, value] of Object.entries(req.headers)) {
 		if (!value || HOP_BY_HOP.has(name.toLowerCase()) || name.toLowerCase() === 'host') continue;
+		// cookie 不原样转发（里面混着 pi_access）：过滤后单独加回去。
+		if (name.toLowerCase() === 'cookie') continue;
 		if (name.toLowerCase() === 'accept-encoding') {
 			headers[name] = 'gzip, deflate, br';
 			continue;
 		}
 		headers[name] = value as string | string[];
 	}
+	const outboundCookies = filterOutboundCookies(req.headers.cookie);
+	if (outboundCookies) headers.cookie = outboundCookies;
 	if (target.credential) {
 		const credential = await resolveCredentialForInjection(target.credential);
 		if (credential) {
@@ -200,17 +205,30 @@ async function pipeBack(
 	const isCss = contentType.includes('text/css');
 
 	if ((isHtml || isCss) && status >= 200 && status < 300 && (req.method ?? 'GET') !== 'HEAD') {
-		const body = await readDecoded(upstreamRes, String(upstreamRes.headers['content-encoding'] ?? ''));
-		const decoded = body.toString('utf8');
-		const rewritten = isHtml
-			? injectBridge(rewriteHtmlUrls(decoded, targetUrl.origin, prefix), req, prefix)
-			: rewriteCssUrls(decoded, targetUrl.origin, prefix);
-		const out = Buffer.from(rewritten, 'utf8');
-		outHeaders['content-type'] = contentType;
-		outHeaders['content-length'] = out.length;
-		delete outHeaders['content-encoding'];
+		const limit = rewriteLimit();
+		const buffered = await readRaw(upstreamRes, limit);
+		const encoded = String(upstreamRes.headers['content-encoding'] ?? '');
+		const decoded =
+			buffered.kind === 'ok' ? await decodeBody(buffered.buffer, encoded, limit) : undefined;
+		if (decoded) {
+			const text = decoded.toString('utf8');
+			const rewritten = isHtml
+				? injectBridge(rewriteHtmlUrls(text, targetUrl.origin, prefix), req, prefix)
+				: rewriteCssUrls(text, targetUrl.origin, prefix);
+			const out = Buffer.from(rewritten, 'utf8');
+			outHeaders['content-type'] = contentType;
+			outHeaders['content-length'] = out.length;
+			delete outHeaders['content-encoding'];
+			res.writeHead(status, outHeaders as any);
+			res.end(out);
+			return;
+		}
+		// 超过上限 / 解压失败：不改写，按**原始字节**回流（content-encoding / content-length 保持原样）。
+		// 页面照常显示，只是没有 bridge 注入（agent 操作不了这一页，比撑爆内存好）。
+		const prefixBytes = buffered.kind === 'ok' ? buffered.buffer : buffered.prefix;
 		res.writeHead(status, outHeaders as any);
-		res.end(out);
+		if (prefixBytes.length) res.write(prefixBytes);
+		upstreamRes.pipe(res);
 		return;
 	}
 
@@ -219,30 +237,87 @@ async function pipeBack(
 	upstreamRes.pipe(res);
 }
 
-/** 按 content-encoding 解压，好让改写函数看到明文；解压失败就原样返回。 */
-function readDecoded(res: IncomingMessage, encoding: string): Promise<Buffer> {
+/**
+ * 改写缓冲上限（默认 8MB，`PI_PREVIEW_REWRITE_MAX_BYTES` 可覆盖）。
+ *
+ * 为什么有上限：text/html 与 text/css 要先收完整个响应才能改写（注入 bridge、改 URL），
+ * 无上限时一个异常或恶意的目标就能把 server 内存吃满。超限的走「不改写、原样流式」。
+ */
+export function rewriteLimit(): number {
+	const raw = Number(process.env.PI_PREVIEW_REWRITE_MAX_BYTES);
+	return Number.isFinite(raw) && raw > 0 ? raw : 8 * 1024 * 1024;
+}
+
+type Buffered = { kind: 'ok'; buffer: Buffer } | { kind: 'too-large'; prefix: Buffer };
+
+/** 收响应体；超过上限就停下，把已读到的字节交回调用方（剩下的由调用方流式直通）。 */
+function readRaw(res: IncomingMessage, limit: number): Promise<Buffered> {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
-		res.on('data', (chunk: Buffer) => chunks.push(chunk));
-		res.on('error', reject);
-		res.on('end', () => {
-			const buf = Buffer.concat(chunks);
-			const enc = encoding.split(',').map((item) => item.trim()).pop() ?? '';
-			const decompress =
-				enc === 'gzip'
-					? createGunzip()
-					: enc === 'br'
-						? createBrotliDecompress()
-						: enc === 'deflate'
-							? createInflate()
-							: undefined;
-			if (!decompress) return resolve(buf);
-			const parts: Buffer[] = [];
-			decompress.on('data', (chunk: Buffer) => parts.push(chunk));
-			decompress.on('error', () => resolve(buf));
-			decompress.on('end', () => resolve(Buffer.concat(parts)));
-			decompress.end(buf);
+		let total = 0;
+		let done = false;
+		res.on('data', (chunk: Buffer) => {
+			if (done) return;
+			total += chunk.length;
+			if (total > limit) {
+				done = true;
+				// pause 住流：调用方 pipe 时会自动恢复，已读的字节不丢。
+				res.pause();
+				resolve({ kind: 'too-large', prefix: Buffer.concat(chunks) });
+				return;
+			}
+			chunks.push(chunk);
 		});
+		res.on('end', () => {
+			if (done) return;
+			done = true;
+			resolve({ kind: 'ok', buffer: Buffer.concat(chunks) });
+		});
+		res.on('error', (error) => {
+			if (done) return;
+			done = true;
+			reject(error);
+		});
+	});
+}
+
+/**
+ * 按 content-encoding 解压，好让改写函数看到明文。
+ * 返回 `undefined` 表示「别改写了」：解压失败，或解压后超过上限（压缩炸弹）——
+ * 调用方此时用原始字节回给浏览器，仍然是合法响应。
+ */
+function decodeBody(raw: Buffer, encoding: string, limit: number): Promise<Buffer | undefined> {
+	const enc = encoding
+		.split(',')
+		.map((item) => item.trim())
+		.pop() ?? '';
+	const decompress =
+		enc === 'gzip'
+			? createGunzip()
+			: enc === 'br'
+				? createBrotliDecompress()
+				: enc === 'deflate'
+					? createInflate()
+					: undefined;
+	if (!decompress) return Promise.resolve(raw);
+	return new Promise((resolve) => {
+		const parts: Buffer[] = [];
+		let total = 0;
+		let done = false;
+		const finish = (value: Buffer | undefined) => {
+			if (done) return;
+			done = true;
+			decompress.destroy();
+			resolve(value);
+		};
+		decompress.on('data', (chunk: Buffer) => {
+			total += chunk.length;
+			if (total > limit) return finish(undefined);
+			parts.push(chunk);
+		});
+		decompress.on('error', () => finish(undefined));
+		decompress.on('end', () => finish(Buffer.concat(parts)));
+		decompress.end(raw);
 	});
 }
 
