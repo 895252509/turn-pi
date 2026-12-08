@@ -15,6 +15,7 @@ import { listWorktrees } from './worktrees.ts';
 import { parseFileRef, resolveFileRefTarget } from './file-ref.ts';
 import { sessionCwd } from './session-lookup.ts';
 import { PREVIEW_CSP, RAW_HTML_CSP, buildPreviewHtml } from './preview/render.ts';
+import { findPreviewByToken } from './preview/broker.ts';
 
 function positiveInt(name: string, fallback: number): number {
 	const value = Number(process.env[name]);
@@ -625,7 +626,12 @@ async function render(req: IncomingMessage, res: ServerResponse, url: URL) {
 	let buffer = await readFile(info.real);
 	if (buffer.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) buffer = buffer.subarray(3);
 	const text = decodeTextBuffer(buffer, false).replace(/^\uFEFF/, '');
-	const token = randomUUID();
+	// pt：面板先通过 /api/preview/register 拿到的令牌，渲染时原样注入 meta，
+	// broker 才能用同一令牌校验命令与结果回传。不合法直接拒绝，避免静默降级。
+	const pt = url.searchParams.get('pt') ?? '';
+	const registered = pt ? findPreviewByToken(pt) : undefined;
+	if (pt && !registered) throw new FilesError(400, 'files/bad-request', '预览令牌无效或已过期');
+	const token = registered?.token ?? randomUUID();
 	const html = buildPreviewHtml(text, { rootId: info.root, rel: info.path, token });
 	const body = Buffer.from(html, 'utf8');
 

@@ -58,6 +58,7 @@ import {
 import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
 import { handlePreview } from './preview/routes.ts';
+import { setPreviewBroadcaster } from './preview/broker.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
 import {
@@ -279,6 +280,9 @@ function send(client: ServerResponse, event: string, data: unknown) {
 function broadcast(sessionId: string, event: string, data: unknown) {
 	for (const client of clients.get(sessionId) ?? []) send(client, event, data);
 }
+
+// broker 把 agent 工具的命令经会话事件流送进浏览器（preview_command）。
+setPreviewBroadcaster(broadcast);
 
 async function serveStatic(res: ServerResponse, urlPath: string) {
 	const relative = normalize(urlPath === '/' ? '/index.html' : urlPath).replace(/^(\.\.[/\\])+/, '');

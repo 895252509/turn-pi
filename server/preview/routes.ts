@@ -1,12 +1,20 @@
 /**
- * /api/preview/* 路由。
+ * /api/preview/* 路由：bridge 脚本下发 + 预览会话注册 + broker 命令通道。
  *
- * 第一步只有 bridge 脚本下发；任务 4 起在这里加预览会话注册与
- * broker 命令通道（agent 工具 → server → SSE → 面板 → iframe）。
+ * 鉴权由 server/index.ts 的统一入口负责（Cookie + 同源 POST）；
+ * dispatch 额外限 loopback：它是给 agent 的 bash / 冒烟脚本用的直调入口，
+ * agent 工具走的是 custom-tools 里的 browser_*（同样落到 broker.dispatch）。
  */
 
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+	dispatchCommand,
+	listPreviews,
+	registerPreview,
+	releasePreview,
+	resolvePreviewResult,
+} from './broker.ts';
 
 let bridgeScript: string | null = null;
 
@@ -25,23 +33,120 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
 	res.end(JSON.stringify(body));
 }
 
+async function readBody(req: IncomingMessage, limit = 64 * 1024): Promise<Record<string, unknown>> {
+	const chunks: Buffer[] = [];
+	let total = 0;
+	for await (const chunk of req) {
+		total += (chunk as Buffer).length;
+		if (total > limit) throw new Error('请求体过大');
+		chunks.push(chunk as Buffer);
+	}
+	if (!chunks.length) return {};
+	const text = Buffer.concat(chunks).toString('utf8');
+	if (!text.trim()) return {};
+	const parsed: unknown = JSON.parse(text);
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('请求体必须是 JSON 对象');
+	return parsed as Record<string, unknown>;
+}
+
+function asString(value: unknown): string {
+	return typeof value === 'string' ? value : '';
+}
+
 export async function handlePreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
 	const method = req.method ?? 'GET';
-	if (url.pathname === '/api/preview/bridge.js') {
-		if (method !== 'GET' && method !== 'HEAD') {
-			sendJson(res, 405, { error: '只支持 GET/HEAD', code: 'preview/method-not-allowed' });
+	try {
+		if (url.pathname === '/api/preview/bridge.js') {
+			if (method !== 'GET' && method !== 'HEAD') {
+				sendJson(res, 405, { error: '只支持 GET/HEAD', code: 'preview/method-not-allowed' });
+				return;
+			}
+			const script = await bridgeJs();
+			res.writeHead(200, {
+				'content-type': 'text/javascript; charset=utf-8',
+				'cache-control': 'no-store',
+				'content-length': Buffer.byteLength(script),
+				'x-content-type-options': 'nosniff',
+			});
+			if (method === 'HEAD') res.end();
+			else res.end(script);
 			return;
 		}
-		const script = await bridgeJs();
-		res.writeHead(200, {
-			'content-type': 'text/javascript; charset=utf-8',
-			'cache-control': 'no-store',
-			'content-length': Buffer.byteLength(script),
-			'x-content-type-options': 'nosniff',
+
+		if (method === 'POST' && url.pathname === '/api/preview/register') {
+			const body = await readBody(req);
+			const path = asString(body.path);
+			if (!path) {
+				sendJson(res, 400, { error: '缺少 path', code: 'preview/bad-request' });
+				return;
+			}
+			const session = registerPreview({
+				chatId: asString(body.chatId) || null,
+				sessionId: asString(body.sessionId) || null,
+				root: asString(body.root),
+				path,
+				...(asString(body.version) ? { version: asString(body.version) } : {}),
+			});
+			return sendJson(res, 200, {
+				previewId: session.id,
+				token: session.token,
+				// 渲染地址带上 token，服务端会把它注入进页面 meta，bridge 据此校验命令。
+				renderUrl: `/api/files/render?${new URLSearchParams({
+					root: session.root,
+					path: session.path,
+					...(session.version ? { v: session.version } : {}),
+					pt: session.token,
+				}).toString()}`,
+			});
+		}
+
+		if (method === 'GET' && url.pathname === '/api/preview/list') {
+			return sendJson(res, 200, { previews: listPreviews() });
+		}
+
+		if (method === 'POST' && url.pathname === '/api/preview/release') {
+			const body = await readBody(req);
+			const released = releasePreview(asString(body.previewId));
+			return sendJson(res, 200, { ok: released });
+		}
+
+		if (method === 'POST' && url.pathname === '/api/preview/result') {
+			const body = await readBody(req);
+			const outcome = resolvePreviewResult({
+				requestId: asString(body.requestId),
+				previewId: asString(body.previewId),
+				token: asString(body.token),
+				result: body.result,
+				error: asString(body.error) || undefined,
+			});
+			return sendJson(res, outcome.ok ? 200 : 400, outcome.ok ? { ok: true } : { ok: false, error: outcome.reason });
+		}
+
+		if (method === 'POST' && url.pathname === '/api/preview/dispatch') {
+			// loopback 限定：agent 的 bash 与冒烟脚本在容器内，浏览器用户也在本机；外部来源一律拒绝。
+			const address = req.socket.remoteAddress ?? '';
+			if (address !== '127.0.0.1' && address !== '::1' && address !== '::ffff:127.0.0.1') {
+				sendJson(res, 403, { error: 'dispatch 只接受 loopback 来源', code: 'preview/forbidden' });
+				return;
+			}
+			const body = await readBody(req);
+			try {
+				const result = await dispatchCommand({
+					...(asString(body.previewId) ? { previewId: asString(body.previewId) } : {}),
+					command: asString(body.command),
+					payload: body.payload,
+				});
+				return sendJson(res, 200, { ok: true, result: result ?? null });
+			} catch (error) {
+				return sendJson(res, 409, { ok: false, error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		sendJson(res, 404, { error: '未知预览接口', code: 'preview/not-found' });
+	} catch (error) {
+		sendJson(res, 400, {
+			error: error instanceof Error ? error.message : String(error),
+			code: 'preview/bad-request',
 		});
-		if (method === 'HEAD') res.end();
-		else res.end(script);
-		return;
 	}
-	sendJson(res, 404, { error: '未知预览接口', code: 'preview/not-found' });
 }
