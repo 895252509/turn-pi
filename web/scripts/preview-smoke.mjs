@@ -117,6 +117,14 @@ function startTestContainer() {
 					return send(200, 'text/html; charset=utf-8', '<html><body><h1>SECRET PAGE OK</h1></body></html>');
 				return send(200, 'text/html; charset=utf-8', '<html><body><h1>login required</h1></body></html>');
 			}
+			if (url.pathname === '/admin') {
+				// 另一条登录路径：容器自己要求 basic auth，凭据由代理转发时注入。
+				const expected = `Basic ${Buffer.from('admin:hunter2').toString('base64')}`;
+				if (String(req.headers.authorization ?? '') === expected)
+					return send(200, 'text/html; charset=utf-8', '<html><body><h1>ADMIN OK</h1></body></html>');
+				res.writeHead(401, { 'www-authenticate': 'Basic realm="container"' });
+				return res.end('no');
+			}
 			res.writeHead(404);
 			res.end('nope');
 		});
@@ -407,6 +415,69 @@ async function main() {
 		await api
 			.post(`${BASE}/api/preview/targets/delete`, {
 				data: JSON.stringify({ id: targetId }),
+				headers: { 'content-type': 'application/json' },
+			})
+			.catch(() => undefined);
+
+		// —— 5d. 代理凭据注入：容器直接要求 basic auth，密码由 server 转发时注入 ——
+		const credResponse = await api.post(`${BASE}/api/credentials`, {
+			data: JSON.stringify({
+				name: 'smoke-proxy-cred',
+				kind: 'basic',
+				tier: 'scoped',
+				username: 'admin',
+				baseUrl: `http://127.0.0.1:${container.port}/`,
+				scopes: ['GET'],
+				allowedHosts: ['127.0.0.1'],
+				secret: 'hunter2',
+			}),
+			headers: { 'content-type': 'application/json' },
+		});
+		check(credResponse.ok(), `预置容器凭据（${credResponse.status()}）`);
+		const credBody = credResponse.ok() ? await credResponse.json() : { credentials: [] };
+		const credId = (credBody.credentials ?? []).find((item) => item.name === 'smoke-proxy-cred')?.id;
+		const authTargetResponse = await api.post(`${BASE}/api/preview/targets`, {
+			data: JSON.stringify({
+				label: '鉴权容器',
+				baseUrl: `http://127.0.0.1:${container.port}`,
+				credential: 'smoke-proxy-cred',
+			}),
+			headers: { 'content-type': 'application/json' },
+		});
+		const authTargetId = (await authTargetResponse.json()).target?.id ?? '';
+		check(Boolean(authTargetId), `创建绑定凭据的代理目标（${authTargetResponse.status()}）`);
+		if (authTargetId) {
+			await page.evaluate((id) => {
+				localStorage.setItem(
+					'turnpi-panel-v1',
+					JSON.stringify({
+						visible: true,
+						width: 520,
+						activeTabId: '',
+						tabs: [{ kind: 'proxy', targetId: id, path: 'admin' }],
+					}),
+				);
+			}, authTargetId);
+			await page.reload({ waitUntil: 'networkidle' });
+			const authFrame = page
+				.frames()
+				.find((item) => item.url().includes(`/t/${authTargetId}/`));
+			await authFrame?.locator('h1').waitFor({ state: 'visible', timeout: 10_000 });
+			const authText = (await authFrame?.locator('h1').textContent().catch(() => '')) ?? '';
+			check(
+				authText.includes('ADMIN OK'),
+				'容器 basic auth 由代理注入凭据通过（密码不进模型/工具结果）',
+			);
+		}
+		await api
+			.post(`${BASE}/api/credentials/delete`, {
+				data: JSON.stringify({ id: credId }),
+				headers: { 'content-type': 'application/json' },
+			})
+			.catch(() => undefined);
+		await api
+			.post(`${BASE}/api/preview/targets/delete`, {
+				data: JSON.stringify({ id: authTargetId }),
 				headers: { 'content-type': 'application/json' },
 			})
 			.catch(() => undefined);

@@ -2,6 +2,12 @@
 
 > 依据：`docs/superpowers/specs/2026-12-08-html-preview-interactive-bridge-design.md` §5–§7
 > 目标：把用户自部署的容器页面（http/https，可能有表单登录）接进同一套预览 + bridge。
+>
+> **状态：任务 9–13 全部完成（2026-12-08）。** 端到端：`npm run smoke:preview`（30 项断言），
+> 含表单登录全程（fill+click → 302 → Set-Cookie → 受保护页）与容器 basic auth 凭据注入。
+> 实施偏差：① 代理 iframe 不加 sandbox（隔离靠独立 origin，页面要自己存 Cookie）；
+> ② broker 保留空 root（代理会话 root 为空串，web-mark 引用同源）；
+> ③ 代理监听鉴权直接复用 pi_access Cookie（同 host 不同 port 是 same-site，不丢 Cookie）。
 
 ## 任务 9：代理目标管理（server）
 
