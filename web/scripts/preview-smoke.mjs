@@ -483,7 +483,93 @@ async function main() {
 			.catch(() => undefined);
 		container.server.close();
 
-		// —— 6. 关闭释放 ——
+		// —— 6. 代理端口：设置里改 → server 现场重绑（不重启进程）——
+		const configView = await api.get(`${BASE}/api/preview/proxy-config`);
+		const configBody = await configView.json();
+		const originalPort = configBody.port;
+		check(
+			Boolean(originalPort) && configBody.listening === true,
+			`读取代理监听状态（:${originalPort}，origin=${configBody.origin}）`,
+		);
+
+		// 设置页读到的端口必须与监听状态同源（UI 走的就是这条接口）。
+		await page.locator('#rail-settings-toggle').click();
+		await page.locator('#settings-proxy-port').waitFor({ state: 'visible', timeout: 5_000 });
+		const shownPort = await page.locator('#settings-proxy-port').inputValue();
+		check(shownPort === String(originalPort), `设置页显示当前代理端口（${shownPort}）`);
+		await page.locator('#settings-close').click();
+		await page.locator('#settings-proxy-port').waitFor({ state: 'detached', timeout: 5_000 });
+
+		// 非法值：低于 1024 / 与主应用同端口，都要被挡下来（400 与 409 各一条）。
+		const tooLow = await api.post(`${BASE}/api/preview/proxy-config`, {
+			data: JSON.stringify({ port: 80 }),
+			headers: { 'content-type': 'application/json' },
+		});
+		check(tooLow.status() === 400, `非法端口被拒（80 → ${tooLow.status()}）`);
+		const appPort = Number(new URL(BASE).port);
+		const samePort = await api.post(`${BASE}/api/preview/proxy-config`, {
+			data: JSON.stringify({ port: appPort }),
+			headers: { 'content-type': 'application/json' },
+		});
+		check(samePort.status() === 409, `与主应用同端口被拒（${appPort} → ${samePort.status()}）`);
+
+		const nextPort = originalPort + 1;
+		let rebound = false;
+		try {
+			const response = await api.post(`${BASE}/api/preview/proxy-config`, {
+				data: JSON.stringify({ port: nextPort }),
+				headers: { 'content-type': 'application/json' },
+			});
+			const body = await response.json();
+			rebound = response.ok() && body.port === nextPort;
+			check(
+				rebound && String(body.origin).endsWith(`:${nextPort}`),
+				`改端口立刻生效（:${body.port}，origin=${body.origin}）`,
+			);
+			// 新端口确实在 listen 且仍要鉴权（不带 Cookie → 401，说明是代理监听本身）。
+			const anon = await fetch(`http://127.0.0.1:${nextPort}/t/probe/`).catch(() => null);
+			check(anon?.status === 401, `新端口仍要访问令牌（不带 Cookie → ${anon?.status}）`);
+			// 带 Cookie 过鉴权，只是目标不存在 → 404（不是 401，也不是连不上）。
+			const authed = await api.get(`http://127.0.0.1:${nextPort}/t/probe/`);
+			check(authed.status() === 404, `带 Cookie 过鉴权（目标不存在 → ${authed.status()}）`);
+			// 面板重连的机制就是重新注册；注册回执里的 proxyOrigin 必须已经指向新端口。
+			const reRegister = await api.post(`${BASE}/api/preview/register`, {
+				data: JSON.stringify({ root: '', path: 'proxy:probe' }),
+				headers: { 'content-type': 'application/json' },
+			});
+			const reBody = await reRegister.json();
+			check(
+				String(reBody.proxyOrigin).endsWith(`:${nextPort}`),
+				`重新注册拿到新 origin（${reBody.proxyOrigin}）`,
+			);
+			await api
+				.post(`${BASE}/api/preview/release`, {
+					data: JSON.stringify({ previewId: reBody.previewId }),
+					headers: { 'content-type': 'application/json' },
+				})
+				.catch(() => undefined);
+			// 旧端口应该已经不再接受连接。
+			const oldAlive = await fetch(`http://127.0.0.1:${originalPort}/t/probe/`)
+				.then(() => true)
+				.catch(() => false);
+			check(!oldAlive, `旧端口 :${originalPort} 已关闭`);
+		} finally {
+			if (rebound) {
+				await api
+					.post(`${BASE}/api/preview/proxy-config`, {
+						data: JSON.stringify({ port: originalPort }),
+						headers: { 'content-type': 'application/json' },
+					})
+					.catch(() => undefined);
+			}
+		}
+		const restored = await (await api.get(`${BASE}/api/preview/proxy-config`)).json();
+		check(
+			restored.port === originalPort && restored.listening === true,
+			`端口改回 ${originalPort} 并继续监听`,
+		);
+
+		// —— 7. 关闭释放 ——
 		await page.reload({ waitUntil: 'networkidle' });
 		await page.waitForTimeout(500);
 		const listAfter = await api.get(`${BASE}/api/preview/list`);

@@ -1,7 +1,7 @@
 /**
  * URL 代理：把用户自部署的容器页面接到预览面板里。
  *
- * 形态：独立监听端口（PI_PREVIEW_PROXY_PORT，默认 PORT+1）上的转发器，
+ * 形态：独立监听端口（设置页可改，默认 PORT+1）上的转发器，
  * 路径 /t/<targetId>/<rest…> → <target.baseUrl>/<rest…>。
  *
  * 为什么独立端口：代理页面要能自己存 Cookie（表单登录的前提），
@@ -24,6 +24,7 @@ import { createInflate, createBrotliDecompress, createGunzip } from 'node:zlib';
 import type { IncomingMessage as Req, ServerResponse } from 'node:http';
 import { injectionFor, resolveCredentialForInjection } from '../credentials.ts';
 import { findPreviewByToken } from './broker.ts';
+import { readPreviewProxyConfig } from './proxy-config.ts';
 import { getPreviewTarget, type PreviewTarget } from './targets.ts';
 
 const HOP_BY_HOP = new Set([
@@ -37,20 +38,33 @@ const HOP_BY_HOP = new Set([
 	'upgrade',
 ]);
 
-/** 代理监听端口：0 表示禁用（例如测试环境不想起第二个监听）。 */
-export function proxyPort(basePort: number): number {
+/** 环境变量层的默认端口：`PI_PREVIEW_PROXY_PORT` → `PORT+1`；0 表示禁用。 */
+export function envProxyPort(basePort: number): number {
 	const raw = process.env.PI_PREVIEW_PROXY_PORT;
 	if (raw === '0') return 0;
 	const parsed = raw ? Number.parseInt(raw, 10) : Number.isNaN(basePort) ? 0 : basePort + 1;
 	return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-/** 给面板做 iframe 基址用；PI_PREVIEW_PROXY_ORIGIN 可覆盖（端口映射不一致的部署）。 */
-export function proxyOrigin(reqHeaders: IncomingMessage['headers']): string {
+/** 实际生效的端口：设置页配置 → 环境变量 → `PORT+1`；0 = 不起第二个监听。 */
+export async function resolveProxyPort(basePort: number): Promise<number> {
+	const config = await readPreviewProxyConfig();
+	if (typeof config.port === 'number') return config.port;
+	return envProxyPort(basePort);
+}
+
+/**
+ * 面板 iframe 基址。优先级：设置里的外部 origin → 环境变量 `PI_PREVIEW_PROXY_ORIGIN`
+ * → 请求 Host + 生效端口。反代 / 端口映射不一致时靠前两者覆盖。
+ */
+export async function proxyOrigin(reqHeaders: IncomingMessage['headers']): Promise<string> {
+	const config = await readPreviewProxyConfig();
+	if (config.origin) return config.origin;
 	const configured = process.env.PI_PREVIEW_PROXY_ORIGIN;
 	if (configured) return configured.replace(/\/+$/, '');
+	const port = await resolveProxyPort(Number(process.env.PORT ?? 44100));
 	const host = String(reqHeaders.host ?? 'localhost').split(':')[0];
-	return `http://${host}:${proxyPort(Number(process.env.PORT ?? 44100))}`;
+	return port ? `http://${host}:${port}` : '';
 }
 
 export interface ProxyHandleResult {

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Info, KeyRound, Monitor, Moon, Server, SlidersHorizontal, Sun, X } from 'lucide-react';
 import { ProviderSettings } from '@/components/ProviderSettings';
 import { CredentialSettings } from '@/components/CredentialSettings';
+import { ProxyPreviewSettings } from '@/components/ProxyPreviewSettings';
 import { useCompressReminder, writeCompressReminder } from '@/lib/compressRing';
 import { useStore } from '@/lib/store';
 
@@ -354,6 +355,8 @@ export function SettingsDialog({ open, onClose }: { open: boolean; onClose: () =
 									只改变压缩按钮的颜色和光晕，不改变压缩时机，也不发给后端。
 								</p>
 							</div>
+
+							<ProxyPreviewSettings />
 						</section>
 					) : null}
 

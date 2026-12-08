@@ -58,7 +58,7 @@ import {
 import { VERSION as PI_VERSION } from '@earendil-works/pi-coding-agent';
 import { handleFiles } from './files.ts';
 import { handlePreview } from './preview/routes.ts';
-import { handleProxyRequest, proxyOrigin as buildProxyOrigin, proxyPort } from './preview/proxy.ts';
+import { startProxy, stopProxy } from './preview/proxy-server.ts';
 import { setPreviewBroadcaster, findPreviewByToken } from './preview/broker.ts';
 import { handleGit } from './git.ts';
 import { readReportedByTurn } from './file-report.ts';
@@ -1895,37 +1895,14 @@ const server = createServer((req, res) => {
 
 // 预览代理监听：同 host 不同 port（same-site），iframe 及其子资源照常带 pi_access
 // Cookie，所以鉴权直接复用 tokenValid；页面与主应用不同 origin，彼此隔离。
-// PI_PREVIEW_PROXY_PORT=0 可禁用（测试环境不想起第二个监听时用）。
-const PREVIEW_PROXY_PORT = proxyPort(PORT);
-const proxyServer = PREVIEW_PROXY_PORT
-	? createServer((req, res) => {
-		;(async () => {
-			if (!tokenValid(cookieToken(req))) {
-				res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
-				res.end(JSON.stringify({ error: '需要访问令牌', code: 'proxy/unauthorized' }));
-				return;
-			}
-			const result = await handleProxyRequest(req, res);
-			if (!result.handled && !res.headersSent) {
-				res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
-				res.end(JSON.stringify({ error: '预览代理路径不存在', code: 'proxy/not-found' }));
-			}
-		})().catch((error) => {
-			if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
-			res.end(JSON.stringify({ error: String(error), code: 'proxy/error' }));
-		});
-	})
-	: undefined;
-
-if (proxyServer) {
-	proxyServer.listen(PREVIEW_PROXY_PORT, HOST);
-}
+// 端口可在「设置 → 通用 → 网页代理」里改（改完立刻重绑，不用重启进程）；
+// PI_PREVIEW_PROXY_PORT=0 仍可在部署层禁用。监听生命周期见 server/preview/proxy-server.ts。
+void startProxy({ host: HOST, appPort: PORT }).catch((error) => {
+	process.stderr.write(`[preview] 网页代理启动失败：${error instanceof Error ? error.message : String(error)}\n`);
+});
 
 server.listen(PORT, HOST, () => {
 	process.stdout.write(`turn-pi listening on http://${HOST}:${PORT}\n`);
-	if (PREVIEW_PROXY_PORT) {
-		process.stdout.write(`[preview] proxy origin on port ${PREVIEW_PROXY_PORT}\n`);
-	}
 	process.stdout.write(`[web] serving ${WEB_DIR}\n`);
 	if (!existsSync(join(WEB_DIR, 'index.html'))) {
 		process.stderr.write('[web] 没有构建产物，先跑 `npm run build:web`（或 make build-web）\n');
@@ -1953,8 +1930,7 @@ function shutdown() {
 	chats.disposeAll();
 	server.close(() => process.exit(0));
 	server.closeAllConnections?.();
-	proxyServer?.close();
-	proxyServer?.closeAllConnections?.();
+	stopProxy();
 	setTimeout(() => process.exit(0), 1500).unref();
 }
 

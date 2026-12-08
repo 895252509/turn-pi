@@ -123,7 +123,8 @@ COPY server ./server
 # 只要构建产物：index.html + assets
 COPY --from=web /build/web/dist ./web/dist
 
-EXPOSE 44100
+# 44100 = 主应用；44101 = 网页代理（独立源，端口可在设置里改，改了要同步发布）
+EXPOSE 44100 44101
 
 # 热加载策略：
 #   - server/**  由 node --watch 重启进程（会中断正在跑的那一轮，SSE 重连后自动同步）

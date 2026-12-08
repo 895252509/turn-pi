@@ -1989,6 +1989,7 @@ assert($('#settings-notify-preview') !== null, '通用设置提供试听按钮')
 assert($('#settings-approval-sound')?.checked === true, '审核提示音默认开启');
 assert($('#settings-approval-preview') !== null, '审核提示音提供试听');
 assert($('#settings-compress-reminder') !== null, '通用设置包含压缩提醒百分比');
+assert($('#settings-proxy-port') !== null, '通用设置包含网页代理端口');
 assert($('#settings-compress-reminder').value === '30', '压缩提醒默认 30%');
 $('#settings-approval-sound')?.click();
 await waitFor('关闭审核提示音', () => $('#settings-approval-sound')?.checked === false);

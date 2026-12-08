@@ -900,6 +900,12 @@ export interface ChatStore {
 	noteChars: (count: number) => void;
 	showToast: (text: string, options?: ToastOptions) => void;
 	dismissToast: () => void;
+	/**
+	 * 网页代理端口变更计数：+1 后所有已打开的代理预览会重新注册，
+	 * iframe 换成新 origin（设置页保存端口后调它，不用手动刷新）。
+	 */
+	proxyEpoch: number;
+	bumpProxyEpoch: () => void;
 	toggleNotify: () => Promise<void>;
 	setNotifySound: (sound: boolean) => void;
 	previewNotifySound: () => void;
@@ -2295,6 +2301,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 		const seconds = Math.max((performance.now() - tpsStart) / 1000, 0.5);
 		set({ tps: Math.max(1, Math.round(tpsChars / 4 / seconds)) });
 	},
+
+	proxyEpoch: 0,
+	bumpProxyEpoch: () => set((state) => ({ proxyEpoch: state.proxyEpoch + 1 })),
 
 	showToast: (text, options = {}) => {
 		const timeout = options.timeout ?? (options.actionLabel ? TOAST_ACTION_MS : TOAST_PLAIN_MS);

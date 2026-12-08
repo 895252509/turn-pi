@@ -22,7 +22,11 @@ services:
     container_name: turn-pi
     restart: unless-stopped
     ports:
+      # 44100 = 主应用；44101 = 网页代理（独立源：与主应用不同 origin，代理页面才能自己存 Cookie）。
+      # 代理端口能在「设置 → 通用设置 → 网页代理」里改，改了就同步改这里——容器端口发布是部署的事。
+      # 用反代 / 端口映射不一致时，可在 runtime/preview-proxy.json 里写 origin 覆盖 iframe 基址。
       - "44100:44100"
+      - "44101:44101"
     env_file:
       - .env
     environment:

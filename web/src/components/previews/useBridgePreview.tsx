@@ -42,6 +42,8 @@ export function useBridgePreview(options: BridgePreviewOptions) {
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	const sessionId = useStore((s) => s.sessionId);
 	const clientId = useStore((s) => s.clientId);
+	// 代理端口变了（设置页保存）→ 重新注册，把 iframe 换成新 origin。
+	const proxyEpoch = useStore((s) => s.proxyEpoch);
 	const insertDraftReference = useStore((s) => s.insertDraftReference);
 	const showToast = useStore((s) => s.showToast);
 	const [src, setSrc] = useState<string | null>(null);
@@ -75,7 +77,8 @@ export function useBridgePreview(options: BridgePreviewOptions) {
 			setPendingMark(null);
 		};
 		// version 变化只重载 iframe（token 不变，bridge 会随页面重载重新就位）。
-	}, [root, path, sessionId, clientId]);
+		// proxyEpoch 变化 = 代理端口换了，必须重新注册才能拿到新的 proxyOrigin。
+	}, [root, path, sessionId, clientId, proxyEpoch]);
 
 	// 页面重载后 React 可能换了 DOM 节点，同步句柄。
 	useEffect(() => {
