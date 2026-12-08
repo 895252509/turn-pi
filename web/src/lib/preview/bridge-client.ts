@@ -58,12 +58,34 @@ async function handleCommand(frame: PreviewCommandFrame): Promise<void> {
 		await postResult({ requestId, previewId, error: '预览未就绪' });
 		return;
 	}
+	// fill_secret：命令里只有凭据名，明文走鉴权同源请求取回（SSE 会被 redact，带不了）。
+	let command = frame.command ?? '';
+	let payload = (frame.payload ?? {}) as Record<string, unknown>;
+	if (command === 'fill_secret') {
+		try {
+			const data = await api<{ secret: string }>('/api/preview/secret', {
+				previewId,
+				token: handle.token,
+				credential: String(payload.credential ?? ''),
+			});
+			command = 'fill';
+			payload = { selector: payload.selector, value: data.secret };
+		} catch (error) {
+			await postResult({
+				requestId,
+				previewId,
+				token: handle.token,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return;
+		}
+	}
 	const reply = await sendToBridge(handle.iframe, {
 		source: 'pi-preview-panel',
 		id: requestId,
 		token: handle.token,
-		command: frame.command,
-		payload: frame.payload ?? null,
+		type: command,
+		payload,
 	});
 	await postResult({
 		requestId,

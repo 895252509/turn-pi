@@ -33,6 +33,7 @@ export const CUSTOM_TOOLS: Record<string, string> = {
 	browser_snapshot: '预览页元素清单',
 	browser_click: '点预览页元素',
 	browser_fill: '填预览页表单',
+	browser_fill_secret: '向预览页填凭据（不过模型）',
 	browser_scroll: '滚动预览页',
 };
 

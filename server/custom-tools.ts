@@ -12,7 +12,7 @@
  */
 
 import { Type } from 'typebox';
-import { authorizeCredentialUse, listCredentialCardsForAgent, type ApprovalRequestEvent } from './credentials.ts';
+import { authorizeCredentialUse, listCredentialCardsForAgent, resolveSecret, type ApprovalRequestEvent } from './credentials.ts';
 import { appendReportedFiles, normalizeReported, renderReportText, type ReportPayload } from './file-report.ts';
 import { searchWeb, renderSearchHits, SearchError, type Freshness } from './search.ts';
 import { fetchReadable, renderFetchedPage } from './fetch.ts';
@@ -288,6 +288,27 @@ const browserFillMeta = {
 	defaultOn: true,
 } satisfies ToolMeta;
 
+const browserFillSecretMeta = {
+	name: 'browser_fill_secret',
+	label: 'Fill a secret into preview page',
+	description:
+		'Fill a stored credential (by name, from cred_list) into a password/secret field of the HTML page open in the user\'s right panel preview. ' +
+		'The server delivers the plaintext straight to the page: it never appears in this tool\'s arguments, results, or logs.',
+	promptSnippet: 'fill a stored credential into a secret field of the preview page',
+	promptGuidelines: [
+		'密码等机密用 browser_fill_secret（传凭据名，不传值）：明文由服务端直接送进页面，不会经过模型、工具结果或日志。',
+		'browser_fill_secret 的凭据名先用 cred_list 查；页面上哪个字段是密码框，用 browser_snapshot 看 type=password 的元素。',
+	],
+	parameters: Type.Object({
+		previewId: previewIdParam,
+		credential: Type.String({ description: 'Credential name from cred_list (never the secret value itself).' }),
+		selector: Type.String({ description: 'CSS selector of the password/secret input.' }),
+	}),
+	kind: 'sdk',
+	tags: ['credential'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
 const browserScrollMeta = {
 	name: 'browser_scroll',
 	label: 'Scroll preview page',
@@ -352,6 +373,7 @@ const RAW_TOOL_META: ToolMeta[] = [
 	browserSnapshotMeta,
 	browserClickMeta,
 	browserFillMeta,
+	browserFillSecretMeta,
 	browserScrollMeta,
 	wakeMeMeta,
 	...HUB_TOOL_META,
@@ -568,6 +590,23 @@ export function createCustomTools(host: CustomToolHost) {
 		},
 	};
 
+	const browserFillSecret = {
+		...browserFillSecretMeta,
+		async execute(_toolCallId: string, params: any) {
+			const name = String(params.credential ?? '').trim();
+			if (!name) throw new Error('credential 不能为空（凭据名用 cred_list 查）');
+			// 先验凭据存在，再碰页面；明文本身不经手：命令里只有名字，
+			// 面板拿 token 换一个鉴权同源响应后直接 postMessage 给 bridge。
+			if (!(await resolveSecret(name))) {
+				return {
+					content: [{ type: 'text', text: `找不到凭据：${name}（用 cred_list 查可用凭据名）` }],
+					details: undefined,
+				};
+			}
+			return runPreviewCommand('fill_secret', { selector: String(params.selector ?? ''), credential: name }, params);
+		},
+	};
+
 	const browserScroll = {
 		...browserScrollMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -613,7 +652,7 @@ export function createCustomTools(host: CustomToolHost) {
 	};
 
 	// 真注册给 SDK 的工具也过一遍归一化：写 guideline 时忘了点名，这里兜住。
-	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserScroll, wakeMe, ...createHubTools(host)].map(
+	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserFillSecret, browserScroll, wakeMe, ...createHubTools(host)].map(
 		withToolName,
 	);
 }

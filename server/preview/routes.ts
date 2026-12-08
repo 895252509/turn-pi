@@ -8,6 +8,7 @@
 
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { resolveSecret } from '../credentials.ts';
 import {
 	dispatchCommand,
 	listPreviews,
@@ -15,6 +16,7 @@ import {
 	releasePreview,
 	resolvePreviewResult,
 } from './broker.ts';
+import { getPreview } from './broker.ts';
 
 let bridgeScript: string | null = null;
 
@@ -120,6 +122,30 @@ export async function handlePreview(req: IncomingMessage, res: ServerResponse, u
 				error: asString(body.error) || undefined,
 			});
 			return sendJson(res, outcome.ok ? 200 : 400, outcome.ok ? { ok: true } : { ok: false, error: outcome.reason });
+		}
+
+		if (method === 'POST' && url.pathname === '/api/preview/secret') {
+			// fill_secret 的取密通道：命令本体走 SSE（会被 redact 脱敏，带不了明文），
+			// 明文只在这个鉴权 + 同源的响应里回到浏览器，再 postMessage 给 bridge。
+			const body = await readBody(req);
+			const previewId = asString(body.previewId);
+			const token = asString(body.token);
+			const credential = asString(body.credential);
+			const session = getPreview(previewId);
+			if (!session || session.token !== token) {
+				sendJson(res, 403, { error: '预览令牌不匹配', code: 'preview/forbidden' });
+				return;
+			}
+			if (!credential) {
+				sendJson(res, 400, { error: '缺少 credential', code: 'preview/bad-request' });
+				return;
+			}
+			const secret = await resolveSecret(credential);
+			if (!secret) {
+				sendJson(res, 404, { error: `找不到凭据：${credential}`, code: 'preview/credential-not-found' });
+				return;
+			}
+			return sendJson(res, 200, { secret });
 		}
 
 		if (method === 'POST' && url.pathname === '/api/preview/dispatch') {
