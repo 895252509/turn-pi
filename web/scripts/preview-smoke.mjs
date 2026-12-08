@@ -556,6 +556,12 @@ async function main() {
 		// 设置页读到的端口必须与监听状态同源（UI 走的就是这条接口）。
 		await page.locator('#rail-settings-toggle').click();
 		await page.locator('#settings-proxy-port').waitFor({ state: 'visible', timeout: 5_000 });
+		// 输入框先挂空值，值要等 /api/preview/proxy-config 回来才填上——等它非空再比。
+		await page
+			.waitForFunction(() => Boolean(document.querySelector('#settings-proxy-port')?.value), undefined, {
+				timeout: 5_000,
+			})
+			.catch(() => undefined);
 		const shownPort = await page.locator('#settings-proxy-port').inputValue();
 		check(shownPort === String(originalPort), `设置页显示当前代理端口（${shownPort}）`);
 		await page.locator('#settings-close').click();
