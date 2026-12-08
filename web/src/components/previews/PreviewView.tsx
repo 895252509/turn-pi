@@ -249,7 +249,7 @@ export function PreviewView({
 		) : (
 			<MarkdownPreview text={text?.text ?? ''} root={tab.root} path={tab.path} />
 		);
-	} else if (kind === 'text' || kind === 'unknown') {
+	} else if (kind === 'text' || kind === 'unknown' || kind === 'html') {
 		content = text ? (
 			<TextPreview text={text.text} path={tab.path} line={tab.line} nav={tab.nav} wrap={wrap} onReference={onReference} />
 		) : (

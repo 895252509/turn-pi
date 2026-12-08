@@ -22,6 +22,7 @@ export const PANEL_MAX_WIDTH = 1600;
 export type FileKind =
 	| 'markdown'
 	| 'text'
+	| 'html'
 	| 'image'
 	| 'svg'
 	| 'pdf'

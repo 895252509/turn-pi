@@ -24,7 +24,7 @@ const MAX_TEXT_LINES = positiveInt('PI_FILE_MAX_TEXT_LINES', 20_000);
 const MAX_ENTRIES = positiveInt('PI_FILE_MAX_ENTRIES', 2000);
 const MAX_RAW_BYTES = positiveInt('PI_FILE_MAX_RAW_BYTES', 64 * 1024 * 1024);
 
-type FileKind = 'markdown' | 'text' | 'image' | 'svg' | 'pdf' | 'binary' | 'unknown';
+type FileKind = 'markdown' | 'text' | 'html' | 'image' | 'svg' | 'pdf' | 'binary' | 'unknown';
 type EntryType = 'directory' | 'file' | 'other';
 
 interface FileEntry {
@@ -36,11 +36,12 @@ interface FileEntry {
 
 const MARKDOWN = new Set(['md', 'markdown']);
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif']);
+const HTML = new Set(['html', 'htm']);
 const TEXT = new Set([
 	'txt', 'log', 'json', 'jsonl', 'yml', 'yaml', 'toml', 'ini', 'conf', 'env',
 	'sh', 'bash', 'zsh', 'py', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'vue',
 	'svelte', 'sql', 'java', 'kt', 'kts', 'go', 'rs', 'c', 'h', 'cc', 'cpp',
-	'hpp', 'cs', 'php', 'rb', 'lua', 'r', 'swift', 'xml', 'html', 'htm', 'css',
+	'hpp', 'cs', 'php', 'rb', 'lua', 'r', 'swift', 'xml', 'css',
 	'scss', 'less', 'csv', 'tsv',
 ]);
 const BINARY = new Set([
@@ -293,6 +294,7 @@ function extension(name: string): string {
 function kindOf(name: string): FileKind {
 	const ext = extension(name);
 	if (MARKDOWN.has(ext)) return 'markdown';
+	if (HTML.has(ext)) return 'html';
 	if (ext === 'svg') return 'svg';
 	if (IMAGE.has(ext)) return 'image';
 	if (ext === 'pdf') return 'pdf';
@@ -493,6 +495,7 @@ function contentType(name: string, kind: FileKind): string {
 	if (kind === 'svg') return 'image/svg+xml';
 	if (kind === 'image') return IMAGE_MIME[ext] ?? 'application/octet-stream';
 	if (kind === 'markdown' || kind === 'text') return 'text/plain; charset=utf-8';
+	if (kind === 'html') return 'text/html; charset=utf-8';
 	return 'application/octet-stream';
 }
 
