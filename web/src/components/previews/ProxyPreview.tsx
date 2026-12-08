@@ -241,13 +241,16 @@ function ProxyFrame({ tab }: { tab: ProxyTab }) {
 
 	return (
 		<div className="preview-html-wrap">
-			{/* 代理页不加 sandbox：隔离靠独立 origin（页面要自己存 Cookie，
-			    allow-same-origin 一去掉就成了不透明源，登录态全丢）。 */}
+			{/* 隔离靠独立 origin；sandbox 只用来收窄「代理页能对宿主做什么」：
+			    - 必须带 allow-same-origin：去掉就成不透明源，页面自己存不了 Cookie（登录态全丢）；
+			    - 不能给 allow-top-navigation：否则页面一句 top.location = … 就能把整个应用带走；
+			    - allow-modals 是实用项：很多容器页面用 alert/confirm，不给就静默失效。 */}
 			<iframe
 				ref={preview.iframeRef}
 				className="preview-html-frame"
 				title={preview.title}
 				src={preview.src}
+				sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-modals"
 			/>
 			<BridgeMarkOverlay {...preview} />
 		</div>

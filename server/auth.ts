@@ -17,7 +17,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import { RUNTIME_DIR } from './paths.ts';
 const TOKEN_FILE = process.env.PI_ACCESS_TOKEN_FILE ?? join(RUNTIME_DIR, 'access-token');
-const COOKIE_NAME = 'pi_access';
+/** Pi 自己的访问令牌 Cookie 名：代理转发时要剥掉它（见 server/preview/cookies.ts）。 */
+export const COOKIE_NAME = 'pi_access';
 const COOKIE_MAX_AGE = 2_592_000;
 const PORT = Number(process.env.PORT ?? 44100);
 const INITIAL_ORIGIN = process.env.PI_ACCESS_ORIGIN?.trim().replace(/\/+$/, '');

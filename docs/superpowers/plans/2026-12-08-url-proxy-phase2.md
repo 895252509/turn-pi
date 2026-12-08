@@ -10,7 +10,10 @@
 > ② broker 保留空 root（代理会话 root 为空串，web-mark 引用同源）；
 > ③ 代理监听鉴权直接复用 pi_access Cookie（同 host 不同 port 是 same-site，不丢 Cookie）；
 > ④ 端口从「只能由 `PI_PREVIEW_PROXY_PORT` 定」改成「设置页可改 + 现场重绑」（任务 14）；
-> ⑤ 默认端口 44101 由 compose / Dockerfile 发布（容器端口仍是部署方的事，server 只管 listen）。
+> ⑤ 默认端口 44101 由 compose / Dockerfile 发布（容器端口仍是部署方的事，server 只管 listen）；
+> ⑥ Cookie 转发只剥 Pi 自己的（denylist），不做 per-target 罐 / 名字加前缀（任务 15，理由见下）；
+> ⑦ 代理 iframe 补 sandbox（`allow-scripts allow-forms allow-same-origin allow-popups allow-modals`）；
+> ⑧ text/html|css 的改写缓冲加 8MB 上限，超限回落「不改写、原样流式」。
 
 ## 任务 9：代理目标管理（server）
 
@@ -80,3 +83,41 @@ baseUrl 只收 http/https；id 用随机短串。
   改到新端口立刻生效；新端口不带 Cookie → 401、带 Cookie → 404；重新注册拿到新 origin；
   旧端口已关闭；改回原端口继续监听。另外手工验过 **EADDRINUSE**：目标端口被占用时返回 409 +
   原因、旧监听不动、配置文件不被写坏、进程不退。
+
+## 任务 15：Cookie 过滤 + sandbox + 缓冲上限（安全收尾，2026-12-08）
+
+### ① Cookie：只剥 Pi 自己的，不做 per-target 罐
+
+**问题（实测）**：浏览器把 host 上所有 cookie 一起发到 `/t/<id>/…`（cookie 按 host 存、不看端口），
+代理原样转给目标 —— 于是每个目标容器都收到 `pi_access`（Pi 的访问令牌，也是唯一鉴权）。
+验证方式：起一个回显 `req.headers.cookie` 的本地服务当目标，经代理请求，看到
+`COOKIE=pi_access=<token>;foo=bar`。
+
+**做法**（`server/preview/cookies.ts`）：`cookie` 头不再原样转发，改为
+`filterOutboundCookies()` 过滤后加回；默认只剥 `COOKIE_NAME`（`pi_access`），
+部署层可用 `PI_PREVIEW_COOKIE_DENY=a,b` 追加。
+
+**为什么不做 jar / 前缀**：页面自己用 `document.cookie` 写的 cookie **从不经过 server** ——
+服务端 cookie 罐里不会有它，名字前缀也对不上。那两条路会把「容器页自己存登录态」整条断掉，
+而那是 URL 代理的立身之本。代价是同 host 上**其它应用**的 cookie 仍会转发，属于有意取舍。
+
+### ② sandbox：禁掉顶层导航
+
+代理 iframe 补上
+`sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-modals"`：
+`allow-same-origin` 保留页面自己的 origin（Cookie/存储照旧，这是必须的），
+但**不给 `allow-top-navigation`** —— 否则页面一句 `top.location = …` 就能把整个应用带走；
+`allow-modals` 是实用项（很多容器页用 `alert/confirm`，不给会静默失效）。
+
+### ③ 缓冲上限：8MB，超限不改写
+
+`readRaw()` 收到上限（`PI_PREVIEW_REWRITE_MAX_BYTES`，默认 8MB）就 `pause()` 并交回已读字节，
+`pipeBack` 走「不改写、原始字节 + 流式直通」（content-encoding / content-length 保持原样）；
+解压后再超限（压缩炸弹）也走同一条回落。代价：这类页面没有 bridge 注入（agent 操作不了），
+换来的是不会被一个异常目标撑爆内存。
+
+### 回归
+
+`smoke:preview` 43 条（新增 3 条）：代理页改不动顶层地址；目标侧看不到 `pi_access`;
+9.1MB 页面照常返回且不注入 bridge。另外 `.gitignore` 补上 `runtime/preview-targets.json`、
+`runtime/preview-proxy.json`（PR #197 新增的机器状态，之前会以未跟踪形式出现在 `git status`）。
