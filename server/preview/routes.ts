@@ -10,6 +10,13 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolveSecretByName } from '../credentials.ts';
 import { raw } from '../files.ts';
+import { proxyOrigin } from './proxy.ts';
+import {
+	deletePreviewTarget as delTarget,
+	listPreviewTargets,
+	savePreviewTarget,
+	type PreviewTargetInput,
+} from './targets.ts';
 import {
 	dispatchCommand,
 	findPreviewByToken,
@@ -150,7 +157,26 @@ export async function handlePreview(req: IncomingMessage, res: ServerResponse, u
 					...(session.version ? { v: session.version } : {}),
 					pt: session.token,
 				}).toString()}`,
+				// 第二步（URL 代理）：代理源的绝对地址，面板拿它拼 iframe 基址。
+				proxyOrigin: proxyOrigin(req.headers),
 			});
+		}
+
+		// —— 代理目标管理：只收用户显式配置，agent 不接触 URL（SSRF 防线）——
+		if (url.pathname === '/api/preview/targets' && method === 'GET') {
+			return sendJson(res, 200, { targets: await listPreviewTargets() });
+		}
+
+		if (url.pathname === '/api/preview/targets' && method === 'POST') {
+			const body = (await readBody(req)) as PreviewTargetInput;
+			const target = await savePreviewTarget(body);
+			return sendJson(res, 200, { target });
+		}
+
+		if (url.pathname === '/api/preview/targets/delete' && method === 'POST') {
+			const body = await readBody(req);
+			const deleted = await delTarget(asString(body.id));
+			return sendJson(res, deleted ? 200 : 404, { ok: deleted });
 		}
 
 		if (method === 'GET' && url.pathname === '/api/preview/list') {

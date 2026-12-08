@@ -735,6 +735,24 @@ export async function resolveSecretByName(name: string): Promise<string | undefi
 	return process.env[name];
 }
 
+/**
+ * 预览 URL 代理用：按凭据名拿到记录 + 明文，配合 injectionFor 在转发时注入。
+ * 明文只在 server 进程内存里停留到注入完成，不过任何工具结果/日志。
+ */
+export async function resolveCredentialForInjection(
+	name: string,
+): Promise<{ record: CredentialRecord; secret: string } | undefined> {
+	await initCredentials();
+	const record = records.find((item) => item.name === name || item.envName === name);
+	if (!record) return undefined;
+	try {
+		return { record, secret: plaintext(record) };
+	} catch {
+		const fallback = process.env[name];
+		return fallback ? { record, secret: fallback } : undefined;
+	}
+}
+
 function secretEnvironmentRef(value: string): string | undefined {
 	const raw = value.trim();
 	if (!raw) return undefined;
