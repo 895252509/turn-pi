@@ -2,6 +2,11 @@
 
 > 依据：`docs/superpowers/specs/2026-12-08-html-preview-interactive-bridge-design.md`（已批准）
 > 原则：每个任务独立可验证、可单独提交；顺序即依赖顺序。
+>
+> **状态：任务 1–8 全部完成（2026-12-08）。** 浏览器端到端：`npm run smoke:preview`（18 项断言）。
+> 实施中的偏差：① 沙箱 iframe 子资源被浏览器记为 cross-site（Lax Cookie 不带），
+> 资源通道改为预览 token 能力 URL（/preview/<pt>/…）；② render CSP 不用 'self'（对不透明源不匹配），
+> 按请求 Host 显式注入 origin；③ fill_secret 明文不走 SSE（会被 redact），由面板经鉴权同源响应取密。
 
 ## 任务 1：`html` kind 端到端打通
 
