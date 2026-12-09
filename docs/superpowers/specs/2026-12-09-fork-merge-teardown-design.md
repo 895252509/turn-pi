@@ -5,14 +5,49 @@
 > 上游设计：[`docs/hub-card-fork-merge.md`](../../hub-card-fork-merge.md)（A+B 已落地，12/12 绿）、
 > [`docs/hub-card-autofork.md`](../../hub-card-autofork.md)（自动 fork，未实施）。
 > 本文处理的是这两者之间那段：**合并到底可不可靠、合完之后这张卡去哪**。
+>
+> **修订 2（2026-12-09）**：合并的抽象层级从「任务级」改成「卡级」——
+> `mergeForkCard(task)` 退休，换成 `moveCardMemory(cardId)`。
+> 理由见 §0.1；这一处纠正改写了 §4.1 / §4.2 / §4.8，并新增 D10–D13。
 
 ---
 
 ## 0. 一句话
 
-把「谁来合、合什么、合完删不删」从收尾流水线里挪出来，收到**一个函数**里，
-由**任务进入终态之后**触发；合并成功后按配置差异决定**删除还是保留**。
-顺带修好三条已知的记忆泄漏路径，并给 ②（配置合并）一个明确的定位。
+把「谁来合、合什么、合完删不删」从收尾流水线里挪出来，收到**卡级的两个原语**里：
+`moveCardMemory(cardId)` 搬经验、`finalizeForkCard(cardId)` 决定删还是留；
+由**任务进入终态之后**触发，启动时再对一次账。
+
+### 0.1 为什么是卡级，不是任务级（修订 2 的核心）
+
+`mergeForkCard` 现在要吃 `task` / `partial`，是因为它**不读卡自己的 journal，而是当场用
+`task.result` 现造一条**（`fork-merge.ts:87-102`）。可那条经验**早就躺在卡自己的 journal 里**：
+
+| 谁写的 | 坐标 | 终态 |
+|---|---|---|
+| `memoryStep` | `hub/closing.ts:86`（`agent: task.agent`） | `done` |
+| 任务结算 | `hub/spawn.ts:1934`（`agent: task.agent`） | `blocked` / `failed` |
+
+所以合并的本质是**卡内记账的搬运**，跟「哪一单」没有因果关系：
+
+```
+moveCardMemory(cardId) = 把卡 journal 里还没搬过的条目搬到父卡
+                         （幂等键 (taskId, outcome)，memory.ts:110 已有）
+                       + 给搬过去的条目补 provenance（头 / partial），输入是 cardId + listTasks
+finalizeForkCard(cardId) = 算配置差异 → 删 / 标 retired
+reconcileForkCards(cardId) = move →（没有活任务时才）finalize
+```
+
+**调用者只需要保证一条偏序**：等任务落地、记忆写完，再调。这条偏序在三个调用点上
+都已经由「放在 `transition` 之后」满足了 —— 它是**时序**，不是**函数的因果输入**。
+把 `task` 传进去，等于把「调用者知道的时序」当成「函数需要的数据」，是倒置。
+
+**改成卡级之后白拿的三件事**：
+
+1. **搬家可重放** → 不需要锁，也不需要「恰好一次」；两个任务同时落终态时，
+   两个 reconcile 都搬 = 后到的按 `(taskId, outcome)` 去重成 no-op，**不会吞掉谁的记忆**；
+2. **`partial` 不用传** —— 从 `listTasks` 里看那个任务的 outcome 是不是 `cancelled` 就有了；
+3. **保留分支（有配置差异）的经验也不会漏** —— 搬家不再是「删除前的一步」，而是每次终态后都做。
 
 ---
 
@@ -37,14 +72,19 @@ forkOf:  parent.kind === 'base' ? null   : parent.id,
 ephemeral: parent.kind !== 'base',                       // ← 非 base fork 一律临时卡
 ```
 
+> 「绕开单卡排队」的准确含义：`PER_CARD_CAP = 1`（`spawn.ts:78`）数的是 `occupiesSlot`
+> （`running || 欠 answer`），而 `closing` 情形是 `exec:'none', actions:['merge']`
+> （`task-fold.ts:112`）→ **不占槽**。所以同一张卡可以同时有两条收尾在跑 ——
+> 这既是 2.1 ② 能发生的前提，也是「加锁修不好它」的直接证据。
+
 ### 1.2 两种 merge 是一对，不是两套
 
 | | 合什么 | 坐标 | 触发 |
 |---|---|---|---|
 | **②`mergeDiff` / `mergeApply`** | **能力**（配置） | `agent-cards.ts:533` / `:596` | 人工：UI 上挑字段（`web/src/components/AgentsView.tsx:747`、`:1171`） |
-| **③`mergeForkCard`** | **经验**（记忆） | `hub/fork-merge.ts:71` | 自动：收尾 / 取消 / 级联 |
+| **③合并经验** | **经验**（记忆） | `hub/fork-merge.ts:71` | 自动：收尾 / 取消 / 级联 |
 
-② 自己的 `blocked` 文案把可达范围写死了（`agent-cards.ts:541`、`:548`）：
+② 自己的 `blocked` 文案把可达范围写死了（`agent-cards.ts:546`、`:550`）：
 
 ```
 base 是原型，永不作为合并目标（I14）。想合并请从 domain fork 出 variant。
@@ -55,39 +95,31 @@ base 是原型，永不作为合并目标（I14）。想合并请从 domain fork
 
 ---
 
-## 2. 要解决的问题（按严重度）
+## 2. 要解决的问题
 
-### 2.1 三条记忆泄漏路径（既有 bug，与自动 fork 无关）
+### 2.1 四条记忆泄漏路径（既有 bug，与自动 fork 无关）
 
 | # | 路径 | 坐标 | 后果 |
 |---|---|---|---|
-| ① | 最后一个任务**没有 `result`** 就被验收 → `memoryStep` 整步早退 | `hub/closing.ts:85` 的 `if (!task.result) return` | 记忆不合、卡也不标 —— **卡住了、耗尽了的班次，坑在哪没人记** |
+| ① | 最后一个任务**没有 `result`** 就被验收 → `memoryStep` 整步早退 | `hub/closing.ts:85` | 卡 journal 里**压根没有这一单的条目**，搬无可搬 |
 | ② | 同卡两个任务**并发收尾** → 各自的 siblings 判定都看到对方「还没终态」 | `hub/fork-merge.ts:82` | **谁都不合**，两张卡都留着 |
 | ③ | 合并失败只打 stderr，文案说「下一次收尾再试」 | `hub/closing.ts:104` | 走到这里前提就是「已是最后一个任务」，**不存在下一次** |
+| ④ | `blocked` / `exhausted` / `paused` 的 `outcome` 恒为 `null` | `task-fold.ts:106/108/102` | **永远非终态** → 该卡永不 finalize，且**永久占一个 `maxEphemeral` 槽**（`spawn.ts:736` 数 `ephemeral && retired !== true`） |
 
-**② 的成因（这次查清了，跟之前设想的修法不一样）**：
+**② 的成因**：`isTerminal` = `factsOf(task).outcome !== null`（`task-fold.ts:675`），
+而 `done` 的 outcome 直到**所有步骤跑完**才由 `closing.ts:666` 那次 `transition` 落下。
+也就是说 `memoryStep` 执行时，**当前任务自己还不是终态**。
 
-```
-runClosing 流水线：freezeStep → … → memoryStep → … → cursor==='done' → break
-                                                                        ↓
-                                              transition(task.id, 'done')   ← closing.ts:665
-```
+所以「加一把按卡 id 的锁」**修不好 ②**：T1 拿锁 → 看 siblings（T2 在 closing，非终态）→ 跳过 → 放锁；
+T2 拿锁 → 看 siblings（T1 还在 closing）→ 跳过。**锁只解决互斥，没解决时序。**
 
-`isTerminal(task)` 的定义是 `factsOf(task).outcome !== null`（`hub/task-fold.ts:675`），
-而 `outcome` 是在**所有步骤跑完之后**才由 `closing.ts:665` 那次 `transition` 落下的。
-也就是说：**`memoryStep` 执行时，当前任务自己还不是终态**。
-
-所以「加一把按卡 id 的锁」**修不好 ②**：T1 拿到锁 → 看 siblings（T2 在 closing，非终态）→ 跳过 → 放锁；
-T2 拿锁 → 看 siblings（T1 还在 closing）→ 跳过。**锁只解决了互斥，没解决时序。**
-
-### 2.2 合完之后这张卡去哪（本次的新决定）
+### 2.2 合完之后这张卡去哪
 
 现在一律「标记 `retired`、目录留在磁盘上」。后果：
 
-- roster 长草 —— 而 `spawn.ts:706` 那条注释早就警告过「fork 太便宜就会长草」；
-- 卡自己的 journal 是死重量：`closing.ts:86` 把记忆写进卡自己（`agent: task.agent`），
-  `fork-merge.ts:87` 再写一份给父卡。**卡退役后没人读它自己那份** ——
-  `closing.ts:100` 那句「写在自己那里就算合并不成也不会丢」的注释，理由本来就是虚的。
+- roster 长草 —— `spawn.ts:706` 那条注释早就警告过「fork 太便宜就会长草」；
+- 卡自己的 journal 是死重量：卡退役后没人读它那份（`closing.ts:100` 那句
+  「写在自己那里就算合并不成也不会丢」的注释，理由本来就是虚的）。
 
 ### 2.3 磁盘上已经有 5 个「删一半」的孤儿
 
@@ -99,89 +131,107 @@ runtime/agents/web-d17d19a6   CARD.md=无   memory/MEMORY.md + .bak
 runtime/agents/web-f792612a   CARD.md=无   memory/MEMORY.md
 ```
 
-全是 **11-23** 的旧 `MEMORY.md` 机制遗留（不是 `journal.jsonl`），**与当前 fork/merge 代码无关** ——
+全是 **11-23** 的旧 `MEMORY.md` 机制遗留，**与当前 fork/merge 代码无关** ——
 `agent-cards.ts` 里根本没有删除路径，`forkAgent` 必写 `CARD.md`。
-它们 `readCards` 扫不到（没 CARD.md 就跳过），所以 roster 里也看不见，属于纯垃圾。
+`readCards` 扫不到（没 CARD.md 就跳过），roster 里也看不见，属于纯垃圾。
 **这 5 个是「删一半」的反面教材**，本次顺手清掉，并加启动扫描防止再犯。
 
 ---
 
-## 3. 决定（三轮讨论的结论，含被否掉的）
+## 3. 决定（含被否掉的）
 
 | # | 决定 | 被否掉的选项 & 为什么 |
 |---|---|---|
 | D1 | **两个 fork 都保留**，语义在文档里分开 | —— |
-| D2 | **② 保留**，定位 = **充分性工具**（能力变更过人的唯一实现），不加触发点、不加自动化 | 「② 没人用 → 删」：三种卡型里它只对 variant 可达，删了就没有「临时工改好配置怎么回传」这条路了。它不是死代码，是**没有门铃的房间** |
-| D3 | **合并判定移到「任务进入终态之后」**，一个函数、两个触发点 | 「按卡 id 加锁」：见 2.1 的时序分析，锁修不好 ②。「比较收尾时刻」：依赖时钟，且同样没解决「自己还不是终态」这个根因 |
-| D4 | **有条件删除**：合完记忆后算配置差异，零差异 → 删目录；有差异 → 保留 + 标记 | 「无条件删除」：② 三种卡型全堵死 = 真死代码，与 D2 冲突 |
+| D2 | **② 保留**，定位 = **充分性工具**（能力变更过人的唯一实现），不加触发点、不加自动化 | 「② 没人用 → 删」：三种卡型里它只对 variant 可达，删了就没有「临时工改好配置怎么回传」这条路 |
+| D3 | **合并判定移到「任务进入终态之后」**，一个函数、两个触发点 | 「按卡 id 加锁」：见 2.1 的时序分析。「比较收尾时刻」：依赖时钟，且同样没解决「自己还不是终态」 |
+| D4 | **有条件删除**：finalize 时算配置差异，零差异 → 删；有差异 → 保留 + 标记 | 「无条件删除」：② 三种卡型全堵死 = 真死代码，与 D2 冲突 |
 | D5 | 删除**只删整个目录**，不删单个文件 | 「只删 CARD.md」：制造 2.3 那种孤儿 |
-| D6 | 删除的**前置条件是「记忆已落父卡」**，不是「任务收尾」 | 先上删除后修回收：① 那条路径上的卡会永远不合也不删，比现在更僵 |
-| D7 | **旧会话不做存根卡**，只把 stderr 文案改准 | 「存根卡」：为「事后翻旧会话还能看到经验」打对折「删干净」的目标；「墓碑映射」：**等于引入注册表**，而卡的原则是目录即真相（`listAgents` 直接扫目录，`agent-cards.ts:203`）—— 这正是 worktree 幽灵（K13）的成因 |
+| D6 | 删除的**前置条件是「记忆已搬完」**，不是「任务收尾」 | 先上删除后修回收：① 那条路径上的卡会永远不合也不删 |
+| D7 | **旧会话不做存根卡**，只把 stderr 文案改准 | 「存根卡」：为「事后翻旧会话」打对折「删干净」的目标。「墓碑映射」：**等于引入注册表**，而卡的原则是目录即真相（`agent-cards.ts:203` 直接扫目录）—— 这正是 worktree 幽灵（K13）的成因 |
 | D8 | 孤儿目录**启动只报告、不自动删**，现有 5 个手工清 | 自动删：误删代价高于收益 |
-| D9 | **删除前先把卡自己 journal 里的条目全部搬到父卡**（4.8） | 「只合最后一个任务的 result」：多任务卡上前面那些任务的失败经验只落在卡自己的 journal，一删就丢 —— 违反 D6 |
+| **D9** | **搬家是 merge 的定义本身**，不是「删除前的一步」 | 原稿的「删除前才搬家」：保留分支（有配置差异）的非末任务经验仍然只在卡自己的 journal 里，而 2.2 刚论证过「退役卡没人读」 |
+| **D10** | **写入点保证 journal 不缺条目**：`memoryStep` 去掉早退、写占位；取消 / 收尾失败路径补写 | 「搬家时扫 listTasks 补占位」：那等于把「现造一条」从 merge 搬进搬家函数， journal 仍然不是完整记录 |
+| **D11** | **`MEMORY.md` 非空就不删**，标 `pendingMemoryDoc` 留给人看 | 「追加进父卡 MEMORY.md」：覆盖写 + `MEMORY_DOC_MAX = 4096`（`memory.ts:147`）会静默丢内容。「接受消失」：那是模型手写的方法论，属于**能力层**知识，按 D2 的哲学本就该过人 |
+| **D12** | **`retired` 归 finalize，`merge` 不再碰它** | 现状 `mergeForkCard` 自己写 `retired:true`（`fork-merge.ts:109`）→ 崩溃窗口里「记忆搬完、卡没 finalize」的卡会被早退逻辑永久跳过 |
+| **D13** | **删除走回收站**（`runtime/agents/.trash/<id>-<ts>`），下次启动真删 | 「直接 `rm`」：不可逆，且要为此加一个环境变量开关。「加开关」：默认值本身就是退路，藏起来等于没有 |
 
 ---
 
 ## 4. 方案
 
-### 4.1 一个函数：`reconcileForkCards(cardId)`
+### 4.1 三个原语
 
-放在 `server/hub/fork-merge.ts`（与 `mergeForkCard` 同文件，它是这条线的核心）。
+放在 `server/hub/fork-merge.ts`（就是这条线的核心；现在 116 行，加完仍在 250 行内）。
 
 ```
-reconcileForkCards(cardId)
-  1. card = readCard(cardId)；不是临时卡 / 已 mergedAt / 已 retired → 直接返回
-  2. tasks = listTasks()；除自己外还有非终态任务 → 返回 { merged:false, reason:'siblings' }
-     （调用点保证「当前任务已终态」，所以这里的 siblings 判定是可靠的 —— 见 4.2）
-  3. result = mergeForkCard(...)            ← 现有逻辑不动：先写父卡记忆、后写卡
-  4. 合并成功 → 算配置差异（新 dep，见 4.4）：
-       零差异 → deleteCard(cardId)          ← 新 dep，删整个目录
-       有差异 → patchCardMeta(retired: true, pendingConfigMerge: <字段名列表>)
-  5. 合并失败 → 不删、不标，返回 reason（调用方打日志）
+moveCardMemory(cardId)                      ← 可重放，幂等，不 gate 任何东西
+  entries = readMemoryEntries(cardId)                 // memory.ts:125
+  for each entry:
+      provenance = 从 listTasks 里按 entry.taskId 取 facts（outcome → partial、activeMs）
+      appendMemoryEntry({ ...entry, agent: parentId, did: 头 + entry.did })
+      // 幂等键 (taskId, outcome) 按目标 journal 作用域去重（memory.ts:110-112）→ 重放是 no-op
+      // 按条 try/catch：单条失败（例如 SECRET_RE 命中）不阻断其它条，但整卡标记「没搬完」
+
+finalizeForkCard(cardId)                    ← 只在「没有活任务」时被调用
+  1. card = readCard(cardId)；不是临时卡 → 返回
+  2. 还有非终态任务 → 返回 { reason:'siblings' }
+  3. MEMORY.md 非空 → 标 pendingMemoryDoc，返回（D11，不删）
+  4. changes = configChanges(cardId)
+       抛错 / dep 未注入 / 结构断言不过 → **一律保留**（只有「确证零差异」才删）
+  5. 零差异 → trashCard(cardId)（D13）
+     有差异 → patchCardMeta(retired: true, pendingConfigMerge: changes)
+
+reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时）finalizeForkCard(cardId)
 ```
 
-**两个触发点**：
+**两个触发点**（都在 `transition` 之后，偏序已满足）：
 
 | 触发 | 坐标 | 说明 |
 |---|---|---|
-| 任务进入终态后 | `hub/closing.ts:665` 的 `transition(task.id,'done')` **之后** | 主路径 |
-| 取消 | `hub/spawn.ts:1426` 的 `transition(task.id,'cancelled')` 之后 | **已经是在终态之后**（`cancelled` 的 `outcome:'cancelled'`，`task-fold.ts:117`）—— 只需把 `mergeForkCard` 换成 `reconcileForkCards`，**不用挪位置** |
-| 级联 | `hub/cascade.ts:180`，同样在 `transition` 之后 | 同上，换函数即可 |
-| 启动对账 | `server/index.ts:1877` 的 `reconcileTasks` **之后** | 兜底 ③：扫「`ephemeral && !retired && 无非终态任务`」的卡逐个 reconcile，打一行 `[hub] 临时卡补合：merged=N skipped=M deleted=D` |
+| 任务进入终态后 | `hub/closing.ts:666` 的 `transition(task.id,'done')` 之后 | 主路径。**其余终态出口同样要接**：`closing.ts:609`（步骤失败）、`:653`（needs-worker 无委托） |
+| 取消 | `hub/spawn.ts:1426` 的 `transition(task.id,'cancelled')` 之后 | 已经是终态之后，只换函数 |
+| 级联 | `hub/cascade.ts:180` | 同上 |
+| 启动对账 | `server/index.ts:1877` 的 `reconcileTasks` **之后** | 兜底 ③；**上限 20 张**，剩下的下次再说 |
 
-**为什么这样能同时修好 ①②③**：
-
-- ①：`memoryStep` 的早退只影响「写卡自己的记忆」，reconcile 在终态后照样跑，
-  而 `mergeForkCard` 本来就处理「没有交卷结论」（`did` 里写「这个班次没有交卷就收尾了」）；
-- ②：T1 终态 → reconcile → 看到 T2 还活着 → 跳过；T2 终态 → reconcile → 没人了 → 合。**恰好一次**；
-- ③：启动对账是同一个函数的第二个触发点，文案也从「下一次收尾再试」改成实话。
+**④ 不在本文解决**：`blocked` / `exhausted` / `paused` 的任务永远非终态 → 卡永远不 finalize。
+本文只做到「它至少能搬记忆」，**槽位占用写进 §8 已知残留**。
 
 ### 4.2 职责重新切分
 
 | 现在 | 改成 |
 |---|---|
-| `memoryStep`：写卡自己的记忆 **+** 调 `mergeForkCard` | `memoryStep`：**只写卡自己的记忆**（`closing.ts:86` 保持不动） |
-| 合并散在 `memoryStep` / `cancelTask` / `cascade.ts` 三处 | 三处都改成「终态之后调 `reconcileForkCards`」 |
+| `mergeForkCard(task)`：用 `task.result` 现造一条 + 写 `mergedAt/retired` | **`moveCardMemory(cardId)`**：搬 journal 条目 + 补 provenance，**不碰 `retired`** |
+| —— | **`finalizeForkCard(cardId)`**：算差异 → 删 / 标 |
+| `memoryStep`：写卡自己的记忆 **+** 调 merge | `memoryStep`：**只写卡自己的记忆**，且**去掉 `!task.result` 早退**（D10） |
+| 三处调用点各调各的 | 三处都改成「终态之后调 `reconcileForkCards`」 |
 
-`mergeForkCard` 本身**一行不改**（它是被 reconcile 调用的执行体）。
+> ⚠️ 原稿 §4.2 那条「`mergeForkCard` 一行不改」**删掉** —— 它正是错位 API 的守卫。
 
-### 4.3 `memoryStep` 的具体改法
+### 4.3 `memoryStep` 的具体改法（D10）
 
 ```diff
  export const memoryStep: ClosingStep = {
    name: 'memory',
    async run({ task }) {
-     if (!task.result) return { kind: 'done' };          // ← 保留：只影响「写自己的记忆」
-     await appendMemoryEntry({ ... agent: task.agent ... });
--    // 临时卡的合并交给 reconcileForkCards（终态后触发），这里不再调 mergeForkCard
--    const merged = await mergeForkCard({ cardId: task.agent, task, outcome: 'done' });
--    if (merged.reason === 'failed') { process.stderr.write(...「下一次收尾再试」...); }
+-    if (!task.result) return { kind: 'done' };
+     await appendMemoryEntry({
+       ...
+-      did: task.result.did,
++      // 没交卷也要留条目：这一单卡在哪、耗在哪，比「交没交卷」更值得记
++      did: task.result?.did?.trim() || '（这个班次没有交卷就收尾了：只留下计时与状态）',
+       ...
+     });
      return { kind: 'done' };
    },
  };
 ```
 
-### 4.4 新增的两个 dep（都必须可选）
+**取消 / 收尾失败路径同样要写**：`spawn.ts:1426` 取消后、`closing.ts:609` 步骤失败后，
+各补一条 `appendMemoryEntry`（卡级，输入来自 task facts）。
+**结构断言**：每个终态任务在卡 journal 里至少有一条 `(taskId, outcome)` —— 写进 §5。
+
+### 4.4 新增的 dep（都必须可选）
 
 `server/hub/contracts.ts` 的 `HubDeps` 增加：
 
@@ -189,49 +239,52 @@ reconcileForkCards(cardId)
 /** 子卡相对父卡的配置差异字段名（空数组 = 无差异）。注入 `mergeDiff().changes.map(c => c.field)`。 */
 configChanges?(id: string): Promise<string[]>;
 
-/** 删掉整张卡的目录（`runtime/agents/<id>/`）。实现见 `agent-cards.ts` 新增的 `deleteCardDir`。 */
-deleteCard?(id: string): Promise<boolean>;
+/** 把整张卡目录移进回收站（`runtime/agents/.trash/<id>-<ts>`）。实现见 `agent-cards.ts`。 */
+trashCard?(id: string): Promise<boolean>;
 ```
 
-**为什么必须可选**：`contracts.ts:82` 那条注释写着「假 deps 不给时合并路径只跳过（旧用例里没有临时卡，
-不该为此改 40 个脚本）」。两个新 dep 缺失时**退回现有行为**（标记 `retired`、不删），
-这样 `scripts/check-hub*.mjs` 那一票脚本一个都不用改。
+**为什么必须可选**：`contracts.ts:83` 那条注释写着「假 deps 不给时合并路径只跳过
+（旧用例里没有临时卡，不该为此改 40 个脚本）」。两个新 dep 缺失时**退回现有行为**
+（标 `retired`、不删），`scripts/check-hub*.mjs` 那一票脚本一个都不用改。
 
-`agent-cards.ts` 新增 `deleteCardDir(id)`，守卫三条：
+`agent-cards.ts` 新增 `trashCard(id)`，守卫四条：
 
-1. 卡必须存在且 `ephemeral === true`（长期岗位、base、environment、main 一律拒绝）；
-2. 卡必须 `mergedAt` 非空 —— **删除永远发生在记忆落盘之后**（D6 的机器 Enforcement）；
-3. 只删 `AGENTS_DIR/<id>/`，路径必须落在 `AGENTS_DIR` 内（防穿越）。
+1. 卡必须存在且 `ephemeral === true`；
+2. 记忆必须已搬完（D6 的机器 Enforcement）；
+3. `MEMORY.md` 为空或不存在（D11）；
+4. 路径必须落在 `AGENTS_DIR` 内（防穿越）。
 
-### 4.5 字段：`mergedAt` / `retired` 都保留
+**回收站**（D13）：`rename` 到 `runtime/agents/.trash/<id>-<ts>/`，下次启动扫 `.trash`
+真删（超过保留期的）。好处：误删可捞、崩溃窗口自动被下一次启动收掉、
+**不需要 `PI_HUB_EPHEMERAL_DELETE` 开关**（原 §9 的头号未拍板就此消失）。
 
-> ⚠️ 这一条**推翻了** `docs/hub-card-autofork.md` §11 的非目标「`ephemeral`/`forkOf`/`mergedInto`/`mergedAt`/`retired` 一个字不动」。
-> 实施时要同步改那一节，不能悄悄改。
+### 4.5 字段
 
-- `mergedAt`：**保留**。删除路径天然幂等（第二次 `readCard` → undefined → `not-ephemeral`），
-  但**保留路径**（有配置差异、卡还在）仍然要靠它做幂等锚点。
-- `retired`：**保留**，语义收窄成「有配置待合的临时卡」。
-- 新增 `pendingConfigMerge?: string[]`：待合回的字段名，给 UI 用（4.7）。
+> ⚠️ 这一条**推翻了** `docs/hub-card-autofork.md` §11 的非目标
+> 「`ephemeral`/`forkOf`/`mergedInto`/`mergedAt`/`retired` 一个字不动」。实施时要同步改那一节。
 
-### 4.6 旧会话：只改文案，不做存根
+| 字段 | 变化 |
+|---|---|
+| `mergedAt` | **语义改成「已 finalize」**（不再是「已合并过这条记忆」）。搬家靠 `(taskId, outcome)` 幂等，不需要锚点 |
+| `retired` | **归 finalize 专属**；`moveCardMemory` 不碰它（D12） |
+| `mergedFrom` | **失去意义**（一张卡可能搬 N 条）→ 换成 `mergedMoved: number` |
+| `pendingConfigMerge?: string[]` | 新增：待合回的字段名，给 UI 用（4.7） |
+| `pendingMemoryDoc?: boolean` | 新增：有手写 `MEMORY.md`，不删（D11） |
+
+`agent-types.ts` 的三处注释要跟着改：`:52`（「`mergedAt` 是幂等锚点」）、
+`:59`（「`retired`：卡留在 roster 可查」）、`spawn.ts:112 retiredMessage`。
+
+### 4.6 会话：旧的与正在开着的
 
 会话记住的是**它自己的卡 id**（session 文件的 template entry →
 `session-snapshots.ts:173` → `chat/session-meta.ts:20 readTemplateId`），**不记父卡 id** ——
 父卡 id 只活在卡文件里，卡一删链接就断。
 
 删卡后重开该会话的现有行为（`server/engine/session.ts:303-311`）：
+`chat.card = undefined` → `memoryAgentId()`（`:557`）返回 undefined →
+`tools.ts:273` 摘掉 `hub_memory` → `injection.ts:37` 不注入。**即：彻底失忆且不能再写记忆。**
 
-```js
-chat.card = (await cardById(templateId).catch(() => undefined)) ?? undefined;
-// 岗位被删 / CARD 坏了：不能静默退回环境工具集……必须留下可见的痕迹。
-if (!chat.card) process.stderr.write(`[chat …] 模板 ${templateId} 不存在或读取失败：本会话按环境默认工具集装载…`);
-```
-
-连带后果（已核实）：`memoryAgentId()`（`session.ts:557`）在 card 为空时返回 undefined →
-`tools.ts:273` 摘掉 `hub_memory` 工具 → `chat/injection.ts:37` 注入不到记忆。
-**即：那个会话彻底失忆，且不能再写记忆。**
-
-**决定（D7）**：接受它。受影响的只有「删卡前就已存在的会话」，而临时卡的会话基本都是班次会话
+**决定（D7）**：接受。受影响的只有「删卡前就已存在的会话」，而临时卡的会话基本都是班次会话
 （任务已收尾，`autoResumeInterrupted` 不会再驱动终态任务的会话）。**只把文案改准**：
 
 ```
@@ -241,112 +294,118 @@ else
   → 保留现有警告（这才是异常情况）
 ```
 
-### 4.7 UI：让 ② 有地方被看见（D2 的 (c) 方案）
+**正在开着的会话**：`siblings` 只看任务终态，用户手动开着的 CARD 会话拦不住。
+`trashCard` 之前查一次 `registry`，有绑定该卡的活会话就**推迟到下次启动**
+（回收站正好提供这个延迟），不硬删。
 
-`web/src/components/AgentsView.tsx:660` 的卡片列表现在**完全不区分** `retired` / `ephemeral`
-（全文搜不到这两个词），退役卡跟长期岗位长得一样。改法：
+### 4.7 UI：让 ② 有地方被看见
 
-- 卡片行加标记：`已合并`（retired 且无待合）/ `⚠ N 项可合回`（`pendingConfigMerge.length > 0`）；
-- **载荷已经够用（已核实）**：`index.ts:572` 是 `{...agent, requiresCodemode}` 整体展开，
-  而 `AgentCard` 本身就带 `forkOf` / `ephemeral` / `mergedInto` / `mergedAt` / `retired`
-  （`agent-types.ts:47-60`）→ 前端直接读 `card.retired` 即可；
-  只有新字段 `pendingConfigMerge` 需要加进 `agent-types.ts` 的类型（序列化靠展开，自动带出）。
+`web/src/components/AgentsView.tsx:660` 的卡片列表现在**完全不区分** `retired` / `ephemeral`。改法：
 
-**不加**任何自动触发（不弹提示、不自动合）—— ② 是充分性工具，「想起来了才用」。
+- 卡片行加标记：`已合并`（retired 且无待合）/ `⚠ N 项可合回`（`pendingConfigMerge.length > 0`）
+  / `📄 有手写记忆`（`pendingMemoryDoc`）；
+- **载荷已经够用**：`index.ts:573` 是 `{...agent}` 整体展开，`AgentCard` 本身带
+  `forkOf`/`ephemeral`/`mergedInto`/`mergedAt`/`retired`（`agent-types.ts:47-60`）→ 前端直接读；
+  新字段加进类型即可（序列化靠展开，自动带出）。
+- 卡被删后 ② 的报文：现在会落进 `E_NOT_FOUND`「模板不存在」→ 改成
+  「已合并删除，无可合回」（回收站里的卡还能查到，报文可以指向父卡）。
 
-### 4.8 删除前必须先把卡自己的记忆搬走（builder check 查出的洞）
+**不加**任何自动触发 —— ② 是充分性工具，「想起来了才用」。
 
-**问题**：`spawn.ts:1934` 在任务 `blocked` / `failed` 时，把失败经验写进
-**任务自己那张卡**的 journal（`agent: task.agent`），**不写父卡**。
-而 `mergeForkCard` 只把**最后那一个任务**的 `task.result` 合给父卡。
+### 4.8 `MEMORY.md`（D11）
 
-于是一张**多任务**的临时卡（`PER_CARD_CAP=1` 限制的是并发，不是总数；断言 ⑨ 就是在测这种卡）：
+卡目录里其实有**两份**记忆：
 
-```
-T1 blocked（有 result：did/how/pitfalls）→ 只落在 web-xxxx 自己的 journal
-T2 done                                  → 只落在自己的 journal
-T3 done（最后一个）                      → mergeForkCard 把 T3 的 result 合给父卡
-删除 web-xxxx                            → T1 的失败经验、T2 的经验，一起没了
-```
+| 文件 | 谁写 | 形态 |
+|---|---|---|
+| `memory/journal.jsonl` | 系统（`memoryStep` / `spawn.ts:1934`） | 追加，条目化，幂等键 `(taskId, outcome)` |
+| `memory/MEMORY.md`（+`.bak`） | **模型**（`hub-tools.ts:1411` → `writeMemoryDoc`） | **覆盖写**，上限 4096 字符（`memory.ts:147`） |
 
-**这跟 D6「删除的前置是记忆已落父卡」直接冲突** —— 对最后那个任务成立，对前面的任务不成立。
+搬家只搬 `journal.jsonl`。`MEMORY.md` 是模型自己提炼的方法论，属于**能力层**：
 
-**修法**：删除动作之前加一步「记忆搬家」——
+- 追加进父卡的 `MEMORY.md` → 撞 4096 上限，且覆盖写意味着**会静默丢内容**；
+- 直接随目录消失 → 丢掉的是「可复用的做法与坑」，正是最不该丢的那层。
 
-```
-reconcile 决定删除
-  → entries = readMemoryEntries(cardId)              // memory.ts:125
-  → 对每条：appendMemoryEntry({ ...entry, agent: parentId })
-     （appendMemoryEntry 按 taskId+outcome 幂等，重放安全 —— fork-merge.ts:19 那条注释）
-  → 搬家完成 → deleteCardDir(cardId)
-```
-
-放在 `deleteCardDir` 之前、由 reconcile 调用（不放 `deleteCardDir` 内部：它得保持「纯粹删目录 + 三条守卫」，
-好让守卫 2「`mergedAt` 非空」有明确的时序意义）。
-
-**新增断言 ⑳**：多任务临时卡（T1 blocked 有 result、T3 done）→ 删除后父卡 journal **含 T1 那条**。
+**决定**：`MEMORY.md` 非空 → **不删**，标 `pendingMemoryDoc`，UI 上显示 `📄 有手写记忆`，
+人去看一眼再决定（可以人工抄进父卡，然后手动删）。临时卡寿命短，这张卡不会多。
 
 ### 4.9 孤儿目录：启动扫描 + 手工清理
 
-- 启动对账（4.1 的第二个触发点）顺带扫 `AGENTS_DIR` 下「有目录、没 `CARD.md`」的项，
-  打一行 `[hub] 孤儿卡目录（有 memory 没 CARD.md）：N 个 —— 不自动删`；
+- 抽成 `scanOrphanCardDirs()` 放进 `agent-cards.ts`（**内联在 `index.ts` 就测不到**），
+  启动对账调用，打一行 `[hub] 孤儿卡目录（有 memory 没 CARD.md）：N 个 —— 不自动删`；
+- 同一个扫描顺带收 `runtime/agents/.trash/` 里超过保留期的（D13）；
 - 现有 5 个（2.3）在本次实施中手工清掉。
+
+### 4.10 两条纪律
+
+- **`reconcileForkCards` 必须不抛**：三个调用点的既有纪律是「记账失败不阻断」
+  （`fork-merge.ts` 头注释、`spawn.ts:1429`）。搬家 / trash / finalize 整体包 try/catch，
+  失败只写 stderr。
+- **「零差异」的判据会静默漂移**：`mergeDiff` 只比 10 个字段（`MergeChange`，`agent-cards.ts:526`）。
+  将来 CARD 加字段而 `mergeDiff` 不跟 → **错删**。加一条结构断言（§5 ㉑）：
+  **CARD frontmatter 字段 ⊆ `mergeDiff` 字段集 ∪ 生命周期字段**，不满足一律退回保留。
 
 ---
 
 ## 5. 门禁与断言
 
-`scripts/check-hub-fork-merge.mjs`（511 行，现有 ①–⑫，已注册在 `scripts/gate.mjs:66`）追加：
+`scripts/check-hub-fork-merge.mjs`（511 行，现有 ①–⑫，已注册在 `scripts/gate.mjs:66`）追加。
+
+> ⚠️ **编号冲突**：`docs/hub-card-autofork.md` §8 已经预订了 ⑬–⑳，用的是**同一个脚本**。
+> 本文是前置、先实施 → **本文占 ⑬–㉑，autofork 那套要顺延到 ㉒ 起**，两份文档都要写明。
 
 | # | 断言 | 覆盖 |
 |---|---|---|
-| ⑬ | 没有 `result` 的任务收尾：父卡 journal 有「没有交卷就收尾了」那条，卡照删/照留 | ① |
-| ⑭ | 同卡两个任务并发收尾：两个都终态后**恰好合并一次**（不是零次、不是两次） | ② |
-| ⑮ | `patchCardMeta` 抛错：卡不删、日志一行、**启动对账能补合** | ③ |
-| ⑯ | 零配置差异 → 目录被删；`listAgents` 不再含它；父卡 `CARD.md` md5 不变 | D4 删除分支 |
-| ⑰ | 有配置差异 → 保留 + `retired` + `pendingConfigMerge`；② 仍能合 | D4 保留分支 |
-| ⑱ | `appendMemoryEntry` 失败 → **不删卡**（D6 的机器 Enforcement） | D6 |
+| ⑬ | 没有 `result` 的任务收尾：卡 journal **有占位条目**，父卡 journal 也有 | D10 / ① |
+| ⑭ | 同卡两个任务并发收尾：父卡 journal **同时含 T1 和 T2 两条**（不是数次数） | ② + 卡级搬家 |
+| ⑮ | finalize 中途崩（`trashCard` 抛错）：卡不丢，**下次启动对账补上** | D12 / D13 |
+| ⑯ | 确证零差异 → 进回收站；`listAgents` 不再含它；父卡 `CARD.md` md5 不变 | D4 删除分支 |
+| ⑰ | 有配置差异 → 保留 + `pendingConfigMerge`；② 仍能合；**合完后下次对账会 finalize** | D4 保留分支 + 出口 |
+| ⑱ | `appendMemoryEntry` 单条抛错 → 其它条照搬，**整卡不删** | D6 |
 | ⑲ | 孤儿目录（有目录没 CARD.md）启动被报告、不被删 | 4.9 |
-| ⑳ | 多任务临时卡（T1 blocked 有 result、T3 done）删除后，父卡 journal **含 T1 那条** | D9 / 4.8 |
+| ⑳ | 多任务临时卡（T1 blocked 有 result、T3 done）→ 搬完后父卡 journal **含 T1 那条** | D9 |
+| ㉑ | 结构断言：CARD frontmatter 字段 ⊆ `mergeDiff` 字段集 ∪ 生命周期字段 | 4.10 |
 
-**父卡 md5 钉住**这条现有约束（⑥ 里的 `parentCardMd5`）在所有新断言里继续成立。
+**要改口径的旧断言**：⑥ / ⑧ 现在断言的是 merge 现造的头文案（`来自 <card>（<taskId>，工作 N 分钟）`）
+与 `mergedFrom`；改成卡级搬家后 provenance 在搬家时补、`mergedFrom` 换成 `mergedMoved`
+→ 断言改成「**父卡 journal 含这些 `(taskId, outcome)`**」。别让实施者以为 ⑥ 能原样留着。
 
-**env 开关**：`PI_HUB_EPHEMERAL_DELETE`（默认 `on`；`off` 退回「一律标记」）。
-理由：删除不可逆而标记可逆，第一次上线给一条退路。**旧断言 ⑥–⑫ 在 `off` 下跑**
-（否则 ⑪「retired 卡不隐藏」会因为卡被删而失败），新断言 ⑯⑰ 显式切到 `on`。
-开关读取放在**判断点**而不是模块加载点，测试才能在用例间切换。
+**父卡 md5 钉住**这条既有约束（⑥ 的 `parentCardMd5`）在所有新断言里继续成立。
 
 ---
 
-## 6. 实施顺序（一条线，拆开做要改三遍同一段代码）
+## 6. 实施顺序
 
 | 步 | 内容 | 验收 |
 |---|---|---|
-| 1 | 合并判定搬家：新增 `reconcileForkCards`；`memoryStep` 只写自己的记忆；`closing.ts:665` 后、`cancelTask`、`cascade.ts` 三处改成「终态后 reconcile」；启动对账接第二个触发点；文案改实话 | ⑬⑭⑮ 红→绿；⑥–⑫ 仍绿 |
-| 2 | 有条件删除：`HubDeps` 加两个可选 dep；`agent-cards.ts` 加 `deleteCardDir`（三条守卫）；**删除前的记忆搬家（4.8）**；reconcile 里按差异分流；`PI_HUB_EPHEMERAL_DELETE` 开关 | ⑯⑰⑱⑳ 红→绿；⑥–⑫ 在 `off` 下仍绿 |
-| 3 | ② 的定位落地：修过期注释（`agent-cards.ts:532`）；stderr 文案分班次/普通会话；UI 标记退役卡；清 5 个孤儿目录 + 启动扫描 | ⑲ 绿；`check:tools` / `check-hub` 全绿 |
+| 1 | **写入点补齐**（D10）：`memoryStep` 去早退 + 写占位；取消 / 收尾失败路径补写；结构断言「每个终态任务有条目」 | ⑬ 绿；⑥–⑫ 仍绿 |
+| 2 | **搬家**：`moveCardMemory(cardId)` 落地；三个调用点换成 `reconcileForkCards`；`mergeForkCard` 退休 | ⑭⑳ 绿；⑥⑧ 改口径后绿 |
+| 3 | **finalize + 回收站**：`trashCard` / `scanOrphanCardDirs` / `configChanges` 三个 dep；差异分流；启动对账（含 `.trash` 回收 + 上限 20） | ⑮⑯⑰⑱⑲㉑ 绿 |
+| 4 | **② 的定位落地**：修过期注释（`agent-cards.ts:532`）；stderr 文案分班次/普通会话；UI 标记；清 5 个孤儿目录 | `check:tools` / `check-hub` 全绿 |
 
-**步 1 必须先行**（D6）：删除的前置是「记忆已落父卡」，而 ① 恰恰是记忆不落的那条路。
+**顺序不能反**：1 是 2 的地基（journal 不缺条目，搬家才搬得全），2 是 3 的地基（记忆先搬完才敢删，D6）。
 
 ---
 
-## 7. 文档要跟着改
+## 7. 文档与注释联动
 
 | 文件 | 改什么 |
 |---|---|
-| `docs/hub-card-autofork.md` §11 | **修订**「`retired`/`mergedAt` 一个字不动」那条非目标（被 D4 推翻） |
-| `docs/hub-card-fork-merge.md` | 补一节「合并判定的位置：终态之后」，说明为什么不在收尾流水线里 |
+| `docs/hub-card-autofork.md` | **三处**：§3 的「修法」列（①「把 mergeForkCard 移到早退之前」、②「比较收尾时刻 / 加锁」都被本文推翻）；§8 的断言编号顺延到 ㉒ 起；§11 的两条非目标（`retired`/`mergedAt` 那条 + 「❌ 不做卡的自动删除」与 D4 冲突） |
+| `docs/hub-card-fork-merge.md` | 补一节「合并是卡级的：搬 journal，不是现造条目」+「判定在终态之后」 |
 | `docs/agent-templates.md`、`docs/agent-spec.md` | 写清 ② 的定位：充分性工具、只对 variant 可达、Fork 1 无合并 |
 | `server/agent-cards.ts:532` | 修过期注释「岗位记忆还没有存储，别假装能合」（`hub/memory.ts` 就是存储） |
+| `server/agent-types.ts:52/56/59` | `mergedAt` 语义、`mergedFrom` → `mergedMoved`、`retired` 归 finalize |
+| `server/hub/spawn.ts:112` | `retiredMessage` 的措辞跟 `retired` 新语义对齐 |
 | `docs/README.md` | 索引状态同步 |
 
 ---
 
-## 8. 非目标 / 反目标
+## 8. 非目标 / 反目标 / 已知残留
 
 **非目标**
 
-- ❌ 不做自动 fork（那是 `hub-card-autofork.md` 的事，本文只负责「合得可靠、删得干净」）
+- ❌ 不做自动 fork（那是 `hub-card-autofork.md` 的事）
 - ❌ 不动 `maxEphemeral` / `maxLive` / `PER_CARD_CAP`
 - ❌ 不做卡的自动过期删除（`expiresAt` 仍然只是字段）
 - ❌ 不改 ② 的语义、不给 ② 加任何入口或自动化
@@ -354,38 +413,38 @@ reconcile 决定删除
 
 **反目标**（做到这些就是做坏了）
 
-- 🚫 为了「看起来干净」而删卡 —— 删除必须在记忆落盘之后，否则是把泄漏升级成丢失
-- 🚫 引入墓碑映射文件 —— 那等于引入注册表，而卡的原则是目录即真相（K13 的教训）
+- 🚫 为了「看起来干净」而删卡 —— 删除必须在记忆搬完之后
+- 🚫 引入墓碑映射文件 —— 那等于引入注册表（K13 的教训）
 - 🚫 用「加锁」去修 ② —— 时序没解决，锁只是把竞态变成排队
-- 🚫 为 ② 做一个「收尾时提示」的入口 —— 它是充分性工具，加了入口就违背了它的定位
+- 🚫 为 ② 做「收尾时提示」的入口 —— 加了入口就违背「充分性工具」的定位
+- 🚫 把 `task` 当参数喂给 merge —— 那是调用者的时序，不是函数的输入（§0.1）
+
+**已知残留**（本文不解决，明写出来）
+
+- ⚠️ `blocked` / `exhausted` / `paused` 的任务永远非终态 → 卡永不 finalize、
+  **永久占一个 `maxEphemeral` 槽**（`spawn.ts:736`）。泄漏 ④ 只做到「记忆能搬」。
+- ⚠️ 搬家是 O(n) 全量比对（`readMemoryEntries(card)` + `appendMemoryEntry` 内部再读父卡）。
+  条目量小可以接受，但**没有索引** —— 别让实施者以为有。
 
 ---
 
 ## 9. 未拍板
 
-1. **`PI_HUB_EPHEMERAL_DELETE` 要不要留**？我倾向留（不可逆操作给退路），跑稳一个迭代后摘掉。
-   如果你嫌开关多，另一条路是**不加开关、直接改 ⑥–⑫ 的断言**（让它们构造一个有配置差异的卡）——
-   测试改动大一些，但少一个环境变量。**这条会显著改变测试文件的工作量，所以留给你拍。**
-
-**已由 builder 视角核实、不再待定**：
-
-- 取消 / 级联路径**已经在终态之后**调合并（`spawn.ts:1426`、`cascade.ts:180` 都在 `transition` 之后，
-  `cancelled` 的 `outcome:'cancelled'` 见 `task-fold.ts:117`）→ 只换函数名，不挪位置；
-- `/api/agents` 的载荷**已经带** `retired`/`ephemeral`/`forkOf`/`mergedAt`（`index.ts:572` 整体展开 +
-  `agent-types.ts:47-60`）→ UI 直接读，只有新字段要加类型。
-
-**我自己拍了的两条小事**（不影响做什么，只影响怎么写）：
-
-- `pendingConfigMerge` **只存字段名**（`['prompt','model']`），UI 点开时实时算 `mergeDiff` ——
-  存完整 diff 会过期（父卡这期间可能被改过）；
-- 启动对账**设上限 20 张**，剩下的下次再说 —— 一次刷几百行日志等于没有日志。
+1. **回收站（D13）你认不认？** 认的话 `PI_HUB_EPHEMERAL_DELETE` 开关**直接不要**
+   （原 §9 头号未拍板消失）；不认的话退回「直接删 + 开关默认 `off`」。
+   我推荐认：它一并消化掉崩溃窗口、误删、开关三件事，代价只是一个隐藏目录 + 一次启动扫描。
+2. **泄漏 ④ 要不要在这一轮给出口？** 我倾向不给（超出本文范围），但如果你希望
+   「卡住的卡也能被收走」，那要另设一条判据（例如 `expiresAt` 到了就强制 finalize），
+   那会引入「强行删掉一张还有活任务的卡」的新风险。
+3. **`.trash` 的保留期**取多久？我倾向 7 天（跟 worktree GC 的 14 天宽限期同源但更短 ——
+   卡是 KB 级，且已经有回收站这层缓冲）。
 
 ---
 
 ## 10. 留给实施者的判断
 
-- `reconcileForkCards` 放 `fork-merge.ts` 还是新开一个文件 —— 我倾向同文件（它就是这条线的核心，
-  且 `fork-merge.ts` 只有 116 行，加完仍在 200 行内）。
-- 删除的日志格式、`health` 里要不要加计数器（`deletedCards` / `pendingMerge`）—— 我倾向加，
-  因为「泄漏必须可见」是 `hub-card-autofork.md` §7 的既有要求。
-- 步 3 的 UI 标记用什么样式（跟 `agents-kind` 那套徽章一致即可）。
+- 三个原语放 `fork-merge.ts` 还是拆文件 —— 我倾向同文件（116 → ~250 行，仍是这条线的核心）。
+- `scanOrphanCardDirs` 与 `.trash` 回收要不要共用一次启动扫描 —— 我倾向共用（少一次 IO）。
+- `health` 里加不加计数器（`pendingMerge` / `trashedCards`）—— 我倾向加，
+  「泄漏必须可见」是 `hub-card-autofork.md` §7 的既有要求。
+- 步 4 的 UI 标记样式（跟 `agents-kind` 那套徽章一致即可）。

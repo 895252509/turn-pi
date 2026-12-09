@@ -40,7 +40,7 @@
 | 状态 | 主题 | 文档 | 一句话 | 备注 |
 |---|---|---|---|---|
 | ⬜ | hub | [hub-card-autofork.md](hub-card-autofork.md) | 卡忙自动 fork（把 fork/merge 变成 card 的基本能力） | 前置是它自己 §3 的三条回收泄漏；顺序不能反 |
-| ⬜ | hub | [2026-12-09 临时卡收尾与有条件删除](superpowers/specs/2026-12-09-fork-merge-teardown-design.md) | 合并判定挑到「终态之后」+ 零配置差异就删卡 | **自动 fork 的前置**；修好三条泄漏、推翻 autofork §11 一条非目标；§9 还剩一个未拍板（删除开关） |
+| ⬜ | hub | [2026-12-09 临时卡收尾与有条件删除](superpowers/specs/2026-12-09-fork-merge-teardown-design.md) | 合并改成卡级搬 journal + 零配置差异就进回收站 | **自动 fork 的前置**；修好四条泄漏、合并改成卡级（搬 journal）；推翻 autofork §3/§8/§11 三处 |
 | ⬜ | worktree | [2026-12-08 worktree 收尸](superpowers/specs/2026-12-08-worktree-cleanup-discussion.md) | 闸门 / `worktree_remove` 工具 / 与归档的关系 | 讨论稿；§7 有落地顺序、§8 六个未拍板 |
 | ⬜ | 工具 | [2026-12-08 工具拦截策略](superpowers/specs/2026-12-08-tool-policy-gate-design.md) | 配置页 + 正则规则引擎控制工具调用 | 前置：先做 worktree 那三条硬规则（§6 的落地顺序） |
 
