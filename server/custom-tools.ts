@@ -381,6 +381,7 @@ const planMeta = {
 		'一个会话同时只能有一个进行中的计划：已有激活计划时 create 会被拒。先 plan action=read 看当前计划；要转向就把旧项 cancelled 或 complete 掉再建新的。',
 		'计划项只能标记不能删除：写错了就 cancelled 再用 plan action=insert 插一项新的；项数不限。',
 		'上下文压缩后忘了当前计划就 plan action=read 读回来；纯聊天 / 单步问答不要建计划。',
+		'别和 hub_plan 搞混：hub_plan 是主脑给班次派活/验收用的检查清单，plan 只记本会话自己的待办；两边互不相干。',
 	],
 	parameters: Type.Object({
 		action: Type.Union(

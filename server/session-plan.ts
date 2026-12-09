@@ -44,6 +44,9 @@ export const PLAN_LIMITS = {
 
 const ITEM_STATUSES = new Set<PlanItemStatus>(['pending', 'done', 'cancelled']);
 
+/** 读不懂的计划版本只报一次：/api/plan 每次请求都会 parse，不能每次都刷日志。 */
+const warnedVersions = new Set<string>();
+
 /* ------------------------------ 解析与校验 ------------------------------ */
 
 function clipText(value: unknown, max: number): string {
@@ -64,8 +67,11 @@ export function parsePlan(raw: unknown): Plan | null {
 	const candidate = raw as Record<string, unknown>;
 	if (candidate.v !== 1) {
 		// 版本号不认识 = 读不懂，不能静默当「没有计划」：日志里留一句，升级路径上能查到。
-		if (candidate.v != null)
-			process.stderr.write(`[session-plan] 读到不认识的计划版本 v=${String(candidate.v)}，按无计划处理\n`);
+		const version = String(candidate.v);
+		if (candidate.v != null && !warnedVersions.has(version)) {
+			warnedVersions.add(version);
+			process.stderr.write(`[session-plan] 读到不认识的计划版本 v=${version}，按无计划处理\n`);
+		}
 		return null;
 	}
 	const title = clipText(candidate.title, PLAN_LIMITS.maxTitleChars);

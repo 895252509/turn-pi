@@ -731,6 +731,8 @@ export class Session {
 			sessionPath: () => self.sessionPathNow() ?? self.sessionPath,
 			appendEntry: (type: string, data: unknown): boolean => {
 				const manager = self.session?.sessionManager;
+				// 没有 manager = 会话还没开（preview / 初始化前）：工具真跑起来时不会到这，
+				// 这里返回 true 只是不让 schema 检查/预览路径误报「落盘失败」。
 				if (!manager?.appendCustomEntry) return true;
 				try {
 					manager.appendCustomEntry(type, data);

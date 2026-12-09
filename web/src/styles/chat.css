@@ -889,13 +889,15 @@ button.ring:focus-visible {
 	background: transparent;
 }
 
-/* 激活下划线直接压在标题栏的底线上，中间不留空隙 */
+/* 激活下划线直接压在容器底边（= 标题栏底线）上，中间不留空隙。
+   注意用 bottom: 0 而不是 -1px：.chat-tabs 有 overflow-x: auto（纵向也会被算成 auto），
+   伸出内容盒 1px 的下划线会被裁掉；贴底画在同一个位置上。 */
 .chat-tab.active::after {
 	content: '';
 	position: absolute;
 	left: 0;
 	right: 0;
-	bottom: -1px;
+	bottom: 0;
 	height: 2px;
 	border-radius: 2px;
 	background: var(--accent);
