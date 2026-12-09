@@ -49,8 +49,8 @@ export interface CustomToolHost {
 	domain?: string;
 	/** 本会话 JSONL 的路径；plan 工具靠它读回当前计划（预览 stub 可以没有）。 */
 	sessionPath?(): string | undefined;
-	/** 往会话文件追加一条 custom entry（plan 工具落盘用）；会话没开时可以是空操作。 */
-	appendEntry?(type: string, data: unknown): void;
+	/** 往会话文件追加一条 custom entry（plan 工具落盘用）；返回是否落盘成功，会话没开时可以是空操作（视为成功）。 */
+	appendEntry?(type: string, data: unknown): boolean | void;
 }
 
 const credListMeta = {
@@ -714,10 +714,17 @@ export function createCustomTools(host: CustomToolHost) {
 			const result = runPlanAction(params, current);
 			if (result.changed) {
 				const plan: Plan | null = result.plan;
-				// 先落盘再更新缓存：落盘失败时缓存保持旧状态，下次调用会重新从文件灌。
-				if (host.appendEntry) host.appendEntry(SESSION_PLAN_ENTRY_TYPE, plan);
-				setPlanCache(sessionId, plan);
-				host.emit('plan', { sessionId, plan, at: Date.now() });
+				// 先落盘、成了才更新缓存并发 SSE：落盘失败时计划只存在于这次工具结果里，
+				// 重启就没了——不能让 UI 显示「在」而磁盘上没有，也不能让模型以为记上了。
+				const persisted = host.appendEntry ? host.appendEntry(SESSION_PLAN_ENTRY_TYPE, plan) !== false : true;
+				let text = result.text;
+				if (persisted) {
+					setPlanCache(sessionId, plan);
+					host.emit('plan', { sessionId, plan, at: Date.now() });
+				} else {
+					text += '\n\n⚠ 落盘失败：这次改动没有写进会话文件，重启后会丢。请告诉用户。';
+				}
+				return { content: [{ type: 'text' as const, text }], details: undefined };
 			}
 			return { content: [{ type: 'text' as const, text: result.text }], details: undefined };
 		},

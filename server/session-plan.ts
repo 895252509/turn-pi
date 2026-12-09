@@ -38,6 +38,8 @@ export const PLAN_LIMITS = {
 	maxBodyChars: 4_000,
 	/** 单次 update 最多改多少项：不是能力上限，是防手滑把整份计划刷爆。 */
 	maxUpdatesPerCall: 200,
+	/** 单次 create / insert 最多带多少项；总量不限（分几次插），限制只防一次性灌爆上下文。 */
+	maxItemsPerCall: 100,
 } as const;
 
 const ITEM_STATUSES = new Set<PlanItemStatus>(['pending', 'done', 'cancelled']);
@@ -60,7 +62,12 @@ function clipMultiline(value: unknown, max: number): string | undefined {
 export function parsePlan(raw: unknown): Plan | null {
 	if (!raw || typeof raw !== 'object') return null;
 	const candidate = raw as Record<string, unknown>;
-	if (candidate.v !== 1) return null;
+	if (candidate.v !== 1) {
+		// 版本号不认识 = 读不懂，不能静默当「没有计划」：日志里留一句，升级路径上能查到。
+		if (candidate.v != null)
+			process.stderr.write(`[session-plan] 读到不认识的计划版本 v=${String(candidate.v)}，按无计划处理\n`);
+		return null;
+	}
 	const title = clipText(candidate.title, PLAN_LIMITS.maxTitleChars);
 	if (!title) return null;
 	const items = Array.isArray(candidate.items)
@@ -87,9 +94,16 @@ export function parsePlan(raw: unknown): Plan | null {
 	};
 }
 
-/** 从会话文件读回当前计划：最后一条 `session-plan` custom entry；没有 = null。 */
+/** 从会话文件读回当前计划：最后一条 `session-plan` custom entry；没有 / 文件不在 = null。 */
 export async function readSessionPlanFile(path: string): Promise<Plan | null> {
-	const entries = await readSessionEntries(path);
+	let entries: any[];
+	try {
+		entries = await readSessionEntries(path);
+	} catch (error) {
+		// 文件不存在（会话已删 / 快照索引过期）：当作没有计划，不报错。
+		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+		throw error;
+	}
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry?.type === 'custom' && entry.customType === 'session-plan') return parsePlan(entry.data);
@@ -192,6 +206,8 @@ function reject(text: string, plan: Plan | null): PlanActionResult {
 
 function normalizeNewItems(raw: unknown, taken: Set<string>): PlanItem[] {
 	if (!Array.isArray(raw) || raw.length === 0) return [];
+	if (raw.length > PLAN_LIMITS.maxItemsPerCall)
+		throw new Error(`一次最多带 ${PLAN_LIMITS.maxItemsPerCall} 项（总量不限，分几次插）`);
 	return raw.flatMap((item) => {
 		if (!item || typeof item !== 'object') return [];
 		const record = item as Record<string, unknown>;
@@ -234,8 +250,9 @@ export function runPlanAction(params: any, current: Plan | null): PlanActionResu
 			const incoming = normalizeNewItems(params?.items, taken);
 			if (!incoming.length) throw new Error('insert 需要非空的 items（{title, body?}）');
 			const indexRaw = Number(params?.index);
+			// 注意 `== null`：模型传 `index: null` 是「没传」，不能让它被 Number(null)=0 夹到队首。
 			const index =
-				params?.index === undefined || !Number.isFinite(indexRaw)
+				params?.index == null || !Number.isFinite(indexRaw)
 					? current.items.length
 					: Math.max(0, Math.min(current.items.length, Math.trunc(indexRaw)));
 			const plan: Plan = {
@@ -265,6 +282,8 @@ export function runPlanAction(params: any, current: Plan | null): PlanActionResu
 					missing.push(`${item.id}: 状态 "${status}" 不合法`);
 					return item;
 				}
+				// 已经是这个状态：不算改动，也不白落一条快照。
+				if (item.status === status) return item;
 				applied += 1;
 				return { ...item, status: status as PlanItemStatus };
 			});
@@ -272,7 +291,11 @@ export function runPlanAction(params: any, current: Plan | null): PlanActionResu
 				const id = String((update as any)?.id ?? '');
 				if (id && !byId.has(id)) missing.push(`${id}: 找不到这个计划项`);
 			}
-			if (!applied) throw new Error(`没有改动任何项。${missing.join('；')}`);
+			if (!applied) {
+				// 区分「参数错了」（抛）和「都已是该状态」（正常返回，不改计划）。
+				if (missing.length) throw new Error(`没有改动任何项。${missing.join('；')}`);
+				return { plan: current, changed: false, text: `这些项已经是目标状态，没有改动。\n\n${renderPlan(current)}` };
+			}
 			const plan: Plan = { ...current, items, updatedAt: Date.now() };
 			const notes = missing.length ? `\n未应用的改动：${missing.join('；')}` : '';
 			return { plan, changed: true, text: `已更新 ${applied} 项。${notes}\n\n${renderPlan(plan)}` };

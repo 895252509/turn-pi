@@ -861,10 +861,15 @@ button.ring:focus-visible {
 	align-items: center;
 	gap: 18px;
 	padding: 0 20px;
+	/* tab 多了（轨迹/计划/git 每仓一个）窄屏要能横滑，不能把标题挤变形 */
+	overflow-x: auto;
+	scrollbar-width: none;
 }
 
 .chat-tab {
 	position: relative;
+	flex: none;
+	white-space: nowrap;
 	border: 0;
 	border-radius: 0;
 	background: transparent;

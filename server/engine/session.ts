@@ -729,15 +729,17 @@ export class Session {
 			emit: (event: 'credential_request' | 'presented' | 'search_sources' | 'plan', payload: unknown) =>
 				self.emit(event as any, payload),
 			sessionPath: () => self.sessionPathNow() ?? self.sessionPath,
-			appendEntry: (type: string, data: unknown) => {
+			appendEntry: (type: string, data: unknown): boolean => {
 				const manager = self.session?.sessionManager;
-				if (!manager?.appendCustomEntry) return;
+				if (!manager?.appendCustomEntry) return true;
 				try {
 					manager.appendCustomEntry(type, data);
+					return true;
 				} catch (error) {
 					process.stderr.write(
 						`[chat ${self.id}] 写入 custom entry ${type} 失败：${error instanceof Error ? error.message : String(error)}\n`,
 					);
+					return false;
 				}
 			},
 			turn: () => Number(self.session?.getSessionStats?.()?.userMessages ?? 0) || 1,

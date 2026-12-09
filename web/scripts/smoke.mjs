@@ -1536,7 +1536,7 @@ globalThis.fetch = async (url, options = {}) => {
 			plan: {
 				v: 1,
 				id: 'plan-smoke',
-				title: '燑烟计划',
+				title: '冒烟计划',
 				status: 'active',
 				items: [
 					{ id: 'it-1', title: '写代码', status: 'done' },
@@ -2270,7 +2270,7 @@ assert($('#tab-plan') !== null && text('#tab-plan') === '计划', '轨迹旁有�
 $('#tab-plan')?.click();
 await waitFor('计划 tab 渲染', () => $$('.plan-item').length === 3);
 assert($('#tab-plan')?.getAttribute('aria-selected') === 'true', '切到计划 tab');
-assert(text('.plan-title') === '燑烟计划', '计划标题展示');
+assert(text('.plan-title') === '冒烟计划', '计划标题展示');
 assert(text('.plan-state').includes('1/3 完成'), '计划进度展示');
 assert($$('.plan-item.done').length === 1 && $$('.plan-item.cancelled').length === 1, '完成/取消项各有状态类');
 assert(text('.plan-item.done .plan-item-title') === '写代码', '完成项显示标题');

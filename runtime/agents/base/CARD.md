@@ -3,7 +3,7 @@ id: base
 kind: base
 domain: general
 appliesTo: []
-tools: [read, grep, find, ls, bash, edit, write]
+tools: [read, grep, find, ls, bash, edit, write, plan]
 model: opencode-go/deepseek-v4.1-flash
 thinking: high
 description: 岗位基线（所有岗位的起点）

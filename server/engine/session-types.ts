@@ -124,7 +124,8 @@ export interface ChatEvents {
 
 export interface SessionPlanEvent {
 	sessionId: string;
-	plan: unknown;
+	/** 当前计划完整快照（server/session-plan.ts 的 Plan）；null = 没有计划 */
+	plan: import('../session-plan.ts').Plan | null;
 	at: number;
 }
 

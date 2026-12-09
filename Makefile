@@ -98,6 +98,7 @@ check:
 	@node scripts/check-routes.mjs
 	@node scripts/check-hub-ticker.mjs
 	@node scripts/check-wakeme.mjs
+	@node --experimental-strip-types --no-warnings scripts/check-session-plan.mjs
 	@node scripts/check-hub-budget.mjs
 	@node scripts/check-hub-exhausted.mjs
 	@node scripts/check-hub-aging.mjs

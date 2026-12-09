@@ -106,6 +106,7 @@ export const REGISTRY = {
 	'check-repo-root': { note: '仓库根解析：env / mountinfo 反推 / REPO_ROOT / cwd 依次试，name=turn-pi 才算；' + '容器里读到的是挂载源那份而不是镜像烘死的副本；全失败 → null + 原因' },
 	'check-session-archive-guard': { note: '归档保护：busy / 队列插话 / running·waiting·paused 任务命中 → 409 且不写 marker；只拦不给出路（body 无 hint）；对照组必须真的落盘' },
 	'check-session-claim': {},
+	'check-session-plan': { note: '会话计划：一个激活计划 / 项只标不删 / 完成后锁死 / 落盘读回；钉住 index:null 与空更新两个回归' },
 	'check-shared-sections': {},
 	'check-skills': {},
 	'check-tools': {},

@@ -1216,6 +1216,8 @@ export const useStore = create<ChatStore>((set, get) => ({
 			...emptyStats(),
 			sessionId,
 			sessionName: summary?.name ?? null,
+			// 上一个会话的计划不能挂在下一个会话头上：清空，等 /api/plan 回来。
+			sessionPlan: null,
 			agentId: null,
 			workspaceId: summary?.workspaceId ?? get().workspaceId,
 			workspaceFallback: null,
