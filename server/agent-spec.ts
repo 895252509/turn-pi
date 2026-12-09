@@ -35,6 +35,7 @@ export const CUSTOM_TOOLS: Record<string, string> = {
 	browser_fill: '填预览页表单',
 	browser_fill_secret: '向预览页填凭据（不过模型）',
 	browser_scroll: '滚动预览页',
+	plan: '会话计划（一个激活计划，项可完成/取消）',
 };
 
 /** 现状：四个可选工具全开。CARD 没有 `customTools` 字段时按它走（保证与旧路径逐字节一致）。 */

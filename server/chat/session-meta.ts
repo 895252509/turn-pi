@@ -14,6 +14,8 @@ export const CODEMODE_ENTRY_TYPE = 'codemode-mode';
 export const TEMPLATE_ENTRY_TYPE = 'agent-template';
 /** 班次归属（custom entry，不参与上下文）：这个会话是哪个任务、谁派的。 */
 export const HUB_TASK_ENTRY_TYPE = 'hub-task';
+/** 会话计划（custom entry，不参与上下文）：`plan` 工具的落盘载体，最后一条即当前状态。 */
+export const SESSION_PLAN_ENTRY_TYPE = 'session-plan';
 
 /** 从会话文件读回 AgentTemplate id：取最后一条记录；没有记录（旧会话 / 默认工具集）= undefined。 */
 export async function readTemplateId(path: string): Promise<string | undefined> {

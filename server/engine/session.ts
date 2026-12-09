@@ -24,6 +24,7 @@ import { MCP_ENABLED, readMcpFile, reportMcpFileState } from '../mcp.ts';
 import { revokeSessionCredentials, type ApprovalRequestEvent } from '../credentials.ts';
 import { forgetSearchSession, type SearchHit } from '../search.ts';
 import { forgetSessionContent } from '../content-store.ts';
+import { clearPlanCache } from '../session-plan.ts';
 import type { ReportPayload } from '../file-report.ts';
 
 import { registerLiveCwd, unregisterLiveCwd } from '../session-lookup.ts';
@@ -725,8 +726,24 @@ export class Session {
 				return self.sessionId;
 			},
 			cwd: self.cwd,
-			emit: (event: 'credential_request' | 'presented' | 'search_sources', payload: unknown) =>
+			emit: (event: 'credential_request' | 'presented' | 'search_sources' | 'plan', payload: unknown) =>
 				self.emit(event as any, payload),
+			sessionPath: () => self.sessionPathNow() ?? self.sessionPath,
+			appendEntry: (type: string, data: unknown): boolean => {
+				const manager = self.session?.sessionManager;
+				// 没有 manager = 会话还没开（preview / 初始化前）：工具真跑起来时不会到这，
+				// 这里返回 true 只是不让 schema 检查/预览路径误报「落盘失败」。
+				if (!manager?.appendCustomEntry) return true;
+				try {
+					manager.appendCustomEntry(type, data);
+					return true;
+				} catch (error) {
+					process.stderr.write(
+						`[chat ${self.id}] 写入 custom entry ${type} 失败：${error instanceof Error ? error.message : String(error)}\n`,
+					);
+					return false;
+				}
+			},
 			turn: () => Number(self.session?.getSessionStats?.()?.userMessages ?? 0) || 1,
 			cardKind: self.card?.kind,
 			taskId: self.taskId,
@@ -1319,6 +1336,7 @@ export class Session {
 		revokeSessionCredentials(sessionId);
 		forgetSearchSession(sessionId);
 		forgetSessionContent(sessionId);
+		clearPlanCache(sessionId);
 		process.stdout.write(`[chat ${this.id.slice(0, 8)}] disposed (${reason})${wasBusy ? ' — 中断了正在进行的这一轮' : ''}\n`);
 	}
 }

@@ -5,13 +5,14 @@ import { Composer } from '@/components/Composer';
 import { GitAddView } from '@/components/GitAddView';
 import { GitRepoView } from '@/components/GitRepoView';
 import { MessageList } from '@/components/MessageList';
+import { PlanView } from '@/components/PlanView';
 import { TrajectoryView } from '@/components/TrajectoryView';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { storage } from '@/lib/api';
 import { useStore } from '@/lib/store';
 import { tabRepos } from '@/lib/git-tabs';
 
-type ChatView = 'chat' | 'trajectory' | 'git' | 'git-add';
+type ChatView = 'chat' | 'trajectory' | 'plan' | 'git' | 'git-add';
 
 /**
  * 每个会话记住自己最后停的 tab。
@@ -39,7 +40,7 @@ function readChatViewMemory(sessionId: string | null): ChatViewMemory | null {
 		if (!raw) return null;
 		const parsed = JSON.parse(raw) as Partial<ChatViewMemory> | null;
 		const view = parsed?.view;
-		if (view !== 'chat' && view !== 'trajectory' && view !== 'git' && view !== 'git-add') return null;
+		if (view !== 'chat' && view !== 'trajectory' && view !== 'plan' && view !== 'git' && view !== 'git-add') return null;
 		return { view, gitKey: typeof parsed?.gitKey === 'string' ? parsed.gitKey : null };
 	} catch {
 		return null;
@@ -351,6 +352,17 @@ export function ChatPane() {
 					>
 						轨迹
 					</button>
+					<button
+						id="tab-plan"
+						type="button"
+						role="tab"
+						aria-selected={activeView === 'plan'}
+						className={`chat-tab${activeView === 'plan' ? ' active' : ''}`}
+						title="会话计划（模型用 plan 工具维护，这里只读）"
+						onClick={() => setView('plan')}
+					>
+						计划
+					</button>
 					{gitAvailable
 						? gitRepos.map((repo) => (
 								<button
@@ -389,6 +401,7 @@ export function ChatPane() {
 
 			<MessageList hidden={activeView !== 'chat'} />
 			{activeView === 'trajectory' ? <TrajectoryView /> : null}
+			{activeView === 'plan' ? <PlanView /> : null}
 			{activeView === 'git' && activeRepo ? <GitRepoView repo={activeRepo} /> : null}
 			{activeView === 'git-add' ? (
 				<GitAddView
