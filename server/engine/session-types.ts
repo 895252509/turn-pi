@@ -118,6 +118,14 @@ export interface ChatEvents {
 	presented: ReportPayload;
 	/** 一次联网搜索的命中，供右栏「检索」展示来源 */
 	search_sources: SearchSourcesEvent;
+	/** 会话计划变更（plan 工具）：plan 为 null = 被清空；前端【计划】tab 据此刷新 */
+	plan: SessionPlanEvent;
+}
+
+export interface SessionPlanEvent {
+	sessionId: string;
+	plan: unknown;
+	at: number;
 }
 
 export interface SearchSourcesEvent {

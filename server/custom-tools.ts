@@ -25,6 +25,8 @@ import {
 } from './content-store.ts';
 import { HUB_TOOL_META, createHubTools } from './hub-tools.ts';
 import { WAKE_LIMITS, scheduleWake } from './wake-store.ts';
+import { SESSION_PLAN_ENTRY_TYPE } from './chat/session-meta.ts';
+import { loadPlan, runPlanAction, setPlanCache, type Plan } from './session-plan.ts';
 import { dispatchCommand as dispatchPreviewCommand } from './preview/broker.ts';
 import { withToolName, type ToolMeta } from './tool-types.ts';
 
@@ -33,7 +35,7 @@ export interface CustomToolHost {
 	chatId: string;
 	sessionId: string;
 	cwd: string;
-	emit(event: 'credential_request' | 'presented' | 'search_sources', payload: unknown): void;
+	emit(event: 'credential_request' | 'presented' | 'search_sources' | 'plan', payload: unknown): void;
 	/** 当前是第几轮（报告文件卡片用）；不传按 1 算。 */
 	turn?(): number;
 	/** 会话的卡类型；hub_* 用它挡住「执行岗位也去派活」。 */
@@ -45,6 +47,10 @@ export interface CustomToolHost {
 	/** 岗位身份：派活记 parent、读写自己的记忆都要它。 */
 	agentId?: string;
 	domain?: string;
+	/** 本会话 JSONL 的路径；plan 工具靠它读回当前计划（预览 stub 可以没有）。 */
+	sessionPath?(): string | undefined;
+	/** 往会话文件追加一条 custom entry（plan 工具落盘用）；会话没开时可以是空操作。 */
+	appendEntry?(type: string, data: unknown): void;
 }
 
 const credListMeta = {
@@ -362,6 +368,54 @@ const wakeMeMeta = {
 	notForTask: true,
 } satisfies ToolMeta;
 
+const planMeta = {
+	name: 'plan',
+	label: 'Session plan',
+	description:
+		'The lightweight plan of this session: at most one active plan per session, valid only within this session, shown to the user in the session 计划 tab. '
+		+ 'Actions: create (new plan with title and optional items), read (current plan), insert (add items at an index; default append), '
+		+ 'update (mark items done / cancelled / pending in bulk; items can never be deleted), complete (finish the whole plan).',
+	promptSnippet: 'maintain this session\'s plan (one active plan; items can be completed/cancelled but not deleted)',
+	promptGuidelines: [
+		'plan 是多步骤任务的轻量检查清单：开工前 plan action=create（title + items），干一段就 plan action=update 把完成的项标 done、不要的标 cancelled，收尾时 action=complete。用户在会话的「计划」tab 里看到的就是它。',
+		'一个会话同时只能有一个进行中的计划：已有激活计划时 create 会被拒。先 plan action=read 看当前计划；要转向就把旧项 cancelled 或 complete 掉再建新的。',
+		'计划项只能标记不能删除：写错了就 cancelled 再用 plan action=insert 插一项新的；项数不限。',
+		'上下文压缩后忘了当前计划就 plan action=read 读回来；纯聊天 / 单步问答不要建计划。',
+	],
+	parameters: Type.Object({
+		action: Type.Union(
+			[Type.Literal('create'), Type.Literal('read'), Type.Literal('insert'), Type.Literal('update'), Type.Literal('complete')],
+			{ description: 'create / read / insert / update / complete' },
+		),
+		title: Type.Optional(Type.String({ description: 'Plan title (create only, required there).' })),
+		items: Type.Optional(
+			Type.Array(
+				Type.Object({
+					title: Type.String({ description: 'Item title.' }),
+					body: Type.Optional(Type.String({ description: 'Item detail shown under the title.' })),
+				}),
+				{ description: 'Items to create (create) or insert (insert).' },
+			),
+		),
+		index: Type.Optional(Type.Number({ description: 'Insert position, 0-based; clamped to the end. Default: append.' })),
+		updates: Type.Optional(
+			Type.Array(
+				Type.Object({
+					id: Type.String({ description: 'Item id from a previous plan / read result.' }),
+					status: Type.Union([Type.Literal('done'), Type.Literal('cancelled'), Type.Literal('pending')], {
+						description: 'New item status; pending reopens a done/cancelled item.',
+					}),
+				}),
+				{ description: 'Bulk status updates (update).' },
+			),
+		),
+	}),
+	kind: 'sdk',
+	/** 写的是会话状态而不是工作区文件：只读工作区也允许记计划，所以不打 write 标签。 */
+	tags: ['meta'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
 /** 归一化前的元数据：只给 `check-tools` 断言"每条规则都点了自己的名字"。 */
 const RAW_TOOL_META: ToolMeta[] = [
 	credListMeta,
@@ -376,6 +430,7 @@ const RAW_TOOL_META: ToolMeta[] = [
 	browserFillSecretMeta,
 	browserScrollMeta,
 	wakeMeMeta,
+	planMeta,
 	...HUB_TOOL_META,
 	// 注册表与执行器共用同一份元数据：guideline 的"点名"归一化在这里做一次，
 	// 两边就不会出现"页面看到的规则"和"模型看到的规则"不一样。
@@ -651,8 +706,25 @@ export function createCustomTools(host: CustomToolHost) {
 		},
 	};
 
+	const plan = {
+		...planMeta,
+		async execute(_toolCallId: string, params: any) {
+			const sessionId = host.sessionId;
+			const current = await loadPlan(sessionId, host.sessionPath?.());
+			const result = runPlanAction(params, current);
+			if (result.changed) {
+				const plan: Plan | null = result.plan;
+				// 先落盘再更新缓存：落盘失败时缓存保持旧状态，下次调用会重新从文件灌。
+				if (host.appendEntry) host.appendEntry(SESSION_PLAN_ENTRY_TYPE, plan);
+				setPlanCache(sessionId, plan);
+				host.emit('plan', { sessionId, plan, at: Date.now() });
+			}
+			return { content: [{ type: 'text' as const, text: result.text }], details: undefined };
+		},
+	};
+
 	// 真注册给 SDK 的工具也过一遍归一化：写 guideline 时忘了点名，这里兜住。
-	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserFillSecret, browserScroll, wakeMe, ...createHubTools(host)].map(
+	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserFillSecret, browserScroll, wakeMe, plan, ...createHubTools(host)].map(
 		withToolName,
 	);
 }

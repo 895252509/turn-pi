@@ -24,6 +24,7 @@ import { MCP_ENABLED, readMcpFile, reportMcpFileState } from '../mcp.ts';
 import { revokeSessionCredentials, type ApprovalRequestEvent } from '../credentials.ts';
 import { forgetSearchSession, type SearchHit } from '../search.ts';
 import { forgetSessionContent } from '../content-store.ts';
+import { clearPlanCache } from '../session-plan.ts';
 import type { ReportPayload } from '../file-report.ts';
 
 import { registerLiveCwd, unregisterLiveCwd } from '../session-lookup.ts';
@@ -725,8 +726,20 @@ export class Session {
 				return self.sessionId;
 			},
 			cwd: self.cwd,
-			emit: (event: 'credential_request' | 'presented' | 'search_sources', payload: unknown) =>
+			emit: (event: 'credential_request' | 'presented' | 'search_sources' | 'plan', payload: unknown) =>
 				self.emit(event as any, payload),
+			sessionPath: () => self.sessionPathNow() ?? self.sessionPath,
+			appendEntry: (type: string, data: unknown) => {
+				const manager = self.session?.sessionManager;
+				if (!manager?.appendCustomEntry) return;
+				try {
+					manager.appendCustomEntry(type, data);
+				} catch (error) {
+					process.stderr.write(
+						`[chat ${self.id}] 写入 custom entry ${type} 失败：${error instanceof Error ? error.message : String(error)}\n`,
+					);
+				}
+			},
 			turn: () => Number(self.session?.getSessionStats?.()?.userMessages ?? 0) || 1,
 			cardKind: self.card?.kind,
 			taskId: self.taskId,
@@ -1319,6 +1332,7 @@ export class Session {
 		revokeSessionCredentials(sessionId);
 		forgetSearchSession(sessionId);
 		forgetSessionContent(sessionId);
+		clearPlanCache(sessionId);
 		process.stdout.write(`[chat ${this.id.slice(0, 8)}] disposed (${reason})${wasBusy ? ' — 中断了正在进行的这一轮' : ''}\n`);
 	}
 }
