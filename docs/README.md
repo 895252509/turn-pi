@@ -2,7 +2,7 @@
 
 > 本表回答三个问题：**有哪些文档 · 它对应的东西做了没有 · 从哪读起**。
 > **顺序即优先级**：进行中的在最前 → 未着手的在中间 → 已完成的放最后（记录类 / ADR 附在末尾）。
-> 状态口径见文末「状态怎么判的」；**基线 `public/main` @ `fb1350e`（2026-12-08）**，共 54 篇。
+> 状态口径见文末「状态怎么判的」；**基线 `public/main` @ `fb1350e`（2026-12-08）**，共 55 篇。
 > 新增文档请在本表登记一行 —— 漏登记等于不存在，这条由门禁钉着：
 > `npm run check:docs-index`（覆盖 / 链接可达 / 状态列合法；**不判状态对不对**，那是人的活）。
 
@@ -41,6 +41,7 @@
 |---|---|---|---|---|
 | ⬜ | hub | [hub-card-autofork.md](hub-card-autofork.md) | 卡忙自动 fork（把 fork/merge 变成 card 的基本能力） | 前置是它自己 §3 的三条回收泄漏；顺序不能反 |
 | ⬜ | hub | [2026-12-09 临时卡收尾与有条件删除](superpowers/specs/2026-12-09-fork-merge-teardown-design.md) | 合并改成卡级搬 journal + 零配置差异就进回收站 | **自动 fork 的前置**；修好四条泄漏、合并改成卡级（搬 journal）；推翻 autofork §3/§8/§11 三处 |
+| ⬜ | hub | [2026-12-09 卡记忆双向传递](superpowers/specs/2026-12-09-card-memory-merge-design.md) | fork 复制父卡 MEMORY.md + 差分归档 incoming + 空闲时起会话让模型自己整合 | 与「临时卡收尾」拆开的另一半；**不依赖它**，可独立上线；§9 五个未拍板 |
 | ⬜ | worktree | [2026-12-08 worktree 收尸](superpowers/specs/2026-12-08-worktree-cleanup-discussion.md) | 闸门 / `worktree_remove` 工具 / 与归档的关系 | 讨论稿；§7 有落地顺序、§8 六个未拍板 |
 | ⬜ | 工具 | [2026-12-08 工具拦截策略](superpowers/specs/2026-12-08-tool-policy-gate-design.md) | 配置页 + 正则规则引擎控制工具调用 | 前置：先做 worktree 那三条硬规则（§6 的落地顺序） |
 

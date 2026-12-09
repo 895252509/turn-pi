@@ -9,6 +9,11 @@
 > **修订 2（2026-12-09）**：合并的抽象层级从「任务级」改成「卡级」——
 > `mergeForkCard(task)` 退休，换成 `moveCardMemory(cardId)`。
 > 理由见 §0.1；这一处纠正改写了 §4.1 / §4.2 / §4.8，并新增 D10–D13。
+>
+> **修订 3（2026-12-09）拆稿**：`MEMORY.md` 的整合**移出本文**，另立
+> [`2026-12-09-card-memory-merge-design.md`](2026-12-09-card-memory-merge-design.md)。
+> 本文只管「journal 机械搬 + `MEMORY.md` 送进 `incoming/` + 卡进回收站」；
+> **D11 作废** —— 卡不再因为「有 `MEMORY.md`」而豁免删除。
 
 ---
 
@@ -152,9 +157,11 @@ runtime/agents/web-f792612a   CARD.md=无   memory/MEMORY.md
 | D8 | 孤儿目录**启动只报告、不自动删**，现有 5 个手工清 | 自动删：误删代价高于收益 |
 | **D9** | **搬家是 merge 的定义本身**，不是「删除前的一步」 | 原稿的「删除前才搬家」：保留分支（有配置差异）的非末任务经验仍然只在卡自己的 journal 里，而 2.2 刚论证过「退役卡没人读」 |
 | **D10** | **写入点保证 journal 不缺条目**：`memoryStep` 去掉早退、写占位；取消 / 收尾失败路径补写 | 「搬家时扫 listTasks 补占位」：那等于把「现造一条」从 merge 搬进搬家函数， journal 仍然不是完整记录 |
-| **D11** | **`MEMORY.md` 非空就不删**，标 `pendingMemoryDoc` 留给人看 | 「追加进父卡 MEMORY.md」：覆盖写 + `MEMORY_DOC_MAX = 4096`（`memory.ts:147`）会静默丢内容。「接受消失」：那是模型手写的方法论，属于**能力层**知识，按 D2 的哲学本就该过人 |
+| **D11** | ~~`MEMORY.md` 非空就不删~~ → **作废（修订 3）**：整合另立设计稿；**卡照删**，但 `MEMORY.md` 必须先送进父卡 `incoming/` | 原决定「非空就不删、标 `pendingMemoryDoc` 给人看」：那张卡**永远不删**，直接制造 roster 长草 —— 正是本文要消灭的东西 |
 | **D12** | **`retired` 归 finalize，`merge` 不再碰它** | 现状 `mergeForkCard` 自己写 `retired:true`（`fork-merge.ts:109`）→ 崩溃窗口里「记忆搬完、卡没 finalize」的卡会被早退逻辑永久跳过 |
 | **D13** | **删除走回收站**（`runtime/agents/.trash/<id>-<ts>`），下次启动真删 | 「直接 `rm`」：不可逆，且要为此加一个环境变量开关。「加开关」：默认值本身就是退路，藏起来等于没有 |
+| **D14** | **两份记忆走两条路**：journal 机械搬进父卡 journal，`MEMORY.md` 送进父卡 `incoming/` | 「都进 incoming 等整合」：journal 是有幂等键的追加语义，机械就能搬；搬完父卡**日常**开会话立刻能用，不必等整合 |
+| **D15** | `incoming/` 里放**这一单的完整证据包**（`MEMORY.md` + `journal.jsonl` + `meta.json`），不靠注入摘要 | 注入摘要有硬上限：**最近 6 条 / 6000 字符**（`memory.ts:239`；`session.ts:636` 调用时不传参走默认）→ 靠它读证据会被削，父卡自己的历史条目还会把子卡的挤出去 |
 
 ---
 
@@ -176,7 +183,7 @@ moveCardMemory(cardId)                      ← 可重放，幂等，不 gate �
 finalizeForkCard(cardId)                    ← 只在「没有活任务」时被调用
   1. card = readCard(cardId)；不是临时卡 → 返回
   2. 还有非终态任务 → 返回 { reason:'siblings' }
-  3. MEMORY.md 非空 → 标 pendingMemoryDoc，返回（D11，不删）
+  3. MEMORY.md 非空 → 先送进父卡 incoming/（见记忆整合设计稿），再删（D11 修订）
   4. changes = configChanges(cardId)
        抛错 / dep 未注入 / 结构断言不过 → **一律保留**（只有「确证零差异」才删）
   5. 零差异 → trashCard(cardId)（D13）
@@ -251,7 +258,8 @@ trashCard?(id: string): Promise<boolean>;
 
 1. 卡必须存在且 `ephemeral === true`；
 2. 记忆必须已搬完（D6 的机器 Enforcement）；
-3. `MEMORY.md` 为空或不存在（D11）；
+3. `MEMORY.md` 若存在，必须**已送进父卡 `incoming/`**（修订 3：不再因为「有 `MEMORY.md`」拒删，
+   而是要求它**先有去处**）；
 4. 路径必须落在 `AGENTS_DIR` 内（防穿越）。
 
 **回收站**（D13）：`rename` 到 `runtime/agents/.trash/<id>-<ts>/`，下次启动扫 `.trash`
@@ -269,7 +277,7 @@ trashCard?(id: string): Promise<boolean>;
 | `retired` | **归 finalize 专属**；`moveCardMemory` 不碰它（D12） |
 | `mergedFrom` | **失去意义**（一张卡可能搬 N 条）→ 换成 `mergedMoved: number` |
 | `pendingConfigMerge?: string[]` | 新增：待合回的字段名，给 UI 用（4.7） |
-| `pendingMemoryDoc?: boolean` | 新增：有手写 `MEMORY.md`，不删（D11） |
+| ~~`pendingMemoryDoc`~~ | **作废（修订 3）**：`MEMORY.md` 送进 `incoming/` 后卡照删，不需要这个豁免字段 |
 
 `agent-types.ts` 的三处注释要跟着改：`:52`（「`mergedAt` 是幂等锚点」）、
 `:59`（「`retired`：卡留在 roster 可查」）、`spawn.ts:112 retiredMessage`。
@@ -302,8 +310,7 @@ else
 
 `web/src/components/AgentsView.tsx:660` 的卡片列表现在**完全不区分** `retired` / `ephemeral`。改法：
 
-- 卡片行加标记：`已合并`（retired 且无待合）/ `⚠ N 项可合回`（`pendingConfigMerge.length > 0`）
-  / `📄 有手写记忆`（`pendingMemoryDoc`）；
+- 卡片行加标记：`已合并`（retired 且无待合）/ `⚠ N 项可合回`（`pendingConfigMerge.length > 0`）；
 - **载荷已经够用**：`index.ts:573` 是 `{...agent}` 整体展开，`AgentCard` 本身带
   `forkOf`/`ephemeral`/`mergedInto`/`mergedAt`/`retired`（`agent-types.ts:47-60`）→ 前端直接读；
   新字段加进类型即可（序列化靠展开，自动带出）。
@@ -312,22 +319,28 @@ else
 
 **不加**任何自动触发 —— ② 是充分性工具，「想起来了才用」。
 
-### 4.8 `MEMORY.md`（D11）
+### 4.8 两份记忆走两条路（修订 3）
 
 卡目录里其实有**两份**记忆：
 
-| 文件 | 谁写 | 形态 |
-|---|---|---|
-| `memory/journal.jsonl` | 系统（`memoryStep` / `spawn.ts:1934`） | 追加，条目化，幂等键 `(taskId, outcome)` |
-| `memory/MEMORY.md`（+`.bak`） | **模型**（`hub-tools.ts:1411` → `writeMemoryDoc`） | **覆盖写**，上限 4096 字符（`memory.ts:147`） |
+| 文件 | 谁写 | 形态 | 本文怎么处理 |
+|---|---|---|---|
+| `memory/journal.jsonl` | 系统（`memoryStep` / `spawn.ts:1934`） | 追加，条目化，幂等键 `(taskId, outcome)` | **机械搬进父卡 journal**（D14） |
+| `memory/MEMORY.md`（+`.bak`） | **模型**（`hub-tools.ts:1411` → `writeMemoryDoc`） | **覆盖写**，上限 4096 字符（`memory.ts:147`） | **送进父卡 `incoming/`**，整合归记忆整合设计稿 |
 
-搬家只搬 `journal.jsonl`。`MEMORY.md` 是模型自己提炼的方法论，属于**能力层**：
+`MEMORY.md` 不能机械合的四条硬约束（都验过）：
 
-- 追加进父卡的 `MEMORY.md` → 撞 4096 上限，且覆盖写意味着**会静默丢内容**；
-- 直接随目录消失 → 丢掉的是「可复用的做法与坑」，正是最不该丢的那层。
+1. **覆盖写、没有幂等键** —— 它是一整篇被模型反复重写的 prose，两个版本之间没有机械合并规则；
+2. **有硬上限且设计上拒绝静默截断** —— `>4096` 直接抛 `E_MEMORY_LONG`，注释写「超了让模型自己删，不静默截断」；
+3. **它是能力层**（`readMemoryDoc`：「岗位自己整理的方法论」）—— 按 D2，能力变更过人；
+4. **系统从不让 A 卡的 `MEMORY.md` 出现在 B 卡的上下文里** —— `readMemoryDigest` 注释：「只给**自己的**岗位」。
 
-**决定**：`MEMORY.md` 非空 → **不删**，标 `pendingMemoryDoc`，UI 上显示 `📄 有手写记忆`，
-人去看一眼再决定（可以人工抄进父卡，然后手动删）。临时卡寿命短，这张卡不会多。
+**所以合并交给模型**：`incoming/` 里放这一单的完整证据包，空闲时起一次父卡会话让它自己判断该保留什么。
+**细节在记忆整合设计稿**；本文只负责一件事 —— **删卡之前先把 `MEMORY.md` 送进去**（`trashCard` 守卫 3）。
+
+> journal 为什么**也要**在 `incoming/` 里放一份：它是整合会话判断「该不该保留」的**依据**。
+> 而注入摘要有硬上限（最近 6 条 / 6000 字符），靠摘要读证据会被削（D15）。
+> `runtime/` 就在仓库里（`paths.ts:22`），模型用现成的 `read` 就能读，不需要新工具。
 
 ### 4.9 孤儿目录：启动扫描 + 手工清理
 
@@ -365,6 +378,7 @@ else
 | ⑲ | 孤儿目录（有目录没 CARD.md）启动被报告、不被删 | 4.9 |
 | ⑳ | 多任务临时卡（T1 blocked 有 result、T3 done）→ 搬完后父卡 journal **含 T1 那条** | D9 |
 | ㉑ | 结构断言：CARD frontmatter 字段 ⊆ `mergeDiff` 字段集 ∪ 生命周期字段 | 4.10 |
+| ㉒ | 子卡有 `MEMORY.md` 时：**卡照删**，但父卡 `incoming/<子卡>/` 里有它的副本 + `meta.json` | D11 修订 / D15 |
 
 **要改口径的旧断言**：⑥ / ⑧ 现在断言的是 merge 现造的头文案（`来自 <card>（<taskId>，工作 N 分钟）`）
 与 `mergedFrom`；改成卡级搬家后 provenance 在搬家时补、`mergedFrom` 换成 `mergedMoved`
@@ -397,7 +411,8 @@ else
 | `server/agent-cards.ts:532` | 修过期注释「岗位记忆还没有存储，别假装能合」（`hub/memory.ts` 就是存储） |
 | `server/agent-types.ts:52/56/59` | `mergedAt` 语义、`mergedFrom` → `mergedMoved`、`retired` 归 finalize |
 | `server/hub/spawn.ts:112` | `retiredMessage` 的措辞跟 `retired` 新语义对齐 |
-| `docs/README.md` | 索引状态同步 |
+| `docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` | **新建**（修订 3 拆稿）：`MEMORY.md` 的 fork 复制 + 差分 + `incoming/` + 整合会话 |
+| `docs/README.md` | 索引状态同步（两篇都登记） |
 
 ---
 
