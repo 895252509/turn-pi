@@ -2,7 +2,7 @@
 
 > 本表回答三个问题：**有哪些文档 · 它对应的东西做了没有 · 从哪读起**。
 > **顺序即优先级**：进行中的在最前 → 未着手的在中间 → 已完成的放最后（记录类 / ADR 附在末尾）。
-> 状态口径见文末「状态怎么判的」；**基线 `public/main` @ `fb1350e`（2026-12-08）**，共 55 篇。
+> 状态口径见文末「状态怎么判的」；**基线 `public/main` @ `fb1350e`（2026-12-08）**，共 56 篇。
 > 新增文档请在本表登记一行 —— 漏登记等于不存在，这条由门禁钉着：
 > `npm run check:docs-index`（覆盖 / 链接可达 / 状态列合法；**不判状态对不对**，那是人的活）。
 
@@ -77,6 +77,7 @@
 | ✅ | 设计稿 | [2026-12-08 HTML 预览 + bridge](superpowers/specs/2026-12-08-html-preview-interactive-bridge-design.md) | 预览渲染 + 可交互 bridge + URL 代理 | 第一步 PR #196、第二步 PR #197、加固 PR #198 已合并 |
 | ✅ | 计划 | [实施计划 · 第一步](superpowers/plans/2026-12-08-html-preview-bridge-phase1.md) | 任务 1–8 | 全部完成 |
 | ✅ | 计划 | [实施计划 · 第二步](superpowers/plans/2026-12-08-url-proxy-phase2.md) | 任务 9–14（URL 代理） | 全部完成 |
+| ⬜ | 计划 | [临时卡收尾 · 第一步](superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md) | 任务 0–4：搬家 → 写入点 → 搬记忆 → finalize+回收站 → ② 定位 | 未实施；承载闸门断言 ⑬–㉑ |
 
 ---
 
