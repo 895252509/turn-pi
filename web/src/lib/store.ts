@@ -80,6 +80,7 @@ import type {
 	SendMode,
 	SendResponse,
 	SearchSourceGroup,
+	SessionPlan,
 	SessionSummary,
 	GitPanel,
 	TurnFiles,
@@ -774,6 +775,8 @@ export interface ChatStore {
 	sessions: SessionSummary[];
 	/** agent 每次 web_search 的来源，右栏「检索」消费 */
 	searchSources: SearchSourceGroup[];
+	/** 当前会话的计划（plan 工具维护）；【计划】tab 只读展示。null = 没有计划 */
+	sessionPlan: SessionPlan | null;
 
 	// 当前会话的 pi 状态
 	model: string;
@@ -884,6 +887,7 @@ export interface ChatStore {
 	createWorkspace: (path: string, label?: string) => Promise<WorkspaceInfo | null>;
 	loadSessions: () => Promise<void>;
 	clearSearchSources: () => void;
+	loadSessionPlan: () => Promise<void>;
 	refreshEngine: () => Promise<void>;
 	setWorkspace: (workspaceId: string) => void;
 	setTheme: (theme: ThemeMode) => void;
@@ -1081,6 +1085,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 	models: [],
 	sessions: [],
 	searchSources: [],
+	sessionPlan: null,
 
 	model: '',
 	modelName: '',
@@ -1895,6 +1900,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 			toolCatalog: [],
 			pinnedTools: [],
 			searchSources: [],
+			sessionPlan: null,
 			drawer: null,
 			focusSeq: get().focusSeq + 1,
 			...emptyStats(),
@@ -2154,6 +2160,20 @@ export const useStore = create<ChatStore>((set, get) => ({
 	},
 
 	clearSearchSources: () => set({ searchSources: [] }),
+
+	// 【计划】tab 的拉取入口：切到 tab / 切会话时兜底刷新；进行中靠 SSE 的 plan 事件。
+	// 错误不吞：PlanView 自己显示加载失败。
+	loadSessionPlan: async () => {
+		const sid = get().sessionId;
+		if (!sid) {
+			set({ sessionPlan: null });
+			return;
+		}
+		const data = await api<{ plan: SessionPlan | null }>(`/api/plan?sessionId=${encodeURIComponent(sid)}`);
+		// 响应回来时会话可能已切走：只认和当前会话一致的结果。
+		if (get().sessionId !== sid) return;
+		set({ sessionPlan: data.plan ?? null });
+	},
 
 	refreshEngine: async () => {
 		const health = await fetch('/api/health')
@@ -2897,6 +2917,13 @@ export const useStore = create<ChatStore>((set, get) => ({
 					...s.searchSources,
 				].slice(0, 30),
 			}));
+		});
+
+		// 会话计划变更（plan 工具）：直接收完整快照，【计划】tab 随之刷新。
+		es.addEventListener('plan', (event) => {
+			if (!mine()) return;
+			const payload = parseFrame((event as MessageEvent).data);
+			set({ sessionPlan: (payload?.plan as SessionPlan) ?? null });
 		});
 
 		es.addEventListener('presented', (event) => {

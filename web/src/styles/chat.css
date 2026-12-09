@@ -1382,6 +1382,125 @@ button.ring:focus-visible {
 	font-size: 12px;
 }
 
+/* 【计划】tab：会话计划的只读清单（plan 工具维护） */
+.plan-view {
+	position: absolute;
+	inset: 0;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	padding: calc(var(--head-h, 82px) + 8px) 20px calc(var(--composer-h, 132px) + var(--glass-lift, 26px) + 4px);
+}
+
+.plan-inner {
+	max-width: 760px;
+	margin: 0 auto;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.plan-head {
+	display: flex;
+	align-items: baseline;
+	gap: 10px;
+	flex-wrap: wrap;
+	padding-bottom: 8px;
+	border-bottom: 1px solid var(--line);
+}
+
+.plan-title {
+	margin: 0;
+	font: 600 14px/1.4 var(--sans);
+}
+
+.plan-state {
+	color: var(--muted);
+	font: 10.5px var(--mono);
+}
+
+.plan-state.done {
+	color: var(--accent);
+}
+
+.plan-items {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.plan-item-row {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	width: 100%;
+	border: 0;
+	background: transparent;
+	padding: 6px 4px;
+	border-radius: 6px;
+	text-align: left;
+	cursor: default;
+	font: 12.5px/1.5 var(--sans);
+	color: var(--text);
+}
+
+.plan-item-row:hover {
+	background: var(--panel);
+}
+
+.plan-item-index {
+	color: var(--muted);
+	font: 10.5px var(--mono);
+	min-width: 18px;
+}
+
+.plan-item-icon {
+	flex: none;
+	align-self: center;
+	width: 14px;
+	height: 14px;
+	color: var(--muted);
+}
+
+.plan-item-title {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.plan-item-toggle {
+	margin-left: auto;
+	flex: none;
+	color: var(--muted);
+	font: 10px var(--mono);
+}
+
+.plan-item.done .plan-item-icon {
+	color: var(--accent);
+}
+
+.plan-item.done .plan-item-title {
+	text-decoration: line-through;
+	color: var(--muted);
+}
+
+.plan-item.cancelled .plan-item-title {
+	text-decoration: line-through;
+	color: var(--muted);
+	opacity: 0.7;
+}
+
+.plan-item-body {
+	margin: 2px 4px 8px 30px;
+	padding: 8px 10px;
+	border-left: 2px solid var(--line);
+	color: var(--muted);
+	font: 11.5px/1.6 var(--sans);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
 @media (max-width: 980px) {
 	.chat-head-row {
 		padding: calc(10px + env(safe-area-inset-top)) 14px 6px;
