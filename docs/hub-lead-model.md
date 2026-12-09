@@ -1,6 +1,9 @@
 # 主脑工作模式（用出过的事故举例）
 
-> 用途：这是 `runtime/mainAgent/CARD.md` 与 hub guidelines 的**行为稿**，也是 P2-9 / P5-5 要写进去的东西。
+> 用途：这是 `runtime/mainAgent/CARD.md` 与 hub guidelines 的**行为稿**（P2-9 / P5-5 要写进去的东西）。
+> **已写进 CARD 的部分**（`runtime/mainAgent/CARD.md`）：目标要写验收 / 非 git 先判断再问（`hub_ask`，不自己 `git init`）/
+> 计划自己回写 / 交卷不等于完成（accept 才收尾，reject 要写判据）/ 冲突不自己动手（重开 develop + `intoWorktree`）。
+> **还没写进 CARD 的**：决策 aging 的处置口径（提醒只落在代码 `decisions-flow.ts` 与 guidelines，CARD 正文没点名）。
 > 一句话：主脑不干执行的活，它只做四件事——**判断、隔离、交棒、验收**；它每沉默一次，都要能解释「任务停在哪、为什么停、该谁动」。
 
 ## 0. 零号原则

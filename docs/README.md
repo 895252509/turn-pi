@@ -23,9 +23,8 @@
 | 状态 | 主题 | 文档 | 一句话 | 还没做的部分 |
 |---|---|---|---|---|
 | 🟡 | hub | [hub-card-fork-merge.md](hub-card-fork-merge.md) | 临时卡生命周期：fork 任意父卡 + 合并回父卡（A+B 已实现 `bbb377b`） | C「单卡恒 1 限流语义」未动；自动过期回收未做；三条回收泄漏路径未修（见 [hub-card-autofork](hub-card-autofork.md) §3） |
-| 🟡 | hub | [hub-rollout-plan.md](hub-rollout-plan.md) | 决策 / 通信的工程切分（P0–P5） | 只标了 **P0 / P1 / P2 已实现**；P3 预算、P4 收尾、P5 UI 未标注（代码入口已存在：`budget.ts` / `accept.ts` / `closing.ts` / `HubView.tsx`） |
-| 🟡 | hub | [hub-decisions.md](hub-decisions.md) | 决策 / 通信的设计**基线**（v0.1） | 文头「尚未实现」已过期：决策链路已落地（`decisions-flow.ts`、`decision-clear.ts`）；进度以 [hub-rollout-plan](hub-rollout-plan.md) 为准 |
-| 🟡 | 设计稿 | [2026-11-12 AgentHub 第二步](superpowers/specs/2026-11-12-agenthub-autonomy-design.md) | 叫醒、排队与自主派活 | 叫醒（`wake_me`）、工作区自动同步（`auto-sync.ts`）已落地；其余未逐项复核，文头「设计待批」已过期 |
+| ✅ | hub | [hub-rollout-plan.md](hub-rollout-plan.md) | 决策 / 通信的工程切分（P0–P5） | P0–P5 六个阶段**都已标「已实现」**并附代码入口与断言脚本；顺手纠正两处断言文件名（P3 不是「扩 check-hub.mjs」、P4 的 `check-hub-closing.mjs` 实际叫 `check-closing-driver.mjs`） |
+| 🟡 | 设计稿 | [2026-11-12 AgentHub 第二步](superpowers/specs/2026-11-12-agenthub-autonomy-design.md) | 叫醒、排队与自主派活 | 文头已改成逐项现状：叫醒 / 排队 / 记忆两层 / roster ✅；**目标 4「所有 agent 都能派活」后来被反转**（`adhoc` 退役，跨会话派活 `E_FORBIDDEN`）；worker 互派、fan-out、定时记忆整理仍未做 |
 | 🟡 | 重构 | [refactor-s7-plan.md](refactor-s7-plan.md) | S7：session-engine 与两条边 | S7-0…S7-3 ✅、**S7-4 部分**、**S7-5 未开始**（收口：删兼容 re-export） |
 | 🟡 | worktree | [workspace-and-worktree.md](workspace-and-worktree.md) | Workspace v1 + Worktree v1（创建 / 绑定 / diff / 合并 / GC） | §5.5 的收尸三层（闸门 / 工具 / 归档）未实施 → [worktree 收尸讨论](superpowers/specs/2026-12-08-worktree-cleanup-discussion.md) |
 | 🟡 | worktree | [worktree-deps.md](worktree-deps.md) | 依赖共享 P0：`node_modules` 符号链接 + 安装拦截 | P1 / P2（独立安装、只读挂载、多生态）未实现 |
@@ -60,9 +59,10 @@
 | ✅ | hub | [hub-cancel-cascade.md](hub-cancel-cascade.md) | 取消级联（P2d2）：不给子任务留孤儿 | — |
 | ✅ | hub | [hub-session-archive.md](hub-session-archive.md) | 会话归档保护：只拦，不给一键出路 | — |
 | ✅ | hub | [hub-clean.md](hub-clean.md) | `hub-clean`：一条幂等清理命令；`hub_plan close` 自承清理 | — |
+| ✅ | hub | [hub-decisions.md](hub-decisions.md) | 决策 / 通信的设计**基线**（v0.1） | 文头已同步为「已实现」；**语义仍以本文为准**，进度看 [hub-rollout-plan](hub-rollout-plan.md) |
 | ✅ | git | [git-panel.md](git-panel.md) | 对话标题栏的 git tabs（一个仓库一个 tab） | — |
 | ✅ | agent | [agent-spec.md](agent-spec.md) | AgentSpec 装载契约与提示词段 | — |
-| ✅ | agent | [agent-templates.md](agent-templates.md) | Agent 模板（CARD）：手工组装、预览、fork、选模板 | 文内「未做」的 AgentHub 本体已迁到 hub 系文档 |
+| ✅ | agent | [agent-templates.md](agent-templates.md) | Agent 模板（CARD）：手工组装、预览、fork、选模板 | 文内留白已更新：「派活的剩余部分」不再是留白（已落地），本文只负责「卡片」这一半 |
 | ✅ | agent | [app-shell.md](app-shell.md) | 应用外壳：路由 / 历史会话 / icon rail / 断点分级 | — |
 | ✅ | agent | [wakeme.md](wakeme.md) | 预约唤醒 `wake_me`：工具 + 记录 + 开机补臂 | — |
 | ✅ | agent | [input-triggers.md](input-triggers.md) | `/` 命令与 `@` 会话引用（P1–P3） | — |
@@ -85,7 +85,7 @@
 | 📌 | 路线 | [roadmap.md](roadmap.md) | 四个阶段：去哪、什么顺序、谁阻塞谁 | 状态 v0.2（2026-12-03）；"哪里有问题"在 known-issues |
 | 📌 | hub | [hub-known-issues.md](hub-known-issues.md) | 已知问题清单（K11…，**下次开工先看这里**） | 只说"哪里有问题"，顺序看 roadmap |
 | 📌 | hub | [hub-workflow-playbook.md](hub-workflow-playbook.md) | 派活 → 开发 → 验收 → 合并 → 清理的照抄模板 | playbook |
-| 📌 | hub | [hub-lead-model.md](hub-lead-model.md) | 主脑工作模式（判断 / 隔离 / 交棒 / 验收） | 行为稿；P2-9 / P5-5 的提示词落地另算 |
+| 📌 | hub | [hub-lead-model.md](hub-lead-model.md) | 主脑工作模式（判断 / 隔离 / 交棒 / 验收） | 文内已列出**哪些写进了 CARD**（验收 / 非 git 先问 / 计划回写 / accept / 冲突）与**还没写进的**（决策 aging 处置口径） |
 | 📌 | hub | [hub-pause-v1-matrix.md](hub-pause-v1-matrix.md) | `hub_pause` V1 剩余分支实测矩阵（2026-11-27） | 实测记录；引用的行号已随存储重写过期 |
 | 📌 | 契约 | [gate.md](gate.md) | 门禁结果契约：所有 `check-*.mjs` 只走 `reportGate` | 契约文档 |
 | 📌 | 调查 | [agent-ui-protocols.md](agent-ui-protocols.md) | AG-UI / A2UI 调查结论：**两个都不引入** | 调查记录 |

@@ -1,6 +1,10 @@
 # 中枢「决策 / 通信」设计基线
 
-> 状态：讨论定稿（v0.1），尚未实现。实现按 §10 顺序切。
+> 状态：**已实现**（原文头的「尚未实现」是 2026-11 的现场，已过期）。
+> 逐阶段验收看 [`docs/hub-rollout-plan.md`](./hub-rollout-plan.md)：P0 隔离自证 / P1 inbox + `hub_say` /
+> P2 决策 / P3 预算 / P4 交卷验收收尾 / P5 UI 均已落地（代码入口：`server/hub/decisions.ts`、
+> `decisions-flow.ts`、`decision-clear.ts`、`budget.ts`、`accept.ts`、`closing.ts`、`web/src/components/HubView.tsx`）。
+> **本文仍是设计基线**：语义以本文为准，进度以 rollout 为准；文中行号会漂，认符号名。
 > 范围：`server/hub.ts`、`server/hub-tools.ts`、`server/chat.ts`、中枢 UI。
 > 不涉及：多用户（等「项目」概念落地后再扩展）。
 

@@ -92,7 +92,12 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 
 断言（新 `scripts/check-hub-decisions.mjs`）：4 题/批上限；无选项 + 无文字判无效；`defer` 后仍可答；forward 不能新增选项；重启后 pending 可答（重新 import 模块）。
 
-### P3 预算（M，2d）
+### P3 预算（M，2d）· 已实现
+
+> 状态：代码已落地（`server/hub/timer.ts` 的 `activeMs` 口径唯一入口、`spawn.ts` 的 `isTaskTimedOut` 读 `activeMs`、
+> `server/hub/budget.ts`、`decisions-flow.ts` 的 aging 提醒 `msg-aging-<batchId>`）。
+> 断言：`scripts/check-hub-active-ms.mjs`、`check-hub-budget.mjs` / `check-hub-budget-account.mjs` /
+> `check-hub-budget-negotiate.mjs`、`check-hub-aging.mjs`、`check-hub-exhausted.mjs`（不是原文写的「扩 check-hub.mjs」）。
 
 | # | 改动点 | 内容 |
 |---|---|---|
@@ -104,7 +109,12 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 
 断言（扩 `check-hub.mjs`）：连续加时 3 次；重启后 `activeMs` 不丢、不重复计。
 
-### P4 交卷 / 验收 / 收尾（L，3–4d）
+### P4 交卷 / 验收 / 收尾（L，3–4d）· 已实现
+
+> 状态：代码已落地（`server/hub/accept.ts` 的 accept/reject + `rejects` 上限 `HUB_LIMITS.maxRejects`、
+> `server/hub/closing.ts` 的收尾步骤表 `freezeStep → verifyStep → evidenceStep → mergeStep → removeStep → memoryStep → archiveStep`、
+> `server/worktrees.ts` 的 `mergeWorktree()`）。
+> 断言：`scripts/check-hub-accept.mjs`、`check-closing-driver.mjs`（**不是**原文写的 `check-hub-closing.mjs`，那个名字没落地）。
 
 | # | 改动点 | 内容 |
 |---|---|---|
@@ -126,7 +136,12 @@ P3（预算）与 P4（交卷）无互相依赖，可并行；但**不要同时�
 
 断言（新 `scripts/check-hub-closing.mjs`）：拒绝后重做；冲突进决策；中途重启续做 `closing` 不重复 merge；连续 3 个并行任务 accept 后全部合并、worktree 清零。
 
-### P5 UI + 提示词（M，2–3d）
+### P5 UI + 提示词（M，2–3d）· 已实现
+
+> 状态：代码已落地（`web/src/components/HubView.tsx` 的分 tab 实际是**五个**：任务 / 计划 / 团队 / 决策 / 收件箱，
+> 比原文的四个多了「计划」；`POST /api/hub/decision` 非模型通道在 `server/index.ts`；
+> 主脑 `runtime/mainAgent/CARD.md` 已写进「目标要写验收」「非 git 先判断再问」「交卷不等于完成」「冲突不自己动手」）。
+> 残留：P5-5 里的「决策 aging」只落在代码与 guidelines（`decisions-flow.ts`），CARD 正文没点名——要补见 `docs/hub-lead-model.md`。
 
 | # | 内容 |
 |---|---|
