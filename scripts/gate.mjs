@@ -37,6 +37,7 @@ export const REGISTRY = {
 	'check-credential-policy': {},
 	'check-credentials': {},
 	'check-diff': {},
+	'check-docs-index': { note: 'docs/README.md 索引页：覆盖全部文档 / 链接可达 / 状态列只用图例标记（不判状态对不对）' },
 	'check-e2e': { note: '要真模型运行时，环境不具备时红（缺凭据 ≤5s 点名变量；跳过只认 PI_GATE_SKIP_E2E=1）' },
 	'check-e2e-merge-timing': { note: 'develop 不合入 / merge 步才合入（反向：假 merge 步 advance 但没合 → 红）' },
 	'check-e2e-requires-creds': { note: '无凭据必须 ≤5s 报红且点名变量；skipped 只允许 PI_GATE_SKIP_E2E=1（人工显式）' },
@@ -143,6 +144,7 @@ export const SUITES = {
 		'check-diff',
 		'check-history',
 		'check-mcp',
+		'check-docs-index',
 	],
 };
 

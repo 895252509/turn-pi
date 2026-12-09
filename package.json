@@ -42,6 +42,7 @@
 		"check:git-panel": "node scripts/check-git-panel.mjs",
 		"check:diff": "node scripts/check-diff.mjs",
 		"check:markdown": "node scripts/check-markdown.mjs",
+		"check:docs-index": "node scripts/check-docs-index.mjs",
 		"check:gate-skip-probe": "node scripts/check-gate-skip-probe.mjs",
 		"check:agent-card": "node scripts/check-agent-card.mjs",
 		"check:agent-card-templates": "node scripts/check-agent-card-templates.mjs",

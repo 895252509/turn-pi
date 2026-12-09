@@ -133,7 +133,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 server/        HTTP 路由、Chat 装配、工具实现、各子系统（凭据/技能/Git/worktree/MCP/搜索/调度）
 web/src/       React 前端：store 用 zustand，SSE 单一数据源
 runtime/       agents/*/CARD.md（Agent 模板）、skillstore/、凭据索引与审计
-docs/          设计与接口说明
+docs/          设计与接口说明（目录与实施状态见 docs/README.md）
 scripts/       自检脚本（语法、路由、各模块 smoke）
 ```
 
