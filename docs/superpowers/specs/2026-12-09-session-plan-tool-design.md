@@ -92,6 +92,25 @@ interface PlanItem {
   - 没有计划：空态文案「本会话还没有计划。让模型用 plan 工具建一个。」
 - 实时刷新：收到该会话的 `plan` SSE 事件后重新拉 `/api/plan`；切到 tab 时也拉一次兜底。
 
+### 后续补的两处（PR #201，本 spec 原先没有）
+
+本节记录实现之后补上的两个展示入口。上面的「tab 名字就是『计划』、PlanView 是唯一 UI」
+已经不再成立，以下为准：
+
+- **【计划】tab 名字带进度**：有激活计划时是 `计划(已完成/总项数)`（如 `计划(1/3)`），
+  没有计划、或计划已 `completed` 时仍是 `计划`。
+- **对话 tab 的计划点状态**（`web/src/components/PlanDots.tsx`）：有激活计划时每项一个点，
+  胶囊贴在标题栏下沿居中。完成 = 绿实点 / 取消 = 空心灰圈 / 未开始 = 淡灰点 /
+  进行中 = 强调色呼吸；hover 或键盘聚焦显示「标题 + 状态」浮层。计划收尾后整块消失，
+  窄屏（≤560px）不显示。
+- **「进行中」是前端推的，不是新状态**：`plan` 工具只有 `pending / done / cancelled`。
+  没为这一个视觉点去改落盘格式与工具语义，而是由前端按会话 `busy` 推：会话在跑时把第一个
+  未收尾的项标为进行中。不引新状态、也不假装模型报过；代价是模型跳着做时会有偏差。
+- **拉取时机**：`sessionPlan` 不能只在 PlanView 挂载时拉——tab 名字与点状态不依赖
+  「用户点开过那个 tab」。store 的 `initSessionPlan` 在首屏 boot、切会话、SSE 重连后各兜底拉一次，
+  会话进行中靠 `plan` SSE 事件实时刷。`loadSessionPlan` 用请求序号 `loadPlanSeq` 防旧响应覆盖新状态，
+  `plan` SSE 事件也会 +1 作废在飞的 GET。
+
 ## 收尾
 
 - `GLOSSARY.md` 加「会话计划（Session plan）」词条（实现时按 domain-modeling 的口径写）。

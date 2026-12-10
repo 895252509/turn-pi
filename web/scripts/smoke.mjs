@@ -2285,10 +2285,35 @@ await waitFor('计划看完切回对话', () => $('#messages')?.hidden === false
 assert($$('.plan-dot').length === 3, '对话里每个计划项一个点');
 assert($$('.plan-dot.done').length === 1, '完成项的点有 done 状态');
 assert($$('.plan-dot.cancelled').length === 1, '取消项的点有 cancelled 状态');
+assert($$('.plan-dot.pending').length === 1, '会话空闲时未收尾的项是 pending（不猜进行中）');
+assert($$('.plan-dot.running').length === 0, '会话空闲时没有进行中的点');
+// 点不是按钮（没有点击行为），但保留键盘焦点让浮层能被唤出。
+assert($$('.plan-dot')[0]?.tagName === 'SPAN', '计划点是 span 不是 button');
+assert($$('.plan-dot')[0]?.getAttribute('tabindex') === '0', '计划点可以键盘聚焦');
+
+// 浮层：hover 时出、挂在 body 上。挂 body 是关键——.plan-dots 有 transform，
+// 做它的子元素会把 fixed 的视口坐标当相对胶囊的坐标用，整个浮层偏掉。
+$$('.plan-dot')[1]?.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+await waitFor('计划点 hover 出浮层', () => $('.plan-dots-tip') !== null);
+assert(text('.plan-dots-tip').includes('跑检查'), '浮层显示项标题');
+assert(text('.plan-dots-tip').includes('未开始'), '浮层显示项状态');
+assert(document.body.contains($('.plan-dots-tip')), '浮层挂在 document.body 上');
+assert($('.plan-dots')?.contains($('.plan-dots-tip')) !== true, '浮层不是 .plan-dots 的子元素');
+$$('.plan-dot')[1]?.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true }));
+await waitFor('计划点移出后浮层消失', () => $('.plan-dots-tip') === null);
+
+// busy 时第一个未收尾的项标「进行中」：plan 工具没有这个状态，是前端按 busy 推的。
+// 用 user 事件把 store 推到 busy（`source` 这里还没初始化，沿用 broadcastStats 的做法
+// 广播给所有实例，mine() 会让只有已订阅的那个生效）；紧接着的切会话会重置 busy。
+for (const instance of MockEventSource.instances) instance.emit('user', { text: '让计划点进 busy' });
+await waitFor('busy 后第一个未收尾项标进行中', () => $$('.plan-dot.running').length === 1);
 assert(
-	$$('.plan-dot.pending').length === 1 || $$('.plan-dot.running').length === 1,
-	'未收尾的项是 pending/running（busy 时第一个未收尾项标进行中）',
+	$$('.plan-dot.running')[0]?.getAttribute('aria-label')?.includes('跑检查'),
+	'进行中的是第一个未收尾的项',
 );
+assert($$('.plan-dot.pending').length === 0, 'busy 时未收尾的项都改成 running');
+assert($$('.plan-dot.done').length === 1 && $$('.plan-dot.cancelled').length === 1, 'busy 不影响完成/取消的点');
+
 $('#tab-plan')?.click();
 await waitFor('再切到计划 tab', () => $$('.plan-item').length === 3);
 $('#tab-chat')?.click();

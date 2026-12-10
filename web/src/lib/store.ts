@@ -2687,6 +2687,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 		es.addEventListener('open', () => {
 			set({ connection: 'on' });
 			if (!get().piVersion) get().refreshEngine().catch(() => {});
+			// 断线期间的计划变更 SSE 没推到，重连后补拉一次：不重拉的话计划会一直
+			// 陈旧，直到用户自己打开【计划】tab 或切会话。
+			get().initSessionPlan();
 			if (droppedWhileBusy) {
 				droppedWhileBusy = false;
 				get()
@@ -2941,6 +2944,9 @@ export const useStore = create<ChatStore>((set, get) => ({
 		es.addEventListener('plan', (event) => {
 			if (!mine()) return;
 			const payload = parseFrame((event as MessageEvent).data);
+			// SSE 推的是更新的快照：作废还在飞的 GET。否则那个请求回来时会把刚推到的
+			// 新状态盖回旧的（loadPlanSeq 只防 GET 互覆盖，不防这一路）。
+			loadPlanSeq += 1;
 			set({ sessionPlan: (payload?.plan as SessionPlan) ?? null });
 		});
 
