@@ -262,6 +262,7 @@ node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx --yes      # 3. 幂
 | 班次已 `done/reported/cancelled` 还发 `hub_send` | `E_TERMINAL` 续不上；cancel 只记账，会话留在根目录 | 要接着干就新开任务；cancelled/failed 的会话靠 `hub-clean` 归档 | `server/hub/spawn.ts:796`、`docs/hub-clean.md:106` |
 | 忘记合并 `server/**` 会让服务重启 | `node --watch-path=./server` 重载，正在跑的合并班次被打断 | 用 `hub_send` 续跑，不要重新 push 或重开 PR | `package.json:27`；`t-mwx1yau-9fba`、`t-mwx1s3op-b728` 标题都标了「会重启」 |
 | 同一条 shell 里 `git push` 完立刻 `git fetch <新分支>` | 偶发 `couldn't find remote ref`（远端 ref 尚未进本地缓存），整条命令连退出码一起废 | 分开两条命令，或 `git fetch --prune origin <branch>` | 保险写法：本轮 `/tmp` 裸库最小复现（push 后立即 fetch）exit=0，没能复现——按分开跑做，别赌它一定失败 |
+| 改 `runtime/**/CARD.md` 的合并直接 `git merge --ff-only` | 被本地活数据挡住（`would be overwritten by merge`），要么 ff 不了、要么 `checkout --` 丢了主脑刚存的工具/技能 | 备份 → `git checkout --` → ff → 把活数据语义叠回去，见 §4.2 | `t-mxhgxoof-d5bb`；`runtime/mainAgent/CARD.md` 的本地 `M` |
 | 合并后先 `rm -rf web/dist` 再 `npm run build:web` | 构建那几十秒里服务用空 `web/dist` 对外服务，页面只显示 `{"error":"not found"}`（用户报的真故障） | **不许 `rm -rf web/dist` 再 build**：要清靠 vite 自己的 `emptyOutDir`；要发布走 `npm run build:web:swap`（原地换入，见 §4.1） | `docs/hub-known-issues.md` K30；`scripts/build-web-swap.mjs` |
 
 ### 4.1 前端发布：原地换入，不许先 `rm -rf web/dist`，也不许换掉目录本身
@@ -296,6 +297,53 @@ npm run build:web:swap
 成因一句话（「窗口」到底是谁拉长的）：`node --watch` 的重启是**瞬时**的，空 dist 的窗口完全取决于构建怎么排——
 你 `rm -rf` 一次，窗口就从「vite 清空的一瞬间」变成「整个构建时长」，这期间每个刷新都只能拿到 `{"error":"not found"}`。
 配套的纵深防御在 `server/index.ts`：整份产物缺失时非 API 路径回 **503 + 可读中文页**（不是 404 JSON），`/api/` 仍是 JSON 404。
+
+### 4.2 一个文件两个所有者：`runtime/mainAgent/CARD.md` 与 `runtime/agents/base/CARD.md`
+
+这两张卡**同时**是仓库内容（git 跟踪；`.gitignore:61` 的 `runtime/agents/*` 专门用 `!runtime/agents/base/` 给它开洞）和
+运行时状态（`POST /api/agents/save`、Hub 设置页会改写同一份文件）。`/runtime` 是 base 的 `runtime/` 的 bind mount
+（同 inode），所以「运行目录那张卡」和「仓库里的那张卡」是**同一份物理文件**，改哪边都是在改它。
+
+**后果**：任何改这两份文件的合并都可能在 ff 时被本地活数据挡住。典型现象是
+`git merge --ff-only origin/public/main` 报 `Your local changes to the following files would be overwritten by merge:
+ runtime/mainAgent/CARD.md`。这份 `M` 不是垃圾：它是主脑刚存进去的工具（`wake_me` / `hub_pause`）和技能，
+`git checkout --` 一次就没了。
+
+**处置范式**（备份 → checkout → ff → 把活数据语义叠回去）：
+
+```bash
+cd /workspace/turn-pi
+cp runtime/mainAgent/CARD.md /tmp/mainAgent-CARD.live.md       # ① 先备份活数据
+cp runtime/mainAgent/CARD.md /tmp/mainAgent-CARD.final.md      # ② 用它做底，只把本次合并改掉的名字跟着改
+git fetch origin public/main --prune                           # ③ fetch 不碰工作树，提前做完
+# ④ 一条命令里 checkout → ff → 叠回，把活数据缺失的窗口压到 <1s
+git checkout -- runtime/mainAgent/CARD.md && \
+  git merge --ff-only origin/public/main && \
+  cp /tmp/mainAgent-CARD.final.md runtime/mainAgent/CARD.md
+```
+
+- 叠回时**以备份为底**，只把这次合并改掉的几个名字跟着改（本例 `plan` → `todo`）。**改名类改动要一起改**：
+  漏一处就是「卡里留着一个未注册的工具」，`check-agent-card` 立刻红。
+- **改名类改动还要扫运行目录里的卡（不只在仓库里）**——因为 `gate` / `check-agent-card` 默认读 `/runtime`。
+  做法：`find runtime -maxdepth 2 -name CARD.md` 逐张看 `tools:` 行，**只换列表里的旧工具名**（正文里叙述性的“计划”不要动）。
+  2026-12 的 `plan` → `todo` 就是例子：仓库里两张卡合并修完后，`runtime/agents/environment/CARD.md` 仍写着 `plan`，
+  `gate` 只剩下 `check-agent-card` 一条红，而红点根本不在仓库里。
+- 两边都对才算成功：`diff -u 备份 现文件` 应只剩合并带来的那一处；`git diff -- runtime/mainAgent/CARD.md`
+  （仓库 HEAD → 现在）应只剩活数据那几处。
+- **判据**：`git status --porcelain -uall` 仍显示 `M runtime/mainAgent/CARD.md`（这是**故意的**活数据，
+  不提交、不 `git add`）；`git rev-list --left-right --count HEAD...origin/public/main` 是 `0 0`；
+  `node scripts/check-agent-card.mjs` 两条路（默认 / `env -u PI_RUNTIME_DIR`）都 exit=0。
+- 改卡不会重启服务：dev 脚本是 `node --watch-path=./server`（`package.json:27`），`runtime/*.md` 不在监视范围；
+  卡是每次读文件，没有内存缓存（`server/agent/cards.ts:5`）。
+
+**反例**：把活数据 `git add` 进 PR —— 等于把「这台机器上主脑现在有 `wake_me` / `hub_pause` / 4 个技能」写进仓库，
+别的部署跟着变；不备份就 `git checkout --` —— 直接丢活数据；`git stash pop` —— 还是同一行冲突，得手工并。
+
+**哪些卡是仓库内容、哪些是纯运行态**（引用前先跑 `git ls-files runtime/`）：仓库里只有三个 ——
+`runtime/agents/base/CARD.md`、`runtime/agents/base/lineage.json`、`runtime/mainAgent/CARD.md`。
+其余（`environment`、派生出来的 domain / variant 卡）都在 `.gitignore:61` 的 `runtime/agents/*` 通配下（只给 `base/` 开了洞），
+是**纯运行时数据**：改了不提交、也不该出现在 `git status`（`git check-ignore -v` 能当场证）。
+它们的 `tools:` 写错了 merge / ff 永远不会替它改，只能就地改 —— 忘了这一步，`gate` 就会一直为它报红。
 
 ## 5. 三层状态模型的使用纪律
 
