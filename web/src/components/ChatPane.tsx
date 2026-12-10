@@ -5,6 +5,7 @@ import { Composer } from '@/components/Composer';
 import { GitAddView } from '@/components/GitAddView';
 import { GitRepoView } from '@/components/GitRepoView';
 import { MessageList } from '@/components/MessageList';
+import { PlanDots } from '@/components/PlanDots';
 import { PlanView } from '@/components/PlanView';
 import { TrajectoryView } from '@/components/TrajectoryView';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -84,6 +85,7 @@ export function ChatPane() {
 	const WorkspaceIcon = workspace?.kind === 'git' ? FolderGit2 : Folder;
 	const renameSession = useStore((s) => s.renameSession);
 	const showToast = useStore((s) => s.showToast);
+	const sessionPlan = useStore((s) => s.sessionPlan);
 
 	const [editing, setEditing] = useState(false);
 	const [draft, setDraft] = useState('');
@@ -157,6 +159,13 @@ export function ChatPane() {
 			? '完成提醒已开启（点击关闭）'
 			: '完成提醒已开启；浏览器通知不可用，仍会提示音 + 标题（点击关闭）'
 		: '开启完成提醒（后台通知 + 提示音）';
+
+	// 【计划】tab 的名字带进度：有激活计划时显示「计划(已完成/总项数)」，
+	// 没有计划（含计划已收尾）时就是「计划」。
+	const planTabLabel =
+		sessionPlan && sessionPlan.status === 'active' && sessionPlan.items.length > 0
+			? `计划(${sessionPlan.items.filter((item) => item.status === 'done').length}/${sessionPlan.items.length})`
+			: '计划';
 
 	const startEditing = () => {
 		if (!sessionId) {
@@ -361,7 +370,7 @@ export function ChatPane() {
 						title="会话计划（模型用 plan 工具维护，这里只读）"
 						onClick={() => setView('plan')}
 					>
-						计划
+						{planTabLabel}
 					</button>
 					{gitAvailable
 						? gitRepos.map((repo) => (
@@ -400,6 +409,7 @@ export function ChatPane() {
 			</header>
 
 			<MessageList hidden={activeView !== 'chat'} />
+			{activeView === 'chat' ? <PlanDots /> : null}
 			{activeView === 'trajectory' ? <TrajectoryView /> : null}
 			{activeView === 'plan' ? <PlanView /> : null}
 			{activeView === 'git' && activeRepo ? <GitRepoView repo={activeRepo} /> : null}

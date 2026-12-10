@@ -64,6 +64,15 @@ html[data-theme="light"] .turn-nav-line.favorite:focus-visible { background: var
 html[data-theme="light"] .turn-nav-tip {
 	background: var(--panel); box-shadow: 0 8px 26px rgba(15, 23, 42, 0.14);
 }
+/* 计划点浮层（PlanDots）：背景已经走 var(--panel) 所以两个主题都能读，
+   只有阴影要减淡——亮底上 0.42 的黑阴影会糊成一团。 */
+html[data-theme="light"] .plan-dots-tip {
+	box-shadow: 0 8px 26px rgba(15, 23, 42, 0.14);
+}
+/* 胶囊本体：亮色下深色阴影同理要减淡 */
+html[data-theme="light"] .plan-dots {
+	box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+}
 
 html[data-theme="light"] .traj-turn { background: var(--panel-2); }
 /* 横道图是 sticky 的，浅色页面里得靠白底 + 淡阴影才浮得起来 */

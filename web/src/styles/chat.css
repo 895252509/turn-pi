@@ -1389,7 +1389,123 @@ button.ring:focus-visible {
 	font-size: 12px;
 }
 
+/* 对话里的计划点状态：有激活计划时每项一个点，贴在标题栏下沿居中。
+   颜色：完成=绿 / 取消=空心灰圈 / 进行中=强调色呼吸 / 未开始=淡灰。
+
+   容器不拦鼠标：它只有一条胶囊那么大、又悬在消息区顶部，若吃 pointer-events
+   会挡掉第一条消息顶部的点击（与 .turn-nav-lines 同一套做法）。 */
+.plan-dots {
+	position: absolute;
+	left: 50%;
+	top: calc(var(--head-h, 49px) + 8px);
+	transform: translateX(-50%);
+	z-index: 6;
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	/* 项数不限（plan 工具没有上限）：胶囊不能跟着长到出屏，
+	   顶到可用宽度后换行。100% = 包含块（.chat）宽度。 */
+	max-width: calc(100% - 32px);
+	flex-wrap: wrap;
+	justify-content: center;
+	padding: 4px 10px;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	background: var(--panel-2);
+	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+	pointer-events: none;
+}
+
+.plan-dot {
+	width: 8px;
+	height: 8px;
+	flex: none;
+	border-radius: 50%;
+	/* 有浮层的元素用 help：这是「悬停看说明」的惯例，default 会暗示「不能点」但也像禁用的 */
+	cursor: help;
+	/* 浮层靠 hover/focus 唤出，所以点自己得能接鼠标 */
+	pointer-events: auto;
+	/* 未开始：走 --muted-2 而不是 --line——--line 贴在 --panel-2 胶囊上几乎看不见，
+	   而硬编码深色在亮色主题又会变成「深点贴浅胶囊」。 */
+	background: var(--muted-2);
+}
+
+.plan-dot:focus-visible {
+	outline: 1px solid var(--accent);
+	outline-offset: 2px;
+}
+
+.plan-dot.done {
+	background: var(--ok);
+}
+
+.plan-dot.cancelled {
+	background: transparent;
+	box-shadow: inset 0 0 0 1.5px var(--muted-2);
+}
+
+.plan-dot.running {
+	background: var(--accent);
+	animation: plan-dot-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes plan-dot-pulse {
+	0%, 100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.35;
+	}
+}
+
+/* 浮层用 createPortal 挂在 body 上（见 PlanDots.tsx）：
+   .plan-dots 的 transform 会把 fixed 后代的包含块换成它自己，
+   做它的子元素时视口坐标就会偏掉。
+
+   横向夹取在这里做：JS 只给锚点（`--tip-anchor` = 点的水平中心，写在内联 left 上），
+   clamp + translateX(-50%) 负责居中与贴边。最大宽度只在本条里定义一份，
+   不再有「JS 常量 + CSS 数值」两处同值。 */
+.plan-dots-tip {
+	--tip-max: 260px;
+	--tip-edge: 8px;
+	position: fixed;
+	z-index: 30;
+	max-width: var(--tip-max);
+	/* left 由内联样式给路点，clamp 把模型宽度（--tip-max）算进去再居中 */
+	left: clamp(
+		calc(var(--tip-max) / 2 + var(--tip-edge)),
+		var(--tip-anchor, 50vw),
+		calc(100vw - var(--tip-max) / 2 - var(--tip-edge))
+	);
+	transform: translateX(-50%);
+	padding: 6px 9px 7px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	background: var(--panel);
+	box-shadow: 0 8px 26px rgba(0, 0, 0, 0.42);
+	pointer-events: none;
+}
+
+.plan-dots-tip-title {
+	color: var(--text);
+	font: 12px/1.45 var(--sans);
+	overflow-wrap: anywhere;
+}
+
+.plan-dots-tip-status {
+	margin-top: 2px;
+	color: var(--muted);
+	font: 10.5px var(--mono);
+}
+
+@media (max-width: 560px) {
+	.plan-dots {
+		display: none;
+	}
+}
+
 /* 【计划】tab：会话计划的只读清单（plan 工具维护） */
+
 .plan-view {
 	position: absolute;
 	inset: 0;
