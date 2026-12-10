@@ -21,7 +21,7 @@ import {
 	SESSION_FACT_SECTIONS,
 	registerSharedSection,
 	unregisterSharedSection,
-} from './agent-spec.ts';
+} from './agent/spec.ts';
 
 import { RUNTIME_DIR } from './paths.ts';
 export const SHARED_SECTIONS_FILE = resolve(

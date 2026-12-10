@@ -14,9 +14,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { SECTION_TEXT } from './prompt-sections.ts';
-import type { CodemodeMode, SessionLoaderOptions } from './session-config.ts';
-import type { AgentCard } from './agents.ts';
+import { SECTION_TEXT } from '../prompt-sections.ts';
+import type { CodemodeMode, SessionLoaderOptions } from '../session-config.ts';
+import type { AgentCard } from '../agents.ts';
 
 /** 产品固定出口：CARD 关不掉，spec 里也不能出现（出现了会被合并回去）。 */
 export const PINNED_CUSTOM_TOOLS = ['cred_list', 'cred_use'] as const;

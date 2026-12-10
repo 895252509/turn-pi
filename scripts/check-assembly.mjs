@@ -54,7 +54,7 @@ const {
 	PINNED_CUSTOM_TOOLS,
 	resolveAgentSpec,
 	specLoaderOptions,
-} = await import(join(root, 'server/agent-spec.ts'));
+} = await import(join(root, 'server/agent/spec.ts'));
 const { createSessionLoader } = await import(join(root, 'server/session-config.ts'));
 const { createCustomTools } = await import(join(root, 'server/custom-tools.ts'));
 const { MCP_ENABLED } = await import(join(root, 'server/mcp.ts'));

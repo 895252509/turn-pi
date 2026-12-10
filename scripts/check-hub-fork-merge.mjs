@@ -46,7 +46,7 @@ const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubClosing = await import(join(root, 'server/hub/closing.ts'));
 const hubFlow = await import(join(root, 'server/hub/decisions-flow.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
-const agentCards = await import(join(root, 'server/agent-cards.ts'));
+const agentCards = await import(join(root, 'server/agent/cards.ts'));
 
 /* ------------------------------ 红线自证 ------------------------------ */
 

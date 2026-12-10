@@ -96,7 +96,7 @@ function agentCard(runtimeDir) {
 function loaderTemplateIds(runtimeDir) {
 	const script = [
 		`import { existsSync } from 'node:fs';`,
-		`const cards = await import(${JSON.stringify(join(root, 'server/agent-cards.ts'))});`,
+		`const cards = await import(${JSON.stringify(join(root, 'server/agent/cards.ts'))});`,
 		`const agentsDir = ${JSON.stringify(join(runtimeDir, 'agents'))};`,
 		'const list = await cards.listAgents();',
 		// 环境卡可能是合成的（path 指向一个不存在的 CARD.md）：那不算 readCards 读到的模板。

@@ -7,7 +7,7 @@
  * 这里只依赖 `Session` 的构造与查找，不认识 hub：hub 拿到的是 `Engine`（本类的实例），
  * `sessionId` 就是全部契约。
  */
-import type { AgentCardSpec } from '../agent-types.ts';
+import type { AgentCardSpec } from '../agent/types.ts';
 import type { CodemodeMode } from '../session-config.ts';
 import { Session } from './session.ts';
 import { findSessionInfo } from '../chat/catalog.ts';

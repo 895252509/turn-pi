@@ -7,7 +7,7 @@
 import { hubError } from './util.ts';
 import { initInbox } from './inbox.ts';
 import type { Task } from './task-store.ts';
-import type { CardMetaPatch } from '../agent-types.ts';
+import type { CardMetaPatch } from '../agent/types.ts';
 
 /* ------------------------------ 运行时（S2） ------------------------------ */
 
