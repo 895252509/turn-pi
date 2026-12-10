@@ -12,7 +12,8 @@
  *
  * 固定什么：
  *   1. 模型收到的消息序列（角色 / 自定义段标签 / 文本开头）——注入顺序一变就红；
- *   2. 系统提示词的段结构（段名顺序 + 工具条数）——注入从 user 侧跑到 system 侧会红；
+ *   2. 系统提示词的段结构（段名顺序 + 工具名集合）——注入从 user 侧跑到 system 侧会红；
+ *      工具名集合必须逐项相等（顺序无关）：只比条数时，换掉一个工具名（删一个补一个）照样绿。
  *   3. Chat 发出的事件顺序（stats 忽略、delta 折叠）——事件搬错位置会红。
  *
  * 不固定什么：具体文案、token 数、时间戳、路径。那些一变就红，快照会失去意义。
@@ -30,6 +31,26 @@ import { reportGate } from './lib/gate.mjs';
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const FIXTURE = join(root, 'scripts/fixtures/chat-golden.json');
 const UPDATE = process.env.UPDATE_GOLDEN === '1';
+
+/**
+ * 重录记录（重录时必须更新）：`UPDATE_GOLDEN=1` 没有 `--reason` 闸门（对比
+ * `check-refactor-golden.mjs`），所以把「上一次为什么重录」跟着基线一起写进 fixture 的
+ * `$note`，而不是只活在提交信息里 —— 数字变了却查不到原因，等于把没人审过的行为变更洗绿。
+ *
+ * 2026-12-10：`main.system.tools` 14 → 20，同时开始快照工具名集合。
+ *   - PR #196 `feat(preview)`（merge 7ce0634；内层 0c0da91 加 browser_snapshot / browser_click /
+ *     browser_fill / browser_scroll，eeccbaa 加 browser_fill_secret）：14 → 19；
+ *   - PR #200 `feat(session)`（merge b8d36fc；内层 e06f708 加 plan）：19 → 20。
+ * 六个工具进的是默认集（`server/agent/spec.ts` 的 `DEFAULT_CUSTOM_TOOLS` =
+ * `Object.keys(CUSTOM_TOOLS)`，运行时真身），不是写死的条数。
+ * `worker` 场景那 12 条是显式卡（tools: [read, grep, find, ls] + 固定自定义工具），未变。
+ */
+const RECORD_NOTE = [
+	'2026-12-10 system.tools 14→20（main 场景；worker 显式卡 12 条未变），同时开始快照工具名集合。',
+	'原因：PR #196 feat(preview) 让 browser_snapshot/browser_click/browser_fill/browser_scroll（0c0da91）',
+	'与 browser_fill_secret（eeccbaa）进默认工具集（14→19）；PR #200 feat(session) 让 plan（e06f708）进默认工具集（19→20）。',
+	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
+].join('\n');
 
 /** 一次运行一个干净沙箱：会话目录/工作区/运行态/工具缓存都隔离。 */
 function sandbox() {
@@ -97,14 +118,22 @@ function snapshotMessages(messages) {
 	});
 }
 
-/** 系统提示词只看结构：段名顺序 + 工具条数。 */
+/**
+ * 系统提示词只看结构：段名顺序 + 工具名集合。
+ *
+ * pi 把工具段渲染成逐行 `- <name>: <snippet>`（一个都没有时是 `(none)`），名字取行首冒号前。
+ * 名字集合**排序后**存，比对就与顺序无关；条数由集合长度得出——条数相等是集合相等的
+ * 自然结果，反过来不成立（删一个补一个，条数不变但已经不是同一套工具）。
+ */
 function snapshotSystem(message) {
 	const sections = message?.sections && typeof message.sections === 'object' ? message.sections : null;
-	if (!sections) return { sections: [], tools: 0 };
+	if (!sections) return { sections: [], tools: 0, toolNames: [] };
 	const toolsText = typeof sections.tools === 'string' ? sections.tools : '';
+	const toolNames = [...toolsText.matchAll(/^- ([^:\s]+):/gm)].map((match) => match[1]).sort();
 	return {
 		sections: Object.keys(sections),
-		tools: (toolsText.match(/^- /gm) ?? []).length,
+		tools: toolNames.length,
+		toolNames,
 	};
 }
 
@@ -228,7 +257,7 @@ for (const [name, run] of Object.entries(scenarios)) {
 }
 
 if (UPDATE) {
-	writeFileSync(FIXTURE, `${JSON.stringify(actual, null, '\t')}\n`);
+	writeFileSync(FIXTURE, `${JSON.stringify({ $note: RECORD_NOTE, ...actual }, null, '\t')}\n`);
 	console.log(`已重录基线：${FIXTURE}`);
 	rmSync(dir, { recursive: true, force: true });
 	// 重录模式：写盘成功就是 passed，退出码 0。
@@ -242,14 +271,24 @@ if (UPDATE) {
 }
 
 const expected = JSON.parse(readFileSync(FIXTURE, 'utf8'));
+/** `$` 开头的是基线元数据（`$note`：上一次为什么重录），不参与场景比对。 */
+const scenarioNames = Object.keys(expected).filter((name) => !name.startsWith('$'));
 let failed = 0;
-for (const name of Object.keys(expected)) {
+for (const name of scenarioNames) {
 	try {
+		// 工具名集合是这层护栏的主判据：旧格式基线只有条数，等于「换一套工具也绿」。
+		assert.ok(
+			Array.isArray(expected[name]?.system?.toolNames),
+			`${name}: 基线缺 system.toolNames（旧格式只有条数）——用 UPDATE_GOLDEN=1 重录`,
+		);
+		assert.deepEqual(actual[name]?.system?.toolNames, expected[name].system.toolNames, `${name} 的工具名集合变了`);
 		assert.deepEqual(actual[name], expected[name], `${name} 的行为快照变了`);
 		console.log(`ok  : 快照一致 · ${name}`);
 	} catch (error) {
 		failed += 1;
 		console.error(`FAIL: ${name}`);
+		// 断言自己的一句话原因先打出来：不然「缺 toolNames」和「快照真的变了」在输出里长得一样。
+		console.error(`  原因 ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`);
 		console.error(`  期望 ${JSON.stringify(expected[name])}`);
 		console.error(`  实际 ${JSON.stringify(actual[name])}`);
 	}
@@ -258,7 +297,7 @@ rmSync(dir, { recursive: true, force: true });
 if (failed) {
 	console.error(`chat-golden check: ${failed} 项失败（确认是有意的行为变化后，用 UPDATE_GOLDEN=1 重录）`);
 }
-const okLine = `chat-golden check: ok (${Object.keys(expected).length} 个场景)`;
+const okLine = `chat-golden check: ok (${scenarioNames.length} 个场景)`;
 if (!failed && !crashed) console.log(okLine);
 
 await reportGate({
@@ -266,5 +305,5 @@ await reportGate({
 	status: failed || crashed ? 'failed' : 'passed',
 	reason: failed || crashed ? `${failed} 项快照不一致、${crashed} 个场景抛错` : okLine,
 	exitCode: failed || crashed ? 1 : 0,
-	details: { scenarios: Object.keys(expected).length, failed, crashed },
+	details: { scenarios: scenarioNames.length, failed, crashed },
 });

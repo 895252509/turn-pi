@@ -58,6 +58,37 @@ node scripts/gate.mjs --all --json        # 聚合 JSON
 `node scripts/check-gate.mjs` 锁四件事：全量接入（等价于 `grep -L reportGate scripts/check-*.mjs` 为空）、
 全部登记、未声明语义不被放行、`warned/failed` 的退出码映射（含 hub-clean 三档）。
 
+## 重录 golden 的准入条件
+
+`check-chat-golden` / `check-refactor-golden` 这类冻结基线是「没人审过的行为变更」的唯一防线：
+重录一次就等于把**当前**行为写成「正确」。所以重录不是维护动作，是一次需要交代的变更。三条硬条件，缺一条就不许合：
+
+1. **先查明行为变更的引入 commit / PR，并把理由写进 `--reason`（或 fixture 的 `$note`）。**
+   `node scripts/check-refactor-golden.mjs --record` 不带 `--reason` 直接拒绝；带了会写进
+   `scripts/fixtures/assembly-golden.json` 的 `history[]`（含当时 HEAD 的 `baseCommit` 与逐项
+   旧值→新值）。`check-chat-golden` 只有 `UPDATE_GOLDEN=1`、**没有理由闸门**，理由写在脚本的
+   `RECORD_NOTE` 常量里，并随基线写进 `scripts/fixtures/chat-golden.json` 的 `$note`（`$` 开头 =
+   元数据，不参与场景比对）。理由要能被核对：点名 PR 号 + 内层 commit（例：`#196` 的 5 个
+   `browser_*` = 14→19、`#200` 的 `plan` = 19→20）；「同步基线 / 例行更新」这类等于没写。
+2. **重录必须在干净 env 下跑。** 脚本自己会设 `PI_SESSION_DIR` / `PI_RUNTIME_DIR` 等沙箱变量，
+   但 `PI_TOOLS` / `PI_MODEL` / `PI_PROVIDER` 是从父进程继承的：`PI_TOOLS` 有值就会把**这次会话**
+   的工具集录进基线（`server/agent-defaults.ts:15` 读它），`PI_MODEL` / `PI_PROVIDER` 指到没注册的
+   模型则直接红（`check-refactor-golden` 的 `Session.create` 会抛 `Model not available`）。所以一律：
+   ```bash
+   env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs
+   env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER node scripts/check-refactor-golden.mjs --record --reason "<点名的 PR>"
+   ```
+   差异里出现 `tools` / `specHash` / `omitted` 时还要 `--allow-spec-change` 显式承认——那是真变更，
+   不是文案漂移（`scripts/lib/golden-record.mjs` 的 `specChangeProblems` 拦着）。
+3. **重录单独一单，不和功能改动混在一起。** 功能 PR 里不捎带重录，重录 PR 里也不放功能改动：混在
+   一起，reviewer 分不清哪个是行为变更、哪个是记账，等于在一堆 diff 里顺手点了个同意。重录单的
+   fixture diff 应该只有数字 / 名字集合 / 哈希 + 一条理由；只允许「新增断言」「更新快照」两类改动，
+   不许为了让红变绿去放宽断言。
+
+两个配套：**新增断言要先证明「改前红」**（旧 fixture 上必须失败），改的是判据本身要配反向用例
+（见 `docs/hub-known-issues.md` 的规矩 5）；**工具集合类快照要存名字集合、不只存条数**——删一个补一个
+条数不变，只比条数的断言在「换了一套工具」时照样绿（实例：`check-chat-golden` 的 `system.toolNames`）。
+
 ## 环境依赖（ambient）清单
 
 有些 check 的结果取决于环境（凭据 / 外部命令 / 网络），而不是本树代码。这类脚本必须写清
@@ -74,7 +105,7 @@ node scripts/gate.mjs --all --json        # 聚合 JSON
 | `check-agent-spec` | `PI_PROVIDER` / `PI_MODEL`（环境默认模型） | 参与断言输入 | 设计如此 |
 | 约 30 个脚本（`check-e2e-merge-timing`、`check-git-panel`、`check-hub-*`、`check-worktree-*` 等） | `PATH` 里的 `git`（临时仓库 init/commit/merge） | git 缺席 → 抛错 `failed` | 硬依赖，按真红处理 |
 | `check-credential-policy` / `check-credentials` | 绑定 `127.0.0.1` 临时端口（不连外网） | 端口绑不上 → `failed` | 硬依赖，按真红处理 |
-| `check-chat-golden` / `check-gate-golden` / `check-session-claim` / `check-turn-context` | 无（pi-ai faux provider） | — | 无环境依赖 |
+| `check-chat-golden` / `check-gate-golden` / `check-session-claim` / `check-turn-context` | 无（pi-ai faux provider）；但 `PI_TOOLS` / `PI_MODEL` / `PI_PROVIDER` 会污染结果 | — | 无环境依赖；**比对与重录一律 `env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER`**（见上一节） |
 
 清单是 2026-12 的一次扫描快照。**结清情况**：`check-e2e`（凭据 fail-fast）、`check-assembly` 与 `check-refactor-golden`（删掉 `catch → skipped`，它们根本不需要那个依赖）；其余按「设计如此 / 硬依赖按真红」登记。
 只剩 `check-network` 的 `skipped` 还没写探针值（`LEGACY_BLANKET_SKIP`，名单只许变短，见 `scripts/check-gate-skip-probe.mjs` 的 ⑨）。

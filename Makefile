@@ -33,7 +33,7 @@ up-docker: check-docker-socket check-net build-web
 
 # 只留一条发布路：走原地换入（构建到 web/dist.next，成功后才逐个文件换进 web/dist 内部）。
 # 不要在这里改回 `npm run build:web`：vite 直接写 dist 会先清空它，而 web/dist 是容器的
-# 只读 bind mount，窗口期内线上只有兜底页（docs/hub-known-issues.md K28）。
+# 只读 bind mount，窗口期内线上只有兜底页（docs/hub-known-issues.md K30）。
 build-web:
 	@# 总是显式带上 devDependencies：宿主环境可能预设 NODE_ENV=production
 	npm install --include=dev --no-audit --no-fund

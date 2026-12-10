@@ -258,11 +258,11 @@ node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx --yes      # 3. 幂
 | 班次已 `done/reported/cancelled` 还发 `hub_send` | `E_TERMINAL` 续不上；cancel 只记账，会话留在根目录 | 要接着干就新开任务；cancelled/failed 的会话靠 `hub-clean` 归档 | `server/hub/spawn.ts:796`、`docs/hub-clean.md:106` |
 | 忘记合并 `server/**` 会让服务重启 | `node --watch-path=./server` 重载，正在跑的合并班次被打断 | 用 `hub_send` 续跑，不要重新 push 或重开 PR | `package.json:27`；`t-mwx1yau-9fba`、`t-mwx1s3op-b728` 标题都标了「会重启」 |
 | 同一条 shell 里 `git push` 完立刻 `git fetch <新分支>` | 偶发 `couldn't find remote ref`（远端 ref 尚未进本地缓存），整条命令连退出码一起废 | 分开两条命令，或 `git fetch --prune origin <branch>` | 保险写法：本轮 `/tmp` 裸库最小复现（push 后立即 fetch）exit=0，没能复现——按分开跑做，别赌它一定失败 |
-| 合并后先 `rm -rf web/dist` 再 `npm run build:web` | 构建那几十秒里服务用空 `web/dist` 对外服务，页面只显示 `{"error":"not found"}`（用户报的真故障） | **不许 `rm -rf web/dist` 再 build**：要清靠 vite 自己的 `emptyOutDir`；要发布走 `npm run build:web:swap`（原地换入，见 §4.1） | `docs/hub-known-issues.md` K28；`scripts/build-web-swap.mjs` |
+| 合并后先 `rm -rf web/dist` 再 `npm run build:web` | 构建那几十秒里服务用空 `web/dist` 对外服务，页面只显示 `{"error":"not found"}`（用户报的真故障） | **不许 `rm -rf web/dist` 再 build**：要清靠 vite 自己的 `emptyOutDir`；要发布走 `npm run build:web:swap`（原地换入，见 §4.1） | `docs/hub-known-issues.md` K30；`scripts/build-web-swap.mjs` |
 
 ### 4.1 前端发布：原地换入，不许先 `rm -rf web/dist`，也不许换掉目录本身
 
-合并 `web/src` 之后重建产物是必须的（`web/dist` 不进 git，见 P11 / K28），但**姿势只有一种**：
+合并 `web/src` 之后重建产物是必须的（`web/dist` 不进 git，见 P11 / K30），但**姿势只有一种**：
 
 ```bash
 # 在 base（不是 worktree）里，且只用这一条
