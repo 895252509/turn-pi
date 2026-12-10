@@ -44,6 +44,8 @@ import type {
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
 import { getPlan, listPlans } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
+import { STEP_KINDS } from './plan-fold.ts';
+import type { PlanStepKind } from './plan-fold.ts';
 import { cascadeCancel } from './cascade.ts';
 import type { CascadeResult } from './cascade.ts';
 import { deps } from './contracts.ts';
@@ -254,6 +256,59 @@ function isolationReason(
 }
 
 /**
+ * 步骤 kind ↔ 它能承载的任务 stage（`null` = 主脑自己的步骤，不接任务）。
+ *
+ * 为什么 review / investigate / verify / spike 都承载 `develop`：审核要动手跑命令（fetch 分支、
+ * 在临时树里跑判据、读 diff、贴证据），它就是 **develop 形态**的任务，只是产出是结论不是代码；
+ * 走 `merge` / `cleanup` 那两档 stage 才需要 base 共享目录和 git 权限。
+ *
+ * 旧的 `step.kind === stage` 逼出了「计划里写着 review，实际承载它的是一个叫 review-run 的
+ * develop 假步骤」——计划和事实对不上，每审一轮还多一个假步骤。
+ */
+export const STEP_STAGE_ALLOWED: Record<PlanStepKind, TaskStage | null> = {
+	dispatch: null,
+	develop: 'develop',
+	accept: null,
+	merge: 'merge',
+	cleanup: 'cleanup',
+	review: 'develop',
+	investigate: 'develop',
+	verify: 'develop',
+	spike: 'develop',
+};
+
+/**
+ * kind ↔ stage 对照表的一句话版本：**由 `STEP_STAGE_ALLOWED` 派生，不手写**。
+ *
+ * 手写一份文案就等于偷偷多一份真相：改表不改文案没人红。分组顺序跟 `STEP_KINDS` 一致
+ * （同一 stage 下的 kind 按值域顺序排），所以输出稳定、可以在回归里整串比对。
+ */
+export function stageTableText(): string {
+	const byStage = new Map<TaskStage, PlanStepKind[]>();
+	const unbound: PlanStepKind[] = [];
+	for (const kind of STEP_KINDS) {
+		const stage = STEP_STAGE_ALLOWED[kind];
+		if (!stage) {
+			unbound.push(kind);
+			continue;
+		}
+		const list = byStage.get(stage);
+		if (list) list.push(kind);
+		else byStage.set(stage, [kind]);
+	}
+	const parts = [...byStage].map(([stage, kinds]) => `${kinds.join(' / ')} → stage=${stage}`);
+	if (unbound.length) parts.push(`${unbound.join(' / ')} 由主脑自己做，不承载任务`);
+	return parts.join('；');
+}
+
+/** `E_PLAN_STAGE` 的报文：先给这一步的可选值，再给整张对照表（表从 `STEP_STAGE_ALLOWED` 现算）。 */
+function stageMismatchMessage(step: { id: string; kind: PlanStepKind }, stage: TaskStage): string {
+	const allowed = STEP_STAGE_ALLOWED[step.kind];
+	const allowedText = allowed ? `这一步的可选 stage：${allowed}` : '这一步由主脑自己执行，不承载任务（可选 stage：无）';
+	return `步骤 ${step.id} 是 ${step.kind}，不能跑 ${stage} 任务：${allowedText}。kind ↔ stage 对照：${stageTableText()}`;
+}
+
+/**
  * 显式归属的校验，**不写计划、也不挑步骤**（P0b）：归属由调用方给，spawn 只核对它成立。
  *
  * 挑步骤以前是「默认绑第一个同 stage 未决步骤」——那是运行期推定：推错了任务照样跑，
@@ -288,8 +343,10 @@ async function validateSpawnBinding(
 	}
 	const step = plan.steps.find((item) => item.id === binding.stepId);
 	if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${binding.stepId}`);
-	if (step.kind !== facts.stage) {
-		throw hubError('E_PLAN_STAGE', `步骤 ${step.id} 是 ${step.kind}，不能跑 ${facts.stage} 任务`);
+	// 不是「kind 等于 stage」：一个 kind 只承载一种 stage，但几种 kind 承载同一种 stage
+	// （对照表见 `STEP_STAGE_ALLOWED`）。非法组合照样拒，报文要说清可选值。
+	if (STEP_STAGE_ALLOWED[step.kind] !== facts.stage) {
+		throw hubError('E_PLAN_STAGE', stageMismatchMessage(step, facts.stage));
 	}
 	// 已软删（P2）的步不再接收任务：它的判断 / 历史还在，但已经不在范围里了。
 	if (step.removed) {

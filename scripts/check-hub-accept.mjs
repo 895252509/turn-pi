@@ -67,6 +67,12 @@ async function ok(name, fn) {
 
 const delivered = [];
 const chats = new Map();
+/** 打开会话的入参：验「重开的是同一个 sessionId」而不是新起一个。 */
+const opened = [];
+/** 模拟「班次会话已经不在内存里」（空闲回收 / 服务重启）：find 查不到，只能按 sessionId 从盘上重开。 */
+const goneSessions = new Set();
+/** 重开 / 拉回来的班次会话有没有挂上轮次钩（没挂 = 那一轮在跑但没人记账）。 */
+const hooked = [];
 function fakeChat(sessionId) {
 	const chat = {
 		id: `hub:${sessionId}`,
@@ -89,14 +95,25 @@ function fakeChat(sessionId) {
 hubContracts.initHub({
 	registry: {
 		start: async () => fakeChat('s-fake'),
-		open: async () => fakeChat('s-fake'),
-		find: (key) => chats.get(key) ?? fakeChat(key),
+		// 重开要按**原 sessionId** 从盘上捞：打回续跑走的就是这条路，不能偷偷起新会话。
+		async open(options) {
+			opened.push(options.sessionId);
+			const existing = chats.get(options.sessionId);
+			if (existing && !goneSessions.has(options.sessionId)) return existing;
+			// 真被回收过：重开拿到的是新对象（真实现里是从盘上 Session.create 出来的）。
+			chats.delete(options.sessionId);
+			return fakeChat(options.sessionId);
+		},
+		find: (key) => (goneSessions.has(key) ? undefined : chats.get(key) ?? fakeChat(key)),
 	},
 	wire() {},
 	readCard: async () => ({ id: 'agent-accept', kind: 'domain', maxActive: 1, tools: ['read'] }),
 	listCards: async () => [],
 	forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
 	countAgents: async () => 1,
+	attachTaskSession: (task, chat) => {
+		hooked.push({ taskId: task.id, sessionId: chat.sessionId });
+	},
 	// verify / evidence 步骤要在目录里跑：给一个能解析相关路径的 root（顺便锁住「找不到目录」的兜底）。
 	workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false, root: dir }),
 	isWriteTool: () => false,
@@ -179,6 +196,53 @@ await ok('reject：回 running、rejects++、反馈投递给 worker', async () =
 	assert.ok(feedback, '反馈要发出去');
 	assert.match(feedback.text, /测试没跑/);
 	assert.match(feedback.text, /hub_report/);
+});
+
+await ok('打回续跑：回 running，feedback 回原班次会话（会话不在内存就按原 sessionId 重开）', async () => {
+	// 这一条钉的是「打回 = 同一会话继续」，不是「主脑重派一单、新班次 checkout 回原分支」。
+	// 打回只对 reported 的任务有效：一旦 accept 就进收尾、会话解锁回收，需改就只能重派——
+	// 所以流程纪律是「开发单在审核通过前不要 accept」（docs/hub-workflow-playbook.md §2.1）。
+
+	// ① 会话还在内存（交卷后常态：班次会话是 hubLocked，sweeper 不动它）
+	const live = await runningTask('打回后续跑（会话还在）', 's-accept-resume-live');
+	await hubSpawn.reportTask({ outcome: 'done', did: '第一版' }, { sessionId: 's-accept-resume-live', taskId: live.id });
+	const rejected = await hubAccept.rejectTask(live.id, { sessionId: 'web-accept-parent' }, '判据 3 没跑：node scripts/x.mjs');
+	assert.equal(rejected.status, 'running', '打回后回 running');
+	assert.equal(rejected.rejects, 1);
+	assert.equal(rejected.sessionId, 's-accept-resume-live', '会话不换：还是同一个班次会话');
+	assert.equal((await memoryCount(live.id)), 0, '打回的稿子不进记忆');
+	const liveFeedback = delivered.filter((item) => item.sessionId === 's-accept-resume-live').at(-1);
+	assert.ok(liveFeedback, '反馈要投进原会话');
+	// 投递方式：有 `deliver` 就走它（hubLocked 的班次会话靠它送进去），否则 prompt / steer。
+	assert.ok(['deliver', 'prompt'].includes(liveFeedback.mode), `反馈要主动送达：${liveFeedback.mode}`);
+	assert.match(liveFeedback.text, /判据 3 没跑/, liveFeedback.text);
+
+	// ② 会话已经不在内存（空闲回收 / 服务重启）：按原 sessionId 重开，不新起一个
+	const cold = await runningTask('打回后续跑（会话已回收）', 's-accept-resume-cold');
+	await hubSpawn.reportTask({ outcome: 'done', did: '第一版' }, { sessionId: 's-accept-resume-cold', taskId: cold.id });
+	goneSessions.add('s-accept-resume-cold');
+	const beforeOpen = opened.length;
+	const reopened = await hubAccept.rejectTask(cold.id, { sessionId: 'web-accept-parent' }, '重开同一个会话继续改');
+	assert.equal(reopened.status, 'running');
+	assert.equal(reopened.sessionId, 's-accept-resume-cold', '重开后任务还挂同一个会话');
+	assert.deepEqual(opened.slice(beforeOpen), ['s-accept-resume-cold'], '按原 sessionId 重开，不是新建会话');
+	assert.ok(
+		hooked.some((item) => item.taskId === cold.id && item.sessionId === 's-accept-resume-cold'),
+		'重开的会话要挂回轮次钩（否则接着跑的那一轮没人记 activeMs）',
+	);
+	const coldFeedback = delivered.filter((item) => item.sessionId === 's-accept-resume-cold').at(-1);
+	assert.ok(coldFeedback, '重开的会话也要收到反馈');
+	assert.match(coldFeedback.text, /重开同一个会话继续改/, coldFeedback.text);
+
+	// ③ 打回不是死胡同：同一会话交卷 → 再打回，状态真的能往前走（rejects 累加）
+	const again = await hubSpawn.reportTask(
+		{ outcome: 'done', did: '第二版' },
+		{ sessionId: 's-accept-resume-cold', taskId: cold.id },
+	);
+	assert.equal(again.status, 'reported', '打回后同一会话还能再交卷');
+	const rejected2 = await hubAccept.rejectTask(cold.id, { sessionId: 'web-accept-parent' }, '还差一点');
+	assert.equal(rejected2.status, 'running');
+	assert.equal(rejected2.rejects, 2, 'rejects 累加（上限才拦）');
 });
 
 await ok('子任务交卷被验收后，父任务从「等执行者」里放出来继续收尾', async () => {

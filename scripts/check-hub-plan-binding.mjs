@@ -14,7 +14,12 @@
  *  ⑦ 同卡已有 running → 再派同卡 → `E_LIMIT_AGENT-BUSY`，报文含三条出路（fork / queue:true / hub_roster）；
  *  ⑧ 不同卡并行仍允许（防把闸门做成「全局 1」）；
  *  ⑨ `queue: true` 是卡忙的显式出路：排队而不是报错，卡空出来后自动起；
- *  ⑩ 串行 pump 不把「卡忙的排队任务」提上来（否则单卡恒 1 会被队列绕过去）。
+ *  ⑩ 串行 pump 不把「卡忙的排队任务」提上来（否则单卡恒 1 会被队列绕过去）；
+ *  ⑪ 步骤 kind ↔ stage 不是一一相等：9 个 kind × 3 个 stage 全矩阵逐个走真实 spawn，
+ *     review / investigate / verify / spike 步能承载 stage=develop 的任务（审核要动手跑命令，
+ *     它就是 develop 形态）；非法组合仍拒且报文给可选值。报文的对照表**由表派生**：
+ *     整串按字面钉死，删表里一对就红。
+ *  ⑫ `docs/hub.md` 里那张 kind ↔ stage 表与 `STEP_STAGE_ALLOWED` 逐格一致（改表不改文档会红）。
  *
  * 不建模型、不碰真 git / worktree：registry / workspace 都是假的。
  */
@@ -392,6 +397,166 @@ await ok('⑩ 串行 pump 不把「卡忙的排队任务」提上来（单卡恒
 	await new Promise((resolve) => setTimeout(resolve, 30));
 	assert.equal((await taskStore.getTask(b.taskId)).status, 'running', '卡空出来后队列要接上');
 	await cleanup(b.taskId);
+});
+
+await ok('⑪ 步骤 kind ↔ stage：表 / 报文 / 行为连着（9 kind × 3 stage 全矩阵）', async () => {
+	state.git = true;
+	state.kind = 'git';
+	// 规则按字面钉在这里（**不从 `STEP_STAGE_ALLOWED` 现取**）：现取的话表改错了断言跟着错，
+	// 就等于自己和自己对答案。三处一致性都从这份字面值出发：
+	//   表（STEP_STAGE_ALLOWED） / 报文（由表派生，按字面比整串） / 文档（⑫ 解析 docs 表）
+	const EXPECTED = {
+		dispatch: null,
+		develop: 'develop',
+		accept: null,
+		merge: 'merge',
+		cleanup: 'cleanup',
+		review: 'develop',
+		investigate: 'develop',
+		verify: 'develop',
+		spike: 'develop',
+	};
+	const EXPECTED_TABLE_TEXT =
+		'develop / review / investigate / verify / spike → stage=develop；merge → stage=merge；cleanup → stage=cleanup；dispatch / accept 由主脑自己做，不承载任务';
+	// 报文里的对照表必须由表**派生**（`spawn.ts` 的 `stageTableText()`）：删表里一对、或改回手写字面量，这条就红。
+	assert.equal(hubSpawn.stageTableText(), EXPECTED_TABLE_TEXT, '报文里的对照表要由表派生且内容 / 顺序不变');
+
+	const plan = await planStore.createPlan({
+		parentSessionId: 'web-main',
+		goal: '派活绑到审核步（计划里写着 review，就别再加一个 review-run 假步骤）',
+		delivery: 'git',
+		steps: [
+			{ title: '派活', kind: 'dispatch', owner: 'main' },
+			{ title: '开发', kind: 'develop', owner: 'worker' },
+			{ title: '审核', kind: 'review', owner: 'worker', dependsOn: ['develop'] },
+			{ title: '调查', kind: 'investigate', owner: 'worker' },
+			{ title: '验收', kind: 'accept', owner: 'main' },
+			{ title: '验证', kind: 'verify', owner: 'worker' },
+			{ title: '探路', kind: 'spike', owner: 'worker' },
+			{ title: '合并', kind: 'merge', owner: 'worker' },
+			{ title: '清理', kind: 'cleanup', owner: 'main' },
+		],
+	});
+
+	// 拒绝样例（review 步 + merge stage）：报文先给这一步的可选值，再给整张对照表。
+	const before = (await taskStore.listTasks({ limit: 500 })).length;
+	const error = await rejectionCode(
+		() =>
+			hubSpawn.spawnTask(
+				{ planId: plan.id, stepId: 'review' },
+				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'merge' },
+				caller,
+			),
+		'E_PLAN_STAGE',
+	);
+	assert.match(error.message, /^步骤 review 是 review，不能跑 merge 任务：这一步的可选 stage：develop。kind ↔ stage 对照：/, error.message);
+	assert.ok(error.message.includes(EXPECTED_TABLE_TEXT), `报文要带整张对照表：${error.message}`);
+	assert.equal((await taskStore.listTasks({ limit: 500 })).length, before, '拒掉的组合不能留下半截任务');
+	// 主脑自己的步骤：报文说「可选 stage：无」，表也一样在。
+	const brainStep = await rejectionCode(
+		() =>
+			hubSpawn.spawnTask(
+				{ planId: plan.id, stepId: 'accept' },
+				{ goal: 'x', agent: 'agent-dev', delivery: 'git', stage: 'develop' },
+				caller,
+			),
+		'E_PLAN_STAGE',
+	);
+	assert.match(brainStep.message, /不承载任务（可选 stage：无）/, brainStep.message);
+	assert.ok(brainStep.message.includes(EXPECTED_TABLE_TEXT), brainStep.message);
+
+	// 全矩阵：每个 kind × 每个 stage 都真的走一遍 spawn。
+	// 「允许」⇔ 派活成功，「不允许」⇔ E_PLAN_STAGE —— 表说了算，不是抽查两个 case。
+	const kinds = ['dispatch', 'develop', 'accept', 'merge', 'cleanup', 'review', 'investigate', 'verify', 'spike'];
+	const stages = ['develop', 'merge', 'cleanup'];
+	assert.deepEqual(
+		[...kinds].sort(),
+		Object.keys(hubSpawn.STEP_STAGE_ALLOWED).sort(),
+		'矩阵要覆盖表里的每个 kind（加 kind 必须同时扩矩阵）',
+	);
+	let allowed = 0;
+	let rejected = 0;
+	for (const kind of kinds) {
+		for (const stage of stages) {
+			const want = EXPECTED[kind] === stage;
+			let spawned;
+			try {
+				spawned = await hubSpawn.spawnTask(
+					{ planId: plan.id, stepId: kind },
+					{ goal: `${kind} × ${stage}`, agent: 'agent-dev', delivery: 'git', stage },
+					caller,
+				);
+			} catch (failure) {
+				rejected += 1;
+				assert.equal(
+					want,
+					false,
+					`${kind} 步 × stage=${stage} 应该允许派活，实际被拒：${failure?.code} ${failure?.message}`,
+				);
+				assert.equal(failure?.code, 'E_PLAN_STAGE', `${kind} × ${stage} 期望 E_PLAN_STAGE，实际 ${failure?.code}`);
+				assert.ok(failure.message.includes(`步骤 ${kind} 是 ${kind}`), `报文要点名步骤：${failure.message}`);
+				const stageHint = EXPECTED[kind]
+					? `这一步的可选 stage：${EXPECTED[kind]}`
+					: '不承载任务（可选 stage：无）';
+				assert.ok(failure.message.includes(stageHint), `${kind} × ${stage} 报文要给可选值：${failure.message}`);
+				continue;
+			}
+			allowed += 1;
+			assert.equal(want, true, `${kind} 步 × stage=${stage} 应该被拒，实际派活成功（${spawned.taskId}）`);
+			assert.equal(spawned.stepId, kind);
+			assert.equal(spawned.stage, stage);
+			assert.equal(
+				spawned.isolation.mode,
+				stage === 'develop' ? 'worktree' : 'shared',
+				`${kind} × ${stage} 的隔离方式不对`,
+			);
+			await cleanup(spawned.taskId);
+		}
+	}
+	assert.equal(allowed, 7, '允许的只有 7 组：develop/review/investigate/verify/spike × develop + merge × merge + cleanup × cleanup');
+	assert.equal(rejected, 20, '其余 20 组全拒');
+
+	// 表本身也钉住：矩阵是「表 vs 行为」，这条是「表 vs 规则」。
+	assert.deepEqual(hubSpawn.STEP_STAGE_ALLOWED, EXPECTED, 'STEP_STAGE_ALLOWED 与钉住的规则不一致');
+});
+
+await ok('⑫ docs/hub.md 的 kind ↔ stage 表与 STEP_STAGE_ALLOWED 逐格一致', async () => {
+	// 表是规则、文档是给人看的说明：不钉住就会变成三份真相（今天恰好一致，明天改一处没人红）。
+	const lines = readFileSync(join(root, 'docs/hub.md'), 'utf8').split('\n');
+	const start = lines.findIndex((line) => line.includes('步骤 kind ↔ 允许的 stage'));
+	assert.ok(start >= 0, 'docs/hub.md 里找不到「步骤 kind ↔ 允许的 stage」那张表');
+	const rows = [];
+	for (const line of lines.slice(start)) {
+		const trimmed = line.trim();
+		if (!trimmed.startsWith('|')) {
+			if (rows.length) break; // 表格结束
+			continue;
+		}
+		rows.push(trimmed);
+	}
+	assert.ok(rows.length >= 3, `表格至少要表头 + 分隔行 + 一行数据，实际 ${rows.length} 行`);
+	const fromDoc = {};
+	for (const row of rows) {
+		const cells = row.split('|').slice(1, -1).map((cell) => cell.trim());
+		if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) continue; // 分隔行
+		const [kindCell, stageCell] = cells;
+		if (kindCell === '步骤 kind') continue; // 表头
+		const kinds = kindCell
+			.split('/')
+			.map((item) => item.replaceAll('`', '').trim())
+			.filter(Boolean);
+		assert.ok(kinds.length, `这一行没解析出 kind（格式变了？）：${row}`);
+		// 「—（不承载任务）」= 这一格没有 stage
+		const stage = stageCell.includes('不承载任务') ? null : stageCell.replaceAll('`', '').trim();
+		for (const kind of kinds) {
+			assert.equal(fromDoc[kind], undefined, `docs 表里 ${kind} 出现了两行`);
+			fromDoc[kind] = stage;
+		}
+	}
+	const expected = Object.fromEntries(
+		Object.keys(hubSpawn.STEP_STAGE_ALLOWED).map((kind) => [kind, hubSpawn.STEP_STAGE_ALLOWED[kind]]),
+	);
+	assert.deepEqual(fromDoc, expected, 'docs/hub.md 的 kind ↔ stage 表与 STEP_STAGE_ALLOWED 不一致：改表要一起改文档');
 });
 
 rmSync(sandbox, { recursive: true, force: true });
