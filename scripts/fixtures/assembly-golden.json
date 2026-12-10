@@ -39,12 +39,36 @@
 					"to": "\"3745a273953419b89a60526f0455cc278b1f8d05608af3183d8f3aeb920dc919\""
 				}
 			]
+		},
+		{
+			"at": "2026-12-10T07:17:52.903Z",
+			"baseCommit": "fce3da8",
+			"reason": "默认工具集 14→20：PR #196 feat(preview)（merge 7ce0634）让 browser_snapshot / browser_click / browser_fill / browser_scroll（0c0da91）与 browser_fill_secret（eeccbaa）进默认集（14→19）；PR #200 feat(session)（merge b8d36fc）让 plan（e06f708）进默认集（19→20）。environment.tools 与 systemSha 随之变化，没有别的行为变更。",
+			"changed": [
+				{
+					"case": "environment",
+					"key": "systemSha",
+					"from": "\"0d18e24a513ffbfe8ab4e6befbd62b00bd3b63ca0e997082849a4121c0235ccb\"",
+					"to": "\"f8e3547f158b95f0d6065019d14408064acc642ce4b2b8403ba08464bc4048de\""
+				},
+				{
+					"case": "environment",
+					"key": "tools",
+					"from": "[\"bash\",\"codemode\",\"cred_list\",\"cred_use\",\"edit\",\"find\",\"grep\",\"ls\",\"read\",\"read_fetched\",\"report_files\",\"web_fetch\",\"web_search\",\"write\"]",
+					"to": "[\"bash\",\"browser_click\",\"browser_fill\",\"browser_fill_secret\",\"browser_scroll\",\"browser_snapshot\",\"codemode\",\"cred_list\",\"cred_use\",\"edit\",\"find\",\"grep\",\"ls\",\"plan\",\"read\",\"read_fetched\",\"report_files\",\"web_fetch\",\"web_search\",\"write\"]"
+				}
+			]
 		}
 	],
 	"cases": {
 		"environment": {
 			"tools": [
 				"bash",
+				"browser_click",
+				"browser_fill",
+				"browser_fill_secret",
+				"browser_scroll",
+				"browser_snapshot",
 				"codemode",
 				"cred_list",
 				"cred_use",
@@ -52,6 +76,7 @@
 				"find",
 				"grep",
 				"ls",
+				"plan",
 				"read",
 				"read_fetched",
 				"report_files",
@@ -59,7 +84,7 @@
 				"web_search",
 				"write"
 			],
-			"systemSha": "0d18e24a513ffbfe8ab4e6befbd62b00bd3b63ca0e997082849a4121c0235ccb",
+			"systemSha": "f8e3547f158b95f0d6065019d14408064acc642ce4b2b8403ba08464bc4048de",
 			"specHash": "2a461fa902b6e5dd901bb46161f8aac010f5269bdf807f0ce7895c7d6eefeaa5",
 			"omitted": []
 		},

@@ -1,4 +1,5 @@
 {
+	"$note": "2026-12-10 system.tools 14→20（main 场景；worker 显式卡 12 条未变），同时开始快照工具名集合。\n原因：PR #196 feat(preview) 让 browser_snapshot/browser_click/browser_fill/browser_scroll（0c0da91）\n与 browser_fill_secret（eeccbaa）进默认工具集（14→19）；PR #200 feat(session) 让 plan（e06f708）进默认工具集（19→20）。\n重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs",
 	"main": {
 		"events": [
 			"turn",
@@ -13,7 +14,29 @@
 				"docs",
 				"cwd"
 			],
-			"tools": 14
+			"tools": 20,
+			"toolNames": [
+				"bash",
+				"browser_click",
+				"browser_fill",
+				"browser_fill_secret",
+				"browser_scroll",
+				"browser_snapshot",
+				"codemode",
+				"cred_list",
+				"cred_use",
+				"edit",
+				"find",
+				"grep",
+				"ls",
+				"plan",
+				"read",
+				"read_fetched",
+				"report_files",
+				"web_fetch",
+				"web_search",
+				"write"
+			]
 		},
 		"turns": [
 			[
@@ -45,7 +68,21 @@
 				"docs",
 				"cwd"
 			],
-			"tools": 12
+			"tools": 12,
+			"toolNames": [
+				"cred_list",
+				"cred_use",
+				"find",
+				"grep",
+				"hub_answer",
+				"hub_ask",
+				"hub_forward",
+				"hub_memory",
+				"hub_report",
+				"hub_say",
+				"ls",
+				"read"
+			]
 		},
 		"turns": [
 			[
