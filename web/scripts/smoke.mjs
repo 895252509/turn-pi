@@ -2266,7 +2266,8 @@ await waitFor('切回对话 tab', () => $('#messages')?.hidden === false);
 assert($('#tab-chat')?.getAttribute('aria-selected') === 'true', '切回对话 tab');
 
 // ---------- 【计划】tab：只读展示 plan 工具的落盘结果 ----------
-assert($('#tab-plan') !== null && text('#tab-plan') === '计划', '轨迹旁有【计划】tab');
+// 有激活计划时 tab 名带进度：计划(已完成/总项数)；冒烟计划 3 项里 1 项 done。
+assert($('#tab-plan') !== null && text('#tab-plan') === '计划(1/3)', '轨迹旁有【计划】tab，名字带进度');
 $('#tab-plan')?.click();
 await waitFor('计划 tab 渲染', () => $$('.plan-item').length === 3);
 assert($('#tab-plan')?.getAttribute('aria-selected') === 'true', '切到计划 tab');
@@ -2279,6 +2280,19 @@ await waitFor('计划项详情展开', () => $('.plan-item-body') !== null);
 assert(text('.plan-item-body').includes('check-tools'), '计划项 body 可展开');
 $('#tab-chat')?.click();
 await waitFor('计划看完切回对话', () => $('#messages')?.hidden === false);
+
+// ---------- 对话 tab 的计划点状态：有激活计划时每项一个点 ----------
+assert($$('.plan-dot').length === 3, '对话里每个计划项一个点');
+assert($$('.plan-dot.done').length === 1, '完成项的点有 done 状态');
+assert($$('.plan-dot.cancelled').length === 1, '取消项的点有 cancelled 状态');
+assert(
+	$$('.plan-dot.pending').length === 1 || $$('.plan-dot.running').length === 1,
+	'未收尾的项是 pending/running（busy 时第一个未收尾项标进行中）',
+);
+$('#tab-plan')?.click();
+await waitFor('再切到计划 tab', () => $$('.plan-item').length === 3);
+$('#tab-chat')?.click();
+await waitFor('再切回对话', () => $('#messages')?.hidden === false);
 
 // ---------- 切换会话：底部统计立即归零，拿到新 stats 后恢复 ----------
 $('.session-row:not(.archived) .session-open')?.click();

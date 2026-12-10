@@ -631,6 +631,8 @@ let tpsStart = 0;
 let nextStepPending = false;
 let pollTimer: ReturnType<typeof setInterval> | undefined;
 let sessionSwitchSeq = 0;
+/** loadSessionPlan 的请求序号：同会话内后发起的请求赢，防旧响应覆盖新状态。 */
+let loadPlanSeq = 0;
 /** 已响过铃的审批 requestId / sessionId，避免 SSE 重连或 6s 轮询重复响。 */
 const approvalAlertedRequests = new Set<string>();
 const approvalAlertedSessions = new Set<string>();
@@ -888,6 +890,7 @@ export interface ChatStore {
 	loadSessions: () => Promise<void>;
 	clearSearchSources: () => void;
 	loadSessionPlan: () => Promise<void>;
+	initSessionPlan: () => void;
 	refreshEngine: () => Promise<void>;
 	setWorkspace: (workspaceId: string) => void;
 	setTheme: (theme: ThemeMode) => void;
@@ -1178,6 +1181,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 		}
 
 		get().connect();
+		get().initSessionPlan();
 		pollTimer ??= setInterval(() => {
 			get().loadSessions().catch(() => {});
 		}, 6000);
@@ -1241,6 +1245,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 		});
 		storage.set(SESSION_KEY, sessionId);
 		get().connect();
+		get().initSessionPlan();
 
 		// 第一步：只拿 session 快照（增量索引），先让标题/轮次/token/上下文/工作树切换过来。
 		let snapshot: ChatStats | null = null;
@@ -2163,7 +2168,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 
 	clearSearchSources: () => set({ searchSources: [] }),
 
-	// 【计划】tab 的拉取入口：切到 tab / 切会话时兜底刷新；进行中靠 SSE 的 plan 事件。
+	// 【计划】tab / 对话 tab 点状态的拉取入口：切到 tab / 切会话时兜底刷新；进行中靠 SSE 的 plan 事件。
 	// 错误不吞：PlanView 自己显示加载失败。
 	loadSessionPlan: async () => {
 		const sid = get().sessionId;
@@ -2171,10 +2176,21 @@ export const useStore = create<ChatStore>((set, get) => ({
 			set({ sessionPlan: null });
 			return;
 		}
+		// 首屏（boot）和切会话都会拉，两次请求可能交叉：只认同一个会话里
+		// 最后一次发起的请求，旧响应回来不能盖掉新状态。
+		const req = ++loadPlanSeq;
 		const data = await api<{ plan: SessionPlan | null }>(`/api/plan?sessionId=${encodeURIComponent(sid)}`);
-		// 响应回来时会话可能已切走：只认和当前会话一致的结果。
-		if (get().sessionId !== sid) return;
+		// 响应回来时会话可能已切走 / 已有更新的请求：只认最新那份。
+		if (req !== loadPlanSeq || get().sessionId !== sid) return;
 		set({ sessionPlan: data.plan ?? null });
+	},
+
+	// 【计划】tab 的名字（ChatPane）和对话里的点状态不依赖 PlanView 被打开过，
+	// 所以首屏 / 切会话后先兜底拉一次；拉失败只进控制台，不打扰别的加载。
+	initSessionPlan: () => {
+		get().loadSessionPlan().catch((error) => {
+			console.error('[turn-pi] load plan failed', error);
+		});
 	},
 
 	refreshEngine: async () => {
@@ -2921,7 +2937,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 			}));
 		});
 
-		// 会话计划变更（plan 工具）：直接收完整快照，【计划】tab 随之刷新。
+		// 会话计划变更（plan 工具）：直接收完整快照，【计划】tab 的名字 / 对话 tab 的点状态随之刷新。
 		es.addEventListener('plan', (event) => {
 			if (!mine()) return;
 			const payload = parseFrame((event as MessageEvent).data);
