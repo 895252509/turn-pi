@@ -128,5 +128,5 @@ EXPOSE 44100 44101
 
 # 热加载策略：
 #   - server/**  由 node --watch 重启进程（会中断正在跑的那一轮，SSE 重连后自动同步）
-#   - web/**     已构建成静态资源，刷新浏览器即可（改完要重新 npm run build:web）
+#   - web/**     已构建成静态资源，刷新浏览器即可（改完要重新 npm run build:web:swap）
 CMD ["node", "--watch-path=./server", "server/index.ts"]

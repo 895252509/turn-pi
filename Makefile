@@ -10,7 +10,7 @@ help:
 	@echo "make down       停止并删除容器（data/ runtime/ 保留）"
 	@echo "make logs       跟随日志"
 	@echo "make sh         进容器 shell"
-	@echo "make build-web  只构建前端到 web/dist（改完前端执行，刷新即可）"
+	@echo "make build-web  构建前端并原地换入 web/dist（= npm run build:web:swap，改完前端执行，刷新即可）"
 	@echo "make dev-web    启动 Vite dev server（44101，/api 反代 44100）"
 	@echo "make test-local 不建容器，用本机 node 直接跑（需要 node_modules 与 web/dist）"
 	@echo "make check      server 语法自检 + 前后端端点契约 + 联网搜索/抓取离线回归（不连外网）"
@@ -31,10 +31,13 @@ up: check-net build-web
 up-docker: check-docker-socket check-net build-web
 	docker compose -f docker-compose.yml -f docker-compose.docker.yml up -d --build
 
+# 只留一条发布路：走原地换入（构建到 web/dist.next，成功后才逐个文件换进 web/dist 内部）。
+# 不要在这里改回 `npm run build:web`：vite 直接写 dist 会先清空它，而 web/dist 是容器的
+# 只读 bind mount，窗口期内线上只有兜底页（docs/hub-known-issues.md K28）。
 build-web:
 	@# 总是显式带上 devDependencies：宿主环境可能预设 NODE_ENV=production
 	npm install --include=dev --no-audit --no-fund
-	npm run build:web
+	npm run build:web:swap
 
 dev-web:
 	npm run dev:web
