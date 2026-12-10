@@ -1003,21 +1003,21 @@ export interface SearchSourceGroup {
 	at: number;
 }
 
-/** 会话计划项（plan 工具维护，【计划】tab 只读展示）。 */
-export interface SessionPlanItem {
+/** 会话待办项（todo 工具维护，【待办】tab 只读展示）。 */
+export interface SessionTodoItem {
 	id: string;
 	title: string;
 	body?: string;
 	status: 'pending' | 'done' | 'cancelled';
 }
 
-/** 会话计划：一个会话同时最多一个激活计划；存 session JSONL，最后一条即当前状态。 */
-export interface SessionPlan {
+/** 会话待办：一个会话同时最多一个激活待办；存 session JSONL，最后一条即当前状态。 */
+export interface SessionTodo {
 	v: number;
 	id: string;
 	title: string;
 	status: 'active' | 'completed';
-	items: SessionPlanItem[];
+	items: SessionTodoItem[];
 	createdAt: number;
 	updatedAt: number;
 }

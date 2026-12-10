@@ -86,7 +86,7 @@ import { runClosing } from './hub/closing.ts';
 import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim, taskForSession } from './hub/task-store.ts';
 import { applySessionArchive, archiveBlock } from './chat/archive-guard.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
-import { readSessionPlanFile } from './session-plan.ts';
+import { readSessionTodoFile } from './session-todo.ts';
 import { HUB_PAGE_DEFAULT, HUB_PAGE_MAX, listPage, pageParam } from './hub/util.ts';
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
@@ -207,7 +207,7 @@ function wire(chat: { id: string; sessionId?: string; taskId?: string; on: Funct
 	});
 	chat.on('presented', (payload: unknown) => fanout(chat, 'presented', payload));
 	chat.on('search_sources', (payload: unknown) => fanout(chat, 'search_sources', payload));
-	chat.on('plan', (payload: unknown) => fanout(chat, 'plan', payload));
+	chat.on('todo', (payload: unknown) => fanout(chat, 'todo', payload));
 	chat.on('settled', () => {
 		fanout(chat, 'settled', {});
 	});
@@ -1584,15 +1584,15 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			);
 		}
 
-		if (req.method === 'GET' && path === '/api/plan') {
+		if (req.method === 'GET' && path === '/api/todo') {
 			const key = url.searchParams.get('sessionId') ?? url.searchParams.get('sid') ?? '';
 			if (!key) return json(res, 400, { error: 'sessionId required' });
-			// 计划存在会话文件里：先认打开着的会话（它的 sessionPath 最准），
-			// 再回落快照索引（关着的会话也能看计划）。
+			// 待办存在会话文件里：先认打开着的会话（它的 sessionPath 最准），
+			// 再回落快照索引（关着的会话也能看待办）。
 			const open = chats.find(key);
-			const planPath = open ? open.sessionPathNow() : (await findSessionInfo(key))?.path;
-			if (!planPath) return json(res, 200, { plan: null });
-			return json(res, 200, { plan: await readSessionPlanFile(planPath) });
+			const todoPath = open ? open.sessionPathNow() : (await findSessionInfo(key))?.path;
+			if (!todoPath) return json(res, 200, { todo: null });
+			return json(res, 200, { todo: await readSessionTodoFile(todoPath) });
 		}
 
 		if (req.method === 'GET' && path === '/api/trajectory/payload') {

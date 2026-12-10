@@ -80,7 +80,7 @@ import type {
 	SendMode,
 	SendResponse,
 	SearchSourceGroup,
-	SessionPlan,
+	SessionTodo,
 	SessionSummary,
 	GitPanel,
 	TurnFiles,
@@ -631,8 +631,8 @@ let tpsStart = 0;
 let nextStepPending = false;
 let pollTimer: ReturnType<typeof setInterval> | undefined;
 let sessionSwitchSeq = 0;
-/** loadSessionPlan 的请求序号：同会话内后发起的请求赢，防旧响应覆盖新状态。 */
-let loadPlanSeq = 0;
+/** loadSessionTodo 的请求序号：同会话内后发起的请求赢，防旧响应覆盖新状态。 */
+let loadTodoSeq = 0;
 /** 已响过铃的审批 requestId / sessionId，避免 SSE 重连或 6s 轮询重复响。 */
 const approvalAlertedRequests = new Set<string>();
 const approvalAlertedSessions = new Set<string>();
@@ -777,8 +777,8 @@ export interface ChatStore {
 	sessions: SessionSummary[];
 	/** agent 每次 web_search 的来源，右栏「检索」消费 */
 	searchSources: SearchSourceGroup[];
-	/** 当前会话的计划（plan 工具维护）；【计划】tab 只读展示。null = 没有计划 */
-	sessionPlan: SessionPlan | null;
+	/** 当前会话的待办（todo 工具维护）；【待办】tab 只读展示。null = 没有待办 */
+	sessionTodo: SessionTodo | null;
 
 	// 当前会话的 pi 状态
 	model: string;
@@ -889,8 +889,8 @@ export interface ChatStore {
 	createWorkspace: (path: string, label?: string) => Promise<WorkspaceInfo | null>;
 	loadSessions: () => Promise<void>;
 	clearSearchSources: () => void;
-	loadSessionPlan: () => Promise<void>;
-	initSessionPlan: () => void;
+	loadSessionTodo: () => Promise<void>;
+	initSessionTodo: () => void;
 	refreshEngine: () => Promise<void>;
 	setWorkspace: (workspaceId: string) => void;
 	setTheme: (theme: ThemeMode) => void;
@@ -1088,7 +1088,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 	models: [],
 	sessions: [],
 	searchSources: [],
-	sessionPlan: null,
+	sessionTodo: null,
 
 	model: '',
 	modelName: '',
@@ -1181,7 +1181,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 		}
 
 		get().connect();
-		get().initSessionPlan();
+		get().initSessionTodo();
 		pollTimer ??= setInterval(() => {
 			get().loadSessions().catch(() => {});
 		}, 6000);
@@ -1220,8 +1220,8 @@ export const useStore = create<ChatStore>((set, get) => ({
 			...emptyStats(),
 			sessionId,
 			sessionName: summary?.name ?? null,
-			// 上一个会话的计划不能挂在下一个会话头上：清空，等 /api/plan 回来。
-			sessionPlan: null,
+			// 上一个会话的待办不能挂在下一个会话头上：清空，等 /api/todo 回来。
+			sessionTodo: null,
 			agentId: null,
 			workspaceId: summary?.workspaceId ?? get().workspaceId,
 			workspaceFallback: null,
@@ -1245,7 +1245,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 		});
 		storage.set(SESSION_KEY, sessionId);
 		get().connect();
-		get().initSessionPlan();
+		get().initSessionTodo();
 
 		// 第一步：只拿 session 快照（增量索引），先让标题/轮次/token/上下文/工作树切换过来。
 		let snapshot: ChatStats | null = null;
@@ -1907,7 +1907,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 			toolCatalog: [],
 			pinnedTools: [],
 			searchSources: [],
-			sessionPlan: null,
+			sessionTodo: null,
 			drawer: null,
 			focusSeq: get().focusSeq + 1,
 			...emptyStats(),
@@ -2168,28 +2168,28 @@ export const useStore = create<ChatStore>((set, get) => ({
 
 	clearSearchSources: () => set({ searchSources: [] }),
 
-	// 【计划】tab / 对话 tab 点状态的拉取入口：切到 tab / 切会话时兜底刷新；进行中靠 SSE 的 plan 事件。
-	// 错误不吞：PlanView 自己显示加载失败。
-	loadSessionPlan: async () => {
+	// 【待办】tab / 对话 tab 点状态的拉取入口：切到 tab / 切会话时兜底刷新；进行中靠 SSE 的 todo 事件。
+	// 错误不吞：TodoView 自己显示加载失败。
+	loadSessionTodo: async () => {
 		const sid = get().sessionId;
 		if (!sid) {
-			set({ sessionPlan: null });
+			set({ sessionTodo: null });
 			return;
 		}
 		// 首屏（boot）和切会话都会拉，两次请求可能交叉：只认同一个会话里
 		// 最后一次发起的请求，旧响应回来不能盖掉新状态。
-		const req = ++loadPlanSeq;
-		const data = await api<{ plan: SessionPlan | null }>(`/api/plan?sessionId=${encodeURIComponent(sid)}`);
+		const req = ++loadTodoSeq;
+		const data = await api<{ todo: SessionTodo | null }>(`/api/todo?sessionId=${encodeURIComponent(sid)}`);
 		// 响应回来时会话可能已切走 / 已有更新的请求：只认最新那份。
-		if (req !== loadPlanSeq || get().sessionId !== sid) return;
-		set({ sessionPlan: data.plan ?? null });
+		if (req !== loadTodoSeq || get().sessionId !== sid) return;
+		set({ sessionTodo: data.todo ?? null });
 	},
 
-	// 【计划】tab 的名字（ChatPane）和对话里的点状态不依赖 PlanView 被打开过，
+	// 【待办】tab 的名字（ChatPane）和对话里的点状态不依赖 TodoView 被打开过，
 	// 所以首屏 / 切会话后先兜底拉一次；拉失败只进控制台，不打扰别的加载。
-	initSessionPlan: () => {
-		get().loadSessionPlan().catch((error) => {
-			console.error('[turn-pi] load plan failed', error);
+	initSessionTodo: () => {
+		get().loadSessionTodo().catch((error) => {
+			console.error('[turn-pi] load todo failed', error);
 		});
 	},
 
@@ -2692,7 +2692,7 @@ export const useStore = create<ChatStore>((set, get) => ({
 			if (!get().piVersion) get().refreshEngine().catch(() => {});
 			// 断线期间的计划变更 SSE 没推到，重连后补拉一次：不重拉的话计划会一直
 			// 陈旧，直到用户自己打开【计划】tab 或切会话。
-			if (reconnected) get().initSessionPlan();
+			if (reconnected) get().initSessionTodo();
 			if (droppedWhileBusy) {
 				droppedWhileBusy = false;
 				get()
@@ -2943,14 +2943,14 @@ export const useStore = create<ChatStore>((set, get) => ({
 			}));
 		});
 
-		// 会话计划变更（plan 工具）：直接收完整快照，【计划】tab 的名字 / 对话 tab 的点状态随之刷新。
-		es.addEventListener('plan', (event) => {
+		// 会话待办变更（todo 工具）：直接收完整快照，【待办】tab 的名字 / 对话 tab 的点状态随之刷新。
+		es.addEventListener('todo', (event) => {
 			if (!mine()) return;
 			const payload = parseFrame((event as MessageEvent).data);
 			// SSE 推的是更新的快照：作废还在飞的 GET。否则那个请求回来时会把刚推到的
-			// 新状态盖回旧的（loadPlanSeq 只防 GET 互覆盖，不防这一路）。
-			loadPlanSeq += 1;
-			set({ sessionPlan: (payload?.plan as SessionPlan) ?? null });
+			// 新状态盖回旧的（loadTodoSeq 只防 GET 互覆盖，不防这一路）。
+			loadTodoSeq += 1;
+			set({ sessionTodo: (payload?.todo as SessionTodo) ?? null });
 		});
 
 		es.addEventListener('presented', (event) => {

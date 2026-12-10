@@ -755,8 +755,8 @@ let busySessionStats = null;
 /** 导航测试用的上一页历史响应 */
 let olderHistoryPage = null;
 let historyRequests = 0;
-/** `/api/plan` 的请求次数：守「首连不重复拉，只有真重连才补」 */
-let planRequests = 0;
+/** `/api/todo` 的请求次数：守「首连不重复拉，只有真重连才补」 */
+let todoRequests = 0;
 /** 自定义供应商保存请求体：验证只提交环境变量名，不提交真实 key */
 let providerSaveBody = null;
 let providerToggleBody = null;
@@ -1533,13 +1533,13 @@ globalThis.fetch = async (url, options = {}) => {
 		});
 	}
 	if (path === '/api/session') return json(busySessionStats ?? { ...baseStats, favorites: favoriteTurnsMock, sessionName: renamedName });
-	if (path === '/api/plan') {
-		planRequests += 1;
+	if (path === '/api/todo') {
+		todoRequests += 1;
 		return json({
-			plan: {
+			todo: {
 				v: 1,
-				id: 'plan-smoke',
-				title: '冒烟计划',
+				id: 'todo-smoke',
+				title: '冒烟待办',
 				status: 'active',
 				items: [
 					{ id: 'it-1', title: '写代码', status: 'done' },
@@ -2218,7 +2218,7 @@ assert($('#ring-ctx')?.getAttribute('aria-expanded') === 'false', '关闭后 ari
 assert($('#tab-chat')?.getAttribute('aria-selected') === 'true', '默认在对话 tab');
 // 首连不该拉两次：boot 里一次 + SSE open 一次是旧的重复（open 里现在只在真断过、
 // connection === 'off' 时补拉）。走到这里只有 boot 那一轮，还没切过会话。
-assert(planRequests === 1, `首屏只拉一次计划（实际 ${planRequests} 次）`);
+assert(todoRequests === 1, `首屏只拉一次待办（实际 ${todoRequests} 次）`);
 assert($('.chat-tab-git') === null && $('#tab-git-add') === null, '非 git 工作区不显示 Git tab');
 $('#tab-trajectory')?.click();
 await waitFor('轨迹 tab 渲染', () => $('.trajectory') !== null && $$('.traj-row').length === 5);
@@ -2272,69 +2272,69 @@ $('#tab-chat')?.click();
 await waitFor('切回对话 tab', () => $('#messages')?.hidden === false);
 assert($('#tab-chat')?.getAttribute('aria-selected') === 'true', '切回对话 tab');
 
-// ---------- 【计划】tab：只读展示 plan 工具的落盘结果 ----------
-// 有激活计划时 tab 名带进度：计划(已完成/总项数)；冒烟计划 3 项里 1 项 done。
-assert($('#tab-plan') !== null && text('#tab-plan') === '计划(1/3)', '轨迹旁有【计划】tab，名字带进度');
-$('#tab-plan')?.click();
-await waitFor('计划 tab 渲染', () => $$('.plan-item').length === 3);
-assert($('#tab-plan')?.getAttribute('aria-selected') === 'true', '切到计划 tab');
-assert(text('.plan-title') === '冒烟计划', '计划标题展示');
-assert(text('.plan-state').includes('1/3 完成'), '计划进度展示');
-assert($$('.plan-item.done').length === 1 && $$('.plan-item.cancelled').length === 1, '完成/取消项各有状态类');
-assert(text('.plan-item.done .plan-item-title') === '写代码', '完成项显示标题');
-$$('.plan-item-row')[1]?.click();
-await waitFor('计划项详情展开', () => $('.plan-item-body') !== null);
-assert(text('.plan-item-body').includes('check-tools'), '计划项 body 可展开');
+// ---------- 【待办】tab：只读展示 todo 工具的落盘结果 ----------
+// 有激活待办时 tab 名带进度：待办(已完成/总项数)；冒烟待办 3 项里 1 项 done。
+assert($('#tab-todo') !== null && text('#tab-todo') === '待办(1/3)', '轨迹旁有【待办】tab，名字带进度');
+$('#tab-todo')?.click();
+await waitFor('待办 tab 渲染', () => $$('.todo-item').length === 3);
+assert($('#tab-todo')?.getAttribute('aria-selected') === 'true', '切到待办 tab');
+assert(text('.todo-title') === '冒烟待办', '待办标题展示');
+assert(text('.todo-state').includes('1/3 完成'), '待办进度展示');
+assert($$('.todo-item.done').length === 1 && $$('.todo-item.cancelled').length === 1, '完成/取消项各有状态类');
+assert(text('.todo-item.done .todo-item-title') === '写代码', '完成项显示标题');
+$$('.todo-item-row')[1]?.click();
+await waitFor('待办项详情展开', () => $('.todo-item-body') !== null);
+assert(text('.todo-item-body').includes('check-tools'), '待办项 body 可展开');
 $('#tab-chat')?.click();
-await waitFor('计划看完切回对话', () => $('#messages')?.hidden === false);
+await waitFor('待办看完切回对话', () => $('#messages')?.hidden === false);
 
-// ---------- 对话 tab 的计划点状态：有激活计划时每项一个点 ----------
-assert($$('.plan-dot').length === 3, '对话里每个计划项一个点');
-assert($$('.plan-dot.done').length === 1, '完成项的点有 done 状态');
-assert($$('.plan-dot.cancelled').length === 1, '取消项的点有 cancelled 状态');
-assert($$('.plan-dot.pending').length === 1, '会话空闲时未收尾的项是 pending（不猜进行中）');
-assert($$('.plan-dot.running').length === 0, '会话空闲时没有进行中的点');
+// ---------- 对话 tab 的待办点状态：有激活计划时每项一个点 ----------
+assert($$('.todo-dot').length === 3, '对话里每个待办项一个点');
+assert($$('.todo-dot.done').length === 1, '完成项的点有 done 状态');
+assert($$('.todo-dot.cancelled').length === 1, '取消项的点有 cancelled 状态');
+assert($$('.todo-dot.pending').length === 1, '会话空闲时未收尾的项是 pending（不猜进行中）');
+assert($$('.todo-dot.running').length === 0, '会话空闲时没有进行中的点');
 // 点不是按钮（没有点击行为），但保留键盘焦点让浮层能被唤出。
-assert($$('.plan-dot')[0]?.tagName === 'SPAN', '计划点是 span 不是 button');
+assert($$('.todo-dot')[0]?.tagName === 'SPAN', '待办点是 span 不是 button');
 // roving tabindex：整条胶囊只占一个 tab stop，否则 100 项就是 100 个。
-assert($$('.plan-dot[tabindex="0"]').length === 1, '整条胶囊只有一个 tab stop（roving tabindex）');
-assert($$('.plan-dot[tabindex="-1"]').length === 2, '其余点用 tabindex=-1 排到 Tab 顺序外');
-assert($('.plan-dots')?.getAttribute('role') === 'group', '胶囊是 group 容器');
+assert($$('.todo-dot[tabindex="0"]').length === 1, '整条胶囊只有一个 tab stop（roving tabindex）');
+assert($$('.todo-dot[tabindex="-1"]').length === 2, '其余点用 tabindex=-1 排到 Tab 顺序外');
+assert($('.todo-dots')?.getAttribute('role') === 'group', '胶囊是 group 容器');
 // 方向键在点之间移动焦点，不能按 Tab 一个一个过。
-$('.plan-dot[tabindex="0"]')?.focus();
-$('.plan-dot[tabindex="0"]')?.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
-await waitFor('方向键在点之间移动', () => $$('.plan-dot')[1]?.getAttribute('tabindex') === '0');
-assert($$('.plan-dot')[1]?.getAttribute('tabindex') === '0', 'ArrowRight 把焦点移到下一个点');
-assert($$('.plan-dot[tabindex="0"]').length === 1, '移动焦点后仍只有一个 tab stop');
+$('.todo-dot[tabindex="0"]')?.focus();
+$('.todo-dot[tabindex="0"]')?.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+await waitFor('方向键在点之间移动', () => $$('.todo-dot')[1]?.getAttribute('tabindex') === '0');
+assert($$('.todo-dot')[1]?.getAttribute('tabindex') === '0', 'ArrowRight 把焦点移到下一个点');
+assert($$('.todo-dot[tabindex="0"]').length === 1, '移动焦点后仍只有一个 tab stop');
 
-// 浮层：hover 时出、挂在 body 上。挂 body 是关键——.plan-dots 有 transform，
+// 浮层：hover 时出、挂在 body 上。挂 body 是关键——.todo-dots 有 transform，
 // 做它的子元素会把 fixed 的视口坐标当相对胶囊的坐标用，整个浮层偏掉。
-$$('.plan-dot')[1]?.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
-await waitFor('计划点 hover 出浮层', () => $('.plan-dots-tip') !== null);
-assert(text('.plan-dots-tip').includes('跑检查'), '浮层显示项标题');
-assert(text('.plan-dots-tip').includes('未开始'), '浮层显示项状态');
-assert(document.body.contains($('.plan-dots-tip')), '浮层挂在 document.body 上');
-assert($('.plan-dots')?.contains($('.plan-dots-tip')) !== true, '浮层不是 .plan-dots 的子元素');
-$$('.plan-dot')[1]?.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true }));
-await waitFor('计划点移出后浮层消失', () => $('.plan-dots-tip') === null);
+$$('.todo-dot')[1]?.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+await waitFor('待办点 hover 出浮层', () => $('.todo-dots-tip') !== null);
+assert(text('.todo-dots-tip').includes('跑检查'), '浮层显示项标题');
+assert(text('.todo-dots-tip').includes('未开始'), '浮层显示项状态');
+assert(document.body.contains($('.todo-dots-tip')), '浮层挂在 document.body 上');
+assert($('.todo-dots')?.contains($('.todo-dots-tip')) !== true, '浮层不是 .todo-dots 的子元素');
+$$('.todo-dot')[1]?.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true }));
+await waitFor('待办点移出后浮层消失', () => $('.todo-dots-tip') === null);
 
-// busy 时第一个未收尾的项标「进行中」：plan 工具没有这个状态，是前端按 busy 推的。
+// busy 时第一个未收尾的项标「进行中」：todo 工具没有这个状态，是前端按 busy 推的。
 // 用 user 事件把 store 推到 busy（`source` 这里还没初始化，沿用 broadcastStats 的做法
 // 广播给所有实例，mine() 会让只有已订阅的那个生效）；紧接着的切会话会重置 busy。
-for (const instance of MockEventSource.instances) instance.emit('user', { text: '让计划点进 busy' });
-await waitFor('busy 后第一个未收尾项标进行中', () => $$('.plan-dot.running').length === 1);
+for (const instance of MockEventSource.instances) instance.emit('user', { text: '让待办点进 busy' });
+await waitFor('busy 后第一个未收尾项标进行中', () => $$('.todo-dot.running').length === 1);
 assert(
-	$$('.plan-dot.running')[0]?.getAttribute('aria-label')?.includes('跑检查'),
+	$$('.todo-dot.running')[0]?.getAttribute('aria-label')?.includes('跑检查'),
 	'进行中的是第一个未收尾的项',
 );
-assert($$('.plan-dot.pending').length === 0, 'busy 时未收尾的项都改成 running');
-assert($$('.plan-dot.done').length === 1 && $$('.plan-dot.cancelled').length === 1, 'busy 不影响完成/取消的点');
+assert($$('.todo-dot.pending').length === 0, 'busy 时未收尾的项都改成 running');
+assert($$('.todo-dot.done').length === 1 && $$('.todo-dot.cancelled').length === 1, 'busy 不影响完成/取消的点');
 
 // 首连不该拉两次（守在上面的 boot 断言）；这里只看没因 busy/SSE 事件多拉。
-assert(planRequests === 2, `切会话后计划请求仍然可数（实际 ${planRequests} 次）`);
+assert(todoRequests === 2, `切会话后待办请求仍然可数（实际 ${todoRequests} 次）`);
 
-$('#tab-plan')?.click();
-await waitFor('再切到计划 tab', () => $$('.plan-item').length === 3);
+$('#tab-todo')?.click();
+await waitFor('再切到待办 tab', () => $$('.todo-item').length === 3);
 $('#tab-chat')?.click();
 await waitFor('再切回对话', () => $('#messages')?.hidden === false);
 

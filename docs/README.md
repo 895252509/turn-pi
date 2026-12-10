@@ -77,7 +77,7 @@
 | ✅ | 设计稿 | [2026-12-08 HTML 预览 + bridge](superpowers/specs/2026-12-08-html-preview-interactive-bridge-design.md) | 预览渲染 + 可交互 bridge + URL 代理 | 第一步 PR #196、第二步 PR #197、加固 PR #198 已合并 |
 | ✅ | 计划 | [实施计划 · 第一步](superpowers/plans/2026-12-08-html-preview-bridge-phase1.md) | 任务 1–8 | 全部完成 |
 | ✅ | 计划 | [实施计划 · 第二步](superpowers/plans/2026-12-08-url-proxy-phase2.md) | 任务 9–14（URL 代理） | 全部完成 |
-| ✅ | 设计稿 | [2026-12-09 会话计划工具](superpowers/specs/2026-12-09-session-plan-tool-design.md) | `plan` 工具 + session JSONL 落盘 + 【计划】tab（只读） | 文头「待批准」已过期，已按此实现 |
+| ✅ | 设计稿 | [2026-12-09 会话计划工具](superpowers/specs/2026-12-09-session-plan-tool-design.md) | `todo` 工具（旧名 `plan`）+ session JSONL 落盘 + 【待办】tab（只读） | 文头「待批准」已过期，已按此实现；2026-12 全量改名 `plan`→`todo`（含持久化键 `session-plan`→`session-todo`，改前核对历史条目 0 条） |
 | ⬜ | 计划 | [临时卡收尾 · 第一步](superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md) | 任务 0–4：搬家 → 写入点 → 搬记忆 → finalize+回收站 → ② 定位 | 未实施；承载闸门断言 ⑬–㉑ |
 
 ---

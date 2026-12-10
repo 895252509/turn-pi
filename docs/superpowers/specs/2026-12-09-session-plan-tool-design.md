@@ -2,6 +2,15 @@
 
 日期：2026-12-09 · 状态：已实现（文头保留当时的设计原文）
 
+> **2026-12-10 全量改名**：会话级工具 `plan` → `todo`，tab 文案「计划」→「待办」，SSE 事件
+> `plan` → `todo`，持久化 custom entry `session-plan` → `session-todo`，内部名一起改
+> （`PlanView`→`TodoView`、`PlanDots`→`TodoDots`、`server/session-plan.ts`→`server/session-todo.ts`、
+> `GET /api/plan`→`GET /api/todo`、CSS 类 `.plan-*`→`.todo-*`），不留旧名。
+> **持久化键为什么可以直接改**：改之前核对了现有全部会话 JSONL（按 inode 去重后 474 个文件 / 95039 行 —— `/sessions` 与 `runtime/sessions` 是同一目录的 bind mount，不去重会数两遍），
+> `customType === 'session-plan'` 的真条目 **0 条** —— 这个工具上线后没人真正落过盘，
+> 所以不需要迁移，也不留兼容分支；旧备份 / 导出会话里的待办会读成空（已在回归里钉住这个行为）。
+> **以下正文保留当时原文（工具名写作 `plan`、键写作 `session-plan`）；涉及入口名的地方括注「现为 …」。**
+
 ## 意图与动机
 
 给会话加一个轻量的 `plan` 工具：模型在动手干活前建一份计划、干活中勾进度，用户在会话的
@@ -80,8 +89,8 @@ interface PlanItem {
 
 - `server/chat/session-meta.ts`：加 `SESSION_PLAN_ENTRY_TYPE = 'session-plan'` 与读写函数（append + 取最后一条）。
 - 工具执行侧：模块内 `Map<sessionId, Plan>` 缓存当前计划，首次访问从会话文件灌入；每次变更 = 改缓存 + append 一条 custom entry。单进程内无并发问题（工具调用本来就串行）。
-- `CustomToolHost.emit` 联合类型加 `'plan'` 事件，经现有 SSE 通道（`/api/events?sessionId=`）推给前端。
-- 新路由：`GET /api/plan?sessionId=...` → 读会话文件里的最后一条 `session-plan` entry，没有则 `{ plan: null }`。
+- `CustomToolHost.emit` 联合类型加 `'plan'` 事件（现为 `'todo'`），经现有 SSE 通道（`/api/events?sessionId=`）推给前端。
+- 新路由：`GET /api/plan?sessionId=...`（现为 `/api/todo`）→ 读会话文件里的最后一条 `session-plan` entry（现为 `session-todo`），没有则 `{ plan: null }`（现为 `{ todo: null }`）。
 
 ## UI 设计
 
@@ -89,8 +98,8 @@ interface PlanItem {
 - 新组件 `web/src/components/PlanView.tsx`，纯展示：
   - 有激活计划：标题 + 进度（`已完成 x / n`）+ 项列表。pending 空心圈、done 划线勾、cancelled 置灰删除线。项可展开看 body。
   - 已完成的计划：顶部一条「计划已完成」横幅，列表照常展示。
-  - 没有计划：空态文案「本会话还没有计划。让模型用 plan 工具建一个。」
-- 实时刷新：收到该会话的 `plan` SSE 事件后重新拉 `/api/plan`；切到 tab 时也拉一次兜底。
+  - 没有计划：空态文案「本会话还没有计划。让模型用 plan 工具建一个。」（现为「本会话还没有待办。让模型用 todo 工具建一个。」）
+- 实时刷新：收到该会话的 `plan` SSE 事件（现为 `todo`）后重新拉 `/api/plan`（现为 `/api/todo`）；切到 tab 时也拉一次兜底。
 
 ### 后续补的两处（PR #201，本 spec 原先没有）
 
@@ -119,8 +128,8 @@ interface PlanItem {
 ## 留给实现者的
 
 - SSE 事件在 `server/chat/bridge.ts` 一层的转发写法（照 `search_sources` 的样子）。
-- `/api/plan` 的鉴权走 `index.ts` 现有的 token 检查，不单独设计。
-- PlanView 的样式细节（沿用 `chat.css` 现有 tab / 列表语汇）。
+- `/api/plan`（现为 `/api/todo`）的鉴权走 `index.ts` 现有的 token 检查，不单独设计。
+- PlanView（现为 `TodoView`）的样式细节（沿用 `chat.css` 现有 tab / 列表语汇）。
 
 ## 工作量
 
