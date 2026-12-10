@@ -287,22 +287,107 @@ function broadcast(sessionId: string, event: string, data: unknown) {
 // broker 把 agent 工具的命令经会话事件流送进浏览器（preview_command）。
 setPreviewBroadcaster(broadcast);
 
+/** HTML 转义：兜底页会把请求路径原样回显，不转义就是反射型 XSS。 */
+const HTML_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function escapeHtml(text: string): string {
+	return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch] ?? ch);
+}
+
+/**
+ * 静态兜底页：样式内联、不引任何外部文件。
+ *
+ * 为什么不能回 JSON：这是浏览器地址栏打开的页面（以及 `<script>` / `<link>` 取的资源），
+ * `{"error":"not found"}` 只会让人以为路由坏了。而缺产物那一刻**全部**静态资源都取不到，
+ * 所以样式只能内联——任何 `<link>` / `<script>` 都会再挂一次。
+ * 配色沿用 `unauthorized()`（server/auth.ts）的暗色壳子，用户不会以为自己进错了服务。
+ */
+function staticFallbackPage(status: number, heading: string, paragraphs: string[]): string {
+	const body = paragraphs.map((text) => `<p>${text}</p>`).join('\n');
+	return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${status} · ${escapeHtml(heading)}</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1115;color:#e6e8ee;font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif}
+main{width:min(520px,calc(100vw - 32px));padding:28px;border:1px solid #2a2f3a;border-radius:14px;background:#161a21}
+h1{margin:0 0 12px;font-size:20px}p{margin:0 0 12px;color:#9aa3b2}p:last-child{margin-bottom:0}
+code{padding:1px 5px;border-radius:5px;background:#0f1115;color:#e6e8ee;font-size:14px}
+a{color:#6ea8fe}
+</style>
+</head>
+<body><main>
+<h1>${status} · ${escapeHtml(heading)}</h1>
+${body}
+</main></body></html>`;
+}
+
+/** 兜底页响应：`no-store` —— 构建完成后刷新就要拿到真产物，不能被缓存钉在兜底页上。 */
+function sendHtml(res: ServerResponse, status: number, body: string) {
+	res.writeHead(status, {
+		'content-type': 'text/html; charset=utf-8',
+		'cache-control': 'no-store',
+		'content-length': Buffer.byteLength(body),
+	});
+	res.end(body);
+}
+
+/**
+ * 静态资源缺文件时的响应形状（纵深防御：构建本不该让窗口出现，但真出现时要能看懂）。
+ *
+ * - `/api/` 前缀保持 JSON 404：那是接口契约，把真 404 洗成 HTML 只会让调用侧更难判
+ *   （前端按 `res.ok` / `res.json()` 解析，拿到 HTML 会变成「解析失败」这种二手故障）。
+ * - 整份产物缺失（`web/dist/index.html` 不在）→ **503** + 可读页。用 503 不用 404：
+ *   这不是「这个地址不存在」，而是「前端还没构建好，过几秒再刷新」；404 会被客户端与缓存
+ *   当成永久缺失（也可能被中间层记住），等于把重建窗口藏成一个看起来正常的错误页。
+ * - 产物在、只是这个文件不在 → 仍是 404，但给一页可读文案（原来只有 JSON）。
+ */
+async function missingStatic(res: ServerResponse, relative: string) {
+	const built = await stat(join(WEB_DIR, 'index.html'))
+		.then((info) => info.isFile())
+		.catch(() => false);
+	if (!built) {
+		return sendHtml(
+			res,
+			503,
+			staticFallbackPage(503, '前端产物尚未构建', [
+				'前端产物尚未构建，正在构建中，请稍候几秒后刷新（构建完成后会自动换入，不需要重启服务）。',
+				'维护者：用 <code>npm run build:web:swap</code>（原子换入）或 <code>npm run build:web</code> 构建。',
+			]),
+		);
+	}
+	return sendHtml(
+		res,
+		404,
+		staticFallbackPage(404, '页面不存在', [
+			`没有这个文件：<code>${escapeHtml(relative)}</code>`,
+			'链接可能已经过期，回 <a href="/">首页</a> 重新进入。',
+		]),
+	);
+}
+
 async function serveStatic(res: ServerResponse, urlPath: string) {
 	const relative = normalize(urlPath === '/' ? '/index.html' : urlPath).replace(/^(\.\.[/\\])+/, '');
 	const file = join(WEB_DIR, relative);
 	if (!file.startsWith(WEB_DIR)) return json(res, 403, { error: 'forbidden' });
+	// `/api/` 下不走页面兜底：路由没匹配上就是 404，接口契约保持 JSON。
+	if (urlPath === '/api' || urlPath.startsWith('/api/')) return json(res, 404, { error: 'not found' });
 	try {
 		const info = await stat(file);
-		if (!info.isFile()) return json(res, 404, { error: 'not found' });
-		res.writeHead(200, {
-			'content-type': MIME[extname(file)] ?? 'application/octet-stream',
-			// 没有任何构建步骤：改完刷新即可
-			'cache-control': 'no-store',
-		});
-		createReadStream(file).pipe(res);
+		if (info.isFile()) {
+			res.writeHead(200, {
+				'content-type': MIME[extname(file)] ?? 'application/octet-stream',
+				// 没有任何构建步骤：改完刷新即可
+				'cache-control': 'no-store',
+			});
+			createReadStream(file).pipe(res);
+			return;
+		}
 	} catch {
-		json(res, 404, { error: 'not found' });
+		/* 缺文件 → 统一走下面的兜底 */
 	}
+	await missingStatic(res, relative);
 }
 
 function attach(sessionId: string, res: ServerResponse) {

@@ -5,6 +5,9 @@ data/*
 data.legacy/
 sessions/
 web/dist/
+# 原子换入的中间态（scripts/build-web-swap.mjs）：出问题时不该污染 git status
+web/dist.next/
+web/dist.old/
 
 # 临时代码/文档，随时可清空
 .tmp/

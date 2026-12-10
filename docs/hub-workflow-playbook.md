@@ -258,6 +258,22 @@ node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx --yes      # 3. 幂
 | 班次已 `done/reported/cancelled` 还发 `hub_send` | `E_TERMINAL` 续不上；cancel 只记账，会话留在根目录 | 要接着干就新开任务；cancelled/failed 的会话靠 `hub-clean` 归档 | `server/hub/spawn.ts:796`、`docs/hub-clean.md:106` |
 | 忘记合并 `server/**` 会让服务重启 | `node --watch-path=./server` 重载，正在跑的合并班次被打断 | 用 `hub_send` 续跑，不要重新 push 或重开 PR | `package.json:27`；`t-mwx1yau-9fba`、`t-mwx1s3op-b728` 标题都标了「会重启」 |
 | 同一条 shell 里 `git push` 完立刻 `git fetch <新分支>` | 偶发 `couldn't find remote ref`（远端 ref 尚未进本地缓存），整条命令连退出码一起废 | 分开两条命令，或 `git fetch --prune origin <branch>` | 保险写法：本轮 `/tmp` 裸库最小复现（push 后立即 fetch）exit=0，没能复现——按分开跑做，别赌它一定失败 |
+| 合并后先 `rm -rf web/dist` 再 `npm run build:web` | 构建那几十秒里服务用空 `web/dist` 对外服务，页面只显示 `{"error":"not found"}`（用户报的真故障） | **不许 `rm -rf web/dist` 再 build**：要清靠 vite 自己的 `emptyOutDir`；要发布走 `npm run build:web:swap`（原子换入，见 §4.1） | `docs/hub-known-issues.md` K28；`scripts/build-web-swap.mjs` |
+
+### 4.1 前端发布：原子换入，不许先 `rm -rf web/dist`
+
+合并 `web/src` 之后重建产物是必须的（`web/dist` 不进 git，见 P11 / K28），但**顺序不能自己编**：
+
+- **不许** `rm -rf web/dist` 再 `npm run build:web`。要清空就交给 vite 自己的 `emptyOutDir: true`
+  （`web/vite.config.ts:22` 本来就有）：先删等于把「没有产物」的窗口从「vite 清空那一瞬间」拉长到「整个构建时长」。
+- **要发布就走原子换入** `npm run build:web:swap`（`scripts/build-web-swap.mjs`）：先构建到 `web/dist.next`，
+  成功了才 `dist → dist.old`、`dist.next → dist`、删 `dist.old`；构建失败（或退出 0 但没 `index.html`）时
+  **旧 `dist` 一个字节都不动**且退非 0。同一文件系统内 rename，不用 `cp -r`（那会在 dist 里产出一段中间态）。
+- 其它脚本照旧用 `npm run build:web`（语义没动），新入口独立；`web/dist.next` / `web/dist.old` 已进 `.gitignore`。
+
+成因一句话（「窗口」到底是谁拉长的）：`node --watch` 的重启是**瞬时**的，空 dist 的窗口完全取决于构建怎么排——
+你 `rm -rf` 一次，窗口就从「vite 清空的一瞬间」变成「整个构建时长」，这期间每个刷新都只能拿到 `{"error":"not found"}`。
+配套的纵深防御在 `server/index.ts`：整份产物缺失时非 API 路径回 **503 + 可读中文页**（不是 404 JSON），`/api/` 仍是 JSON 404。
 
 ## 5. 三层状态模型的使用纪律
 
