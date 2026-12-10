@@ -2,6 +2,15 @@
 
 日期：2026-12-09 · 状态：已实现（文头保留当时的设计原文）
 
+> **2026-12-10 全量改名**：会话级工具 `plan` → `todo`，tab 文案「计划」→「待办」，SSE 事件
+> `plan` → `todo`，持久化 custom entry `session-plan` → `session-todo`，内部名一起改
+> （`PlanView`→`TodoView`、`PlanDots`→`TodoDots`、`server/session-plan.ts`→`server/session-todo.ts`、
+> `GET /api/plan`→`GET /api/todo`、CSS 类 `.plan-*`→`.todo-*`），不留旧名。
+> **持久化键为什么可以直接改**：改之前核对了现有全部会话 JSONL（946 个文件 / 189296 行），
+> `customType === 'session-plan'` 的真条目 **0 条** —— 这个工具上线后没人真正落过盘，
+> 所以不需要迁移，也不留兼容分支；旧备份 / 导出会话里的待办会读成空（已在回归里钉住这个行为）。
+> **以下正文保留当时原文（工具名写作 `plan`、键写作 `session-plan`）。**
+
 ## 意图与动机
 
 给会话加一个轻量的 `plan` 工具：模型在动手干活前建一份计划、干活中勾进度，用户在会话的

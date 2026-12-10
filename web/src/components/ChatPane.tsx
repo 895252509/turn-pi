@@ -5,15 +5,15 @@ import { Composer } from '@/components/Composer';
 import { GitAddView } from '@/components/GitAddView';
 import { GitRepoView } from '@/components/GitRepoView';
 import { MessageList } from '@/components/MessageList';
-import { PlanDots } from '@/components/PlanDots';
-import { PlanView } from '@/components/PlanView';
+import { TodoDots } from '@/components/TodoDots';
+import { TodoView } from '@/components/TodoView';
 import { TrajectoryView } from '@/components/TrajectoryView';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { storage } from '@/lib/api';
 import { useStore } from '@/lib/store';
 import { tabRepos } from '@/lib/git-tabs';
 
-type ChatView = 'chat' | 'trajectory' | 'plan' | 'git' | 'git-add';
+type ChatView = 'chat' | 'trajectory' | 'todo' | 'git' | 'git-add';
 
 /**
  * 每个会话记住自己最后停的 tab。
@@ -41,7 +41,7 @@ function readChatViewMemory(sessionId: string | null): ChatViewMemory | null {
 		if (!raw) return null;
 		const parsed = JSON.parse(raw) as Partial<ChatViewMemory> | null;
 		const view = parsed?.view;
-		if (view !== 'chat' && view !== 'trajectory' && view !== 'plan' && view !== 'git' && view !== 'git-add') return null;
+		if (view !== 'chat' && view !== 'trajectory' && view !== 'todo' && view !== 'git' && view !== 'git-add') return null;
 		return { view, gitKey: typeof parsed?.gitKey === 'string' ? parsed.gitKey : null };
 	} catch {
 		return null;
@@ -85,7 +85,7 @@ export function ChatPane() {
 	const WorkspaceIcon = workspace?.kind === 'git' ? FolderGit2 : Folder;
 	const renameSession = useStore((s) => s.renameSession);
 	const showToast = useStore((s) => s.showToast);
-	const sessionPlan = useStore((s) => s.sessionPlan);
+	const sessionTodo = useStore((s) => s.sessionTodo);
 
 	const [editing, setEditing] = useState(false);
 	const [draft, setDraft] = useState('');
@@ -160,12 +160,12 @@ export function ChatPane() {
 			: '完成提醒已开启；浏览器通知不可用，仍会提示音 + 标题（点击关闭）'
 		: '开启完成提醒（后台通知 + 提示音）';
 
-	// 【计划】tab 的名字带进度：有激活计划时显示「计划(已完成/总项数)」，
-	// 没有计划（含计划已收尾）时就是「计划」。
-	const planTabLabel =
-		sessionPlan && sessionPlan.status === 'active' && sessionPlan.items.length > 0
-			? `计划(${sessionPlan.items.filter((item) => item.status === 'done').length}/${sessionPlan.items.length})`
-			: '计划';
+	// 【待办】tab 的名字带进度：有激活待办时显示「待办(已完成/总项数)」，
+	// 没有待办（含待办已收尾）时就是「待办」。
+	const todoTabLabel =
+		sessionTodo && sessionTodo.status === 'active' && sessionTodo.items.length > 0
+			? `待办(${sessionTodo.items.filter((item) => item.status === 'done').length}/${sessionTodo.items.length})`
+			: '待办';
 
 	const startEditing = () => {
 		if (!sessionId) {
@@ -362,15 +362,15 @@ export function ChatPane() {
 						轨迹
 					</button>
 					<button
-						id="tab-plan"
+						id="tab-todo"
 						type="button"
 						role="tab"
-						aria-selected={activeView === 'plan'}
-						className={`chat-tab${activeView === 'plan' ? ' active' : ''}`}
-						title="会话计划（模型用 plan 工具维护，这里只读）"
-						onClick={() => setView('plan')}
+						aria-selected={activeView === 'todo'}
+						className={`chat-tab${activeView === 'todo' ? ' active' : ''}`}
+						title="会话待办（模型用 todo 工具维护，这里只读）"
+						onClick={() => setView('todo')}
 					>
-						{planTabLabel}
+						{todoTabLabel}
 					</button>
 					{gitAvailable
 						? gitRepos.map((repo) => (
@@ -409,9 +409,9 @@ export function ChatPane() {
 			</header>
 
 			<MessageList hidden={activeView !== 'chat'} />
-			{activeView === 'chat' ? <PlanDots /> : null}
+			{activeView === 'chat' ? <TodoDots /> : null}
 			{activeView === 'trajectory' ? <TrajectoryView /> : null}
-			{activeView === 'plan' ? <PlanView /> : null}
+			{activeView === 'todo' ? <TodoView /> : null}
 			{activeView === 'git' && activeRepo ? <GitRepoView repo={activeRepo} /> : null}
 			{activeView === 'git-add' ? (
 				<GitAddView

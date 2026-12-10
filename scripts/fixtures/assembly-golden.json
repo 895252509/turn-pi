@@ -58,6 +58,25 @@
 					"to": "[\"bash\",\"browser_click\",\"browser_fill\",\"browser_fill_secret\",\"browser_scroll\",\"browser_snapshot\",\"codemode\",\"cred_list\",\"cred_use\",\"edit\",\"find\",\"grep\",\"ls\",\"plan\",\"read\",\"read_fetched\",\"report_files\",\"web_fetch\",\"web_search\",\"write\"]"
 				}
 			]
+		},
+		{
+			"at": "2026-12-10T09:54:23.127Z",
+			"baseCommit": "2af97cb",
+			"reason": "会话级 plan 工具改名 todo：默认工具名集合随之变化（plan→todo，19 号位换成todo），environment.systemSha 随之变化（工具描述 / promptGuidelines 措辞「计划」→「待办」）；无行为变更（工具语义未变；同批持久化键 session-plan→session-todo，改前核对历史条目 0 条，该键不在基线里）。",
+			"changed": [
+				{
+					"case": "environment",
+					"key": "systemSha",
+					"from": "\"f8e3547f158b95f0d6065019d14408064acc642ce4b2b8403ba08464bc4048de\"",
+					"to": "\"f571356b2a8052d851fdea71b01159e50b3c2f4ec7cbe8f34b1d01bc7fa1e3ec\""
+				},
+				{
+					"case": "environment",
+					"key": "tools",
+					"from": "[\"bash\",\"browser_click\",\"browser_fill\",\"browser_fill_secret\",\"browser_scroll\",\"browser_snapshot\",\"codemode\",\"cred_list\",\"cred_use\",\"edit\",\"find\",\"grep\",\"ls\",\"plan\",\"read\",\"read_fetched\",\"report_files\",\"web_fetch\",\"web_search\",\"write\"]",
+					"to": "[\"bash\",\"browser_click\",\"browser_fill\",\"browser_fill_secret\",\"browser_scroll\",\"browser_snapshot\",\"codemode\",\"cred_list\",\"cred_use\",\"edit\",\"find\",\"grep\",\"ls\",\"read\",\"read_fetched\",\"report_files\",\"todo\",\"web_fetch\",\"web_search\",\"write\"]"
+				}
+			]
 		}
 	],
 	"cases": {
@@ -76,15 +95,15 @@
 				"find",
 				"grep",
 				"ls",
-				"plan",
 				"read",
 				"read_fetched",
 				"report_files",
+				"todo",
 				"web_fetch",
 				"web_search",
 				"write"
 			],
-			"systemSha": "f8e3547f158b95f0d6065019d14408064acc642ce4b2b8403ba08464bc4048de",
+			"systemSha": "f571356b2a8052d851fdea71b01159e50b3c2f4ec7cbe8f34b1d01bc7fa1e3ec",
 			"specHash": "2a461fa902b6e5dd901bb46161f8aac010f5269bdf807f0ce7895c7d6eefeaa5",
 			"omitted": []
 		},

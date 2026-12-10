@@ -118,14 +118,14 @@ export interface ChatEvents {
 	presented: ReportPayload;
 	/** 一次联网搜索的命中，供右栏「检索」展示来源 */
 	search_sources: SearchSourcesEvent;
-	/** 会话计划变更（plan 工具）：plan 为 null = 被清空；前端【计划】tab 据此刷新 */
-	plan: SessionPlanEvent;
+	/** 会话待办变更（todo 工具）：todo 为 null = 被清空；前端【待办】tab 据此刷新 */
+	todo: SessionTodoEvent;
 }
 
-export interface SessionPlanEvent {
+export interface SessionTodoEvent {
 	sessionId: string;
-	/** 当前计划完整快照（server/session-plan.ts 的 Plan）；null = 没有计划 */
-	plan: import('../session-plan.ts').Plan | null;
+	/** 当前待办完整快照（server/session-todo.ts 的 Todo）；null = 没有待办 */
+	todo: import('../session-todo.ts').Todo | null;
 	at: number;
 }
 

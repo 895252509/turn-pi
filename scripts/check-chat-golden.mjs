@@ -37,7 +37,12 @@ const UPDATE = process.env.UPDATE_GOLDEN === '1';
  * `check-refactor-golden.mjs`），所以把「上一次为什么重录」跟着基线一起写进 fixture 的
  * `$note`，而不是只活在提交信息里 —— 数字变了却查不到原因，等于把没人审过的行为变更洗绿。
  *
- * 2026-12-10：`main.system.tools` 14 → 20，同时开始快照工具名集合。
+ * 2026-12-10（第二次）：会话级工具 `plan` 改名 `todo`（工具名集合 plan→todo，条数仍 20，
+ *   没有别的行为变更：描述 / promptGuidelines 里的措辞随之从「计划」改成「待办」）。
+ *   持久化 custom entry 同批从 `session-plan` 改成 `session-todo`（改前核对历史条目 0 条）；
+ *   它不在基线里，基线本身只变了工具名。
+ *
+ * 2026-12-10（第一次）：`main.system.tools` 14 → 20，同时开始快照工具名集合。
  *   - PR #196 `feat(preview)`（merge 7ce0634；内层 0c0da91 加 browser_snapshot / browser_click /
  *     browser_fill / browser_scroll，eeccbaa 加 browser_fill_secret）：14 → 19；
  *   - PR #200 `feat(session)`（merge b8d36fc；内层 e06f708 加 plan）：19 → 20。
@@ -46,10 +51,14 @@ const UPDATE = process.env.UPDATE_GOLDEN === '1';
  * `worker` 场景那 12 条是显式卡（tools: [read, grep, find, ls] + 固定自定义工具），未变。
  */
 const RECORD_NOTE = [
-	'2026-12-10 system.tools 14→20（main 场景；worker 显式卡 12 条未变），同时开始快照工具名集合。',
+	'2026-12-10（第二次）会话级 plan 工具改名 todo：main.system.toolNames 里 plan→todo，条数仍 20；',
+	'同一次改名把工具描述 / promptGuidelines 的措辞从「计划」改成「待办」，没有别的行为变更。',
+	'持久化 custom entry 同批 session-plan→session-todo（改前核对历史条目 0 条），不在基线里。',
+	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
+	'',
+	'上一次（2026-12-10）system.tools 14→20（main 场景；worker 显式卡 12 条未变），同时开始快照工具名集合。',
 	'原因：PR #196 feat(preview) 让 browser_snapshot/browser_click/browser_fill/browser_scroll（0c0da91）',
 	'与 browser_fill_secret（eeccbaa）进默认工具集（14→19）；PR #200 feat(session) 让 plan（e06f708）进默认工具集（19→20）。',
-	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
 ].join('\n');
 
 /** 一次运行一个干净沙箱：会话目录/工作区/运行态/工具缓存都隔离。 */

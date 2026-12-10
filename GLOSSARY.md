@@ -101,8 +101,8 @@ session JSONL 里的一行。`type: message` 的条目才会变成时间线。
 **轨迹（Trajectory）**
 按轮次聚合的执行过程视图（每轮用了什么工具、多少 token、多久）。
 
-**会话计划（Session plan）**
-会话内由 `plan` 工具维护的轻量清单：一个会话同时最多一个激活计划，项只能标记（done / cancelled / pending）、不能删除。落盘为 session JSONL 的 `session-plan` custom entry（最后一条即当前状态），【计划】tab 只读展示。与中枢的 `hub_plan` 无关。
+**会话待办（Session todo，旧名「会话计划 / Session plan」）**
+会话内由 `todo` 工具维护的轻量清单（工具旧名 `plan`，2026-12 全量改名；tab 文案随之从「计划」改成「待办」）：一个会话同时最多一个激活待办，项只能标记（done / cancelled / pending）、不能删除。落盘为 session JSONL 的 `session-todo` custom entry（最后一条即当前状态；**键也随改名从 `session-plan` 改过来**，改前核对过现有会话 JSONL 里旧键真条目 0 条，所以不留兼容分支），【待办】tab 只读展示。与中枢的 `hub_plan` 无关。
 
 **上下文账（Context breakdown）**
 系统提示词 / 工具 / 技能 / 消息四部分的字符与 token 估算，用于上下文占用显示。

@@ -14,8 +14,13 @@ export const CODEMODE_ENTRY_TYPE = 'codemode-mode';
 export const TEMPLATE_ENTRY_TYPE = 'agent-template';
 /** 班次归属（custom entry，不参与上下文）：这个会话是哪个任务、谁派的。 */
 export const HUB_TASK_ENTRY_TYPE = 'hub-task';
-/** 会话计划（custom entry，不参与上下文）：`plan` 工具的落盘载体，最后一条即当前状态。 */
-export const SESSION_PLAN_ENTRY_TYPE = 'session-plan';
+/**
+ * 会话待办（custom entry，不参与上下文）：`todo` 工具的落盘载体，最后一条即当前状态。
+ * 键名跟着工具一起从 `session-plan` 改成 `session-todo`（2026-12 全量改名）。改之前核对过
+ * 现有会话：所有 session JSONL（946 个文件 / 189296 行）里 `customType === 'session-plan'`
+ * 的真条目 0 条，所以不留兼容分支；只有旧备份 / 导出的会话才会读到空待办。
+ */
+export const SESSION_TODO_ENTRY_TYPE = 'session-todo';
 
 /** 从会话文件读回 AgentTemplate id：取最后一条记录；没有记录（旧会话 / 默认工具集）= undefined。 */
 export async function readTemplateId(path: string): Promise<string | undefined> {

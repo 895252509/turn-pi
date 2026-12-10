@@ -25,8 +25,8 @@ import {
 } from './content-store.ts';
 import { HUB_TOOL_META, createHubTools } from './hub-tools.ts';
 import { WAKE_LIMITS, scheduleWake } from './wake-store.ts';
-import { SESSION_PLAN_ENTRY_TYPE } from './chat/session-meta.ts';
-import { loadPlan, runPlanAction, setPlanCache, type Plan } from './session-plan.ts';
+import { SESSION_TODO_ENTRY_TYPE } from './chat/session-meta.ts';
+import { loadTodo, runTodoAction, setTodoCache, type Todo } from './session-todo.ts';
 import { dispatchCommand as dispatchPreviewCommand } from './preview/broker.ts';
 import { withToolName, type ToolMeta } from './tool-types.ts';
 
@@ -35,7 +35,7 @@ export interface CustomToolHost {
 	chatId: string;
 	sessionId: string;
 	cwd: string;
-	emit(event: 'credential_request' | 'presented' | 'search_sources' | 'plan', payload: unknown): void;
+	emit(event: 'credential_request' | 'presented' | 'search_sources' | 'todo', payload: unknown): void;
 	/** 当前是第几轮（报告文件卡片用）；不传按 1 算。 */
 	turn?(): number;
 	/** 会话的卡类型；hub_* 用它挡住「执行岗位也去派活」。 */
@@ -47,9 +47,9 @@ export interface CustomToolHost {
 	/** 岗位身份：派活记 parent、读写自己的记忆都要它。 */
 	agentId?: string;
 	domain?: string;
-	/** 本会话 JSONL 的路径；plan 工具靠它读回当前计划（预览 stub 可以没有）。 */
+	/** 本会话 JSONL 的路径；todo 工具靠它读回当前待办（预览 stub 可以没有）。 */
 	sessionPath?(): string | undefined;
-	/** 往会话文件追加一条 custom entry（plan 工具落盘用）；返回是否落盘成功，会话没开时可以是空操作（视为成功）。 */
+	/** 往会话文件追加一条 custom entry（todo 工具落盘用）；返回是否落盘成功，会话没开时可以是空操作（视为成功）。 */
 	appendEntry?(type: string, data: unknown): boolean | void;
 }
 
@@ -368,27 +368,27 @@ const wakeMeMeta = {
 	notForTask: true,
 } satisfies ToolMeta;
 
-const planMeta = {
-	name: 'plan',
-	label: 'Session plan',
+const todoMeta = {
+	name: 'todo',
+	label: 'Session todo',
 	description:
-		'The lightweight plan of this session: at most one active plan per session, valid only within this session, shown to the user in the session 计划 tab. '
-		+ 'Actions: create (new plan with title and optional items), read (current plan), insert (add items at an index; default append), '
-		+ 'update (mark items done / cancelled / pending in bulk; items can never be deleted), complete (finish the whole plan).',
-	promptSnippet: 'maintain this session\'s plan (one active plan; items can be completed/cancelled but not deleted)',
+		'The lightweight todo list of this session: at most one active todo list per session, valid only within this session, shown to the user in the session 待办 tab. '
+		+ 'Actions: create (new todo list with title and optional items), read (current todo list), insert (add items at an index; default append), '
+		+ 'update (mark items done / cancelled / pending in bulk; items can never be deleted), complete (finish the whole todo list).',
+	promptSnippet: 'maintain this session\'s todo list (one active list; items can be completed/cancelled but not deleted)',
 	promptGuidelines: [
-		'plan 是多步骤任务的轻量检查清单：开工前 plan action=create（title + items），干一段就 plan action=update 把完成的项标 done、不要的标 cancelled，收尾时 action=complete。用户在会话的「计划」tab 里看到的就是它。',
-		'一个会话同时只能有一个进行中的计划：已有激活计划时 create 会被拒。先 plan action=read 看当前计划；要转向就把旧项 cancelled 或 complete 掉再建新的。',
-		'计划项只能标记不能删除：写错了就 cancelled 再用 plan action=insert 插一项新的；项数不限。',
-		'上下文压缩后忘了当前计划就 plan action=read 读回来；纯聊天 / 单步问答不要建计划。',
-		'别和 hub_plan 搞混：hub_plan 是主脑给班次派活/验收用的检查清单，plan 只记本会话自己的待办；两边互不相干。',
+		'todo 是多步骤任务的轻量待办清单：开工前 todo action=create（title + items），干一段就 todo action=update 把完成的项标 done、不要的标 cancelled，收尾时 action=complete。用户在会话的「待办」tab 里看到的就是它。',
+		'一个会话同时只能有一个进行中的待办：已有激活待办时 create 会被拒。先 todo action=read 看当前待办；要转向就把旧项 cancelled 或 complete 掉再建新的。',
+		'待办项只能标记不能删除：写错了就 cancelled 再用 todo action=insert 插一项新的；项数不限。',
+		'上下文压缩后忘了当前待办就 todo action=read 读回来；纯聊天 / 单步问答不要建待办。',
+		'别和 hub_plan 搞混：hub_plan 是主脑给班次派活/验收用的检查清单，todo 只记本会话自己的待办；两边互不相干。',
 	],
 	parameters: Type.Object({
 		action: Type.Union(
 			[Type.Literal('create'), Type.Literal('read'), Type.Literal('insert'), Type.Literal('update'), Type.Literal('complete')],
 			{ description: 'create / read / insert / update / complete' },
 		),
-		title: Type.Optional(Type.String({ description: 'Plan title (create only, required there).' })),
+		title: Type.Optional(Type.String({ description: 'Todo list title (create only, required there).' })),
 		items: Type.Optional(
 			Type.Array(
 				Type.Object({
@@ -402,7 +402,7 @@ const planMeta = {
 		updates: Type.Optional(
 			Type.Array(
 				Type.Object({
-					id: Type.String({ description: 'Item id from a previous plan / read result.' }),
+					id: Type.String({ description: 'Item id from a previous todo list / read result.' }),
 					status: Type.Union([Type.Literal('done'), Type.Literal('cancelled'), Type.Literal('pending')], {
 						description: 'New item status; pending reopens a done/cancelled item.',
 					}),
@@ -431,7 +431,7 @@ const RAW_TOOL_META: ToolMeta[] = [
 	browserFillSecretMeta,
 	browserScrollMeta,
 	wakeMeMeta,
-	planMeta,
+	todoMeta,
 	...HUB_TOOL_META,
 	// 注册表与执行器共用同一份元数据：guideline 的"点名"归一化在这里做一次，
 	// 两边就不会出现"页面看到的规则"和"模型看到的规则"不一样。
@@ -707,21 +707,21 @@ export function createCustomTools(host: CustomToolHost) {
 		},
 	};
 
-	const plan = {
-		...planMeta,
+	const todoTool = {
+		...todoMeta,
 		async execute(_toolCallId: string, params: any) {
 			const sessionId = host.sessionId;
-			const current = await loadPlan(sessionId, host.sessionPath?.());
-			const result = runPlanAction(params, current);
+			const current = await loadTodo(sessionId, host.sessionPath?.());
+			const result = runTodoAction(params, current);
 			if (result.changed) {
-				const plan: Plan | null = result.plan;
-				// 先落盘、成了才更新缓存并发 SSE：落盘失败时计划只存在于这次工具结果里，
+				const todo: Todo | null = result.todo;
+				// 先落盘、成了才更新缓存并发 SSE：落盘失败时待办只存在于这次工具结果里，
 				// 重启就没了——不能让 UI 显示「在」而磁盘上没有，也不能让模型以为记上了。
-				const persisted = host.appendEntry ? host.appendEntry(SESSION_PLAN_ENTRY_TYPE, plan) !== false : true;
+				const persisted = host.appendEntry ? host.appendEntry(SESSION_TODO_ENTRY_TYPE, todo) !== false : true;
 				let text = result.text;
 				if (persisted) {
-					setPlanCache(sessionId, plan);
-					host.emit('plan', { sessionId, plan, at: Date.now() });
+					setTodoCache(sessionId, todo);
+					host.emit('todo', { sessionId, todo, at: Date.now() });
 				} else {
 					text += '\n\n⚠ 落盘失败：这次改动没有写进会话文件，重启后会丢。请告诉用户。';
 				}
@@ -732,7 +732,7 @@ export function createCustomTools(host: CustomToolHost) {
 	};
 
 	// 真注册给 SDK 的工具也过一遍归一化：写 guideline 时忘了点名，这里兜住。
-	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserFillSecret, browserScroll, wakeMe, plan, ...createHubTools(host)].map(
+	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserFillSecret, browserScroll, wakeMe, todoTool, ...createHubTools(host)].map(
 		withToolName,
 	);
 }
