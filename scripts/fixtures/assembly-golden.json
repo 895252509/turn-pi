@@ -62,7 +62,7 @@
 		{
 			"at": "2026-12-10T09:54:23.127Z",
 			"baseCommit": "2af97cb",
-			"reason": "会话级 plan 工具改名 todo：默认工具名集合随之变化（plan→todo，19 号位换成todo），environment.systemSha 随之变化（工具描述 / promptGuidelines 措辞「计划」→「待办」）；无行为变更（工具语义未变；同批持久化键 session-plan→session-todo，改前核对历史条目 0 条，该键不在基线里）。",
+			"reason": "会话级 plan 工具改名 todo：默认工具名集合随之变化（plan→todo，两份列表都 20 项、集合差只有这一个名字），environment.systemSha 随之变化（工具描述 / promptGuidelines 措辞「计划」→「待办」）；无行为变更（工具语义未变；同批持久化键 session-plan→session-todo，改前核对历史条目 0 条，该键不在基线里）。",
 			"changed": [
 				{
 					"case": "environment",

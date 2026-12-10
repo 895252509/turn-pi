@@ -17,7 +17,7 @@ export const HUB_TASK_ENTRY_TYPE = 'hub-task';
 /**
  * 会话待办（custom entry，不参与上下文）：`todo` 工具的落盘载体，最后一条即当前状态。
  * 键名跟着工具一起从 `session-plan` 改成 `session-todo`（2026-12 全量改名）。改之前核对过
- * 现有会话：所有 session JSONL（946 个文件 / 189296 行）里 `customType === 'session-plan'`
+ * 现有会话：全部会话目录按 inode 去重后 474 个 JSONL / 95039 行里 `customType === 'session-plan'`
  * 的真条目 0 条，所以不留兼容分支；只有旧备份 / 导出的会话才会读到空待办。
  */
 export const SESSION_TODO_ENTRY_TYPE = 'session-todo';
