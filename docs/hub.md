@@ -88,7 +88,31 @@ interrupted|blocked ──hub_send / resume──▶ running
 - `hub_plan` 是计划唯一写入口。`hub_spawn` / `hub_report` / `hub_reject` / `hub_cancel` / closing **都不会自动改 step 状态**；`hub_accept` 只顺手写该任务所属 step 的判断（`acceptance`）。步骤状态是投影（任务事实 + 判断），不能手写。三层模型见 [`hub-plan-status-model.md`](./hub-plan-status-model.md)。
 - `stage=develop` 的 git 任务，`hub_accept` 只做冻结 / 验证 / 写记忆，**不自动合 worktree**；合并由 `stage=merge` 的独立任务执行。不保留旧任务「accept 即自动合并」的兼容分支。
 - **合并冲突回退**：合并任务发现 PR / base 同步冲突时立即 `hub_report(blocked)`，不动 base；主脑用 `intoWorktree=<原开发树>` 派一个 `stage=develop` 的冲突任务，操作员在原 worktree 里合 base、解冲突、测试、commit；验收后把冲突任务绑到 `develop`（判断 `acceptance=accepted`），再派 `merge` 任务重试——步骤状态会跟着任务事实自己变，不用手写。
-- `hub_spawn` 绑 `planId + stepId` 只做校验和 task 追溯：step kind 必须等于 task stage，计划 delivery 必须一致；spawn 不写 `step.taskId`、不改 `step.status`。
+- `hub_spawn` 绑 `planId + stepId` 只做校验和 task 追溯：步骤 kind 决定它能承载哪种 `stage`（见下表，**不是一一相等**），计划 delivery 必须一致；spawn 不写 `step.taskId`、不改 `step.status`。
+
+**步骤 kind ↔ 允许的 stage**（唯一真相是 `server/hub/spawn.ts` 的 `STEP_STAGE_ALLOWED`：拒绝报文的对照表由它**派生**（`stageTableText()`），下面这张表由 `scripts/check-hub-plan-binding.mjs` ⑫ 逐格比对——改表不改这两处都会红）：
+
+| 步骤 kind | 允许的 stage | 为什么 |
+| --- | --- | --- |
+| `develop` | `develop` | 写代码：worktree + 跑命令 + commit |
+| `review` | `develop` | 审核要动手跑命令（fetch 分支、在临时树里跑判据、读 diff、贴证据）——**它就是 develop 形态的任务，只是产出是结论不是代码** |
+| `investigate` / `spike` / `verify` | `develop` | 同样是「要动手跑命令」的活，只是交付的是结论 / 探路结果 / 验证输出 |
+| `merge` | `merge` | push / PR / merge 在 base 共享目录执行，要 git 权限 |
+| `cleanup` | `cleanup` | 删 worktree / 分支，同样在 base 跑 |
+| `dispatch` / `accept` | —（不承载任务） | 主脑自己的步骤，不开班次 |
+
+非法组合照旧拒绝（`E_PLAN_STAGE`），报文先给**这一步的可选值**、再给整张对照表：
+
+```text
+步骤 review 是 review，不能跑 merge 任务：这一步的可选 stage：develop。kind ↔ stage 对照：develop / review / investigate / verify / spike → stage=develop；merge → stage=merge；cleanup → stage=cleanup；dispatch / accept 由主脑自己做，不承载任务
+```
+
+```text
+步骤 accept 是 accept，不能跑 develop 任务：这一步由主脑自己执行，不承载任务（可选 stage：无）。kind ↔ stage 对照：develop / review / investigate / verify / spike → stage=develop；merge → stage=merge；cleanup → stage=cleanup；dispatch / accept 由主脑自己做，不承载任务
+```
+
+> 以前这里是 `step.kind === task.stage`：于是「计划里写着 review」只能临时 `addStep` 一个叫 `review-run` 的 develop 真步骤来承载审核——计划和事实对不上，每审一轮多一个假步骤。
+
 - **归属是必填的（P0b）**：`spawnTask(binding, opts, caller)` 的第一个参数是判别联合 `SpawnBinding = {planId, stepId} | {direct:true}`，spawn **只接收**归属、不再决定归属（「忘了传」是类型错误）。运行期不再有兜底：
   - 没有 `planId`（又不是 `direct`）→ `E_PLAN_REQUIRED`，报文列**最近 3 个 active 计划**（id + goal 摘要）；
   - 有 `planId` 没 `stepId` → `E_PLAN_STEP_REQUIRED`，报文列该计划**所有未终态步骤**（id + kind + 派生状态）；

@@ -158,6 +158,8 @@ comm -12 <(git diff --name-only <A分支> | sort) <(git diff --name-only <B分�
 
 打回要带审核的原始条目（哪条命令、什么输出、期望什么），不要转述成「再检查一下」。
 
+**流程纪律：开发单在审核通过前不要 `hub_accept`。** 一旦 accept，任务就进收尾（`closing` → `done`）、班次会话解锁回收，之后的「需改」只能重派一单、让新班次 `checkout` 回原分支——**打回（`hub_accept decision:reject`）只在任务还是 `reported` 时有效**，那时它回 `running` 并让**同一个会话**接着改（反馈进那个会话），不重开、不重派、不多一个 worktree。审核任务本身也一样：审核单报「需改」时不要 accept，先打回开发单。
+
 #### 6. 两份模板（直接复制）
 
 **PR 描述（五段，缺一段等于没交卷）**
