@@ -755,6 +755,8 @@ let busySessionStats = null;
 /** 导航测试用的上一页历史响应 */
 let olderHistoryPage = null;
 let historyRequests = 0;
+/** `/api/plan` 的请求次数：守「首连不重复拉，只有真重连才补」 */
+let planRequests = 0;
 /** 自定义供应商保存请求体：验证只提交环境变量名，不提交真实 key */
 let providerSaveBody = null;
 let providerToggleBody = null;
@@ -1531,7 +1533,8 @@ globalThis.fetch = async (url, options = {}) => {
 		});
 	}
 	if (path === '/api/session') return json(busySessionStats ?? { ...baseStats, favorites: favoriteTurnsMock, sessionName: renamedName });
-	if (path === '/api/plan')
+	if (path === '/api/plan') {
+		planRequests += 1;
 		return json({
 			plan: {
 				v: 1,
@@ -1547,6 +1550,7 @@ globalThis.fetch = async (url, options = {}) => {
 				updatedAt: 2,
 			},
 		});
+	}
 	if (path === '/api/session/history') {
 		historyRequests += 1;
 		const url = new URL(raw, 'http://localhost');
@@ -2212,6 +2216,9 @@ assert($('#ring-ctx')?.getAttribute('aria-expanded') === 'false', '关闭后 ari
 
 // ---------- 对话 / 轨迹 tab ----------
 assert($('#tab-chat')?.getAttribute('aria-selected') === 'true', '默认在对话 tab');
+// 首连不该拉两次：boot 里一次 + SSE open 一次是旧的重复（open 里现在只在真断过、
+// connection === 'off' 时补拉）。走到这里只有 boot 那一轮，还没切过会话。
+assert(planRequests === 1, `首屏只拉一次计划（实际 ${planRequests} 次）`);
 assert($('.chat-tab-git') === null && $('#tab-git-add') === null, '非 git 工作区不显示 Git tab');
 $('#tab-trajectory')?.click();
 await waitFor('轨迹 tab 渲染', () => $('.trajectory') !== null && $$('.traj-row').length === 5);
@@ -2289,7 +2296,16 @@ assert($$('.plan-dot.pending').length === 1, '会话空闲时未收尾的项是 
 assert($$('.plan-dot.running').length === 0, '会话空闲时没有进行中的点');
 // 点不是按钮（没有点击行为），但保留键盘焦点让浮层能被唤出。
 assert($$('.plan-dot')[0]?.tagName === 'SPAN', '计划点是 span 不是 button');
-assert($$('.plan-dot')[0]?.getAttribute('tabindex') === '0', '计划点可以键盘聚焦');
+// roving tabindex：整条胶囊只占一个 tab stop，否则 100 项就是 100 个。
+assert($$('.plan-dot[tabindex="0"]').length === 1, '整条胶囊只有一个 tab stop（roving tabindex）');
+assert($$('.plan-dot[tabindex="-1"]').length === 2, '其余点用 tabindex=-1 排到 Tab 顺序外');
+assert($('.plan-dots')?.getAttribute('role') === 'group', '胶囊是 group 容器');
+// 方向键在点之间移动焦点，不能按 Tab 一个一个过。
+$('.plan-dot[tabindex="0"]')?.focus();
+$('.plan-dot[tabindex="0"]')?.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+await waitFor('方向键在点之间移动', () => $$('.plan-dot')[1]?.getAttribute('tabindex') === '0');
+assert($$('.plan-dot')[1]?.getAttribute('tabindex') === '0', 'ArrowRight 把焦点移到下一个点');
+assert($$('.plan-dot[tabindex="0"]').length === 1, '移动焦点后仍只有一个 tab stop');
 
 // 浮层：hover 时出、挂在 body 上。挂 body 是关键——.plan-dots 有 transform，
 // 做它的子元素会把 fixed 的视口坐标当相对胶囊的坐标用，整个浮层偏掉。
@@ -2313,6 +2329,9 @@ assert(
 );
 assert($$('.plan-dot.pending').length === 0, 'busy 时未收尾的项都改成 running');
 assert($$('.plan-dot.done').length === 1 && $$('.plan-dot.cancelled').length === 1, 'busy 不影响完成/取消的点');
+
+// 首连不该拉两次（守在上面的 boot 断言）；这里只看没因 busy/SSE 事件多拉。
+assert(planRequests === 2, `切会话后计划请求仍然可数（实际 ${planRequests} 次）`);
 
 $('#tab-plan')?.click();
 await waitFor('再切到计划 tab', () => $$('.plan-item').length === 3);

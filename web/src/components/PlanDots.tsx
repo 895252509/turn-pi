@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { FocusEvent, MouseEvent } from 'react';
+import type { CSSProperties, FocusEvent, KeyboardEvent, MouseEvent } from 'react';
 import { useStore } from '@/lib/store';
 
 /**
@@ -15,16 +15,16 @@ import { useStore } from '@/lib/store';
  * `.plan-dots` 靠 `transform: translateX(-50%)` 居中，而**非 none 的 transform
  * 会让它成为 fixed 后代的包含块**——浮层若是它的子元素，`getBoundingClientRect()`
  * 算出的视口坐标就会被当成相对胶囊的坐标，整个浮层偏掉。
+ *
+ * 浮层的横向夹取（别贴边出屏）在 CSS 里做（`left: clamp(...)`），JS 只给锚点
+ * 位置：这样最大宽度只有 CSS 一处定义，不会出现「JS 常量和 CSS 数值各改一边」。
  */
-
-/** 浮层的最大宽度：CSS 用同一个值做 max-width，这里的常量只用来算横向夹取。 */
-const TIP_MAX_WIDTH = 260;
-const TIP_EDGE = 8;
 
 interface PlanTip {
 	title: string;
 	status: string;
-	left: number;
+	/** 锚点：点在视口里的水平中心。夹取与居中交给 CSS 的 clamp + translateX。 */
+	anchor: number;
 	top: number;
 }
 
@@ -33,6 +33,12 @@ export function PlanDots() {
 	const busy = useStore((s) => s.busy);
 	const historyLoading = useStore((s) => s.historyLoading || s.historyLoadingInitial);
 	const [tip, setTip] = useState<PlanTip | null>(null);
+	/**
+	 * 胶囊整条只占**一个** tab stop（roving tabindex）：项数不限，100 项就是
+	 * 100 个 tab stop，键盘用户得按 100 次 Tab 才能过标题栏。方向键在点之间移动。
+	 */
+	const [focusIndex, setFocusIndex] = useState(0);
+	const dotRefs = useRef<Array<HTMLSpanElement | null>>([]);
 
 	// 加载中：`.history-loading` 的胶囊就贴在同一个位置（居中 + head-h + 8px），
 	// 两个一起出现会互相盖住，这时让位给加载提示。
@@ -43,17 +49,25 @@ export function PlanDots() {
 
 	const showTip = (event: MouseEvent<HTMLElement> | FocusEvent<HTMLElement>, title: string, status: string) => {
 		const rect = event.currentTarget.getBoundingClientRect();
-		// 横向夹取用「最大可能宽度」：实际宽度只会更小，而 CSS 的 translateX(-50%)
-		// 按真实宽度居中，所以按上限夹一定安全，不需要等浮层渲染出来再量。
-		const halfWidth = Math.min(TIP_MAX_WIDTH, window.innerWidth - TIP_EDGE * 2) / 2;
-		const left = Math.min(Math.max(rect.left + rect.width / 2, halfWidth + TIP_EDGE), window.innerWidth - halfWidth - TIP_EDGE);
-		// 纵向贴在点的下方：胶囊本来就在视口顶部，往下放不用估算浮层高度。
-		setTip({ title, status, left, top: rect.bottom + TIP_EDGE });
+		setTip({ title, status, anchor: rect.left + rect.width / 2, top: rect.bottom + 8 });
+	};
+
+	const onKeyDown = (event: KeyboardEvent<HTMLSpanElement>, index: number) => {
+		const last = plan.items.length - 1;
+		let next: number | null = null;
+		if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = index === last ? 0 : index + 1;
+		else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = index === 0 ? last : index - 1;
+		else if (event.key === 'Home') next = 0;
+		else if (event.key === 'End') next = last;
+		if (next === null) return;
+		event.preventDefault();
+		setFocusIndex(next);
+		dotRefs.current[next]?.focus();
 	};
 
 	return (
 		<>
-			<div className="plan-dots" aria-label="会话计划进度">
+			<div className="plan-dots" role="group" aria-label="会话计划进度">
 				{plan.items.map((item, index) => {
 					const status =
 						item.status !== 'pending'
@@ -66,22 +80,34 @@ export function PlanDots() {
 					return (
 						<span
 							key={item.id}
-							// 只是状态标记：不是按钮（没有点击行为），但保留 tabindex 让键盘用户也能唤出浮层。
+							ref={(element) => {
+								dotRefs.current[index] = element;
+							}}
+							// 只是状态标记：不是按钮（没有点击行为），但保留键盘可达性让浮层能被唤出。
 							role="img"
-							tabIndex={0}
+							tabIndex={index === focusIndex ? 0 : -1}
 							className={`plan-dot ${status}`}
-							aria-label={`${index + 1}. ${item.title}（${label}）`}
+							aria-label={`${index + 1} / ${plan.items.length}. ${item.title}（${label}）`}
 							onMouseEnter={(event) => showTip(event, item.title, label)}
 							onMouseLeave={() => setTip(null)}
-							onFocus={(event) => showTip(event, item.title, label)}
+							onFocus={(event) => {
+								setFocusIndex(index);
+								showTip(event, item.title, label);
+							}}
 							onBlur={() => setTip(null)}
+							onKeyDown={(event) => onKeyDown(event, index)}
 						/>
 					);
 				})}
 			</div>
 			{tip
 				? createPortal(
-						<div className="plan-dots-tip" role="tooltip" style={{ left: tip.left, top: tip.top }}>
+						<div
+							className="plan-dots-tip"
+							role="tooltip"
+							// 只给锚点自定义属性，不写内联 left：内联会盖掉 CSS 的 clamp 夹取
+							style={{ '--tip-anchor': `${tip.anchor}px`, top: tip.top } as CSSProperties}
+						>
 							<div className="plan-dots-tip-title">{tip.title}</div>
 							<div className="plan-dots-tip-status">{tip.status}</div>
 						</div>,
@@ -91,3 +117,4 @@ export function PlanDots() {
 		</>
 	);
 }
+

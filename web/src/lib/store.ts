@@ -2685,11 +2685,14 @@ export const useStore = create<ChatStore>((set, get) => ({
 		};
 
 		es.addEventListener('open', () => {
+			// 首连（idle）不算重连：boot / openSession 在 connect() 之后已经拉过一次计划，
+			// 再拉一次就是重复请求。只有真断过（off）才补。
+			const reconnected = get().connection === 'off';
 			set({ connection: 'on' });
 			if (!get().piVersion) get().refreshEngine().catch(() => {});
 			// 断线期间的计划变更 SSE 没推到，重连后补拉一次：不重拉的话计划会一直
 			// 陈旧，直到用户自己打开【计划】tab 或切会话。
-			get().initSessionPlan();
+			if (reconnected) get().initSessionPlan();
 			if (droppedWhileBusy) {
 				droppedWhileBusy = false;
 				get()

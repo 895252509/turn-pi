@@ -1421,7 +1421,8 @@ button.ring:focus-visible {
 	height: 8px;
 	flex: none;
 	border-radius: 50%;
-	cursor: default;
+	/* 有浮层的元素用 help：这是「悬停看说明」的惯例，default 会暗示「不能点」但也像禁用的 */
+	cursor: help;
 	/* 浮层靠 hover/focus 唤出，所以点自己得能接鼠标 */
 	pointer-events: auto;
 	/* 未开始：走 --muted-2 而不是 --line——--line 贴在 --panel-2 胶囊上几乎看不见，
@@ -1459,11 +1460,24 @@ button.ring:focus-visible {
 
 /* 浮层用 createPortal 挂在 body 上（见 PlanDots.tsx）：
    .plan-dots 的 transform 会把 fixed 后代的包含块换成它自己，
-   做它的子元素时视口坐标就会偏掉。 */
+   做它的子元素时视口坐标就会偏掉。
+
+   横向夹取在这里做：JS 只给锚点（`--tip-anchor` = 点的水平中心，写在内联 left 上），
+   clamp + translateX(-50%) 负责居中与贴边。最大宽度只在本条里定义一份，
+   不再有「JS 常量 + CSS 数值」两处同值。 */
 .plan-dots-tip {
+	--tip-max: 260px;
+	--tip-edge: 8px;
 	position: fixed;
 	z-index: 30;
-	max-width: 260px;
+	max-width: var(--tip-max);
+	/* left 由内联样式给路点，clamp 把模型宽度（--tip-max）算进去再居中 */
+	left: clamp(
+		calc(var(--tip-max) / 2 + var(--tip-edge)),
+		var(--tip-anchor, 50vw),
+		calc(100vw - var(--tip-max) / 2 - var(--tip-edge))
+	);
+	transform: translateX(-50%);
 	padding: 6px 9px 7px;
 	border: 1px solid var(--line);
 	border-radius: 8px;
