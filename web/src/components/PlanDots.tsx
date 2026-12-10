@@ -47,6 +47,11 @@ export function PlanDots() {
 	// 进行中的项：busy 时第一个未收尾的项；会话空闲时不猜。
 	const runningIndex = busy ? plan.items.findIndex((item) => item.status === 'pending') : -1;
 
+	// 计划换了一份（切会话、或模型建了新计划）项数可能变少，而 focusIndex 是组件
+	// 状态、切会话不重挂：停在末尾之外时整条胶囊会一个 tab stop 都没有（键盘进不来）。
+	// 夹到有效范围里，不额外写回 state——下次方向键会把它纠正。
+	const activeIndex = Math.min(focusIndex, plan.items.length - 1);
+
 	const showTip = (event: MouseEvent<HTMLElement> | FocusEvent<HTMLElement>, title: string, status: string) => {
 		const rect = event.currentTarget.getBoundingClientRect();
 		setTip({ title, status, anchor: rect.left + rect.width / 2, top: rect.bottom + 8 });
@@ -85,7 +90,7 @@ export function PlanDots() {
 							}}
 							// 只是状态标记：不是按钮（没有点击行为），但保留键盘可达性让浮层能被唤出。
 							role="img"
-							tabIndex={index === focusIndex ? 0 : -1}
+							tabIndex={index === activeIndex ? 0 : -1}
 							className={`plan-dot ${status}`}
 							aria-label={`${index + 1} / ${plan.items.length}. ${item.title}（${label}）`}
 							onMouseEnter={(event) => showTip(event, item.title, label)}
