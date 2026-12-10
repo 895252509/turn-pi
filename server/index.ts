@@ -125,7 +125,7 @@ import {
 	saveAgent,
 	toolRegistry,
 } from './agents.ts';
-import { BUILTIN_SECTION_NAMES } from './agent-spec.ts';
+import { BUILTIN_SECTION_NAMES } from './agent/spec.ts';
 import {
 	deleteSharedSection,
 	initSharedSections,

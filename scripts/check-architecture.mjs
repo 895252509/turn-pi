@@ -66,7 +66,7 @@ function lineOf(text, index) {
 
 // ── R1：L0 叶子不得 import 任何其它 server 模块 ─────────────────────────────
 {
-	const leaves = ['paths.ts', 'model-runtime.ts', 'agent-defaults.ts', 'agent-types.ts'];
+	const leaves = ['paths.ts', 'model-runtime.ts', 'agent-defaults.ts', 'agent/types.ts'];
 	for (const name of leaves) {
 		const file = join(serverDir, name);
 		const text = source.get(file);

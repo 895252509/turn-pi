@@ -8,7 +8,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { AGENT_DIR, TOOLS_CACHE_FILE } from './paths.ts';
-import type { AgentToolInfo } from './agent-types.ts';
+import type { AgentToolInfo } from './agent/types.ts';
 import { MCP_ENABLED, readMcpFile } from './mcp.ts';
 import { createSessionLoader } from './session-config.ts';
 import { createCustomTools } from './custom-tools.ts';

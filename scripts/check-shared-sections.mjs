@@ -39,7 +39,7 @@ writeFileSync(
 );
 
 const shared = await import(join(root, 'server/shared-sections.ts'));
-const { SECTIONS } = await import(join(root, 'server/agent-spec.ts'));
+const { SECTIONS } = await import(join(root, 'server/agent/spec.ts'));
 
 const failures = [];
 let passed = 0;

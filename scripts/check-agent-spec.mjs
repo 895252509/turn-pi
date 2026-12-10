@@ -45,7 +45,7 @@ const {
 	createSpecSectionsApplier,
 	specFingerprint,
 	SESSION_FACT_SECTIONS,
-} = await import(join(root, 'server/agent-spec.ts'));
+} = await import(join(root, 'server/agent/spec.ts'));
 const { TOOLS } = await import(join(root, 'server/agent-defaults.ts'));
 
 const failures = [];

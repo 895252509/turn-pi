@@ -19,8 +19,8 @@ import {
 	specFingerprint,
 	specLoaderOptions,
 	specSections,
-} from './agent-spec.ts';
-import type { AgentCardSpec } from './agent-types.ts';
+} from './agent/spec.ts';
+import type { AgentCardSpec } from './agent/types.ts';
 import { createSessionLoader, type CodemodeMode } from './session-config.ts';
 import { createCustomTools, type CustomToolHost } from './custom-tools.ts';
 import { resolveCapabilities, type CapabilityFacts, type CapabilityResult } from './capabilities.ts';

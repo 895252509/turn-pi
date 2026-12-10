@@ -17,7 +17,7 @@ import {
 	PINNED_CUSTOM_TOOLS,
 	resolveAgentSpec,
 	specSections,
-} from '../agent-spec.ts';
+} from '../agent/spec.ts';
 import { appendToolAudit } from '../tool-audit.ts';
 import type { CodemodeMode } from '../session-config.ts';
 import { MCP_ENABLED, readMcpFile, reportMcpFileState } from '../mcp.ts';
@@ -71,10 +71,10 @@ import { worktreeSections } from '../worktree-guidance.ts';
 import { AGENT_DIR, ARCHIVE_DIR, FAVORITES_DIR, SESSION_DIR } from '../paths.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from '../agent-defaults.ts';
 import { getRuntime, listModels, type ModelInfo } from '../model-runtime.ts';
-import { cardById, environmentCard } from '../agent-cards.ts';
+import { cardById, environmentCard } from '../agent/cards.ts';
 import { createAssemblySession, resolveAssembly } from '../agent-assembly.ts';
 import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from '../tool-discovery.ts';
-import type { AgentCardSpec } from '../agent-types.ts';
+import type { AgentCardSpec } from '../agent/types.ts';
 import type {
 	ChatEvents,
 	LiveState,

@@ -105,7 +105,7 @@ check(table.worktree.includes(wt.path), '段应带真实检出路径');
 check(!('addendum' in table), '段不该走 appendSystemPrompt');
 
 // 段是冻结表：同一份表写回两轮，options 逐字节相同（diff 为 undefined = 零缓存代价）
-const specModule = await import(join(serverDir, 'agent-spec.ts'));
+const specModule = await import(join(serverDir, 'agent/spec.ts'));
 const written = [];
 const pi = {
 	on: (name, handler) => {

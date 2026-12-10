@@ -10,19 +10,19 @@
 import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
-import { AGENTS_DIR, MAIN_AGENT_DIR } from './paths.ts';
-import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from './agent-defaults.ts';
-import { ENV_AGENT_ID, type AgentCard, type AgentKind, type CardMetaPatch } from './agent-types.ts';
-import { DEFAULT_CUSTOM_TOOLS, SECTION_NAME_RE } from './agent-spec.ts';
+import { AGENTS_DIR, MAIN_AGENT_DIR } from '../paths.ts';
+import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from '../agent-defaults.ts';
+import { ENV_AGENT_ID, type AgentCard, type AgentKind, type CardMetaPatch } from './types.ts';
+import { DEFAULT_CUSTOM_TOOLS, SECTION_NAME_RE } from './spec.ts';
 import {
 	deleteSharedSection,
 	isSharedSectionName,
 	saveSharedSection,
 	type SharedSection,
-} from './shared-sections.ts';
-import { readMcpFile } from './mcp.ts';
-import { toolRegistry } from './tool-discovery.ts';
-import { getRuntime } from './model-runtime.ts';
+} from '../shared-sections.ts';
+import { readMcpFile } from '../mcp.ts';
+import { toolRegistry } from '../tool-discovery.ts';
+import { getRuntime } from '../model-runtime.ts';
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 

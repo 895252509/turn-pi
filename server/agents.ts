@@ -11,26 +11,26 @@ import { createHash } from 'node:crypto';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { AGENT_DIR } from './paths.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER } from './agent-defaults.ts';
-import type { AgentCard, AgentCardSpec, AgentToolInfo, AgentPreview, PreviewFacts } from './agent-types.ts';
-import { ENV_AGENT_ID } from './agent-types.ts';
+import type { AgentCard, AgentCardSpec, AgentToolInfo, AgentPreview, PreviewFacts } from './agent/types.ts';
+import { ENV_AGENT_ID } from './agent/types.ts';
 import {
 	SECTIONS,
 	resolveAgentSpec,
 	specSections,
-} from './agent-spec.ts';
+} from './agent/spec.ts';
 import { availableSkills } from './skill-blocks.ts';
 import { loadSkillComposition } from './skills.ts';
 import { getRuntime } from './model-runtime.ts';
 import { cachedToolSpecs } from './tool-discovery.ts';
 import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
 import { taskPrompt } from './hub/prompts.ts';
-import { asString, asStringList, asTextMap } from './agent-cards.ts';
+import { asString, asStringList, asTextMap } from './agent/cards.ts';
 
 export { availableSkills };
-export * from './agent-cards.ts';
+export * from './agent/cards.ts';
 export * from './tool-discovery.ts';
-export type { AgentCard, AgentCardSpec, AgentKind, AgentPreview, AgentToolInfo, PreviewFacts } from './agent-types.ts';
-export { ENV_AGENT_ID } from './agent-types.ts';
+export type { AgentCard, AgentCardSpec, AgentKind, AgentPreview, AgentToolInfo, PreviewFacts } from './agent/types.ts';
+export { ENV_AGENT_ID } from './agent/types.ts';
 export { AGENTS_DIR } from './paths.ts';
 export { PINNED_TOOLS } from './agent-defaults.ts';
 

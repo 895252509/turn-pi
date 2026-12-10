@@ -40,7 +40,7 @@ const {
 const { TOOLS } = await import(join(root, 'server/agent-defaults.ts'));
 const { PINNED_TOOLS } = await import(join(root, 'server/agents.ts'));
 const { CUSTOM_TOOLS, DEFAULT_CUSTOM_TOOLS, PINNED_CUSTOM_TOOLS } = await import(
-	join(root, 'server/agent-spec.ts')
+	join(root, 'server/agent/spec.ts')
 );
 const { WRITE_TOOLS } = await import(join(root, 'server/workspaces.ts'));
 

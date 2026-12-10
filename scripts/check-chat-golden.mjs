@@ -52,7 +52,7 @@ const dir = sandbox();
 const { fauxAssistantMessage, fauxProvider } = await import('@earendil-works/pi-ai');
 const { Session } = await import(join(root, 'server/engine/session.ts'));
 const { getRuntime } = await import(join(root, 'server/model-runtime.ts'));
-const cards = await import(join(root, 'server/agent-cards.ts'));
+const cards = await import(join(root, 'server/agent/cards.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
 // 与生产同一套接线：归属 / 收件箱 / 记忆 / 叫醒节流。
