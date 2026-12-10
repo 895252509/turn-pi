@@ -65,7 +65,7 @@ services:
       - ${PI_WORKSPACE_PATH:-./data/workspace}:/workspace
       # 本项目的代码：server 挂进来才能改完即生效（配合 node --watch）
       - ./server:/app/server
-      # 前端构建产物。改前端后先 `npm run build:web`（或 make build-web），刷新即可
+      # 前端构建产物。改前端后先 `npm run build:web:swap`（或 make build-web），刷新即可
       - ./web/dist:/app/web/dist:ro
       # 运行态根：workspaces/skills/凭据/定时任务/运行日志
       - ./runtime:/runtime

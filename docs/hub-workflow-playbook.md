@@ -258,6 +258,40 @@ node scripts/hub-clean.mjs --workspace turn-pi --plan p-xxxx --yes      # 3. 幂
 | 班次已 `done/reported/cancelled` 还发 `hub_send` | `E_TERMINAL` 续不上；cancel 只记账，会话留在根目录 | 要接着干就新开任务；cancelled/failed 的会话靠 `hub-clean` 归档 | `server/hub/spawn.ts:796`、`docs/hub-clean.md:106` |
 | 忘记合并 `server/**` 会让服务重启 | `node --watch-path=./server` 重载，正在跑的合并班次被打断 | 用 `hub_send` 续跑，不要重新 push 或重开 PR | `package.json:27`；`t-mwx1yau-9fba`、`t-mwx1s3op-b728` 标题都标了「会重启」 |
 | 同一条 shell 里 `git push` 完立刻 `git fetch <新分支>` | 偶发 `couldn't find remote ref`（远端 ref 尚未进本地缓存），整条命令连退出码一起废 | 分开两条命令，或 `git fetch --prune origin <branch>` | 保险写法：本轮 `/tmp` 裸库最小复现（push 后立即 fetch）exit=0，没能复现——按分开跑做，别赌它一定失败 |
+| 合并后先 `rm -rf web/dist` 再 `npm run build:web` | 构建那几十秒里服务用空 `web/dist` 对外服务，页面只显示 `{"error":"not found"}`（用户报的真故障） | **不许 `rm -rf web/dist` 再 build**：要清靠 vite 自己的 `emptyOutDir`；要发布走 `npm run build:web:swap`（原地换入，见 §4.1） | `docs/hub-known-issues.md` K30；`scripts/build-web-swap.mjs` |
+
+### 4.1 前端发布：原地换入，不许先 `rm -rf web/dist`，也不许换掉目录本身
+
+合并 `web/src` 之后重建产物是必须的（`web/dist` 不进 git，见 P11 / K30），但**姿势只有一种**：
+
+```bash
+# 在 base（不是 worktree）里，且只用这一条
+npm run build:web:swap
+```
+
+- **不许 `rm -rf web/dist` 再 `npm run build:web`**。要清空就交给 vite 自己的 `emptyOutDir: true`
+  （`web/vite.config.ts:22` 本来就有）：先删等于把「没有产物」的窗口从「vite 清空那一瞬间」拉长到「整个构建时长」。
+- **不许 rename / 删掉整个 `web/dist` 目录**（第一版修法 `dist → dist.old`、`dist.next → dist`、删 `dist.old`
+  已被审核打回）。线上形态是 `-v <宿主>/web/dist:/app/web/dist:ro`（`docker-compose.yml:69`，
+  `mountinfo` 里 `/workspace/turn-pi/web/dist /app/web/dist ro`）：**容器按 inode 记住挂载目标**，不是每次按路径重查。
+  宿主把 `dist` rename 走 → 容器还是旧 inode；再删掉 `dist.old` → 旧 inode 被 unlink，容器里的
+  `/app/web/dist` 变成**空目录**，站点停在兜底页上，直到重启容器才重新解析挂载。
+  这条在 docker 里可复现（`scripts/check-static-serve.mjs` 的 A9 就是这个构造用例）。
+- **要发布就走原地换入** `npm run build:web:swap`（`scripts/build-web-swap.mjs`）：先构建到**挂载点之外**的
+  `web/dist.next`；成功后把内容**逐个文件 rename 进 `web/dist` 目录内部**，顺序固定为
+  **① 先加新（assets 等）→ ② 再换 `index.html` → ③ 最后删这次构建没有的旧文件**，
+  `dist` 目录本身自始至终不动（inode 不变）。构建失败（或退出 0 但没 `index.html`）时
+  **旧 `dist` 一个字节都不动**、连目录都不建、退非 0。
+- `npm run build:web` 的语义没动（CI / `check:web` 还在用），但**它不是发布入口**；`make build-web` 已改指
+  `build:web:swap`，线上发布只有这一条路。`web/dist.next` 已进 `.gitignore`。
+
+为什么顺序不能换：任何时刻 `web/dist/index.html` 引用的资源都必须在盘上。先加新资源 → 旧 index 仍指向旧资源
+（旧资源还没删）；换 index 之后 → 新 index 指向的资源**已经**全在；最后删旧。反过来「先换 index」就会有一瞬间
+「新入口 + 缺资源」，浏览器直接白屏。中断了也不要紧：停在 ③ 之前只留下「新 + 旧」的超集，重跑一次就收敛。
+
+成因一句话（「窗口」到底是谁拉长的）：`node --watch` 的重启是**瞬时**的，空 dist 的窗口完全取决于构建怎么排——
+你 `rm -rf` 一次，窗口就从「vite 清空的一瞬间」变成「整个构建时长」，这期间每个刷新都只能拿到 `{"error":"not found"}`。
+配套的纵深防御在 `server/index.ts`：整份产物缺失时非 API 路径回 **503 + 可读中文页**（不是 404 JSON），`/api/` 仍是 JSON 404。
 
 ## 5. 三层状态模型的使用纪律
 
