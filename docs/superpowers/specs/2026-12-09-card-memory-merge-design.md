@@ -325,17 +325,29 @@ job（建议每 6 小时）
    一整个班次的 token（实测单班次 0.3M–5M），默认开着 = 静默烧钱。门槛两数确实做成了
    `JobField`（`minPackages` 默认 3、`maxAgeHours` 默认 24，页面可调，§9.1 已拍板）；
    手动跑一次走 scheduler 现成的 `runJob`（页面「立即运行」），没有新造入口。
-2. **`.inflight` 写在 spawn 之后**：§5.4 说「起会话后立刻写」——实际顺序是
-   `await spawn → 拿到 taskId → 写 incoming/.inflight`。spawn 抛错 = 没有标记、`incoming/` 原样，
-   下一跳干净重跑（工单断言 ⑥）。防重复起靠 scheduler 的单飞 + 标记，窗口只有「spawn 已返回、
-   标记未落盘」那一小段，进程内不存在第二个 tick。
-3. **`done/` 的年龄只认 `meta.json` 的 `deliveredAt`**（§6.4 原文），认不出就不删。代价：
-   `deliveredAt` 是**归档**时刻不是**搬进 done/** 的时刻，归档很久后才整合的包一进 `done/`
-   就可能被清，回捞窗口偏短。要修的话修法是「搬进 done/ 时记一个时刻」，不是回头看 mtime。
+2. **起会话的三步（返修后，审核 `t-mxirvie6-104a` 实测 p1/p2 后改）**：
+   ① 先抢 **O_EXCL 并发锁** `runtime/jobs/memory-integration.lock`（`writeFile(..., {flag:'wx'})`，
+   跨进程有效；抢不到 = 有另一跳/另一进程在做，这一跳不起；残锁超 TTL 偷走）——
+   挡住「并发两跳给同一张卡起 2 个」（断言 ⑬）；
+   ② spawn 与认领确认是**两个独立的 try**：spawn 抛错 = 放锁、`incoming/` 原样，下一跳干净重跑
+   （断言 ⑥）；spawn 成功但 `.inflight` 写失败 = **立即结束这一跳**、结果带已起的 taskId、
+   另写 runtime 兜底标记 `runtime/jobs/memory-integration-claim.json`（下一跳靠它知道
+   「有整合在跑却没认领」，断言 ⑫）；
+   ③ 认领标记带 **TTL**：`at` 超过 `claimTtlHours`（job 字段，默认 = 间隔 × 2 = 12h）且任务
+   非终态 → warn 并按死处理（防一个卡死/长期排队的任务永久停摆全局，断言 ⑭）。
+   另：`readInflight` 区分 `ENOENT`（确实没有）与其它读错/坏形状（安全侧：当作有认领，
+   不清不起 + warn，断言 ⑤c）。
+3. **`done/` 的年龄优先认 `meta.json` 的 `integratedAt`**（搬进 done/ 的时刻，由
+   `markIncomingIntegrated` 在整合任务搬完后写，任务书 ④ 已带命令），没有才回退
+   `deliveredAt`（归档时刻），都认不出就不删（断言 ⑪c）—— 修掉了初版「归档很久后才
+   整合的包一进 done/ 就可能被真删、回捞窗口≈0」的已知差异。
 4. **`hub_memory` 工具加了 `reason` / `note` 两个可选参数**：整合会话靠它落
-   `reason='integration'` 的版本（S3b 的「整合」徽章）。防冒领：`reason='integration'` 只认
-   标题以「记忆整合」开头的任务（scheduler 起的），其它会话一律按 `manual` 拒绝。
-5. **整合任务的 caller 是系统身份**：`sessionId: 'memory-integration'`（没有派活者会话），
+   `reason='integration'` 的版本（S3b 的「整合」徽章）。防冒领（返修后收紧）：
+   `reason='integration'` 只认 **`task.parent.sessionId === 'memory-integration'`** 的任务 ——
+   不认标题前缀（标题是任务自己起的，任何会话 hub_spawn 都能带一样的前缀，旧版防冒领
+   形同虚设；`parent.sessionId` 只有平台侧 spawn 能写）。断言 ⑧b 同时钉「冒领标题」反证。
+5. **整合任务的 caller 是系统身份**：`sessionId: 'memory-integration'`（常量
+   `MEMORY_INTEGRATION_CALLER_SESSION`，没有派活者会话；它同时是第 4 条徽章守卫的认据），
    `queue: true`（门槛已判过空闲，排队只是竞态的兼容，排上队也算认领）。
 6. **防递归不靠约定靠断言**：整合任务的 agent 是父卡自己，而 `finalizeForkCard` 对
    `ephemeral !== true` 当场 `kept('not-ephemeral')`、**不调** `deliverIncomingMemory` ——
@@ -343,6 +355,11 @@ job（建议每 6 小时）
 7. **`agent/cards.ts` 在整合模块里只能动态 import**：静态 import 会接出环
    `tools → custom-tools → hub-tools → memory-integration → cards → tool-discovery → tools`
    （strip-types 下当场 TDZ 炸，`check-tools` 红）。
+8. **`.inflight.tmp` 残留**：初版 tmp 名多拼了一个点（`..inflight.tmp-*`）且从不清理；
+   返修后 tmp 名为 `.inflight.tmp-*`，每跳对账时顺手清掉年龄 > TTL 的残留。
+
+返修来源：独立审核 `t-mxirvie6-104a` 在部署前实测复现三条花钱侧缺陷（p1 同跳 2 起、
+p2 并发两跳起 2 个、p4c 坏标记照起）+ 一条停摆风险（无 TTL），逐条对应上面的 2/3/4/8。
 
 ## 8. 与姊妹篇的边界
 

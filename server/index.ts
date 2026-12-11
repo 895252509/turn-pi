@@ -95,6 +95,7 @@ import {
 	buildIntegrationGoal,
 	createMemoryIntegrationJob,
 	integrationIncomingDir,
+	MEMORY_INTEGRATION_CALLER_SESSION,
 	MEMORY_INTEGRATION_TITLE_PREFIX,
 } from './hub/memory-integration.ts';
 import { runClosing } from './hub/closing.ts';
@@ -2025,7 +2026,8 @@ registerJob(
 					queue: true,
 				},
 				// 系统起的任务没有「派活者会话」：caller 用固定 sessionId，收尾叫醒找不到它也只是静默跳过。
-				{ sessionId: 'memory-integration', taskId: null, workspaceId: null, agent: null, domain: null },
+				// 这个 sessionId 同时是 hub_memory reason='integration' 徽章守卫的认据（只有平台侧 spawn 能写）。
+				{ sessionId: MEMORY_INTEGRATION_CALLER_SESSION, taskId: null, workspaceId: null, agent: null, domain: null },
 			);
 			return { taskId: result.taskId };
 		},

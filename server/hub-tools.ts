@@ -17,7 +17,7 @@ import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
-import { MEMORY_INTEGRATION_TITLE_PREFIX } from './hub/memory-integration.ts';
+import { MEMORY_INTEGRATION_CALLER_SESSION } from './hub/memory-integration.ts';
 import { isStoppedStatus } from './hub/plan-derive.ts';
 import { blockedStepHints, hintFactOf } from './hub/plan-hints.ts';
 import { closePlan, createPlan, getPlan, listPlans, planTaskFacts, updatePlan } from './hub/plan-store.ts';
@@ -1417,15 +1417,16 @@ export function createHubTools(host: HubToolHost) {
 			if (params?.op === 'write') {
 				// 版本树要记「谁改的」：index 的 `by` 不进正文（正文有 4096 硬上限），
 				// 但没它就分不出这一版是模型自己写的还是整合会话改的。
-				// `reason='integration'` 会在 Agent 页显示成「整合」徽章（S3b）：只认整合任务
-				// （scheduler 起的、标题带 `MEMORY_INTEGRATION_TITLE_PREFIX` 的那个）发起的写，
-				// 不让随便一个会话冒领徽章。
+				// `reason='integration'` 会在 Agent 页显示成「整合」徽章（S3b）：只认系统起的
+				// 整合任务（派活会话 = `MEMORY_INTEGRATION_CALLER_SESSION`）。**不认标题前缀**：
+				// 标题是任务自己起的，任何会话 hub_spawn 时都能带一样的标题 —— 认标题 = 防冒领
+				// 形同虚设；`parent.sessionId` 只有平台侧 spawn 能写，才挡得住冒领。
 				const reason = params?.reason === 'integration' ? 'integration' : 'manual';
 				const taskId = host.taskId ?? null;
 				if (reason === 'integration') {
 					const bound = taskId ? await getTask(taskId) : undefined;
-					if (!bound || !(bound.title ?? '').startsWith(MEMORY_INTEGRATION_TITLE_PREFIX)) {
-						throw new Error('reason="integration" 只能在「记忆整合」任务里用（由 scheduler 起、标题带前缀的那个）；普通写用默认 manual');
+					if (!bound || bound.parent?.sessionId !== MEMORY_INTEGRATION_CALLER_SESSION) {
+						throw new Error(`reason="integration" 只能在系统起的「记忆整合」任务里用（派活会话 = ${MEMORY_INTEGRATION_CALLER_SESSION}）；普通写用默认 manual`);
 					}
 				}
 				const note = typeof params?.note === 'string' && params.note.trim() ? params.note.trim().slice(0, 200) : null;
