@@ -1,6 +1,9 @@
 # 设计：临时卡收尾的可靠合并 + 有条件删除
 
-> 2026-12-09。**未实施** —— 本文是设计稿，`server/` 下一行代码都还没改。
+> 2026-12-09。**已实施（任务 0–4，2026-12-11）** —— 落地记录与两处偏差见
+> [`../plans/2026-12-09-fork-merge-teardown-phase1.md`](../plans/2026-12-09-fork-merge-teardown-phase1.md)；
+> 现状口径看 [`docs/hub-card-fork-merge.md`](../../hub-card-fork-merge.md) §0。
+> 下面的正文保留设计时的原样（含「未实施」时期的行号与判据），别拿它当现状读。
 >
 > 上游设计：[`docs/hub-card-fork-merge.md`](../../hub-card-fork-merge.md)（A+B 已落地，12/12 绿）、
 > [`docs/hub-card-autofork.md`](../../hub-card-autofork.md)（自动 fork，未实施）。

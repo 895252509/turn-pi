@@ -25,8 +25,9 @@
  *  ⑭ 同卡两个任务先后 / 并发收尾（泄漏 ②）：父卡 journal **同时含 T1 和 T2 两条**，谁都不吞；
  *  ⑱ 单条写不进父卡（命中 `SECRET_RE`）→ 其它条照搬、整卡标「没搬完」、卡不丢（D6 前半）。
  *
- *  ⚠️ 编号冲突：`docs/hub-card-autofork.md` §8 预订的 ⑬–⑳ 用的是同一个脚本、已经被本文占走，
- *  那套要顺延到 ㉑ 起。顺延是文档那一单（任务 4）的事，**本单只在这里留注释，不改那份文档**。
+ *  ⚠️ 编号冲突：`docs/hub-card-autofork.md` §8 预订的 ⑬–⑳ 用的是同一批编号、已经被设计稿 §5 占走
+ *  （占 ⑬–㉒：⑬⑭⑱ 在本脚本，⑮⑯⑰⑲⑳㉑㉒ 在 `check-hub-card-lifecycle.mjs`），那套要顺延到 ㉓ 起。
+ *  顺延说明已写进 `docs/hub-card-autofork.md` §8（只改编号说明，没改它的内容）。
  *
  * 用**真的** `agent-cards.ts` / `memory.ts`（`PI_RUNTIME_DIR` 指临时目录，卡与记忆都真落盘），
  * 只有会话注册表与工作区是假的：合并的「父卡正文不变」必须按真实文件字节核，假 deps 测不出来。
@@ -312,14 +313,14 @@ await ok('⑤ 存活临时卡上限 5：第 6 张 → E_AGENT_FORK_LIMIT，报�
 
 /* ------------------------------ ⑥ done 收尾合并 ------------------------------ */
 
-await ok('⑥ done 收尾：卡 journal 有交卷条目 → 收尾把它搬进父卡，父卡正文不变、卡字段不碰', async () => {
+await ok('⑥ done 收尾：卡 journal 有交卷条目 → 对账把它搬进父卡，父卡正文不变', async () => {
 	const task = await taskStore.getTask(forkA.taskId);
 	await taskStore.transition(task.id, 'reported', {
 		result: { outcome: 'done', did: '改了 hub.md 的 fork 段', how: '只动那一段', pitfalls: [], tools: ['read', 'edit'], evidence: [] },
 	});
-	const before = cardLifecycle(await cardOf('agent-docs-fix'));
-	// 走真的收尾流水线（memoryStep → transition done → 搬家）：口径变了，但「done 收尾会把经验送到
+	// 走真的收尾流水线（memoryStep → transition done → 对账）：口径变了，但「done 收尾会把经验送到
 	// 父卡」这条性质没变，所以断言仍然走真实路径，不直接调函数。
+	// 注：这条路径上还会跑 `finalizeForkCard`（卡字段归它），「搬家不碰卡字段」那条由 ⑦ 钉。
 	const done = await hubClosing.runClosing(task.id, { steps: [hubClosing.memoryStep] });
 	assert.equal(done.status, 'done', '夹具：收尾要真的走到 done');
 
@@ -334,18 +335,17 @@ await ok('⑥ done 收尾：卡 journal 有交卷条目 → 收尾把它搬进�
 	assert.equal(merged[0].agent, 'agent-parent', '记忆落在父卡');
 	// 只 append、不改父卡正文：md5 必须和合并前一模一样。
 	assert.equal(md5('agent-parent'), parentCardMd5, '父卡 CARD.md 不许变（只 append 记忆，不改正文）');
-	// D12：搬家不碰卡字段 —— `retired` / `mergedAt` 归 `finalizeForkCard`（下一单）。
-	assert.deepEqual(cardLifecycle(await cardOf('agent-docs-fix')), before, '搬家不许写 mergedAt / mergedInto / retired（D12）');
-	console.log(`     父卡 CARD.md md5 ${parentCardMd5}（搬家前后一致）；父卡 journal 新增 ${merged.length} 条：`);
+	console.log(`     父卡 CARD.md md5 ${parentCardMd5}（对账前后一致）；父卡 journal 新增 ${merged.length} 条：`);
 	console.log(`     ${merged[0].did.split('\n')[0]}`);
 });
 
 /* ------------------------------ ⑦ 幂等 ------------------------------ */
 
-await ok('⑦ 幂等：重放是 no-op（memoryStep 再跑、搬家再跑两遍，父卡连内容都不变）', async () => {
+await ok('⑦ 幂等 + D12：重放是 no-op，而且搬家一个卡字段都不碰', async () => {
 	const task = await taskStore.getTask(forkA.taskId);
 	const parentBefore = await entriesOf('agent-parent', forkA.taskId);
 	const ownBefore = await journalOf('agent-docs-fix');
+	const cardBefore = cardLifecycle(await cardOf('agent-docs-fix'));
 	assert.equal(parentBefore.length, 1, '夹具：⑥ 已经搬过一条');
 	// 级联取消 / 重启对账会从别的路径再走一遍：搬家必须能重放。
 	await hubClosing.memoryStep.run({ task, step: 'memory', data: {}, setData: async () => {} });
@@ -357,7 +357,9 @@ await ok('⑦ 幂等：重放是 no-op（memoryStep 再跑、搬家再跑两遍�
 	const parentAfter = await entriesOf('agent-parent', forkA.taskId);
 	assert.equal(parentAfter.length, parentBefore.length, `重放是 no-op：父卡不多一行，实际 ${parentAfter.length} 条`);
 	assert.deepEqual(parentAfter, parentBefore, '重放连内容都不该变（头 / 文案不许刷新）');
-	console.log(`     重放两次之后：父卡仍是 ${parentAfter.length} 条，字节一致`);
+	// D12：`retired` / `mergedAt` / `mergedInto` 只归 `finalizeForkCard` 写（那边有 ⑯⑰ 钉）。
+	assert.deepEqual(cardLifecycle(await cardOf('agent-docs-fix')), cardBefore, '搬家不许写 mergedAt / mergedInto / retired（D12）');
+	console.log(`     重放两次之后：父卡仍是 ${parentAfter.length} 条，字节一致；卡字段未变`);
 });
 
 /* ------------------------------ ⑧ cancelled + partial ------------------------------ */

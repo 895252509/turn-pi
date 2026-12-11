@@ -57,6 +57,9 @@ export const REGISTRY = {
 	'check-hub-budget-negotiate': {},
 	'check-hub-blocked-hints': { note: 'blocked 计划能否派活（A）+ 读侧出路提示是否真可用（C）' },
 	'check-hub-cancel-cascade': {},
+	'check-hub-card-lifecycle': {
+		note: '临时卡收尾之后去哪（⑮⑯⑰⑲⑳㉑㉒）：siblings 不删 / trashCard 抛错下次对账补上 / 零差异进回收站 / 有差异保留 + pendingConfigMerge / 孤儿只报告不删 / blocked 那条也搬 / frontmatter ⊆ mergeDiff ∪ 生命周期 / MEMORY.md 先送 incoming/',
+	},
 	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
 	'check-hub-decisions': {},
 	'check-hub-decision-clear': {
@@ -64,7 +67,7 @@ export const REGISTRY = {
 	},
 	'check-hub-evidence': {},
 	'check-hub-fork-merge': {
-		note: '临时卡生命周期：fork.from 任意已有卡 / description 必填 / 深度限 1 / 合并回父卡（done+cancelled+partial，幂等，父卡正文不变）/ retired 拦截 / roster 标注 / 存活临时卡上限 5',
+		note: '临时卡生命周期（①–⑭⑱）：fork.from 任意已有卡 / description 必填 / 深度限 1 / 卡级搬家到父卡（done+cancelled+partial，重放是 no-op 且搬家不碰卡字段）/ 没交卷也留条目 / retired 拦截 / roster 标注 / 存活临时卡上限 5。收尾之后去哪见 check-hub-card-lifecycle',
 	},
 	'check-hub-evidence-roots': {},
 	'check-hub-exhausted': {},

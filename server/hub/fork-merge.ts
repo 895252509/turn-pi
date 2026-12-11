@@ -18,12 +18,12 @@
  *    泄漏 ② 的成因 —— 当前任务自己还不是终态时，谁都不合。现在靠**可重放**解决：幂等键是
  *    `(taskId, outcome)`（`memory.ts` 的 `appendMemoryEntry`）→ 重放是 no-op，两个收尾先后跑
  *    也不会谁吞谁。**所以这里不加锁，也不比较收尾时刻**（那是反目标）。
- *  - **不碰卡字段**（D12）：`mergedAt` / `mergedInto` / `retired` 归 `finalizeForkCard`（下一步）。
- *    「记忆搬完、卡没 finalize」的窗口靠重放补，不靠卡上的锚点跳过。
+ *  - **不碰卡字段**（D12）：搬家这一步不写 `mergedAt` / `mergedInto` / `retired`；
+ *    那三个是 `finalizeForkCard` 的事。崩在中间的窗口靠重放补，不靠卡上的锚点跳过。
  */
 import { deps } from './contracts.ts';
 import { appendMemoryEntry, appendUnreportedMemoryEntry, readMemoryEntries } from './memory.ts';
-import { listTasks } from './task-store.ts';
+import { isTerminal, listTasks } from './task-store.ts';
 import type { Task } from './task-store.ts';
 import type { MemoryEntry } from './memory.ts';
 import { activeMsOf } from './timer.ts';
@@ -135,5 +135,151 @@ export async function recordUnreportedAndMove(task: Task, did: string): Promise<
 			`[hub] 任务 ${task.id} 的收尾条目没写进 ${task.agent} 的 journal：${errorText(error)}\n`,
 		);
 	}
-	return moveCardMemory(task.agent);
+	return reconcileForkCards(task.agent);
+}
+
+/* --------------------------- finalize：这张卡去哪（D4 / D12 / D13） --------------------------- */
+
+export interface FinalizeResult {
+	/** 真的做了收尾动作（进回收站或标了 `retired`）。 */
+	finalized: boolean;
+	reason?:
+		| 'not-ephemeral'
+		| 'no-parent'
+		| 'siblings'
+		| 'no-writer'
+		| 'memory-doc-undelivered'
+		| 'trashed'
+		| 'kept-with-diff'
+		| 'kept';
+	/** 有差异时留下的字段名（给 UI / 日志看）。 */
+	pending?: string[];
+}
+
+/**
+ * 这张临时卡合完之后去哪：零差异 → 进回收站；有差异 → 保留 + 标 `pendingConfigMerge`。
+ *
+ * 与搬家的分工（设计稿 §4.1）：搬家（`moveCardMemory`）每次终态后都做、不 gate 任何东西；
+ * **删除的前置条件是「记忆已搬完」**（D6），所以删除只能在这里、而且只能晚于搬家。
+ * `retired` 也只写在这里（D12）。
+ *
+ * 「只有确证零差异才删」：`configChanges` 没注入 / 抛错 / 返回不了东西 → **一律保留**。
+ * 误删一张卡的成本比多留一张高得多。
+ */
+export async function finalizeForkCard(cardId: string): Promise<FinalizeResult> {
+	const kept = (reason: FinalizeResult['reason'], pending?: string[]): FinalizeResult => ({
+		finalized: false,
+		reason,
+		...(pending ? { pending } : {}),
+	});
+	try {
+		const { readCard, patchCardMeta } = deps();
+		const card = await readCard(cardId);
+		if (!card || card.ephemeral !== true) return kept('not-ephemeral');
+		if (!patchCardMeta) return kept('no-writer');
+		// 还有没落地的任务：那段记忆还在写，等最后一个收尾的人来 finalize。
+		const tasks = await listTasks({ limit: 1000 }).catch(() => [] as Task[]);
+		if (tasks.some((item) => item.agent === cardId && !isTerminal(item))) return kept('siblings');
+		const parentId = card.mergedInto ?? card.forkOf ?? null;
+		if (!parentId) return kept('no-parent');
+
+		// 差异：算不出来就当「有差异」（只有确证零差异才删）。
+		let changes: string[] | null = null;
+		try {
+			changes = (await deps().configChanges?.(cardId)) ?? null;
+		} catch {
+			changes = null;
+		}
+
+		// 有差异：保留 + 标待合字段，②（`mergeApply`）才能把它合回去。
+		if (changes && changes.length) {
+			await patchCardMeta(cardId, { retired: true, mergedInto: parentId, pendingConfigMerge: changes });
+			return { finalized: true, reason: 'kept-with-diff', pending: changes };
+		}
+
+		// 零差异（或算不出来）：先把 `MEMORY.md` 送进父卡 `incoming/`，送不到就不删（D6）。
+		// 注：`configChanges` 算不出来时**不走删除**，所以下面这段只在确证零差异时执行。
+		if (changes === null) {
+			await patchCardMeta(cardId, { retired: true, mergedInto: parentId });
+			return kept('kept');
+		}
+		const delivered = await deps().deliverIncomingMemory?.(cardId).catch(() => ({ delivered: false, reason: 'failed' }));
+		if (!delivered?.delivered) return kept('memory-doc-undelivered');
+		const trashed = await deps().trashCard?.(cardId).catch(() => ({ ok: false, reason: 'failed' }));
+		if (!trashed?.ok) return kept('kept', []);
+		return { finalized: true, reason: 'trashed' };
+	} catch (error) {
+		process.stderr.write(`[hub] 临时卡 ${cardId} 收尾失败：${errorText(error)}\n`);
+		return kept('kept');
+	}
+}
+
+/**
+ * 一张临时卡的全套：先搬记忆，再（没有活任务时）finalize。整体不抛 ——
+ * 三个调用点的既有纪律是「记账失败不阻断」。
+ */
+export async function reconcileForkCards(cardId: string): Promise<MoveCardMemoryResult & { finalize?: FinalizeResult }> {
+	const moved = await moveCardMemory(cardId);
+	if (moved.incomplete) {
+		// 没搬完就不 finalize（D6）：否则一张丢了的经验跟着卡一起进回收站。
+		process.stderr.write(`[hub] 临时卡 ${cardId} 还有记忆没搬完：这轮不 finalize\n`);
+		return { ...moved };
+	}
+	try {
+		return { ...moved, finalize: await finalizeForkCard(cardId) };
+	} catch (error) {
+		process.stderr.write(`[hub] 临时卡 ${cardId} 的对账失败：${errorText(error)}\n`);
+		return { ...moved };
+	}
+}
+
+/* ------------------------------ 启动对账（兜底 ③） ------------------------------ */
+
+/** 一次启动最多对多少张卡：剩下的下次再说（启动路径不该被一批卡拖住）。 */
+export const STARTUP_RECONCILE_LIMIT = 20;
+
+export interface StartupCardReconcileResult {
+	reconciled: string[];
+	/** 超出上限、留给下次启动的。 */
+	deferred: number;
+	orphans: string[];
+	/** 回收站里真删掉的目录名。 */
+	drained: string[];
+}
+
+/**
+ * 启动时的卡层对账（`index.ts` 在 `reconcileTasks` 之后调）：
+ * 孤儿目录只报告不删（D8）、回收站超期的真删（D13）、每张临时卡跑一次 `reconcileForkCards`（上限 20）。
+ *
+ * 参数全部可注入：卡列表与单张对账都能替掉，否则「上限 20」这条只能靠看代码确认。
+ */
+export async function startupCardReconcile(
+	options: {
+		limit?: number;
+		listCards?(): Promise<{ id: string; ephemeral?: boolean }[]>;
+		reconcile?(cardId: string): Promise<unknown>;
+		scanOrphans?(): Promise<string[]>;
+		drainTrash?(): Promise<string[]>;
+	} = {},
+): Promise<StartupCardReconcileResult> {
+	const limit = options.limit ?? STARTUP_RECONCILE_LIMIT;
+	const list = options.listCards ?? (() => deps().listCards() as Promise<{ id: string; ephemeral?: boolean }[]>);
+	const reconcile = options.reconcile ?? ((cardId: string) => reconcileForkCards(cardId));
+	// 卡目录那一层的两个扫描默认从 `agent/cards.ts` 拿（动态 import：离线用例全部注入假的）。
+	const scan = options.scanOrphans ?? (async () => (await import('../agent/cards.ts')).scanOrphanCardDirs());
+	const drain = options.drainTrash ?? (async () => (await import('../agent/cards.ts')).drainTrash());
+	const orphans = await scan();
+	const drained = await drain();
+	const all = (await list()).filter((card) => card.ephemeral === true);
+	const picked = all.slice(0, Math.max(0, limit));
+	const reconciled: string[] = [];
+	for (const card of picked) {
+		try {
+			await reconcile(card.id);
+			reconciled.push(card.id);
+		} catch (error) {
+			process.stderr.write(`[hub] 启动对账 ${card.id} 失败：${errorText(error)}\n`);
+		}
+	}
+	return { reconciled, deferred: Math.max(0, all.length - picked.length), orphans, drained };
 }

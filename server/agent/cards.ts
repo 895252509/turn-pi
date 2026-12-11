@@ -7,8 +7,8 @@
  * 从 agents.ts 拆出来是为了解环：会话恢复需要 `cardById`，而 `agents.ts` 依赖
  * 预览/装配。拆开后 chat → agent-cards，agents → agent-cards，两条边都不回指 chat。
  */
-import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import { AGENTS_DIR, MAIN_AGENT_DIR } from '../paths.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from '../agent-defaults.ts';
@@ -129,6 +129,8 @@ function serializeCard(card: AgentCard): string {
 		`mergedFrom: ${card.mergedFrom ? yamlScalar(card.mergedFrom) : 'null'}`,
 		`mergedPartial: ${card.mergedPartial}`,
 		`retired: ${card.retired}`,
+		// 只在真的有待合字段时写一行（和 `sections` 同一个理由：绝大多数卡没差异）。
+		...(card.pendingConfigMerge?.length ? [`pendingConfigMerge: ${yamlList(card.pendingConfigMerge)}`] : []),
 		'---',
 		'',
 	];
@@ -170,6 +172,10 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		mergedFrom: asString(frontmatter.mergedFrom) || null,
 		mergedPartial: asBool(frontmatter.mergedPartial),
 		retired: asBool(frontmatter.retired),
+		// 可选字段：没这个键就是「没算过差异」，不等于「零差异」。
+		...(asStringList(frontmatter.pendingConfigMerge).length
+			? { pendingConfigMerge: asStringList(frontmatter.pendingConfigMerge) }
+			: {}),
 		prompt: body.trim(),
 		path,
 		writable: kind !== 'base',
@@ -424,6 +430,9 @@ export async function patchCardMeta(id: string, patch: CardMetaPatch): Promise<A
 		...(patch.mergedFrom !== undefined ? { mergedFrom: patch.mergedFrom || null } : {}),
 		...(patch.mergedPartial !== undefined ? { mergedPartial: Boolean(patch.mergedPartial) } : {}),
 		...(patch.retired !== undefined ? { retired: Boolean(patch.retired) } : {}),
+		...(patch.pendingConfigMerge !== undefined
+			? { pendingConfigMerge: patch.pendingConfigMerge?.length ? [...patch.pendingConfigMerge] : undefined }
+			: {}),
 	};
 	await mkdir(card.path.replace(/\/CARD\.md$/, ''), { recursive: true });
 	const tmp = `${card.path}.tmp-${process.pid}-${Date.now()}`;
@@ -529,7 +538,11 @@ export interface MergeChange {
 	to: string;
 }
 
-/** 合并预览：只比配置，不比记忆（岗位记忆还没有存储，别假装能合）。 */
+/**
+ * 合并预览：只比**配置**，不比记忆 —— 记忆走另一条路（卡级搬家：
+ * `hub/fork-merge.ts` 的 `moveCardMemory` 把子卡 journal 搬进父卡 journal）。
+ * 所以这里的 `blocked` 不影响记忆：一张「不能合」的卡，记忆照样搬得回去。
+ */
 export async function mergeDiff(id: string): Promise<{ parent: AgentCard; child: AgentCard; changes: MergeChange[]; blocked?: string }> {
 	const child = await cardById(id);
 	if (!child) throw Object.assign(new Error(`模板不存在：${id}`), { status: 404 });
@@ -633,4 +646,238 @@ export async function mergeApply(id: string, fields?: MergeChange['field'][]): P
 		}
 	}
 	return saveAgent(next);
+}
+
+/* ------------------- 临时卡的回收站与孤儿目录（D5 / D8 / D13） ------------------- */
+
+/** 回收站：`AGENTS_DIR/.trash/<id>-<ts>`。为什么不是直接 `rm`：不可逆，而且崩溃窗口里的卡要能被下一次启动收掉。 */
+export const TRASH_DIR = join(AGENTS_DIR, '.trash');
+
+/** 保留期（天）：卡是 KB 级，回收站本来就是缓冲；跟记忆整合稿的 `incoming/done/` 同参数，少一个旋钮。 */
+export const TRASH_RETENTION_DAYS = 7;
+
+/** 卡目录（`AGENTS_DIR/<id>/`）：`CARD.md` 就在里面，去掉文件名就是目录。 */
+function cardDir(path: string): string {
+	return path.replace(/\/CARD\.md$/, '');
+}
+
+/** 岗位记忆的 journal 路径（与 `hub/memory.ts` 同一个布局；这里只读，不引 hub 那一层）。 */
+function journalFile(agentId: string): string {
+	return join(AGENTS_DIR, agentId, 'memory', 'journal.jsonl');
+}
+
+/**
+ * journal 里的 `(taskId, outcome)` 键集；文件不在 / 坏行一律跳过。
+ * 只用来回答一个问题：这张卡的条目是不是都已经在父卡里了（`trashCard` 的守卫 2）。
+ */
+async function journalKeys(agentId: string): Promise<Set<string> | null> {
+	try {
+		const raw = await readFile(journalFile(agentId), 'utf8');
+		const keys = new Set<string>();
+		for (const line of raw.split('\n')) {
+			if (!line.trim()) continue;
+			try {
+				const entry = JSON.parse(line);
+				if (entry && typeof entry.taskId === 'string' && typeof entry.outcome === 'string') {
+					keys.add(`${entry.taskId}:${entry.outcome}`);
+				}
+			} catch {
+				/* 坏行跳过 */
+			}
+		}
+		return keys;
+	} catch {
+		return null;
+	}
+}
+
+export interface TrashResult {
+	ok: boolean;
+	/** 没删的原因（给 finalize 与 stderr 看，不是错误：不删是安全侧）。 */
+	reason?: 'no-card' | 'not-ephemeral' | 'no-parent' | 'memory-not-moved' | 'memory-doc-undelivered' | 'config-diff' | 'outside-agents-dir' | 'failed';
+	/** 真的进了回收站：目录路径。 */
+	trashed?: string;
+}
+
+/**
+ * 把整张卡目录移进回收站（**只删整个目录**，不删单个文件 —— 删一半就是磁盘孤儿）。
+ *
+ * 四条守卫（设计稿 §4.4；任何一条不过就**不删**，不删是安全侧）：
+ *  1. 卡存在且 `ephemeral === true`（长期岗位永不自动删）；
+ *  2. **记忆已搬完**：卡 journal 里每个 `(taskId, outcome)` 都要在父卡 journal 里有一份（D6）；
+ *  3. `MEMORY.md` 若存在，必须已经送进父卡 `incoming/<id>/`（送不到就不删）；
+ *  4. **确证零差异**：`mergeDiff` 没 `blocked` 且 `changes` 为空 —— 有差异的卡得留给 ② 合回去。
+ * 另加一条机械守卫：路径必须落在 `AGENTS_DIR` 内（防穿越）。
+ *
+ * 为什么守卫写在卡这一层而不是调用方：卡目录是这里的地盘，**删除的前置条件必须由删除的人自己核**。
+ * 放在调用方就只能靠约定，而约定正是「删一半」的成因。
+ */
+export async function trashCard(id: string): Promise<TrashResult> {
+	const no = (reason: TrashResult['reason']): TrashResult => ({ ok: false, reason });
+	try {
+		const card = await cardById(id);
+		if (!card) return no('no-card');
+		if (card.ephemeral !== true) return no('not-ephemeral');
+		const dir = cardDir(card.path);
+		// 守卫：路径必须落在 AGENTS_DIR 内。`cardById` 已经校了 id 字符集，这里防的是符号链接 / 手改过的 path。
+		if (resolve(dir) !== resolve(join(AGENTS_DIR, id)) || !resolve(dir).startsWith(`${resolve(AGENTS_DIR)}${sep}`)) {
+			return no('outside-agents-dir');
+		}
+		const parentId = card.mergedInto || card.forkOf || null;
+		if (!parentId) return no('no-parent');
+		// 守卫 2：记忆已搬完（父卡 journal 里要能找到每一条）。
+		const own = await journalKeys(card.id);
+		const parent = await journalKeys(parentId);
+		if (own && own.size && parent) {
+			for (const key of own) {
+				if (!parent.has(key)) return no('memory-not-moved');
+			}
+		}
+		// 守卫 3：`MEMORY.md` 若存在，必须已经有去处。没这份文件 = 这一条自动通过
+		//（把「读不到」当成「没送到」会把每一张没有 MEMORY.md 的卡都卡在回收站外面）。
+		let doc = '';
+		try {
+			doc = (await readFile(join(dir, 'memory', 'MEMORY.md'), 'utf8')).trim();
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+		}
+		if (doc) {
+			try {
+				await stat(join(AGENTS_DIR, parentId, 'incoming', card.id, 'MEMORY.md'));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+				return no('memory-doc-undelivered');
+			}
+		}
+		// 守卫 4：只有「确证零差异」才删。
+		const diff = await mergeDiff(card.id).catch(() => undefined);
+		if (!diff || diff.blocked || diff.changes.length) return no('config-diff');
+		await mkdir(TRASH_DIR, { recursive: true });
+		const target = join(TRASH_DIR, `${card.id}-${Date.now()}`);
+		await rename(dir, target);
+		return { ok: true, trashed: target };
+	} catch (error) {
+		process.stderr.write(`[agents] 回收临时卡 ${id} 失败：${error instanceof Error ? error.message : String(error)}\n`);
+		return no('failed');
+	}
+}
+
+/**
+ * 回收站里超过保留期的**真删**（启动时调）；其余留着。
+ * 返回真删掉的目录名 —— 报错只写 stderr，不抛（启动路径不能因为回收站失败而不起）。
+ */
+export async function drainTrash(maxAgeDays = TRASH_RETENTION_DAYS): Promise<string[]> {
+	const removed: string[] = [];
+	let names: string[];
+	try {
+		names = await readdir(TRASH_DIR);
+	} catch {
+		return removed;
+	}
+	const maxAgeMs = Math.max(0, maxAgeDays) * 24 * 60 * 60 * 1000;
+	for (const name of names) {
+		const path = join(TRASH_DIR, name);
+		try {
+			const info = await stat(path);
+			if (!info.isDirectory()) continue;
+			if (Date.now() - info.mtimeMs < maxAgeMs) continue;
+			await rm(path, { recursive: true, force: true });
+			removed.push(name);
+		} catch {
+			/* 单个目录失败不影响其余 */
+		}
+	}
+	return removed;
+}
+
+/**
+ * 孤儿卡目录：**有东西但没 `CARD.md`** 的目录（设计稿 §2.3 那五个就是这种）。
+ *
+ * 为什么只报告不删（D8）：误删的代价高于收益 —— `readCards` 扫不到它们、roster 里也看不见，
+ * 人得先看一眼才知道里面是不是还有东西。以 `.` 开头的目录（包括 `.trash`）不算。
+ */
+export async function scanOrphanCardDirs(): Promise<string[]> {
+	let names: string[];
+	try {
+		names = await readdir(AGENTS_DIR);
+	} catch {
+		return [];
+	}
+	const orphans: string[] = [];
+	for (const name of names) {
+		if (name.startsWith('.')) continue;
+		const dir = join(AGENTS_DIR, name);
+		try {
+			const info = await stat(join(dir, 'CARD.md'));
+			if (info.isFile()) continue;
+		} catch {
+			/* 没有 CARD.md：候选孤儿 */
+		}
+		try {
+			const inner = await readdir(dir);
+			if (inner.length) orphans.push(name);
+		} catch {
+			/* 目录读不了（符号链接断了之类）：不是我们能判的 */
+		}
+	}
+	return orphans.sort();
+}
+
+/**
+ * 把这张卡的两份记忆送进父卡的 `incoming/<id>/`（D14 / D15 的自包含证据包）：
+ * `MEMORY.md` + `journal.jsonl` 副本 + `meta.json`。
+ *
+ * 为什么要整包而不是注入摘要：注入摘要有硬上限（最近 6 条 / 6000 字符），靠它读证据会被削；
+ * 而 `incoming/` 就在仓库里，模型用现成的 `read` 就能读，不需要新工具。
+ * 幂等：同一个包重写一遍是同一件事（没有“已经送过”的锚点，送多了也不丢东西）。
+ */
+export async function deliverIncomingMemory(id: string): Promise<{ delivered: boolean; reason?: 'no-card' | 'no-parent' | 'nothing' | 'failed' }> {
+	try {
+		const card = await cardById(id);
+		if (!card) return { delivered: false, reason: 'no-card' };
+		const parentId = card.mergedInto || card.forkOf || null;
+		if (!parentId) return { delivered: false, reason: 'no-parent' };
+		const dir = cardDir(card.path);
+		const dest = join(AGENTS_DIR, parentId, 'incoming', id);
+		let copied = 0;
+		for (const name of ['MEMORY.md', 'journal.jsonl'] as const) {
+			try {
+				const text = await readFile(join(dir, 'memory', name), 'utf8');
+				if (!text.trim()) continue;
+				await mkdir(dest, { recursive: true });
+				await writeFile(join(dest, name), text, 'utf8');
+				copied += 1;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+				/* 没这份文件 */
+			}
+		}
+		if (!copied) return { delivered: true, reason: 'nothing' };
+		await mkdir(dest, { recursive: true });
+		await writeFile(
+			join(dest, 'meta.json'),
+			`${JSON.stringify(
+				{
+					v: 1,
+					cardId: id,
+					parentId,
+					deliveredAt: new Date().toISOString(),
+					forkOf: card.forkOf ?? null,
+					kind: card.kind,
+					forkTaskId: card.forkTaskId ?? null,
+					// 这张卡干过哪几单：整合会话要能回查“这条经验是哪一单留下的”。
+					tasks: (await journalKeys(id) ?? new Set<string>()).size
+						? [...(await journalKeys(id) ?? [])].sort()
+						: [],
+				},
+				null,
+				2,
+			)}\n`,
+			'utf8',
+		);
+		return { delivered: true };
+	} catch (error) {
+		process.stderr.write(`[agents] 送 ${id} 的记忆进父卡 incoming/ 失败：${error instanceof Error ? error.message : String(error)}\n`);
+		return { delivered: false, reason: 'failed' };
+	}
 }

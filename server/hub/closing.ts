@@ -23,7 +23,7 @@ import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
 import { appendMemoryEntry, UNREPORTED_DID } from './memory.ts';
-import { moveCardMemory, recordUnreportedAndMove } from './fork-merge.ts';
+import { reconcileForkCards, recordUnreportedAndMove } from './fork-merge.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, awaitsAcceptance, getTask, inClosing, patchTask, transition } from './task-store.ts';
@@ -667,8 +667,8 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 
 	const done = await transition(task.id, 'done', { waitingOn: null }, undefined, history);
 	emitTask(done, 'done');
-	// 任务已经是终态了，才把这张卡的经验搬去父卡（设计稿 §4.1 的偏序）。搬家可重放、不 gate，
-	// 所以不需要判「是不是最后一个任务」；临时卡以外一律是 no-op。
-	await moveCardMemory(task.agent);
+	// 任务已经是终态了，才对这张卡做对账：先搬记忆，再（没有活任务时）finalize。
+	// 搬家可重放、不 gate；删除的前置条件是「记忆已搬完」，所以只能晚于搬家（D6）。
+	await reconcileForkCards(task.agent);
 	return done;
 }

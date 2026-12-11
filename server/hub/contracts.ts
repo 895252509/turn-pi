@@ -60,6 +60,8 @@ export interface HubCard {
 	mergedFrom?: string | null;
 	mergedPartial?: boolean;
 	retired?: boolean;
+	/** 待合回的字段名（finalize 的「有差异」分支）。 */
+	pendingConfigMerge?: string[] | null;
 }
 
 export interface HubDeps {
@@ -101,6 +103,21 @@ export interface HubDeps {
 	attachTaskSession?(task: Task, chat: HubChat): void;
 	/** 收尾归档：写会话侧的 UI 元数据（hub 不认识 catalog）。 */
 	archiveSession?(sessionId: string): Promise<unknown>;
+	/**
+	 * 子卡相对父卡的**配置**差异字段名（空数组 = 无差异）。注入 `mergeDiff().changes.map(c => c.field)`。
+	 * 没注入 / 抛错 = 「算不出来」→ finalize **一律保留**（只有确证零差异才删）。
+	 */
+	configChanges?(id: string): Promise<string[]>;
+	/**
+	 * 把整张卡目录移进回收站（`runtime/agents/.trash/<id>-<ts>`）。守卫四条在实现里（`agent/cards.ts`）。
+	 * 没注入 → finalize 退回「只标 `retired`、不删」（旧用例里没有临时卡，不该为此改 40 个脚本）。
+	 */
+	trashCard?(id: string): Promise<{ ok: boolean; reason?: string; trashed?: string }>;
+	/**
+	 * 把子卡的 `MEMORY.md` + journal 副本 + `meta.json` 送进父卡 `incoming/<id>/`。
+	 * 删卡的前置条件（D6）：送不到就不删。
+	 */
+	deliverIncomingMemory?(id: string): Promise<{ delivered: boolean; reason?: string }>;
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision' | 'hub_plan', payload: unknown): void;
 }
 

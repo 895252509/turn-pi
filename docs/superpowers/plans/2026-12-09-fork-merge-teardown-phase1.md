@@ -3,7 +3,11 @@
 > 依据：[`../specs/2026-12-09-fork-merge-teardown-design.md`](../specs/2026-12-09-fork-merge-teardown-design.md)（修订 3）
 > 姊妹篇：[`../specs/2026-12-09-card-memory-merge-design.md`](../specs/2026-12-09-card-memory-merge-design.md) —— **不在本计划内**，可独立上线。
 >
-> **状态：未实施。** 每一步都要过闸门；任务 0 是纯机械搬家，单独一个 commit，方便回滚。
+> **状态：任务 0–4 已全部落地**（2026-12-11）。任务 0 单独在 PR #203；
+> **任务 1–4 在同一个分支、同一个 PR（标题带 `(A+B)`）** —— 拆开合会在中间态造成真实故障：
+> 任务 2 之后 `moveCardMemory` 不再写 `retired`（D12），而 `finalizeForkCard` 在任务 3，
+> 单独上线 = 临时卡永不退役 = `maxEphemeral` 的槽被占满 = 第 6 张临时卡直接 `E_AGENT_FORK_LIMIT`。
+> 下面各节的「断言」一栏是当时的验收口径，实际落在哪两个脚本见任务 4。
 
 ---
 
@@ -48,7 +52,7 @@ server/agent-template-loader.ts —— 从不存在，不要造
 
 ---
 
-## 任务 1：写入点补齐（D10）
+## 任务 1：写入点补齐（D10） —— ✅ 已完成（A）
 
 目标：**任何终态都有 journal 条目**。今天是「有 `task.result` 才写」（`closing.ts:85`），
 而「没 result 的终态」正是最该记的（为什么没做成）。
@@ -68,7 +72,7 @@ server/agent-template-loader.ts —— 从不存在，不要造
 
 ---
 
-## 任务 2：`moveCardMemory(cardId)`（卡级搬家）
+## 任务 2：`moveCardMemory(cardId)`（卡级搬家） —— ✅ 已完成（A）
 
 替换 `mergeForkCard(task)`（`hub/fork-merge.ts:54`，**退休**）。
 
@@ -91,7 +95,7 @@ moveCardMemory(cardId)
 
 ---
 
-## 任务 3：`finalizeForkCard` + 回收站 + 启动对账
+## 任务 3：`finalizeForkCard` + 回收站 + 启动对账 —— ✅ 已完成（B）
 
 ### 3.1 `server/agent/cards.ts` 新增
 
@@ -150,7 +154,7 @@ reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时�
 
 ---
 
-## 任务 4：② 的定位落地 + 闸门脚本
+## 任务 4：② 的定位落地 + 闸门脚本 —— ✅ 已完成（B）
 
 ### 4.1 注释与文案（三处过期）
 
@@ -168,9 +172,10 @@ reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时�
 
 ### 4.3 闸门
 
-- 新脚本 `scripts/check-hub-card-lifecycle.mjs`，承载 ⑬–㉑。
+- 新脚本 `scripts/check-hub-card-lifecycle.mjs`：实际承载 **⑮⑯⑰⑲⑳㉑㉒**
+  （⑬⑭⑱ 留在 `check-hub-fork-merge.mjs`，那边管「搬记忆」、这边管「删不删」）。
 - 沿用 `scripts/lib/gate.mjs` 的 `reportGate` 契约（显式 `status` + `exitCode`）。
-- 注册进 `scripts/gate.mjs` 的 REGISTRY + `hub` suite。
+- 注册进 `scripts/gate.mjs` 的 REGISTRY（+ `package.json` 的 `check:hub-card-lifecycle`）。
 - `check-hub-fork-merge.mjs` 里凡是断言 `mergeForkCard` 的条目，跟着改。
 
 ---
@@ -178,12 +183,19 @@ reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时�
 ## 验收
 
 ```bash
-npx tsc --noEmit
-npm run check                                  # 全套闸门，含新脚本
-node scripts/check-hub-card-lifecycle.mjs      # ⑬–㉑ 全绿
-node scripts/check-docs-index.mjs              # 文档索引 5 项
+npm run typecheck                              # web 的 tsc（server 没有 tsconfig）
+node scripts/check-server-undefined.mjs        # server 侧的 TS2304/2552 入口
+node scripts/check-hub-fork-merge.mjs          # ①–⑭⑱：fork 语义 + 卡级搬家（15 项）
+node scripts/check-hub-card-lifecycle.mjs      # ⑮⑯⑰⑲⑳㉑㉒：finalize / 回收站 / 孤儿 / 结构断言（7 项）
+env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR node scripts/gate.mjs --all --json   # 全套闸门，failed 必须为空
+node scripts/check-markdown.mjs && node scripts/check-docs-index.mjs                             # 文档 5 项
 git status --short                             # 干净
 ```
+
+**实际落地时的两处偏差**（与上面的原计划比）：
+1. 断言分布：⑬⑭⑱ 在 `check-hub-fork-merge.mjs`，⑮⑯⑰⑲⑳㉑㉒ 在 `check-hub-card-lifecycle.mjs`；
+2. 那 5 个孤儿目录（`runtime/agents/web-*`）本轮**只报不删** —— 它们是线上运行目录，
+   物理清理由合并阶段先备份再进回收站（D8 的口径本来就是「只报告」）。
 
 **手工验一遍**（最重要的一条）：派一张临时卡 → 跑完 → 看父卡 journal 多了条目 →
 看临时卡进了 `runtime/agents/.trash/` → 重启 → 回收站里的旧卡被真删、孤儿目录被报告。

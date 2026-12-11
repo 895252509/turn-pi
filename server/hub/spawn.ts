@@ -110,6 +110,9 @@ export function agentBusyMessage(agent: string, active: number): string {
 /**
  * 退役卡的派活报文：说清「它把活儿干完了、记忆在哪儿、下一单去哪儿」，不给「重试一下」的错路。
  * `mergedInto` 是父卡 id；老数据只有 `forkOf` 时退一步用它（同一个父卡）。
+ *
+ * 「记忆已经搬回父卡」这句现在由 `finalizeForkCard` 兜底：`retired` 只由它写，而它一定跑在
+ * 搬家之后（`reconcileForkCards` 的偏序），所以看到 `retired` 就可以这么说。
  */
 export function retiredMessage(card: HubCard): string {
 	const parent = card.mergedInto ?? card.forkOf ?? null;
