@@ -587,12 +587,25 @@ await ok('㉑ CARD frontmatter 字段 ⊆ mergeDiff 字段集 ∪ 生命周期�
 
 await ok('㉒ MEMORY.md 先送父卡 incoming/（整包 + meta.json）再删；送不到就不删', async () => {
 	resetStubs();
-	// 送不到就不删（D6）：先造一张带 MEMORY.md 的零差异卡，把投递打失败。
+	// 送不到就不删（D6）：先造一张带 MEMORY.md 的**零差异**卡，把投递打失败。
+	// 「零差异」是必须的：有差异的卡走的是 `kept-with-diff` 分支，压根到不了投递那一步 ——
+	// 那样这一条会因为**别的原因**通过（变异「finalize 不看 delivered」时照样全绿）。
 	const blocked = await forkWithTask('lifecycle-incoming-blocked');
+	await alignWithParent(blocked.card.id);
+	assert.deepEqual((await agentCards.mergeDiff(blocked.card.id)).changes, [], '夹具：零差异，才会走到投递那一步');
 	writeMemoryDoc(blocked.card.id, '临时工自己整理的方法论。\n');
 	stubs.deliver = 'fail';
 	await closeDone(blocked.task);
-	assert.ok(existsSync(cardMd(blocked.card.id)), 'MEMORY.md 送不到就不许删卡');
+	assert.ok(existsSync(cardMd(blocked.card.id)), 'MEMORY.md 送不到就不许删卡（整条流水线）');
+	// 再单独问一次 finalize：要能看到**它是靠哪一条挡住的**。靠 `trashCard` 的守卫兜住不算 ——
+	// 变异「finalize 不看 `delivered`」时卡照样不丢，只有这条断言会红。
+	const blockedResult = await hubForkMerge.finalizeForkCard(blocked.card.id);
+	assert.equal(
+		blockedResult.reason,
+		'memory-doc-undelivered',
+		`送不到要在 finalize 这一层就挡住，实际 ${JSON.stringify(blockedResult)}`,
+	);
+	assert.ok(existsSync(cardMd(blocked.card.id)), '问完第二次也不许删');
 	stubs.deliver = 'real';
 
 	const { card, task } = await forkWithTask('lifecycle-incoming');
