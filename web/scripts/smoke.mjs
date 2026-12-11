@@ -3809,6 +3809,39 @@ const toolsBeforeExpand = $$('.msg.assistant .turn-part.open .tools .tool').leng
 const thinksBeforeExpand = $$('.msg.assistant .turn-part.open .think').length;
 assert(toolsBeforeExpand === 0 && thinksBeforeExpand === 0, '折叠轮次不渲染思考和工具行');
 assert($$('.msg.assistant .body.exec-text').length === 6, '折叠轮次中的过程文字使用淡色');
+
+// ---------- 轮次状态条：收藏旁边多一个「复制这一轮回答」 ----------
+// 只断言性质：每轮一个、就挂在收藏按钮旁边、复制出来的是这一轮的正文。
+assert($$('.turn-stats .msg-copy').length === 6, '每轮状态条都有复制按钮');
+const firstStats = $('.turn-stats');
+const firstStar = firstStats?.querySelector('.turn-star');
+const firstCopy = firstStats?.querySelector('.msg-copy');
+assert(
+	firstStar?.nextElementSibling === firstCopy,
+	'复制按钮就紧挨在收藏按钮旁边（同一行、紧邻兄弟节点）',
+);
+assert(
+	firstStar?.getAttribute('aria-label') === '收藏第 1 轮' &&
+		firstCopy?.getAttribute('aria-label') === '复制第 1 轮的回答',
+	'两个图标按钮的无障碍名各自说清自己是谁',
+);
+const turnClip = [];
+Object.defineProperty(window.navigator, 'clipboard', {
+	value: { writeText: async (value) => { turnClip.push(value); } },
+	configurable: true,
+});
+firstCopy?.click();
+await waitFor('轮次复制给出反馈', () => firstCopy?.classList.contains('copied'));
+// 这一轮 = 用户「历史问题 1」+ 助手正文【答案 1】【补充 1】，中间夹着思考和一次工具调用：
+// 思考词与工具明细不是回答，不得被复制；两段正文按原顺序拼起来。
+assert(
+	turnClip.length === 1 && turnClip[0] === '答案 1\n\n补充 1',
+	`复制的是这一轮可见正文（不含思考/工具），实际 ${JSON.stringify(turnClip[0])}`,
+);
+assert(firstCopy?.querySelector('svg.lucide-check') !== null, '轮次复制成功后图标换成对勾');
+await waitFor('轮次复制的已复制态自动退出', () => !firstCopy?.classList.contains('copied'), 3000);
+assert(!firstCopy?.classList.contains('copied'), '已复制态不一直挂着（和右侧一致）');
+
 $('.history-summary')?.click();
 await waitFor('展开折叠轮次', () => $('.history-summary')?.getAttribute('aria-expanded') === 'true');
 assert($$('.msg.assistant .turn-part.open .tools .tool').length === toolsBeforeExpand + 1, '展开后显示该轮工具行');
@@ -4392,6 +4425,102 @@ assert(fileReferenceBody?.references?.[0]?.root === 'workspace', 'file reference
 assert(fileReferenceBody?.references?.[0]?.path === 'demo.ts', 'file references 带相对路径');
 assert(fileReferenceBody?.references?.[0]?.line === 2, 'file references 带行号');
 assert(fileReferenceBody?.references?.[0]?.symbol === 'value', 'file references 带命中的符号名');
+
+// ---------- 右侧用户消息：markdown 渲染，但复制的仍是原文 ----------
+// 先发单行短句：一条消息只能验一种形状，两种掘进同一轮会把断言成得不清。
+$('#rail-new-chat')?.click();
+await waitFor('短句用例回到新对话', () => $('#input')?.value === '');
+setInputAt('#input', '好');
+$('#composer').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+await waitFor('短句发送', () => $$('.msg.user').length === 1);
+const shortBody = $('.msg.user .user-text');
+assert(shortBody?.textContent === '好', '单行短句原文原样可见（不丢字、不加字）');
+assert(
+	shortBody?.children.length === 1 && shortBody.firstElementChild?.tagName === 'P',
+	'单行短句只包一层 <p>，没多出列表/代码块之类的结构',
+);
+
+// 下面两条看的是样式源文件本身（happy-dom 不做布局，几何量不到）。
+// appCss 在后面的「样式保真」段才声明，这里自己读一份，不能提前引用它。
+const userBubbleCss = readFileSync(`${WEB}/src/styles/app.css`, 'utf8');
+assert(
+	/\.msg\.user \.user-text\s*>\s*\*:last-child\s*\{\s*margin-bottom:\s*0/.test(userBubbleCss),
+	'气泡内末块外边距归零（单行「好」不会凭空多出一行空白）',
+);
+assert(
+	/\.msg\.user \.user-text\s*>\s*\*:first-child\s*\{\s*margin-top:\s*0/.test(userBubbleCss),
+	'气泡内首块外边距归零（同上，不让 <p> 的上边距把气泡撑高）',
+);
+assert(
+	/\.msg\.user \.user-text\s*\{[^}]*white-space:\s*normal/.test(userBubbleCss),
+	'气泡里 white-space 是 normal（否则 md 块间的换行在 pre-wrap 下变成空行）',
+);
+
+// 再发一条真正的主脑风格 md（标题 + 列表 + 围栏 + 加粗 + 链接 + 裸标签）
+$('#rail-new-chat')?.click();
+await waitFor('md 渲染用例回到新对话', () => $('#input')?.value === '');
+const mdSample = [
+	'## 今天的任务',
+	'- 跑一下 smoke',
+	'- 看一眼 gate',
+	'',
+	'```sh',
+	'npm run check:web',
+	'```',
+	'',
+	'重点看 [这一份报告](https://example.com/report) 。',
+	'另见 https://example.com/plain ，句末标点不能丢。',
+	'原文里有 <script>alert(1)</script> 这段字面量。',
+].join('\n');
+const beforeMdSend = chatCalls.length;
+setInputAt('#input', mdSample);
+$('#composer').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+await waitFor('md 用例发送', () => chatCalls.length === beforeMdSend + 1);
+await waitFor('用户气泡按 markdown 渲染', () => $('.msg.user .user-text h2') !== null);
+const userBody = $('.msg.user .user-text');
+assert(userBody?.querySelector('h2')?.textContent === '今天的任务', '标题变成 <h2>（不再是纯文本的 ##）');
+assert(userBody?.querySelectorAll('ul li').length === 2, '列表变成 <ul><li>');
+assert(userBody?.querySelector('pre code')?.textContent === 'npm run check:web', '围栏变成 <pre><code>');
+const mdLink = userBody?.querySelector('a[href="https://example.com/report"]');
+assert(mdLink?.textContent === '这一份报告', 'md 链接变成 <a>，文字是链接文字');
+// 句号在 </a> 外面：链接文字里不能把后面的标点一并吃掉
+assert(
+	text('.msg.user .user-text').includes('这一份报告 。'),
+	'链接后面那个句号没被吸进链接里（留在 </a> 外面）',
+);
+// 裸 URL：现有 renderMarkdown 只认 [文字](url)，不做 autolink（助手侧也一样）。
+// 这里钉住的是「不回归」：裸 URL 原样以文本出现，后面标点不丢，也不会莫名多出一个 <a>。
+assert(
+	text('.msg.user .user-text').includes('https://example.com/plain ，句末标点不能丢。'),
+	'裸 URL 原样保留，后面的逗号与句号不丢',
+);
+assert(
+	userBody?.querySelectorAll('a').length === 1,
+	'只有显式 md 链接变成 <a>（没顺手改渲染器去 autolink 裸 URL）',
+);
+assert(
+	userBody?.querySelector('script') === null && text('.msg.user .user-text').includes('<script>alert(1)</script>'),
+	'尖括号文本被转义成字面量，不会注入 <script>',
+);
+// 复制的必须是原始 md，不是渲染后的 innerText
+const mdClip = [];
+Object.defineProperty(window.navigator, 'clipboard', {
+	value: { writeText: async (value) => { mdClip.push(value); } },
+	configurable: true,
+});
+$('.msg.user .msg-copy')?.click();
+await waitFor('md 用例复制给出反馈', () => $('.msg.user .msg-copy')?.classList.contains('copied'));
+assert(
+	mdClip.length === 1 &&
+		mdClip[0] === chatCalls.at(-1)?.text &&
+		mdClip[0] === mdSample,
+	'渲染成 md 之后，复制出来的仍是原始 markdown 文本（逐字相等）',
+);
+assert(
+	$('.msg.user .user-text')?.innerHTML.includes('<h2>') &&
+		!($('.msg.user .user-text')?.textContent ?? '').includes('## '),
+	'页面上看不到 ## 这种源码痕迹（确真的渲染了，不是恰好文本相等）',
+);
 
 // ---------- 打开归档会话：输入区保持只读 ----------
 if ($('.session-row.archived') === null) $('.archive-toggle')?.click();

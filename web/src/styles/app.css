@@ -477,7 +477,15 @@ body {
 	display: block; max-width: 220px; max-height: 220px;
 	border: 1px solid var(--line); border-radius: 10px; object-fit: cover;
 }
-.msg.user .user-text { white-space: pre-wrap; word-break: break-word; }
+/* 用户气泡里的正文按 markdown 渲染（标题 / 列表 / 代码块 / 链接直接复用下面的 .msg .body 规则）。
+   white-space 必须是 normal：renderMarkdown 用 `out.join('\n')` 拼块，块间那些换行在
+   pre-wrap 下会被当成真空格，气泡里就多出莫名其妙的空行；源码换行已由 <br> 承担。
+   「这是我说的话」的观感靠 .msg.user 的右对齐 + 底色 + 圆角，不靠这段排版。 */
+.msg.user .user-text { white-space: normal; word-break: break-word; }
+/* 首尾块的外边距归零：单行「好」「继续」不该比纯文本时更高，
+   多段时气泡内上下也不留一截多余空白（与 .msg.assistant .body 同口径）。 */
+.msg.user .user-text > *:first-child { margin-top: 0; }
+.msg.user .user-text > *:last-child { margin-bottom: 0; }
 /* 用户气泡下面一行：发送时间 + 复制（时间格式与轮次状态条的完成时间一致） */
 .msg-meta {
 	display: flex; align-items: center; gap: 8px;

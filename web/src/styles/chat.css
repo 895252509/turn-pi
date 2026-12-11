@@ -414,6 +414,11 @@
 	transform: scale(1.06);
 }
 
+/* 轮次状态条上的「复制第 N 轮回答」直接复用 .msg-copy 那套（无边框、hover 提亮、
+   copied 变绿），这里只对齐尺寸：旁边的 fork / star 都是 18px 方盒、图标 14px。 */
+.turn-stats .msg-copy { width: 18px; height: 18px; }
+.turn-stats .msg-copy svg { width: 14px; height: 14px; }
+
 .turn-stats .turn-finished {
 	color: var(--muted);
 	font-size: 11px;
