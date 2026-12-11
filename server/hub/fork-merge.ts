@@ -248,6 +248,8 @@ export interface StartupCardReconcileResult {
 	orphans: string[];
 	/** 回收站里真删掉的目录名。 */
 	drained: string[];
+	/** 各卡 `incoming/done/` 里真删掉的条目（`<卡>/<done>/<子目录>`；超过 7 天的，S3c）。 */
+	drainedIncoming: string[];
 }
 
 /**
@@ -263,6 +265,8 @@ export async function startupCardReconcile(
 		reconcile?(cardId: string): Promise<unknown>;
 		scanOrphans?(): Promise<string[]>;
 		drainTrash?(): Promise<string[]>;
+		/** `incoming/done/` 超期清理（S3c）；默认从 `hub/memory-integration.ts` 动态拿。 */
+		drainIncomingDone?(): Promise<string[]>;
 	} = {},
 ): Promise<StartupCardReconcileResult> {
 	const limit = options.limit ?? STARTUP_RECONCILE_LIMIT;
@@ -271,6 +275,7 @@ export async function startupCardReconcile(
 	// 卡目录那一层的两个扫描默认从 `agent/cards.ts` 拿（动态 import：离线用例全部注入假的）。
 	const scan = options.scanOrphans ?? (async () => (await import('../agent/cards.ts')).scanOrphanCardDirs());
 	const drain = options.drainTrash ?? (async () => (await import('../agent/cards.ts')).drainTrash());
+	const drainIncoming = options.drainIncomingDone ?? (async () => (await import('./memory-integration.ts')).drainIncomingDone());
 	// 三个都包 try：启动路径不能因为「卡这一层出事了」而不起（判据里写的「不抛」连依赖本身抛错也算）。
 	const orphans = await scan().catch((error: unknown) => {
 		process.stderr.write(`[hub] 孤儿卡目录扫描失败：${errorText(error)}\n`);
@@ -278,6 +283,10 @@ export async function startupCardReconcile(
 	});
 	const drained = await drain().catch((error: unknown) => {
 		process.stderr.write(`[hub] 回收站清理失败：${errorText(error)}\n`);
+		return [] as string[];
+	});
+	const drainedIncoming = await drainIncoming().catch((error: unknown) => {
+		process.stderr.write(`[hub] incoming/done 清理失败：${errorText(error)}\n`);
 		return [] as string[];
 	});
 	const all = await list()
@@ -296,5 +305,5 @@ export async function startupCardReconcile(
 			process.stderr.write(`[hub] 启动对账 ${card.id} 失败：${errorText(error)}\n`);
 		}
 	}
-	return { reconciled, deferred: Math.max(0, all.length - picked.length), orphans, drained };
+	return { reconciled, deferred: Math.max(0, all.length - picked.length), orphans, drained, drainedIncoming };
 }

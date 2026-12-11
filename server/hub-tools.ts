@@ -17,6 +17,7 @@ import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
+import { MEMORY_INTEGRATION_TITLE_PREFIX } from './hub/memory-integration.ts';
 import { isStoppedStatus } from './hub/plan-derive.ts';
 import { blockedStepHints, hintFactOf } from './hub/plan-hints.ts';
 import { closePlan, createPlan, getPlan, listPlans, planTaskFacts, updatePlan } from './hub/plan-store.ts';
@@ -731,6 +732,12 @@ const hubMemoryMeta = {
 	parameters: Type.Object({
 		op: Type.Union([Type.Literal('read'), Type.Literal('write')], { description: 'read = show current memory; write = replace MEMORY.md.' }),
 		text: Type.Optional(Type.String({ description: 'Required for write: the full new MEMORY.md body.' })),
+		reason: Type.Optional(
+			Type.Union([Type.Literal('manual'), Type.Literal('integration')], {
+				description: "write only: 'manual' (default), or 'integration' — only allowed inside a 记忆整合 task; shows an 整合 badge in the version tree.",
+			}),
+		),
+		note: Type.Optional(Type.String({ description: "write only: short provenance note for the version record, e.g. '吸收了 3 份：t-a,t-b'." })),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -1410,10 +1417,23 @@ export function createHubTools(host: HubToolHost) {
 			if (params?.op === 'write') {
 				// 版本树要记「谁改的」：index 的 `by` 不进正文（正文有 4096 硬上限），
 				// 但没它就分不出这一版是模型自己写的还是整合会话改的。
+				// `reason='integration'` 会在 Agent 页显示成「整合」徽章（S3b）：只认整合任务
+				// （scheduler 起的、标题带 `MEMORY_INTEGRATION_TITLE_PREFIX` 的那个）发起的写，
+				// 不让随便一个会话冒领徽章。
+				const reason = params?.reason === 'integration' ? 'integration' : 'manual';
+				const taskId = host.taskId ?? null;
+				if (reason === 'integration') {
+					const bound = taskId ? await getTask(taskId) : undefined;
+					if (!bound || !(bound.title ?? '').startsWith(MEMORY_INTEGRATION_TITLE_PREFIX)) {
+						throw new Error('reason="integration" 只能在「记忆整合」任务里用（由 scheduler 起、标题带前缀的那个）；普通写用默认 manual');
+					}
+				}
+				const note = typeof params?.note === 'string' && params.note.trim() ? params.note.trim().slice(0, 200) : null;
 				const result = await writeMemoryDoc(agentId, String(params?.text ?? ''), {
-					reason: 'manual',
+					reason,
 					agent: agentId,
-					taskId: host.taskId ?? null,
+					taskId,
+					...(note ? { note } : {}),
 				});
 				return text(`已写入 MEMORY.md（${result.chars} 字符，版本 ${result.versionId}）。下一个班次生效。`);
 			}

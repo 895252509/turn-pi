@@ -315,6 +315,35 @@ job（建议每 6 小时）
 
 ---
 
+## 7.1 实现记录（S3c，2026-12-11 落地；以代码为准）
+
+整合会话已实施（`server/hub/memory-integration.ts` + `server/index.ts` 接线），回归在
+`scripts/check-hub-memory-integration.mjs`（§7 的 ⑤⑥⑦⑧⑨ 在那边展开成 12 条，编号以工单为准）。
+与本文初稿不同的实现事实：
+
+1. **job 默认关闭**：`createMemoryIntegrationJob` 的 `defaultEnabled: false` —— 一次整合 =
+   一整个班次的 token（实测单班次 0.3M–5M），默认开着 = 静默烧钱。门槛两数确实做成了
+   `JobField`（`minPackages` 默认 3、`maxAgeHours` 默认 24，页面可调，§9.1 已拍板）；
+   手动跑一次走 scheduler 现成的 `runJob`（页面「立即运行」），没有新造入口。
+2. **`.inflight` 写在 spawn 之后**：§5.4 说「起会话后立刻写」——实际顺序是
+   `await spawn → 拿到 taskId → 写 incoming/.inflight`。spawn 抛错 = 没有标记、`incoming/` 原样，
+   下一跳干净重跑（工单断言 ⑥）。防重复起靠 scheduler 的单飞 + 标记，窗口只有「spawn 已返回、
+   标记未落盘」那一小段，进程内不存在第二个 tick。
+3. **`done/` 的年龄只认 `meta.json` 的 `deliveredAt`**（§6.4 原文），认不出就不删。代价：
+   `deliveredAt` 是**归档**时刻不是**搬进 done/** 的时刻，归档很久后才整合的包一进 `done/`
+   就可能被清，回捞窗口偏短。要修的话修法是「搬进 done/ 时记一个时刻」，不是回头看 mtime。
+4. **`hub_memory` 工具加了 `reason` / `note` 两个可选参数**：整合会话靠它落
+   `reason='integration'` 的版本（S3b 的「整合」徽章）。防冒领：`reason='integration'` 只认
+   标题以「记忆整合」开头的任务（scheduler 起的），其它会话一律按 `manual` 拒绝。
+5. **整合任务的 caller 是系统身份**：`sessionId: 'memory-integration'`（没有派活者会话），
+   `queue: true`（门槛已判过空闲，排队只是竞态的兼容，排上队也算认领）。
+6. **防递归不靠约定靠断言**：整合任务的 agent 是父卡自己，而 `finalizeForkCard` 对
+   `ephemeral !== true` 当场 `kept('not-ephemeral')`、**不调** `deliverIncomingMemory` ——
+   断言 ⑨ 同时钉住「reason 对」和「deliver 没被调」，两少一都红。
+7. **`agent/cards.ts` 在整合模块里只能动态 import**：静态 import 会接出环
+   `tools → custom-tools → hub-tools → memory-integration → cards → tool-discovery → tools`
+   （strip-types 下当场 TDZ 炸，`check-tools` 红）。
+
 ## 8. 与姊妹篇的边界
 
 | | 姊妹篇（收尾 + 删除） | 本文（记忆整合） |
