@@ -8,9 +8,11 @@
  * 为什么要它：这个模块的全部价值在「落盘形状 + 动作语义」——一个会话只允许一个
  * 激活待办、项只能标记不能删、完成后锁死、写坏一行 JSONL 不能让整份待办消失。
  * 这些全靠约定，写错一处就是待办静默丢失或状态漂移。
- * 还钉住两个 review 抓出来的真 bug 的回归：
+ * 还钉住四个 review 抓出来的真 bug 的回归：
  *   - `index: null` 曾经被 `Number(null) === 0` 夹到队首（应视为「未传」）；
- *   - 空更新（把项标成它已经是的状态）曾经报 changed 并白 append 一条快照。
+ *   - 空更新（把项标成它已经是的状态）曾经报 changed 并白 append 一条快照；
+ *   - `insert` 夹位置曾经一声不吞（传 index: 99 静默落到末尾，调用方以为插到了中间）；
+ *   - 已关闭的清单被 `read` 原样吐回，上下文压缩后看着像「活还没干完」。
  * 全部纯逻辑 + 临时文件，不需要模型或真会话。
  *
  * 退出码：任何断言失败 → 1。
@@ -99,6 +101,19 @@ await ok('read：没有待办返回空态文案，不改状态', () => {
 	assert.ok(renderTodo(null).includes('还没有待办'));
 });
 
+await ok('read：已关闭的清单要明说「不是进行中的待办」（回归：曾经原样吐回）', () => {
+	const [current] = seeded();
+	const completed = runTodoAction({ action: 'complete' }, current).todo;
+	const closed = runTodoAction({ action: 'read' }, completed);
+	assert.equal(closed.changed, false);
+	assert.ok(closed.text.includes('没有进行中的待办'), closed.text);
+	// 历史清单的内容不能因此消失：还是要能回看。
+	assert.ok(closed.text.includes('抽离 token 校验'), closed.text);
+	// 进行中的清单不能出现这句：否则模型会以为自己手上没活。
+	const active = runTodoAction({ action: 'read' }, current);
+	assert.ok(!active.text.includes('没有进行中的待办'), active.text);
+});
+
 // ---------- insert ----------
 
 await ok('insert：index 插到中间，越界夹到末尾，缺省追加', () => {
@@ -115,6 +130,21 @@ await ok('insert：index null 视为未传（回归：曾经 Number(null)=0 插�
 	const [current] = seeded();
 	const result = runTodoAction({ action: 'insert', items: [{ title: 'X' }], index: null }, current);
 	assert.deepEqual(result.todo.items.map((item) => item.title), ['抽离 token 校验', '补测试', 'X']);
+});
+
+await ok('insert：夹过位置要写进文案（回归：曾经静默 clamp）', () => {
+	const [current] = seeded(); // 2 项
+	const over = runTodoAction({ action: 'insert', items: [{ title: '尾' }], index: 99 }, current);
+	assert.ok(over.text.includes('index 99 超出 0\u20132 的范围'), over.text);
+	assert.ok(over.text.includes('已追加到末尾'), over.text);
+	const under = runTodoAction({ action: 'insert', items: [{ title: '头' }], index: -3 }, current);
+	assert.ok(under.text.includes('已插到最前'), under.text);
+	assert.equal(under.todo.items[0].title, '头');
+	// 合法位置 / 没传位置一律不许提示，否则每次插入都多一句废话。
+	for (const params of [{ index: 1 }, { index: 2 }, {}, { index: null }]) {
+		const result = runTodoAction({ action: 'insert', items: [{ title: 'n' }], ...params }, current);
+		assert.ok(!result.text.includes('超出'), `不该提示：${JSON.stringify(params)} → ${result.text.split('\n')[0]}`);
+	}
 });
 
 await ok('insert：无待办 / 缺 items 抛错', () => {

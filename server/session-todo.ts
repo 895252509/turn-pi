@@ -205,6 +205,15 @@ export function renderTodo(todo: Todo | null): string {
 	return `${head}\n${renderItems(todo.items)}`;
 }
 
+/**
+ * read 的文案：已完成的清单还在会话文件里，但它**不是**进行中的待办。
+ * 不说清楚的话，模型（尤其上下文压缩后）会把它当成没干完的活接着干。
+ */
+function describeCurrent(todo: Todo | null): string {
+	if (!todo || todo.status !== 'completed') return renderTodo(todo);
+	return `本会话没有进行中的待办：下面这份是已经关闭的历史清单。要接着干活就 action=create 开一份新的。\n\n${renderTodo(todo)}`;
+}
+
 /** 拒绝文案里带上当前待办，省得模型再 read 一次。 */
 function reject(text: string, todo: Todo | null): TodoActionResult {
 	return { todo, changed: false, text: `${text}\n\n${renderTodo(todo)}` };
@@ -248,7 +257,7 @@ export function runTodoAction(params: any, current: Todo | null): TodoActionResu
 			return { todo, changed: true, text: `已创建待办。${renderTodo(todo)}` };
 		}
 		case 'read':
-			return { todo: current, changed: false, text: renderTodo(current) };
+			return { todo: current, changed: false, text: describeCurrent(current) };
 		case 'insert': {
 			if (!current) throw new Error('还没有待办：先 action=create');
 			if (current.status === 'completed') return reject('待办已完成，不能再插入待办项；要开新的就 create。', current);
@@ -257,16 +266,20 @@ export function runTodoAction(params: any, current: Todo | null): TodoActionResu
 			if (!incoming.length) throw new Error('insert 需要非空的 items（{title, body?}）');
 			const indexRaw = Number(params?.index);
 			// 注意 `== null`：模型传 `index: null` 是「没传」，不能让它被 Number(null)=0 夹到队首。
-			const index =
-				params?.index == null || !Number.isFinite(indexRaw)
-					? current.items.length
-					: Math.max(0, Math.min(current.items.length, Math.trunc(indexRaw)));
+			const hasIndex = params?.index != null && Number.isFinite(indexRaw);
+			const wanted = hasIndex ? Math.trunc(indexRaw) : current.items.length;
+			const index = hasIndex ? Math.max(0, Math.min(current.items.length, wanted)) : current.items.length;
 			const todo: Todo = {
 				...current,
 				items: [...current.items.slice(0, index), ...incoming, ...current.items.slice(index)],
 				updatedAt: Date.now(),
 			};
-			return { todo, changed: true, text: `已插入 ${incoming.length} 项。${renderTodo(todo)}` };
+			// 夹过位置就得说一声：静默 clamp 会让调用方以为插到了中间那个位置。
+			const clampNote =
+				wanted === index
+					? ''
+					: `（index ${wanted} 超出 0–${current.items.length} 的范围，已${index === 0 ? '插到最前' : '追加到末尾'}）`;
+			return { todo, changed: true, text: `已插入 ${incoming.length} 项${clampNote}。${renderTodo(todo)}` };
 		}
 		case 'update': {
 			if (!current) throw new Error('还没有待办：先 action=create');
