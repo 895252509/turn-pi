@@ -16,6 +16,7 @@
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { appendInbox } from './inbox.ts';
+import { deliverInBackground } from './deliver.ts';
 import { runClosing, setClosingDelegate } from './closing.ts';
 import { setStepAcceptance } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
@@ -217,14 +218,8 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 		}).catch(() => undefined);
 		return running;
 	}
-	if (chat.deliver) {
-		await chat.deliver(text).catch((error) => {
-			process.stderr.write(
-				`[hub] 打回反馈投递失败：${error instanceof Error ? error.message : String(error)}\n`,
-			);
-		});
-	} else {
-		await chat.prompt(text, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
-	}
+	// 投递不 await：await 它 = 等 worker 把返修那一整轮跑完，主脑的 tool call 会挂几分钟。
+	// deliver / prompt(steer|prompt) 的选择在 deliverInBackground 里。
+	deliverInBackground(chat, text, '打回反馈', task.id);
 	return running;
 }

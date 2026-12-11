@@ -12,6 +12,7 @@
 import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { askBatch, batchRequests, closeBatch } from './decisions.ts';
+import { deliverInBackground } from './deliver.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask } from './task-view.ts';
 import { activeMsOf, attachSessionHooks, getTask, owes, patchTask, transition } from './task-store.ts';
@@ -400,12 +401,9 @@ export async function budgetTask(
 				agent: task.agent,
 				text: clip(`额度已加，但班次会话打不开，话没带到：${message}`, 800),
 			}).catch(() => undefined);
-		} else if (chat.deliver) {
-			await chat.deliver(message).catch((error) => {
-				process.stderr.write(`[hub] 加额度附言投递失败：${error instanceof Error ? error.message : String(error)}\n`);
-			});
 		} else {
-			await chat.prompt(message, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
+			// 投递不 await：await = 等对方跑完整轮（见 server/hub/deliver.ts）。
+			deliverInBackground(chat, message, '加额度附言', current.id);
 		}
 	}
 
