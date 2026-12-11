@@ -28,7 +28,7 @@ const scriptsDir = join(root, 'scripts');
  */
 export const REGISTRY = {
 	'check-agent-card': {},
-	'check-agent-card-templates': { note: '记忆目录不算模板；缺 CARD.md 的坏模板仍红（反向用例）' },
+	'check-agent-card-templates': { note: '记忆目录与点目录（含回收站 .trash）不算模板；缺 CARD.md 的坏模板仍红（反向用例）' },
 	'check-agent-spec': {},
 	'check-architecture': {},
 	'check-assembly': { note: '装配只注册工具、不调模型；没有跳过这条路（模型名写错 → failed）' },
