@@ -293,15 +293,25 @@ job（建议每 6 小时）
 | # | 断言 |
 |---|---|
 | ① | fork 后子卡 `memory/MEMORY.md` **存在且与父卡逐字节相同**；`memoryDocFrom` / `memoryDocHash` 已记 |
-| ② | 子卡没改过 `MEMORY.md` → 收尾后 `incoming/` **空的**（过滤器生效） |
-| ③ | 子卡改过 → `incoming/<子卡>-<ts>/` 有 `MEMORY.md` + `journal.jsonl` + `meta.json`，且 journal 与子卡原来那份**逐条相同** |
-| ④ | 同一单重复合并两次 → `incoming/` 下**只有一份**（幂等） |
+| ② | ✅ S2 已落：子卡没改过 `MEMORY.md` → 收尾后 `incoming/` **空的**（过滤器生效，连空目录都不留） |
+| ③ | ✅ S2 已落：子卡改过 → `incoming/<子卡>/` 有 `MEMORY.md` + `journal.jsonl` + `meta.json`，journal 与子卡原来那份**逐字节相同**，且 meta 里 `memoryDocHashBase`（fork 时那份）/ `memoryDocHashNow`（归档这份）/ `memoryDocChanged` 三件套都对 |
+| ④ | ✅ S2 已落：同一单重复合并两次 → `incoming/` 下**只有一份**（幂等） |
 | ⑤ | 整合会话跑完 → 子目录进了 `done/`，父卡 `MEMORY.md` 被更新且 **≤ 4096** |
 | ⑥ | 整合中途崩（模拟写父卡 `MEMORY.md` 抛错）→ `incoming/` 原文**还在**，下次重跑能完成 |
 | ⑦ | 攒批门槛：1 份待合并 + 未过 24h → **不起**会话；3 份 → 起 |
 | ⑧ | 父卡忙（有 `occupiesSlot` 的任务）→ **不起**会话 |
 | ⑨ | 整合任务自己的收尾**不产生**新的待合并（防递归） |
-| ⑩ | `base` fork 出来的新岗位（Fork 1）：`base` 没有 `MEMORY.md` → 子卡也不该有（不制造空文件） |
+| ⑩ | ✅ S1 已落：`base` fork 出来的新岗位（Fork 1）：`base` 没有 `MEMORY.md` → 子卡也不该有（不制造空文件） |
+| ⑪ | S2 补：只差**末行换行 / 尾部空白**也算「改过」→ 必须归档（`trim()` 后比较会把真经验当副本丢掉，且没有红灯） |
+| ⑫ | S2 补：**老卡（无 `memoryDocHash`）保守归档** —— 没有指纹 ≠ 没改过；meta 里 `memoryDocHashBase` / `memoryDocChanged` 都是 `null`（判不出就写 `null`，不许写成 `false` 假装确证过） |
+
+两条与本文初稿不同的**实现事实**（S2 落地时定下，以代码为准）：
+
+1. **目录名不带 `<ts>`**：幂等键就是 `incoming/<子卡 id>`。带 ts 的话每次收尾多一个目录，
+   `incoming/` 只增不减 —— 攒批门槛反而更容易被假副本触发（§3.3 的 `<子卡id>-<ts>` 作废）。
+2. **判据比卡上的 `memoryDocHash`，不现读父卡正文**（§3.2 伪码写的是 `childDoc === readMemoryDoc(parentId)`）：
+   父卡可能在 fork 之后自己也变了，现读比的是「现在的世界」而不是「这张卡抄来的那一份」——
+   父卡一改，所有老实例的抄本都会被当成「改过」重新归档。
 
 ---
 
@@ -317,6 +327,12 @@ job（建议每 6 小时）
 
 **交接点只有一个**：姊妹篇的 `trashCard` 守卫 3 要求「`MEMORY.md` 若存在，必须已送进 `incoming/`」。
 本文实现 `archiveIncoming` 之后，那条守卫才真正成立。
+
+**但 S2 的差分过滤把这个交接点拆出了一半**：没改过的抄本**故意不归档**，于是「`incoming/` 里没这份
+`MEMORY.md`」不再等于「记忆没去处」。守卫 3 必须跟着开口（`memoryDocState(card).delta === 'unchanged'`
+时放行），否则每一张没改过 `MEMORY.md` 的临时卡都删不掉 —— 而那正是过滤器上线后 90% 的那一类
+（止了漏油、添了堵）。断言在 `check-hub-memory-merge.mjs` 的 ②b，**两半都钉**：
+抄本态可删；改过又没归档的老卡仍被 `memory-doc-undelivered` 拦住（守卫没变松）。
 
 **但上线顺序不是铁的**：本文的 **S1（fork 复制 + 来源指纹）+ S2（收尾时的差分过滤）** 是**修漏油**，
 可以、也应该**先于**整合会话上线。理由：没有这两个，`deliverIncomingMemory()` 只要非空就往父卡

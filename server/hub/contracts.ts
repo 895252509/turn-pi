@@ -116,6 +116,10 @@ export interface HubDeps {
 	/**
 	 * 把子卡的 `MEMORY.md` + journal 副本 + `meta.json` 送进父卡 `incoming/<id>/`。
 	 * 删卡的前置条件（D6）：送不到就不删。
+	 *
+	 * **差分过滤**：子卡的 `MEMORY.md` 与卡上 `memoryDocHash` 逐字节相同时返回
+	 * `{ delivered: true, reason: 'unchanged' }` 且**什么都不写**（设计稿 §3.2）。调用方照常往下走：
+	 * 它不是失败，而是「本就不必归档」——`trashCard` 守卫 3 对这个态开了口子。
 	 */
 	deliverIncomingMemory?(id: string): Promise<{ delivered: boolean; reason?: string }>;
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision' | 'hub_plan', payload: unknown): void;
