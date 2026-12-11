@@ -153,6 +153,13 @@ interrupted|blocked ──hub_send / resume──▶ running
 ### 3.1 MEMORY.md（方法论）
 
 - `runtime/agents/<id>/memory/MEMORY.md`，agent 自己维护；覆盖写，上一版留 `.bak`。
+- **每一版都留档**：`memory/history/index.jsonl` 一行一版（`id` = `<epochms>-<sha8>`、`hash`、`reason`、`by`），
+  `memory/history/<id>.md` 是那一版的逐字节内容。写入口只有 `recordMemoryVersion` 一个收口：
+  覆盖写 `manual` / 清空 `clear`（记的是被清掉的那份）/ fork 复制 `fork-copy` / 回滚 `rollback` / 整合会话 `integration`。
+  于是「回滚到任意一版」= 追加一版 `rollback` 再原子替换 `MEMORY.md`，旧版本文件与旧 index 行一律不动。
+- 保留策略：每张卡最多 500 版内容文件 / 合计 1MB，超了只删**最老且不是当前版**的**内容文件**，
+  `index.jsonl` 的行一行不删 —— 删了行就真的不知道曾经有过哪些版本了。被清理那版在列表里报
+  `available:false`，取正文报 `E_VERSION_PRUNED`(410)。
 - `hub_memory`：`{op:'read'}` 返回 MEMORY.md + 最近 6 条流水；`{op:'write', text}` 原子覆盖写。
 - Agent 页的「岗位记忆」卡也能直接编辑 MEMORY.md（`GET/POST /api/agents/memory`）：同样走长度 / 密钥校验、`.bak` 和 tmp+rename；journal 只读，不能从页面改历史。
 - 上限 4096 字符（≈1k tokens），超了让模型自己删，不静默截断；空写、疑似密钥拒绝。

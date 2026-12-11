@@ -41,7 +41,10 @@
 | `POST /api/agents/merge-diff` | 与父模板比较，返回 `changes[]` 或 `blocked` |
 | `POST /api/agents/merge` | 入参 `{ id, fields? }`，把选中字段写回父模板 |
 | `GET /api/agents/memory?id=` | 岗位记忆：`{ doc, chars, max, entries }`；只有 domain / variant 有 |
-| `POST /api/agents/memory` | 入参 `{ id, doc }`；空正文 = 清空 MEMORY.md（旧版留 `.bak`） |
+| `POST /api/agents/memory` | 入参 `{ id, doc }`；空正文 = 清空 MEMORY.md（旧版留 `.bak`，同时在版本树里记一版 `clear`） |
+| `GET /api/agents/<id>/memory/history?limit=50` | 版本树倒序列表（不含正文）：`{ id, versions:[{ id, at, hash, chars, bytes, reason, parent, rollbackOf?, available }] }`；`available:false` = 内容文件已被保留策略清理，取不回正文 |
+| `GET /api/agents/<id>/memory/history/<versionId>` | 那一版的逐字节正文：`{ id, versionId, text, bytes }`；没有这版 → 404 `E_VERSION`，正文被清理 → 410 `E_VERSION_PRUNED` |
+| `POST /api/agents/<id>/memory/rollback` | 入参 `{ versionId }`；**追加**一版（`reason='rollback'`、`rollbackOf=<目标>`）并原子替换 MEMORY.md，历史永不改写。目标就是当前版也允许（返回 `idempotent:true`） |
 | `POST /api/agents/shared-sections` | 入参 `{ name, text }`，新增/覆盖全局共享段；返回更新后的 `sharedSections` |
 | `POST /api/agents/shared-sections/delete` | 入参 `{ name }`；还有卡在用则 409，不静默打断引用 |
 | `POST /api/agents/shared-sections/promote` | 入参 `{ id, name, text }`，把卡自定义段升级为共享段 |

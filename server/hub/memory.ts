@@ -4,8 +4,16 @@
  * 从 hub.ts 拆出来的理由：记忆的写、读、注入、工具、HTTP 横跨四个文件，
  * P4 还要把写入点从 report 移到 accept。放在这里，「记忆」只有一个 seam。
  */
-import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import {
+	listMemoryVersions,
+	readMemoryVersionBody,
+	recordMemoryVersion,
+	writeMemoryDocAtomic,
+	type MemoryVersionReason,
+	type MemoryVersionSummary,
+} from '../memory-history.ts';
 import { AGENTS_DIR } from '../paths.ts';
 import { SECRET_RE } from '../secrets.ts';
 import { clip, hubError, isTaskId } from './util.ts';
@@ -194,19 +202,52 @@ export async function readMemoryDoc(agentId: string): Promise<string | undefined
 	}
 }
 
+/** 谁改的：进 index 的 `by`，不进正文（正文有 4096 硬上限，溯源元数据挤不进去也不该挤）。 */
+export interface MemoryWriteMeta {
+	/** 默认 `manual`（模型工具与页面保存都是人工改）。 */
+	reason?: MemoryVersionReason;
+	agent?: string | null;
+	taskId?: string | null;
+	note?: string | null;
+}
+
 /**
- * 覆盖写 MEMORY.md。上一版留 `.bak`，写用临时文件 + rename：
- * 半截文件比旧版本更糟。空写/超长/疑似密钥一律拒绝，让模型自己改。
+ * 落盘前的最后一道门：非空、长度、密钥。覆盖写与回滚走同一个门 ——
+ * 回滚的目标是历史上曾经合法的字节，但边界情形（例如目标本身超长）仍要重新过一遍。
  */
-export async function writeMemoryDoc(agentId: string, text: string): Promise<{ chars: number }> {
-	if (!SAFE_AGENT_ID.test(agentId)) throw hubError('E_AGENT', `岗位 id 不合法：${agentId}`);
-	const body = String(text ?? '').trim();
+function assertMemoryBody(body: string): void {
 	if (!body) throw hubError('E_EMPTY', 'MEMORY.md 不能写成空的');
 	if (body.length > MEMORY_DOC_MAX) {
 		throw hubError('E_MEMORY_LONG', `MEMORY.md 超过 ${MEMORY_DOC_MAX} 字符（当前 ${body.length}）；先删掉过时的条目`);
 	}
 	if (SECRET_RE.test(body)) throw hubError('E_SECRET', '记忆里不能写密钥/令牌');
-	await mkdir(memoryDir(agentId), { recursive: true });
+}
+
+/**
+ * 覆盖写 MEMORY.md：先在 `history/` 追加一版，再 tmp + rename 原子替换，上一版另留 `.bak`
+ * （`.bak` 是为了兼容旧行为保留的一层，真正的历史在 `history/`）。
+ * 空写/超长/疑似密钥一律拒绝，让模型自己改。
+ *
+ * **先记账再改文件**：记账失败时旧正文还在（下一次写还是它）；反过来是「文件变了、史没了」，
+ * 那是唯一没有红灯的错误。代价是写失败会留下一版「记了但没生效」的记录 ——
+ * 多一版无害，少一版就是丢史。
+ */
+export async function writeMemoryDoc(
+	agentId: string,
+	text: string,
+	meta: MemoryWriteMeta = {},
+): Promise<{ chars: number; versionId: string }> {
+	if (!SAFE_AGENT_ID.test(agentId)) throw hubError('E_AGENT', `岗位 id 不合法：${agentId}`);
+	const body = String(text ?? '').trim();
+	assertMemoryBody(body);
+	const dir = memoryDir(agentId);
+	const bytes = Buffer.from(`${body}\n`, 'utf8');
+	const record = await recordMemoryVersion(dir, bytes, {
+		reason: meta.reason ?? 'manual',
+		agent: meta.agent ?? null,
+		taskId: meta.taskId ?? null,
+		...(meta.note ? { note: meta.note } : {}),
+	});
 	const file = memoryDocFile(agentId);
 	try {
 		const old = await readFile(file, 'utf8');
@@ -214,30 +255,83 @@ export async function writeMemoryDoc(agentId: string, text: string): Promise<{ c
 	} catch {
 		/* 第一次写，没有上一版 */
 	}
-	const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-	try {
-		await writeFile(tmp, `${body}\n`, 'utf8');
-		await rename(tmp, file);
-	} catch (error) {
-		await unlink(tmp).catch(() => undefined);
-		throw error;
-	}
-	return { chars: body.length };
+	await writeMemoryDocAtomic(dir, bytes);
+	return { chars: body.length, versionId: record.id };
 }
 
-/** 删掉 MEMORY.md：Agent 页的「清空」入口。旧内容先留 `.bak`，和覆盖写一样可回看。 */
-export async function clearMemoryDoc(agentId: string): Promise<void> {
+/**
+ * 删掉 MEMORY.md：Agent 页的「清空」入口。旧内容先留 `.bak`，和覆盖写一样可回看。
+ *
+ * 记的那一版是**被清掉的那份正文**（`reason='clear'`）：清空之后没有可写回的字节，
+ * 记一份空内容会让「回滚到这一版」变成一次非法写。于是回滚到 `clear` 那一版 = 撤销这次清空。
+ */
+export async function clearMemoryDoc(agentId: string, meta: MemoryWriteMeta = {}): Promise<void> {
 	if (!SAFE_AGENT_ID.test(agentId)) throw hubError('E_AGENT', `岗位 id 不合法：${agentId}`);
+	const dir = memoryDir(agentId);
 	const file = memoryDocFile(agentId);
-	try {
-		const old = await readFile(file, 'utf8');
-		await writeFile(`${file}.bak`, old, 'utf8');
-	} catch {
-		/* 没有旧版 */
+	const old = await readFile(file).catch(() => null);
+	if (old && old.length) {
+		await recordMemoryVersion(dir, old, {
+			reason: 'clear',
+			agent: meta.agent ?? null,
+			taskId: meta.taskId ?? null,
+			...(meta.note ? { note: meta.note } : {}),
+		});
+		await writeFile(`${file}.bak`, old).catch(() => undefined);
 	}
 	await unlink(file).catch((error) => {
 		if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
 	});
+}
+
+/**
+ * 回滚到某一版：**追加**一版（`reason='rollback'`、`rollbackOf=<目标>`），再把 `MEMORY.md`
+ * 原子替换成目标版的字节。历史永不改写 —— 旧内容文件与旧 index 行一律不动。
+ *
+ * 目标就是当前版也允许（幂等追加）：「回到当前版」是一次真实的意图，拒绝它只会让调用方去猜，
+ * 返回值里用 `idempotent` 说明这次没有真的换内容。
+ * 目标不存在 → `E_VERSION`(404)；内容文件被保留策略清了 → `E_VERSION_PRUNED`(410)。
+ */
+export async function rollbackMemoryDoc(
+	agentId: string,
+	versionId: string,
+	meta: MemoryWriteMeta = {},
+): Promise<{ versionId: string; rollbackOf: string; chars: number; idempotent: boolean }> {
+	if (!SAFE_AGENT_ID.test(agentId)) throw hubError('E_AGENT', `岗位 id 不合法：${agentId}`);
+	const dir = memoryDir(agentId);
+	const target = String(versionId ?? '').trim();
+	const bytes = await readMemoryVersionBody(dir, target);
+	assertMemoryBody(bytes.toString('utf8').trim());
+	// `idempotent` 判的是「当前文件是不是已经等于目标版」，不是「目标是不是最后一版」：
+	// 清空之后最后一版就是 clear 那版，可文件已经没了 —— 那时回滚是**真的**在恢复内容。
+	const current = await readFile(memoryDocFile(agentId)).catch(() => null);
+	const record = await recordMemoryVersion(dir, bytes, {
+		reason: 'rollback',
+		rollbackOf: target,
+		agent: meta.agent ?? null,
+		taskId: meta.taskId ?? null,
+		...(meta.note ? { note: meta.note } : {}),
+	});
+	await writeMemoryDocAtomic(dir, bytes);
+	return {
+		versionId: record.id,
+		rollbackOf: target,
+		chars: bytes.toString('utf8').trim().length,
+		idempotent: Boolean(current) && current!.equals(bytes),
+	};
+}
+
+/** 版本列表（倒序，不含正文）：Agent 页的「自演进」时间树用。 */
+export async function readMemoryDocVersions(agentId: string, limit = 50): Promise<MemoryVersionSummary[]> {
+	if (!SAFE_AGENT_ID.test(agentId)) return [];
+	return listMemoryVersions(memoryDir(agentId), limit);
+}
+
+/** 取一版正文（原始字节，不 trim）；没有 → `E_VERSION`(404)，被保留策略清了 → `E_VERSION_PRUNED`(410)。 */
+export async function readMemoryDocVersion(agentId: string, versionId: string): Promise<{ text: string; bytes: Buffer }> {
+	if (!SAFE_AGENT_ID.test(agentId)) throw hubError('E_AGENT', `岗位 id 不合法：${agentId}`);
+	const bytes = await readMemoryVersionBody(memoryDir(agentId), versionId);
+	return { bytes, text: bytes.toString('utf8') };
 }
 
 /** `hub_memory` 的 read：方法论 + 最近 6 条任务，不包 XML（工具结果是数据）。 */
