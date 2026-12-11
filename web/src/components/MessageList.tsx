@@ -281,11 +281,16 @@ const ThinkingBlock = memo(function ThinkingBlock({
 });
 
 /**
- * 用户气泡下面那一行：发送时间 + 复制。
- * 时间格式和轮次状态条后面的完成时间完全一致（今天 HH:mm，更早 MM-dd HH:mm），
- * 两边复用同一个 formatCompletedAt，别各写一套。
+ * 「复制」图标按钮：右侧用户气泡（UserMeta）和左侧轮次状态条共用这一份，
+ * 两边别再各写一份观感 / 无障碍名 / 成功态。
+ *
+ * 复制出去的永远是**原始文本**（用户消息的 markdown 源码 / 这一轮的正文），
+ * 不是渲染后的 innerText：右侧气泡现在按 markdown 渲染，若改成取 innerText，
+ * 复制出来的就会丢掉 `#`、`**`、围栏这些标记，贴不回去。
+ * 没正文时整个按钮不渲染（和改造前的 UserMeta 同口径），不做「置灰占位」——
+ * 状态条是一排纯图标，置灰的复制点和旁边的 fork 禁用态长得一样，反而像个坏按钮。
  */
-const UserMeta = memo(function UserMeta({ at, text }: { at?: number; text: string }) {
+const CopyButton = memo(function CopyButton({ text, label }: { text: string; label: string }) {
 	const [copied, setCopied] = useState(false);
 	const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -298,7 +303,41 @@ const UserMeta = memo(function UserMeta({ at, text }: { at?: number; text: strin
 		timer.current = setTimeout(() => setCopied(false), 1400);
 	};
 
-	const hasText = text.trim().length > 0;
+	if (!text.trim().length) return null;
+	return (
+		<button
+			type="button"
+			className={`msg-copy${copied ? ' copied' : ''}`}
+			onClick={() => {
+				void copy();
+			}}
+			aria-label={copied ? '已复制' : label}
+			title={copied ? '已复制' : label}
+		>
+			{copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+		</button>
+	);
+});
+
+/**
+ * 这一轮**可见的正文**：把所有文字片段按原顺序拼起来。
+ * 只取 `kind === 'text'`——思考过程、工具调用明细（ToolRowView 那些 dim 行）不算正文，
+ * 它们是执行过程不是回答，混进剪贴板会让「复制这一轮回答」没法用。
+ * 折叠轮次里的执行旁白（`.body.exec-text`）虽然被调暗，但**仍在 DOM 里可见**，
+ * 所以那几段算正文，一起复制。
+ */
+function turnBodyText(item: TurnItem): string {
+	return item.parts
+		.flatMap((part) => (part.kind === 'text' ? [part.text] : []))
+		.join('\n\n');
+}
+
+/**
+ * 用户气泡下面那一行：发送时间 + 复制。
+ * 时间格式和轮次状态条后面的完成时间完全一致（今天 HH:mm，更早 MM-dd HH:mm），
+ * 两边复用同一个 formatCompletedAt，别各写一套。
+ */
+const UserMeta = memo(function UserMeta({ at, text }: { at?: number; text: string }) {
 	return (
 		<div className="msg-meta">
 			{at ? (
@@ -306,25 +345,14 @@ const UserMeta = memo(function UserMeta({ at, text }: { at?: number; text: strin
 					{formatCompletedAt(at)}
 				</span>
 			) : null}
-			{hasText ? (
-				<button
-					type="button"
-					className={`msg-copy${copied ? ' copied' : ''}`}
-					onClick={() => {
-						void copy();
-					}}
-					aria-label={copied ? '已复制' : '复制这条消息'}
-					title={copied ? '已复制' : '复制这条消息'}
-				>
-					{copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
-				</button>
-			) : null}
+			<CopyButton text={text} label="复制这条消息" />
 		</div>
 	);
 });
 
 const Block = memo(function Block({ item }: { item: Item }) {
 
+	const markdownOptions = useMarkdownOptions();
 	const [preview, setPreview] = useState<{ src: string; alt?: string } | null>(null);
 	if (item.kind === 'user') {
 		return (
@@ -352,7 +380,12 @@ const Block = memo(function Block({ item }: { item: Item }) {
 								})}
 							</div>
 						) : null}
-						{item.text ? <div className="user-text">{item.text}</div> : null}
+						{item.text ? (
+							<div
+								className="user-text"
+								dangerouslySetInnerHTML={{ __html: renderMarkdown(item.text, markdownOptions) }}
+							/>
+						) : null}
 					</div>
 					<UserMeta at={item.at} text={item.text ?? ''} />
 				</div>
@@ -522,6 +555,38 @@ const RetryNotice = memo(function RetryNotice({ retry }: { retry: RetryState }) 
 	);
 });
 
+/**
+ * 正文里 markdown 的链接/图片解析口径：**全消息列表只有这一份**。
+ * 左侧助手正文和右侧用户消息都走它——用户发的大多是纯文本，但也可能是主脑
+ * 转发过来的 md（标题 / 列表 / 代码块 / 文件引用 / 会话图片）。另造一套 options
+ * 就等于「同一段文字在左右两侧渲染成不同东西」，所以这里做成 hook 供两边共用。
+ */
+function useMarkdownOptions() {
+	const sessionId = useStore((s) => s.sessionId);
+	return useMemo(
+		() => ({
+			resolveFileRef: (href: string) => {
+				const clean = decodeHref(href.trim());
+				if (!clean || !sessionId) return null;
+				if (/^(?:https?:|mailto:|#)/i.test(clean)) return null;
+				if (clean.startsWith('/')) return formatFileRef({ scope: 'absolute', path: clean });
+				return formatFileRef({ scope: 'session', sessionId, path: clean });
+			},
+			resolveImage: (src: string) => {
+				if (/^(?:https?:|data:)/i.test(src)) return src;
+				if (/^pi-resource:\/\/file\//i.test(src)) return fileRefRawUrl(src);
+				if (!sessionId) return null;
+				const clean = decodeHref(src);
+				const address = clean.startsWith('/')
+					? formatFileRef({ scope: 'absolute', path: clean })
+					: formatFileRef({ scope: 'session', sessionId, path: clean });
+				return fileRefRawUrl(address);
+			},
+		}),
+		[sessionId],
+	);
+}
+
 const TurnBlock = memo(function TurnBlock({ item }: { item: TurnItem }) {
 	const busy = useStore((s) => s.busy);
 	const forkTurn = useStore((s) => s.forkTurn);
@@ -552,28 +617,7 @@ const TurnBlock = memo(function TurnBlock({ item }: { item: TurnItem }) {
 	const showTail = item.streaming && !textCursor;
 	const favorite = item.stats ? favoriteTurns.includes(item.stats.turns) : false;
 
-	const markdownOptions = useMemo(
-		() => ({
-			resolveFileRef: (href: string) => {
-				const clean = decodeHref(href.trim());
-				if (!clean || !sessionId) return null;
-				if (/^(?:https?:|mailto:|#)/i.test(clean)) return null;
-				if (clean.startsWith('/')) return formatFileRef({ scope: 'absolute', path: clean });
-				return formatFileRef({ scope: 'session', sessionId, path: clean });
-			},
-			resolveImage: (src: string) => {
-				if (/^(?:https?:|data:)/i.test(src)) return src;
-				if (/^pi-resource:\/\/file\//i.test(src)) return fileRefRawUrl(src);
-				if (!sessionId) return null;
-				const clean = decodeHref(src);
-				const address = clean.startsWith('/')
-					? formatFileRef({ scope: 'absolute', path: clean })
-					: formatFileRef({ scope: 'session', sessionId, path: clean });
-				return fileRefRawUrl(address);
-			},
-		}),
-		[sessionId],
-	);
+	const markdownOptions = useMarkdownOptions();
 
 	const onFileRefClick = useCallback(
 		(event: React.MouseEvent<HTMLDivElement>) => {
@@ -699,6 +743,7 @@ const TurnBlock = memo(function TurnBlock({ item }: { item: TurnItem }) {
 							/>
 						</svg>
 					</button>
+					<CopyButton text={turnBodyText(item)} label={`复制第 ${item.stats.turns} 轮的回答`} />
 					{item.stats.completedAt ? (
 						<span className="turn-finished" title={completedAtTitle(item.stats.completedAt)}>
 							{formatCompletedAt(item.stats.completedAt)}
