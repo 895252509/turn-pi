@@ -78,6 +78,9 @@ export const REGISTRY = {
 	'check-hub-inbox': {},
 	'check-hub-list-totals': { note: '列表被截断要带总数与截断标记（#9）：计数是全体、分页仍是最近 N 条' },
 	'check-hub-metrics': {},
+	'check-hub-memory-merge': {
+		note: '卡记忆的 fork 复制 + 来源指纹（设计稿 §3.1 的 ①⑩）：子卡 MEMORY.md 与父卡逐字节相同（含无末行换行/CRLF）、memoryDocFrom/memoryDocHash 落盘且 hash == sha256(子卡内容)、父卡没有或只有空白 → 子卡不建空文件、字段写盘读回无损（null 读回 null）。差分过滤（§3.2）与整合会话未做',
+	},
 	'check-hub-pause': {},
 	'check-hub-plan': {},
 	'check-hub-plan-binding': {},

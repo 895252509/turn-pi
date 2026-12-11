@@ -574,6 +574,8 @@ await ok('㉑ CARD frontmatter 字段 ⊆ mergeDiff 字段集 ∪ 生命周期�
 		'mergedFrom',
 		'mergedPartial',
 		'retired',
+		'memoryDocFrom',
+		'memoryDocHash',
 		'pendingConfigMerge',
 	]);
 	const unknown = [...frontmatter].filter((key) => !mergeFields.has(key) && !lifecycle.has(key));

@@ -74,6 +74,21 @@ export interface AgentCard {
 	 */
 	retired: boolean;
 	/**
+	 * fork 时 `MEMORY.md` 的**来源指纹**（设计稿 `2026-12-09-card-memory-merge-design.md` §3.1）。
+	 *
+	 * fork 会把父卡的 `memory/MEMORY.md` 逐字节复制一份过来，这两个字段记的是「抄自谁、抄的是哪一版」：
+	 * 收尾合并时拿 `memoryDocHash` 与子卡当前内容比，**一字不差就说明它是抄来的**，不必归档、
+	 * 更不必为它起整合会话（§3.2 的差分过滤）。没有指纹的话，「子卡有 MEMORY.md」与
+	 * 「子卡攒了新经验」长得一模一样 —— 每张临时卡都会往父卡塞一份父卡自己的副本。
+	 *
+	 * `null` = fork 时父卡没有（或是空文件）`MEMORY.md`，子卡也就**没有**这个文件：
+	 * 不制造空文件（§9.5 对 `base → domain` 的新岗位同样成立）。老卡没有这两个键 = `null`，不需要迁移。
+	 */
+	/** 父卡 id（`memory/MEMORY.md` 抄自谁）；没抄过 = `null`。 */
+	memoryDocFrom: string | null;
+	/** 抄来时那份 `MEMORY.md` 的 sha256（十六进制）；没抄过 = `null`。 */
+	memoryDocHash: string | null;
+	/**
 	 * finalize 时算出来、还等人工合回的**配置**字段名（空 = 无差异）。
 	 * 零差异的临时卡直接进回收站；有差异的保留 + 标这里，② （`mergeApply`）才能把它合回去。
 	 */
