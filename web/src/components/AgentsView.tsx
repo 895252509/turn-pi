@@ -17,6 +17,7 @@ import {
 	Trash2,
 	Wrench,
 } from 'lucide-react';
+import { MemoryHistoryTree } from '@/components/agents/MemoryHistoryTree';
 import { MobileModuleStrip } from '@/components/MobileModuleStrip';
 import { SharedSectionsDialog } from '@/components/SharedSectionsDialog';
 import { SkillDocDialog } from '@/components/SkillDocDialog';
@@ -172,6 +173,8 @@ export function AgentsView() {
 	const [memoryError, setMemoryError] = useState<string | null>(null);
 	const [memoryLoading, setMemoryLoading] = useState(false);
 	const [memorySaving, setMemorySaving] = useState(false);
+	/** 记忆被写过（保存 / 清空）就 +1：「自演进」历史树据此重拉版本列表，不用刷新页面。 */
+	const [memoryRevision, setMemoryRevision] = useState(0);
 	/** 正在新建的自定义段（name + 正文）；null = 没有在编辑 */
 	const [newSection, setNewSection] = useState<{ name: string; text: string } | null>(null);
 	const [previewError, setPreviewError] = useState<string | null>(null);
@@ -225,6 +228,26 @@ export function AgentsView() {
 	}, []);
 
 	// 记忆只对岗位（domain / variant）存在；换模板或换类型时重新读，编辑 CARD 不触发。
+	// 单独抽成回调：回滚之后要重读一次快照（版本树自己会重拉列表）。
+	const loadMemory = useCallback(async (id: string) => {
+		const seq = ++memorySeq.current;
+		setMemoryLoading(true);
+		try {
+			const data = await api<AgentMemory>(`/api/agents/memory?id=${encodeURIComponent(id)}`);
+			if (seq !== memorySeq.current) return;
+			setMemory(data);
+			setMemoryDoc(data.doc);
+			setMemoryError(null);
+		} catch (err) {
+			if (seq !== memorySeq.current) return;
+			setMemory(null);
+			setMemoryDoc('');
+			setMemoryError(err instanceof Error ? err.message : String(err));
+		} finally {
+			if (seq === memorySeq.current) setMemoryLoading(false);
+		}
+	}, []);
+
 	useEffect(() => {
 		const id = draft?.id;
 		const kind = draft?.kind;
@@ -236,25 +259,8 @@ export function AgentsView() {
 			setMemoryLoading(false);
 			return;
 		}
-		const seq = ++memorySeq.current;
-		setMemoryLoading(true);
-		api<AgentMemory>(`/api/agents/memory?id=${encodeURIComponent(id)}`)
-			.then((data) => {
-				if (seq !== memorySeq.current) return;
-				setMemory(data);
-				setMemoryDoc(data.doc);
-				setMemoryError(null);
-			})
-			.catch((err) => {
-				if (seq !== memorySeq.current) return;
-				setMemory(null);
-				setMemoryDoc('');
-				setMemoryError(err instanceof Error ? err.message : String(err));
-			})
-			.finally(() => {
-				if (seq === memorySeq.current) setMemoryLoading(false);
-			});
-	}, [draft?.id, draft?.kind]);
+		void loadMemory(id);
+	}, [draft?.id, draft?.kind, loadMemory]);
 
 	const dirty = useMemo(() => {
 		if (!draft || !saved) return false;
@@ -527,6 +533,8 @@ export function AgentsView() {
 			setMemory(data);
 			setMemoryDoc(data.doc);
 			setMemoryError(null);
+			// 这次保存/清空也是一版历史：让版本树重拉，新那版当场出现。
+			setMemoryRevision((value) => value + 1);
 			showToast(data.doc ? `已保存 ${draft.id} 的岗位记忆` : `已清空 ${draft.id} 的岗位记忆`);
 		} catch (err) {
 			showToast(`记忆保存失败：${err instanceof Error ? err.message : String(err)}`);
@@ -972,6 +980,13 @@ export function AgentsView() {
 											{memorySaving ? '保存中…' : '保存记忆'}
 										</ActionButton>
 									</div>
+									{memoryKind && draft ? (
+										<MemoryHistoryTree
+											agentId={draft.id}
+											revision={memoryRevision}
+											onRolledBack={() => void loadMemory(draft.id)}
+										/>
+									) : null}
 									{memory?.entries.length ? (
 										<details className="agents-preview-block agents-memory-log">
 											<summary>最近任务 {memory.entries.length} 条（journal 只读）</summary>
