@@ -2880,6 +2880,97 @@ await waitFor('选择会话插入引用 token', () => ($('#input')?.value ?? '')
 assert($('.input-trigger-menu') === null, '插入 @ 引用后菜单关闭');
 setInputAt('#input', '');
 
+// ---------- 输入触发器：↑↓ 越过可视区要自动滚动（回归）----------
+// happy-dom 没有布局：getBoundingClientRect 全 0，scrollIntoView 也就等于没写。
+// 所以这里给菜单注入一份假几何（视口 200px、选项 34px、分组标题 26px 且吸顶），
+// 让组件里的显式 scrollTop 计算真的被跑到；rect 每次按当前 scrollTop 现算，与真浏览器一致。
+setInputAt('#input', '/');
+await waitFor('滚动回归：命令菜单打开', () => $$('.input-trigger-item').length >= 10);
+const menuViewport = $('.input-trigger-viewport');
+const menuLayout = { top: 640, height: 200, itemHeight: 34, headerHeight: 26 };
+const menuGeometry = new Map();
+let menuCursor = 0;
+for (const row of [...menuViewport.children]) {
+	const sticky = row.classList.contains('input-trigger-section');
+	const height = sticky ? menuLayout.headerHeight : menuLayout.itemHeight;
+	menuGeometry.set(row, { top: menuCursor, height, sticky });
+	menuCursor += height;
+}
+const menuContentHeight = menuCursor;
+const menuRect = (top, height) => ({
+	x: 0, y: top, top, left: 0, right: 320, bottom: top + height, width: 320, height,
+	toJSON() { return this; },
+});
+menuViewport.getBoundingClientRect = () => menuRect(menuLayout.top, menuLayout.height);
+for (const [row, geometry] of menuGeometry) {
+	row.getBoundingClientRect = () => {
+		// 分组标题是 position: sticky：滚过顶边后钉在视口顶部；普通选项跟着内容整体上移
+		const shifted = geometry.top - menuViewport.scrollTop;
+		const top = geometry.sticky ? Math.max(shifted, 0) : shifted;
+		return menuRect(menuLayout.top + top, geometry.height);
+	};
+}
+const menuScrollTop = () => menuViewport.scrollTop;
+const menuOptions = () => $$('.input-trigger-viewport .input-trigger-item');
+const activeOption = () => $('.input-trigger-viewport .input-trigger-item.active');
+const menuStickyHeight = () => {
+	// 当前 scrollTop 下被吸住的标题占掉的高度（多个吸顶标题重叠，取最高的那个）
+	let stuck = 0;
+	for (const [row, geometry] of menuGeometry) {
+		if (geometry.sticky && geometry.top - menuScrollTop() <= 0) stuck = Math.max(stuck, geometry.height);
+	}
+	return stuck;
+};
+const optionFullyVisible = (row) => {
+	const geometry = menuGeometry.get(row);
+	if (!geometry) return false;
+	return geometry.top >= menuScrollTop() + menuStickyHeight()
+		&& geometry.top + geometry.height <= menuScrollTop() + menuLayout.height;
+};
+const menuPress = async (key) => {
+	$('#input')?.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+	await new Promise((resolve) => setTimeout(resolve, 10));
+};
+
+assert(menuScrollTop() === 0, '滚动回归：菜单刚打开时没滚动');
+assert(optionFullyVisible(activeOption()), '滚动回归：打开时首个高亮项完整可见');
+// 先挪回第 0 项，再连续 ↓ 走出可视区（一屏只放得下 5 项）
+let menuGuard = 0;
+while (activeOption() !== menuOptions()[0] && menuGuard < 40) {
+	await menuPress('ArrowDown');
+	menuGuard += 1;
+}
+menuViewport.scrollTop = 0;
+for (let step = 0; step < 7; step += 1) await menuPress('ArrowDown');
+await waitFor('滚动回归：高亮项滚进可视区', () => menuScrollTop() > 0 && optionFullyVisible(activeOption()));
+assert(menuScrollTop() > 0, '↑↓ 越过可视区后滚动位置跟着变（修复前恒为 0）');
+assert(optionFullyVisible(activeOption()), '高亮项仍完整可见，且没被吸顶分组标题盖住');
+
+// 绕回：继续 ↓ 到第 0 项，滚动也要回顶部
+menuGuard = 0;
+while (activeOption() !== menuOptions()[0] && menuGuard < 40) {
+	await menuPress('ArrowDown');
+	menuGuard += 1;
+}
+assert(menuScrollTop() === 0, '绕回到第 0 项时滚动位置回到顶部');
+assert(optionFullyVisible(activeOption()), '绕回后第 0 项完整可见');
+// 0 → 最后一项：滚动跟到另一端
+await menuPress('ArrowUp');
+await waitFor('滚动回归：绕回后滚到底部', () => menuScrollTop() === menuContentHeight - menuLayout.height);
+assert(menuScrollTop() === menuContentHeight - menuLayout.height, '绕回到最后一项时滚动到底部');
+assert(optionFullyVisible(activeOption()), '绕回后最后一项完整可见');
+
+// hover 到可视区里的其它项：不改变滚动位置（不抖动）
+const hoverBefore = menuScrollTop();
+const hoverTarget = menuOptions().find((row) => row !== activeOption() && optionFullyVisible(row));
+assert(hoverTarget !== undefined, '滚动回归：可视区里还有其它项可 hover');
+hoverTarget?.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true }));
+await new Promise((resolve) => setTimeout(resolve, 10));
+assert(menuScrollTop() === hoverBefore, 'hover 到可视区内的项不改变滚动位置');
+assert(optionFullyVisible(activeOption()), 'hover 后高亮项仍完整可见');
+setInputAt('#input', '');
+await waitFor('滚动回归：菜单关闭', () => $('.input-trigger-menu') === null);
+
 setInputAt('#input', '/nope');
 await waitFor('未知命令菜单空态', () => $('.input-trigger-menu') !== null && text('.input-trigger-menu').includes('没有匹配项'));
 $('#input')?.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
