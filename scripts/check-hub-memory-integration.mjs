@@ -22,7 +22,10 @@
  *     归档很久后才整合的包回捞窗口不再≈0；
  *  ⑫ 认领写失败（spawn 成功后 .inflight 被占成目录）→ 立即结束这一跳：只起 1 个、
  *     结果带 taskId、文案不是「起会话失败」、写了 runtime 兜底标记、下一跳不再起（返修必改 1）；
- *  ⑬ 并发两跳（慢 spawn + Promise.all）→ 只起 1 个（O_EXCL 并发锁，返修必改 2）；
+ *  ⑬  并发两跳（慢 spawn + Promise.all）→ 只起 1 个（O_EXCL 并发锁，返修必改 2）；
+ *      ⑬b **不对称延迟**（A 的 spawn 慢、B 的 cardBusy 更慢 → B 在 A 放锁**之后**才抢锁）
+ *      → 只起 1 个 —— 对称输入永远一胜一负，证明不了锁内重判；去掉锁内重判这条必红；
+ *      ⑬c 残锁（超锁 TTL）被偷走并起跳（必打 warn）；锁 TTL 内的新锁挡住这一跳；
  *  ⑭ 认领标记 TTL：超过 interval×2 且非终态 → warn 按死处理（可配置）（返修附带）。
  *
  * **绝不真起会跑模型的会话**：spawn 全部注入假实现；时钟全部注入。
@@ -685,6 +688,71 @@ await ok('⑬ 并发两跳（慢 spawn 50ms + Promise.all）→ 只起 1 个（O
 		`⑬：该是一跳起、一跳被并发锁挡：${JSON.stringify([first, second])}`,
 	);
 	assert.equal(readMarker('p-race')?.taskId, 't-race', '⑬：赢的那跳要写下认领标记');
+});
+
+await ok('⑬b 不对称延迟（A 的 spawn 慢 300ms、B 的 cardBusy 慢 600ms → B 在 A 放锁后才抢锁）→ 只起 1 个（锁内重判）', async () => {
+	resetAgents();
+	makeParent('p-async', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	// 审核复现 p1 同卡 2 个的时序：.inflight 在锁外判过一次，锁里只判「有没有人在起」——
+	// A 抢锁正在 spawn（慢）→ B 在 A 写标记之前完成锁外对账 → A 放锁 → B 抢到锁 → 同卡 2 个。
+	// 修法：抢到锁之后再判一次（findIntegrationBusy），锁外结论会过期。
+	const shared = { spawned: [], states: {} };
+	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	const depsA = {
+		now: () => NOW,
+		cardBusy: async () => false,
+		taskState: async (taskId) => shared.states[taskId] ?? 'missing',
+		spawnIntegration: async () => {
+			await sleep(300); // A 的 spawn 慢：锁被占 300ms
+			shared.states['t-slow'] = 'alive'; // A 起完：任务活了
+			shared.spawned.push('A');
+			return { taskId: 't-slow' };
+		},
+	};
+	const depsB = {
+		now: () => NOW,
+		cardBusy: async () => {
+			await sleep(600); // B 的 cardBusy 更慢：B 到抢锁时 A 已放锁、已写 .inflight
+			return false;
+		},
+		taskState: async (taskId) => shared.states[taskId] ?? 'missing',
+		spawnIntegration: async () => {
+			shared.spawned.push('B');
+			return { taskId: 't-late' };
+		},
+	};
+	const [first, second] = await Promise.all([
+		mi.runMemoryIntegrationScan(depsA, GATE3),
+		mi.runMemoryIntegrationScan(depsB, GATE3),
+	]);
+	assert.equal(shared.spawned.length, 1, `⑬b：不对称延迟下也只能起 1 个，实际 ${JSON.stringify(shared.spawned)}（${JSON.stringify([first.action, second.action])}）`);
+	assert.deepEqual(shared.spawned, ['A'], '⑬b：该是 spawn 慢的 A 赢（它先抢到锁）');
+	assert.equal(second.action, 'skipped', `⑬b：B 该被锁内重判挡住：${JSON.stringify(second)}`);
+	assert.match(second.reason ?? '', /在跑|读不出来/, `⑬b：B 的理由要指向已有整合/标记：${second.reason}`);
+	assert.equal(readMarker('p-async')?.taskId, 't-slow', '⑬b：赢的 A 写下认领标记');
+});
+
+await ok('⑬c 残锁（超锁 TTL）被偷走并起跳（必打 warn）；锁 TTL 内的新锁挡住这一跳', async () => {
+	// 崩溃自愈的唯一路径就是偷残锁：没它，崩一次静默停摆一个锁 TTL。
+	resetAgents();
+	makeParent('p-lockstale', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	mkdirSync(join(sandbox, 'jobs'), { recursive: true });
+	// 残锁：写入方自称 1 小时前抢的（at 与扫描时钟同域），远超锁 TTL（10 分钟）。
+	writeFileSync(mi.INTEGRATION_LOCK_FILE, `${JSON.stringify({ agent: 'p-gone', at: NOW - 60 * 60_000 })}\n`, 'utf8');
+	const { result, stderr } = await captureWarn(() => mi.runMemoryIntegrationScan(fakeDeps(), GATE3));
+	assert.equal(result.action, 'spawned', `⑬c：超 TTL 的残锁该被偷走并起跳：${JSON.stringify(result)}`);
+	assert.match(stderr, /偷走残并发锁/, `⑬c：偷锁必打 warn（不静默）：${stderr}`);
+	assert.equal(existsSync(mi.INTEGRATION_LOCK_FILE), false, '⑬c：起完锁该被放掉');
+	// 反证：锁 TTL 内的新锁（写入方自称刚抢的）→ 这一跳不起，也不许偷。
+	resetAgents();
+	makeParent('p-lockfresh', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	writeFileSync(mi.INTEGRATION_LOCK_FILE, `${JSON.stringify({ agent: 'p-live', at: NOW })}\n`, 'utf8');
+	const heldDeps = fakeDeps();
+	const held = await mi.runMemoryIntegrationScan(heldDeps, GATE3);
+	assert.equal(held.action, 'skipped', `⑬c：锁 TTL 内的新锁该挡住：${JSON.stringify(held)}`);
+	assert.equal(heldDeps.spawned.length, 0, '⑬c：不该起会话');
+	assert.match(held.reason ?? '', /并发锁被占/, `⑬c：理由要指向并发锁：${held.reason}`);
+	assert.equal(readFileSync(mi.INTEGRATION_LOCK_FILE, 'utf8').includes('p-live'), true, '⑬c：别人的锁不许被偷走/篡改');
 });
 
 /* ------------------------------ ⑭ 认领标记 TTL（返修附带） ------------------------------ */

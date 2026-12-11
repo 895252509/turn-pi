@@ -66,9 +66,15 @@ export const MEMORY_INTEGRATION_CALLER_SESSION = 'memory-integration';
  * 并发锁（O_EXCL，`wx`）：runtime 级、跨进程有效。起会话**之前**先抢它，抢不到 =
  * 有另一跳（可能是另一个进程）正在起 —— 这一跳不起。挡住的是 scheduler active 看不见的
  * 窗口：重启交叠 / 两个 server 指同一 PI_RUNTIME_DIR / 同进程内的并发两跳。
- * 锁内容带 at/pid，超 TTL 的残锁按死锁偷走（进程崩在 spawn 中间时能自愈）。
+ * 内容带 at（谁、何时抢的）；**不带 pid** —— 留一个不判活的字段只会让人误以为它能判活。
+ * 残锁超锁 TTL 被下一跳偷走（必打 warn，不静默）。
  */
 export const INTEGRATION_LOCK_FILE = join(RUNTIME_DIR, 'jobs', 'memory-integration.lock');
+/**
+ * 并发锁 TTL（毫秒）：只盖「正在起会话」那个窗口 —— spawn 再慢也是秒级，
+ * **不复用认领标记的 TTL（12h）**：锁 TTL 太长 = 崩一次静默停摆 12h（审核建议 1）。
+ */
+export const INTEGRATION_LOCK_TTL_MS = 10 * 60_000;
 /**
  * runtime 兜底认领标记：「会话已起、但 `.inflight` 认领写失败」时写它（尽力而为）——
  * 下一跳靠它知道「有个整合任务在跑却没认领」，不会再给同一张卡起。
@@ -236,23 +242,46 @@ async function sweepInflightTmp(agentId: string, now: number, ttlMs: number): Pr
 /* --------------------- 并发锁（O_EXCL）与 runtime 兜底认领 --------------------- */
 
 /**
+ * 锁的年龄（毫秒）：优先按锁内容里的 `at`（写入方自己的时钟 —— 与读方的 `now` 同域，
+ * 注入时钟的回归脚本也能对上）；解不出再回退 mtime。
+ */
+async function lockAgeMs(now: number): Promise<number> {
+	try {
+		const claimed = JSON.parse(await readFile(INTEGRATION_LOCK_FILE, 'utf8')) as { at?: unknown };
+		if (typeof claimed?.at === 'number' && claimed.at > 0) return now - claimed.at;
+	} catch {
+		/* 读不出/解不出 → 回退 mtime */
+	}
+	try {
+		return now - (await stat(INTEGRATION_LOCK_FILE)).mtimeMs;
+	} catch {
+		return Number.POSITIVE_INFINITY;
+	}
+}
+
+/**
  * 起会话**之前**抢并发锁：`open(..., 'wx')`（O_EXCL）—— 文件系统保证同一时刻只有一个
  * 写者成功，跨进程有效。抢不到 = 有另一跳正在起（或锁路径根本用不了，安全侧同样不起）。
- * 残锁（年龄 > TTL，进程崩在 spawn 中间）按死锁偷走，最多偷一次再失败。
+ * 残锁（年龄 > 锁 TTL，进程崩在 spawn 中间）**偷走重试一次，必打 warn**（不静默：
+ * 偷锁意味着上一跳大概率崩了，该有人知道）。锁 TTL 用分钟级的 INTEGRATION_LOCK_TTL_MS，
+ * 不用认领标记的 12h TTL。
  */
-export async function acquireIntegrationLock(agentId: string, now: number, ttlMs: number): Promise<boolean> {
+export async function acquireIntegrationLock(agentId: string, now: number): Promise<boolean> {
 	await mkdir(dirname(INTEGRATION_LOCK_FILE), { recursive: true });
-	const payload = `${JSON.stringify({ agent: agentId, at: now, pid: process.pid })}\n`;
+	const payload = `${JSON.stringify({ agent: agentId, at: now })}\n`;
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		try {
 			await writeFile(INTEGRATION_LOCK_FILE, payload, { flag: 'wx' });
 			return true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') return false;
+			const ageMs = await lockAgeMs(now);
+			if (ageMs <= INTEGRATION_LOCK_TTL_MS) return false; // 锁 TTL 内：有人在做，安全侧不起
+			logError(
+				`偷走残并发锁（上次写入在 ${Math.round(ageMs / 60_000)} 分钟前，超过锁 TTL ${Math.round(INTEGRATION_LOCK_TTL_MS / 60_000)} 分钟）—— 上一次「起会话」大概率崩在中途`,
+			);
 			try {
-				const info = await stat(INTEGRATION_LOCK_FILE);
-				if (now - info.mtimeMs <= ttlMs) return false; // TTL 内的锁：有人在做，安全侧不起
-				await rm(INTEGRATION_LOCK_FILE, { force: true }); // 残锁：偷走重试一次
+				await rm(INTEGRATION_LOCK_FILE, { force: true });
 			} catch {
 				return false;
 			}
@@ -306,6 +335,36 @@ export async function writeRuntimeClaim(claim: RuntimeClaim): Promise<void> {
 /** 清 runtime 兜底认领标记（taskId 已终态 / 已超 TTL）。 */
 export async function clearRuntimeClaim(): Promise<void> {
 	await rm(RUNTIME_CLAIM_FILE, { force: true });
+}
+
+/**
+ * 「现在有没有整合在跑 / 能不能起」的**唯一判据**（审核打回必修 1：两处各判一次，
+ * 「能起」这个结论会在锁外面过期）。扫描里两处用同一个函数：dryRun 在锁外问一次；
+ * 真起时**抢到锁之后在锁内再问一次** —— 两次之间可能另一跳已写完 .inflight，
+ * 锁外那次「absent」就已作废。
+ */
+export type IntegrationBusyFind =
+	| { kind: 'clear' }
+	| { kind: 'busy'; agent: string; taskId: string }
+	/** 有卡标记读不出来 / 坏形状：安全侧，当作有认领。 */
+	| { kind: 'unsafe'; agent: string; detail: string };
+
+export async function findIntegrationBusy(parents: string[], deps: MemoryIntegrationDeps): Promise<IntegrationBusyFind> {
+	for (const agent of parents) {
+		const read = await readInflight(agent);
+		if (read.kind === 'absent') continue;
+		if (read.kind === 'unreadable' || read.kind === 'corrupt') {
+			return { kind: 'unsafe', agent, detail: read.kind === 'unreadable' ? `读失败：${read.error}` : read.detail };
+		}
+		let state: 'alive' | 'terminal' | 'missing';
+		try {
+			state = await deps.taskState(read.marker.taskId);
+		} catch {
+			state = 'missing';
+		}
+		if (state === 'alive') return { kind: 'busy', agent, taskId: read.marker.taskId };
+	}
+	return { kind: 'clear' };
 }
 
 /* ------------------------------ 门槛（纯函数） ------------------------------ */
@@ -436,8 +495,9 @@ export async function runMemoryIntegrationScan(
 	}
 
 	// 第一步：认领对账。每张有 incoming/ 的卡都看一眼 .inflight（顺手清超期 tmp 残留）。
+	// 这里只**清死标记**，不算「有没有在跑」—— 那个判据只在 findIntegrationBusy 一处，
+	// 且在抢到锁之后才问（审核打回必修 1：锁外算出的「能起」会在锁里过期）。
 	const parents = await listIncomingParents();
-	let busy: { agent: string; taskId: string } | null = null;
 	for (const agent of parents) {
 		await sweepInflightTmp(agent, now, ttlMs);
 		const read = await readInflight(agent);
@@ -471,23 +531,12 @@ export async function runMemoryIntegrationScan(
 				);
 				await clearInflight(agent).catch(() => undefined);
 				clearedInflight.push(agent);
-				continue;
 			}
-			if (!busy) busy = { agent, taskId: marker.taskId };
 			continue;
 		}
 		await clearInflight(agent).catch(() => undefined);
 		clearedInflight.push(agent);
 		log(`${agent}：清掉死认领标记（taskId=${marker.taskId} 已 ${state}）`);
-	}
-	// 全局并发 ≤1（跨所有卡）：已有整合会话在跑，这一跳什么都不起。
-	if (busy) {
-		return {
-			action: 'skipped',
-			reason: `已有记忆整合在跑（${busy.agent} / ${busy.taskId}），全局最多 1 个`,
-			clearedInflight,
-			details,
-		};
 	}
 
 	// 第二步：候选卡按「最老一份的 mtime」升序（FIFO），最新的留到下一轮。
@@ -521,6 +570,25 @@ export async function runMemoryIntegrationScan(
 			continue;
 		}
 		if (options.dryRun) {
+			// 干跑不落盘（不抢锁），但「将起」这个结论也要过同一判据，否则干跑会把
+			// 「已有整合在跑」的卡报成 would-spawn。
+			const dryBusy = await findIntegrationBusy(parents, deps);
+			if (dryBusy.kind === 'busy') {
+				return {
+					action: 'skipped',
+					reason: `已有记忆整合在跑（${dryBusy.agent} / ${dryBusy.taskId}），全局最多 1 个`,
+					clearedInflight,
+					details,
+				};
+			}
+			if (dryBusy.kind === 'unsafe') {
+				return {
+					action: 'skipped',
+					reason: `${dryBusy.agent} 的整合认领标记读不出来（${dryBusy.detail}）—— 安全侧：不清不起`,
+					clearedInflight,
+					details,
+				};
+			}
 			return {
 				action: 'would-spawn',
 				agent: card.agent,
@@ -530,7 +598,7 @@ export async function runMemoryIntegrationScan(
 			};
 		}
 		// 先抢并发锁再 spawn（返修必改 2）：O_EXCL 跨进程只放一个进去；抢不到 = 有人在做。
-		const locked = await acquireIntegrationLock(card.agent, now, ttlMs);
+		const locked = await acquireIntegrationLock(card.agent, now);
 		if (!locked) {
 			return {
 				action: 'skipped',
@@ -538,6 +606,19 @@ export async function runMemoryIntegrationScan(
 				clearedInflight,
 				details,
 			};
+		}
+		// 【锁内重判，审核打回必修 1】抢到锁之后再问一次「能不能起」：锁外那次对账到
+		// 抢到锁之间，另一跳可能已经写完 .inflight（不对称延迟下实测同卡 2 个）——
+		// 锁外结论会过期，只有锁内重算的才是真的。同一判据函数，不另写一份。
+		const busyFind = await findIntegrationBusy(parents, deps);
+		if (busyFind.kind !== 'clear') {
+			await releaseIntegrationLock().catch(() => undefined);
+			const reason =
+				busyFind.kind === 'busy'
+					? `已有记忆整合在跑（${busyFind.agent} / ${busyFind.taskId}），全局最多 1 个`
+					: `${busyFind.agent} 的整合认领标记读不出来（${busyFind.detail}）—— 安全侧：不清不起`;
+			if (busyFind.kind === 'unsafe') logError(`锁内重判：${reason}`);
+			return { action: 'skipped', reason, clearedInflight, details };
 		}
 		// 第一个独立 try：起会话。抛错 = 放锁、不动任何状态，下一跳原样重跑。
 		let spawned: { taskId: string };

@@ -325,10 +325,16 @@ job（建议每 6 小时）
    一整个班次的 token（实测单班次 0.3M–5M），默认开着 = 静默烧钱。门槛两数确实做成了
    `JobField`（`minPackages` 默认 3、`maxAgeHours` 默认 24，页面可调，§9.1 已拍板）；
    手动跑一次走 scheduler 现成的 `runJob`（页面「立即运行」），没有新造入口。
-2. **起会话的三步（返修后，审核 `t-mxirvie6-104a` 实测 p1/p2 后改）**：
+2. **起会话的三步（两轮返修后，审核 `t-mxirvie6-104a` 实测 p1/p2 + 第 1 次打回后改）**：
    ① 先抢 **O_EXCL 并发锁** `runtime/jobs/memory-integration.lock`（`writeFile(..., {flag:'wx'})`，
-   跨进程有效；抢不到 = 有另一跳/另一进程在做，这一跳不起；残锁超 TTL 偷走）——
-   挡住「并发两跳给同一张卡起 2 个」（断言 ⑬）；
+   跨进程有效；抢不到 = 有另一跳/另一进程在做，这一跳不起）—— 挡住「并发两跳给同一张卡
+   起 2 个」（断言 ⑬）。锁 TTL **独立为分钟级** `INTEGRATION_LOCK_TTL_MS`（10 分钟，不复用
+   认领的 12h：崩一次不再静默停摆 12h）；残锁被偷走时**必打 warn**（不静默）；锁内容只带
+   `agent/at`（**不带 pid** —— 不判活的字段删掉）；锁龄优先按锁内容 `at`（写入方时钟，
+   与读方同域）算、解不出回退 mtime（断言 ⑬c）；
+   **抢到锁之后再重判一次「能不能起」**（第 1 次打回必修）：候选卡自己的 `.inflight` 重读 +
+   全局 busy 判定合成到唯一判据 `findIntegrationBusy`，锁外那次结论会过期（不对称延迟下
+   实测同卡 2 个），断言 ⑬b 用不对称延迟钉住它；
    ② spawn 与认领确认是**两个独立的 try**：spawn 抛错 = 放锁、`incoming/` 原样，下一跳干净重跑
    （断言 ⑥）；spawn 成功但 `.inflight` 写失败 = **立即结束这一跳**、结果带已起的 taskId、
    另写 runtime 兜底标记 `runtime/jobs/memory-integration-claim.json`（下一跳靠它知道
