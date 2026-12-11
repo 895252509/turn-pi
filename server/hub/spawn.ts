@@ -59,8 +59,8 @@ import { taskPrompt } from './prompts.ts';
 import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
 import { randomBytes } from 'node:crypto';
-import { SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
-import { mergeForkCard } from './fork-merge.ts';
+import { CANCELLED_DID, SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
+import { recordUnreportedAndMove } from './fork-merge.ts';
 // 计量统一入口（K20）：`hub_status` / 越界报文 / 交卷快照都从这里取数，不再各自读 `task.usage`。
 import { renderUsage, usageBreakdownOf, usageSnapshot } from './usage.ts';
 import type { UsageSnapshot, UsageStatsLike } from './usage.ts';
@@ -1482,10 +1482,9 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
 	chat?.setHubLocked?.(false);
-	// 取消也是「收尾」：fork 卡的最后一个任务被取消时，那段记忆仍要 append 回父卡（标 `partial`）。
-	// 先合再级联：拿被取消的这个任务自己的记忆；级联停掉的兄弟任务各自走 cascade.ts 的同一条路，
-	// 重复调用的幂等靠卡上的 `mergedAt`（见 `fork-merge.ts`）。
-	await mergeForkCard({ cardId: cancelled.agent, task: cancelled, outcome: 'cancelled', partial: true });
+	// 取消也是「收尾」：卡自己的 journal 先补一条（D10：没交卷也要有），再把整卡搬去父卡。
+	// 兄弟任务各自走 `cascade.ts` 的同一条路；重复调用的幂等靠 `(taskId, outcome)`，不靠卡上的锚点。
+	await recordUnreportedAndMove(cancelled, CANCELLED_DID);
 	const cascade = await cascadeCancel(cancelled, 'hub_cancel', {
 		stopSession: async (sessionId, abort) => {
 			const target = registry.find(sessionId);

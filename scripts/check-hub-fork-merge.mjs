@@ -19,12 +19,25 @@
  *  ⑪ `hub_roster`：临时卡标「临时（fork of 父卡，N 分钟）」、已合并标「retired · 已合并 → 父卡」且**不隐藏**；
  *  ⑫ retired 卡派活 → `E_AGENT_RETIRED`，报文指向父卡；从 retired 卡 fork 同样拒绝。
  *
+ * 以下三条是 `docs/superpowers/specs/2026-12-09-fork-merge-teardown-design.md` §5 的占号
+ * （本单只实施 ⑬⑭⑱；⑮⑯⑰⑲⑳㉑ 归 finalize / 回收站那一单）：
+ *  ⑬ 没交卷也留条目（D10 / 泄漏 ①）：无 `result` 的收尾 → 卡 journal 有占位条目、父卡也搬到了；
+ *  ⑭ 同卡两个任务先后 / 并发收尾（泄漏 ②）：父卡 journal **同时含 T1 和 T2 两条**，谁都不吞；
+ *  ⑱ 单条写不进父卡（命中 `SECRET_RE`）→ 其它条照搬、整卡标「没搬完」、卡不丢（D6 前半）。
+ *
+ *  ⚠️ 编号冲突：`docs/hub-card-autofork.md` §8 预订的 ⑬–⑳ 用的是同一个脚本、已经被本文占走，
+ *  那套要顺延到 ㉑ 起。顺延是文档那一单（任务 4）的事，**本单只在这里留注释，不改那份文档**。
+ *
  * 用**真的** `agent-cards.ts` / `memory.ts`（`PI_RUNTIME_DIR` 指临时目录，卡与记忆都真落盘），
  * 只有会话注册表与工作区是假的：合并的「父卡正文不变」必须按真实文件字节核，假 deps 测不出来。
+ *
+ * 合并的口径（设计稿修订 2）：合并 = **卡级搬家**（`moveCardMemory(cardId)` 搬 journal），
+ * 不再现造条目、也不再写卡字段；`retired` / `mergedAt` 归 `finalizeForkCard`（下一单）。
+ * 所以本脚本里凡是要一张「已退役」的卡来测渲染 / 拒绝的地方，都由夹具自己 `patchCardMeta`。
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,12 +59,14 @@ const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubClosing = await import(join(root, 'server/hub/closing.ts'));
 const hubFlow = await import(join(root, 'server/hub/decisions-flow.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
+const hubForkMerge = await import(join(root, 'server/hub/fork-merge.ts'));
 const agentCards = await import(join(root, 'server/agent/cards.ts'));
 
 /* ------------------------------ 红线自证 ------------------------------ */
 
 // 新能力一个都不能缺：缺了就当场报断言失败，而不是跑出一个「看起来红了」的 TypeError。
 assert.equal(typeof agentCards.patchCardMeta, 'function', '缺少只改元数据的写入口 agent-cards.patchCardMeta');
+assert.equal(typeof hubForkMerge.moveCardMemory, 'function', '缺少卡级搬家 hub/fork-merge.moveCardMemory');
 assert.equal(typeof taskStore.HUB_LIMITS.maxEphemeral, 'number', '缺少存活临时卡上限 HUB_LIMITS.maxEphemeral');
 assert.equal(typeof hubSpawn.retiredMessage, 'function', '缺少退役卡报文 retiredMessage');
 
@@ -173,6 +188,17 @@ hubContracts.initHub({
 const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws-main' };
 const journalOf = (agentId) => hubMemory.readMemoryEntries(agentId);
 const parentCardMd5 = md5('agent-parent');
+/** 卡的生命周期字段：搬家一个都不该碰（D12：那归 finalize）。 */
+const cardLifecycle = (card) => ({
+	mergedInto: card?.mergedInto ?? null,
+	mergedAt: card?.mergedAt ?? null,
+	mergedFrom: card?.mergedFrom ?? null,
+	mergedPartial: card?.mergedPartial ?? null,
+	retired: card?.retired ?? null,
+});
+const entriesOf = async (agentId, taskId) => (await journalOf(agentId)).filter((entry) => entry.taskId === taskId);
+/** 腾一个存活临时卡名额出来（真实路径由 finalize 退役；本阶段没有它，夹具自己标）。 */
+const retireFixture = (id) => agentCards.patchCardMeta(id, { retired: true });
 
 /* ------------------------------ ① 任意父卡 fork ------------------------------ */
 
@@ -286,51 +312,57 @@ await ok('⑤ 存活临时卡上限 5：第 6 张 → E_AGENT_FORK_LIMIT，报�
 
 /* ------------------------------ ⑥ done 收尾合并 ------------------------------ */
 
-await ok('⑥ done 收尾：记忆 append 到父卡 + 写 mergedInto/mergedAt/mergedFrom + retired，父卡正文不变', async () => {
+await ok('⑥ done 收尾：卡 journal 有交卷条目 → 收尾把它搬进父卡，父卡正文不变、卡字段不碰', async () => {
 	const task = await taskStore.getTask(forkA.taskId);
 	await taskStore.transition(task.id, 'reported', {
 		result: { outcome: 'done', did: '改了 hub.md 的 fork 段', how: '只动那一段', pitfalls: [], tools: ['read', 'edit'], evidence: [] },
 	});
-	const reported = await taskStore.getTask(task.id);
-	await hubClosing.memoryStep.run({ task: reported, step: 'memory', data: {}, setData: async () => {} });
+	const before = cardLifecycle(await cardOf('agent-docs-fix'));
+	// 走真的收尾流水线（memoryStep → transition done → 搬家）：口径变了，但「done 收尾会把经验送到
+	// 父卡」这条性质没变，所以断言仍然走真实路径，不直接调函数。
+	const done = await hubClosing.runClosing(task.id, { steps: [hubClosing.memoryStep] });
+	assert.equal(done.status, 'done', '夹具：收尾要真的走到 done');
 
-	const card = await cardOf('agent-docs-fix');
-	assert.ok(card?.mergedAt, 'mergedAt 是幂等锚点，必须落盘');
-	assert.equal(card?.mergedInto, 'agent-parent');
-	assert.equal(card?.mergedFrom, task.id, 'mergedFrom 记「哪一单的记忆合过来的」');
-	assert.equal(card?.retired, true, '合并完标 retired');
-	assert.equal(card?.mergedPartial, false, 'done 路径不是 partial');
+	const own = await entriesOf('agent-docs-fix', task.id);
+	assert.equal(own.length, 1, `卡自己的 journal 应有 1 条，实际 ${own.length}`);
+	assert.match(own[0].did, /改了 hub\.md 的 fork 段/, '卡自己的 journal 要先拿到真实的交卷内容');
 
-	const entries = await journalOf('agent-parent');
-	const merged = entries.filter((entry) => entry.taskId === task.id);
+	const merged = await entriesOf('agent-parent', task.id);
 	assert.equal(merged.length, 1, `父卡 journal 应恰好 1 条，实际 ${merged.length}`);
 	assert.match(merged[0].did, /^来自 agent-docs-fix（t-[0-9a-z-]+，工作 \d+ 分钟，done）/);
 	assert.match(merged[0].did, /改了 hub\.md 的 fork 段/, '父卡要拿到真实的交卷内容');
 	assert.equal(merged[0].agent, 'agent-parent', '记忆落在父卡');
 	// 只 append、不改父卡正文：md5 必须和合并前一模一样。
 	assert.equal(md5('agent-parent'), parentCardMd5, '父卡 CARD.md 不许变（只 append 记忆，不改正文）');
-	console.log(`     父卡 CARD.md md5 ${parentCardMd5}（合并前后一致）；父卡 journal 新增 ${merged.length} 条：`);
+	// D12：搬家不碰卡字段 —— `retired` / `mergedAt` 归 `finalizeForkCard`（下一单）。
+	assert.deepEqual(cardLifecycle(await cardOf('agent-docs-fix')), before, '搬家不许写 mergedAt / mergedInto / retired（D12）');
+	console.log(`     父卡 CARD.md md5 ${parentCardMd5}（搬家前后一致）；父卡 journal 新增 ${merged.length} 条：`);
 	console.log(`     ${merged[0].did.split('\n')[0]}`);
 });
 
 /* ------------------------------ ⑦ 幂等 ------------------------------ */
 
-await ok('⑦ 幂等：同一条收尾再跑一遍只合并一次（mergedAt 不变、记忆不重复）', async () => {
-	const before = await cardOf('agent-docs-fix');
+await ok('⑦ 幂等：重放是 no-op（memoryStep 再跑、搬家再跑两遍，父卡连内容都不变）', async () => {
 	const task = await taskStore.getTask(forkA.taskId);
+	const parentBefore = await entriesOf('agent-parent', forkA.taskId);
+	const ownBefore = await journalOf('agent-docs-fix');
+	assert.equal(parentBefore.length, 1, '夹具：⑥ 已经搬过一条');
+	// 级联取消 / 重启对账会从别的路径再走一遍：搬家必须能重放。
 	await hubClosing.memoryStep.run({ task, step: 'memory', data: {}, setData: async () => {} });
-	// 级联取消 / 收尾重试会从取消路径再走一遍：同一个幂等锚点也要挡住。
-	await hubSpawn.cancelTask(forkA.taskId, { sessionId: caller.sessionId });
-	const after = await cardOf('agent-docs-fix');
-	assert.equal(after?.mergedAt, before?.mergedAt, 'mergedAt 是幂等锚点：已有就跳过，不许刷新');
-	const entries = (await journalOf('agent-parent')).filter((entry) => entry.taskId === forkA.taskId);
-	assert.equal(entries.length, 1, `连续两次收尾只能合并一次，实际 ${entries.length} 条`);
-	console.log(`     收尾两次 + 取消一次之后：mergedAt=${after?.mergedAt}，父卡 journal 里这单仍是 ${entries.length} 条`);
+	await hubForkMerge.moveCardMemory('agent-docs-fix');
+	const again = await hubForkMerge.moveCardMemory('agent-docs-fix');
+	assert.equal(again.moved, false, '重放不该有新写入');
+	assert.equal(again.count, 0);
+	assert.equal((await journalOf('agent-docs-fix')).length, ownBefore.length, '同一单同 outcome 不重复写卡 journal');
+	const parentAfter = await entriesOf('agent-parent', forkA.taskId);
+	assert.equal(parentAfter.length, parentBefore.length, `重放是 no-op：父卡不多一行，实际 ${parentAfter.length} 条`);
+	assert.deepEqual(parentAfter, parentBefore, '重放连内容都不该变（头 / 文案不许刷新）');
+	console.log(`     重放两次之后：父卡仍是 ${parentAfter.length} 条，字节一致`);
 });
 
 /* ------------------------------ ⑧ cancelled + partial ------------------------------ */
 
-await ok('⑧ cancelled 收尾也算合并：标 partial（卡 + 记忆），幂等', async () => {
+await ok('⑧ cancelled 收尾也算搬家：条目落父卡且标 partial，幂等', async () => {
 	const forked = await hubSpawn.spawnTask(
 		{ direct: true },
 		{
@@ -342,24 +374,22 @@ await ok('⑧ cancelled 收尾也算合并：标 partial（卡 + 记忆），幂
 	const cancelled = await hubSpawn.cancelTask(forked.taskId, { sessionId: caller.sessionId });
 	assert.equal(cancelled.status, 'cancelled');
 
-	const card = await cardOf('agent-docs-cancel');
-	assert.equal(card?.retired, true, '取消也是收尾：临时卡要退役');
-	assert.equal(card?.mergedPartial, true, '取消路径标 partial');
-	assert.equal(card?.mergedInto, 'agent-parent');
-	const entries = (await journalOf('agent-parent')).filter((entry) => entry.taskId === forked.taskId);
-	assert.equal(entries.length, 1);
+	const entries = await entriesOf('agent-parent', forked.taskId);
+	assert.equal(entries.length, 1, `取消也要在父卡留一条，实际 ${entries.length} 条`);
 	assert.equal(entries[0].outcome, 'partial', '记忆条目本身也是 partial');
-	console.log(`     cancelled 合并：mergedPartial=${card?.mergedPartial}，outcome=${entries[0].outcome}`);
-	console.log(`     ${entries[0].did.split('\n')[0]}`);
+	assert.equal(entries[0].agent, 'agent-parent', '去向由条目落点体现（`mergedInto` 归 finalize）');
 	assert.match(entries[0].did, /工作 \d+ 分钟，cancelled/, '头里要写清终态是 cancelled');
+	assert.match(entries[0].did, /被取消了/, '取消路径写的是取消文案（D10：没交卷也要有）');
+	console.log(`     cancelled 搬家：outcome=${entries[0].outcome}`);
+	console.log(`     ${entries[0].did.split('\n')[0]}`);
 	// 幂等：再取消一次（终态幂等返回）不能多一条记忆。
 	await hubSpawn.cancelTask(forked.taskId, { sessionId: caller.sessionId });
-	assert.equal((await journalOf('agent-parent')).filter((entry) => entry.taskId === forked.taskId).length, 1);
+	assert.equal((await entriesOf('agent-parent', forked.taskId)).length, 1);
 });
 
-/* ------------------------------ ⑨ 最后一个任务才合 ------------------------------ */
+/* ------------------------------ ⑨ 搬家不 gate ------------------------------ */
 
-await ok('⑨ 卡上还有没落地的任务就先不合，最后一个收尾时才合', async () => {
+await ok('⑨ 搬家不 gate：卡上还有没落地的任务也照搬，两单各自到父卡（不吞、不重复）', async () => {
 	const card = await agentCards.forkAgent('agent-parent', { name: 'docs-two', description: '临时卡：两单' });
 	const [first, second] = await Promise.all([
 		taskStore.createTask({ goal: '第一单', agent: card.id, parent: { sessionId: caller.sessionId }, workspaceId: 'ws-two-1' }),
@@ -368,13 +398,16 @@ await ok('⑨ 卡上还有没落地的任务就先不合，最后一个收尾时
 	await taskStore.transition(first.id, 'running', { sessionId: 's-two-1' });
 	await taskStore.transition(second.id, 'running', { sessionId: 's-two-2' });
 	await hubSpawn.cancelTask(first.id, { sessionId: caller.sessionId });
-	const midway = await cardOf(card.id);
-	assert.equal(midway?.retired, false, '还有一单没落地：现在合就会丢它的记忆');
-	assert.equal((await journalOf('agent-parent')).filter((entry) => entry.taskId === first.id).length, 0);
+	// 旧口径是「最后一个任务才合」；新口径是**每单落地就搬**（D9）：不等、也不判 siblings。
+	assert.equal(
+		(await entriesOf('agent-parent', first.id)).length,
+		1,
+		'第一单收尾就该搬到父卡（不等最后一单：那正是泄漏 ② 的成因）',
+	);
+	assert.equal((await entriesOf('agent-parent', second.id)).length, 0, '还没落地的单当然没条目');
 	await hubSpawn.cancelTask(second.id, { sessionId: caller.sessionId });
-	const done = await cardOf(card.id);
-	assert.equal(done?.retired, true, '最后一个任务收尾时才合并');
-	assert.equal((await journalOf('agent-parent')).filter((entry) => entry.taskId === second.id).length, 1);
+	assert.equal((await entriesOf('agent-parent', second.id)).length, 1, '第二单也要到父卡');
+	assert.equal((await entriesOf('agent-parent', first.id)).length, 1, '第二单收尾重放搬家：第一单不许被写两遍');
 });
 
 /* ------------------------------ ⑩ 级联取消也合并 ------------------------------ */
@@ -437,10 +470,11 @@ await ok('⑩ 级联取消（cascade.ts）走同一条合并路径', async () =>
 	const cancelled = await hubSpawn.cancelTask(rootTask.id, { sessionId: 'web-main' });
 	assert.ok(cancelled.cascade?.tasks >= 1, `级联要真停掉子任务：${JSON.stringify(cancelled.cascade)}`);
 	assert.equal((await taskStore.getTask(child.id)).status, 'cancelled');
-	const merged = await cardOf(card.id);
-	assert.equal(merged?.retired, true, '级联取消也是收尾：临时卡要合并 + 退役');
-	assert.equal(merged?.mergedPartial, true);
-	assert.equal((await journalOf('agent-parent')).filter((entry) => entry.taskId === child.id).length, 1);
+	// 级联取消的卡也要搬：子任务的经验进父卡（`retired` 归 finalize，不在本条）。
+	const moved = await entriesOf('agent-parent', child.id);
+	assert.equal(moved.length, 1, `级联取消也要把子任务的记忆搬到父卡，实际 ${moved.length} 条`);
+	assert.equal(moved[0].outcome, 'partial', '级联停掉的是片段');
+	assert.match(moved[0].did, /工作 \d+ 分钟，cancelled/, '头里要写清终态是 cancelled');
 });
 
 /* ------------------------------ ⑪ roster 显示 ------------------------------ */
@@ -454,6 +488,9 @@ await ok('⑪ hub_roster：临时标「fork of 父卡」、已合并标 retired 
 		},
 		{ ...caller, workspaceId: 'ws-fork-roster' },
 	);
+	// roster 的「已退役」渲染靠卡上的 `retired` / `mergedInto`；谁写这两个字段归 finalize（下一单），
+	// 所以这里由夹具自己标：本条测的是「retired 卡在 roster 里怎么显示」，不是「谁把它标退役的」。
+	await agentCards.patchCardMeta('agent-docs-fix', { retired: true, mergedInto: 'agent-parent' });
 	const entries = await hubFlow.roster();
 	const live = entries.find((entry) => entry.id === forked.agent);
 	assert.ok(live, '临时卡要在 roster 里');
@@ -473,11 +510,15 @@ await ok('⑪ hub_roster：临时标「fork of 父卡」、已合并标 retired 
 	assert.match(text, new RegExp(`临时（fork of agent-parent，\\d+ 分钟）`), text);
 	assert.match(text, /retired · 已合并 → agent-parent/, text);
 	assert.ok(text.includes('agent-docs-fix'), 'retired 卡要出现在文本里');
+	// 把这条的班次收掉：它一直 running 会把 `maxLive`（默认 2）占满，后面的用例会报「同时在跑的上限」。
+	await hubSpawn.cancelTask(forked.taskId, { sessionId: caller.sessionId });
 });
 
 /* ------------------------------ ⑫ retired 派活 ------------------------------ */
 
 await ok('⑫ retired 卡派活 → E_AGENT_RETIRED，报文指向父卡；从 retired 卡 fork 也拒绝', async () => {
+	// 同上：这里只测「retired 卡怎么被拒」，卡自己标 retired（真实路径由 finalize 写）。
+	await agentCards.patchCardMeta('agent-docs-fix', { retired: true, mergedInto: 'agent-parent' });
 	const error = await rejectionCode(
 		() => hubSpawn.spawnTask({ direct: true }, { goal: 'x', agent: 'agent-docs-fix' }, { ...caller, workspaceId: 'ws-retired' }),
 		'E_AGENT_RETIRED',
@@ -494,6 +535,101 @@ await ok('⑫ retired 卡派活 → E_AGENT_RETIRED，报文指向父卡；从 r
 			),
 		'E_AGENT_RETIRED',
 	);
+});
+
+/* ------------------------------ ⑬ 没交卷也留条目（D10 / 泄漏 ①） ------------------------------ */
+
+await ok('⑬ 没交卷的任务收尾（D10 / 泄漏 ①）：卡 journal 有占位条目，父卡也搬到了', async () => {
+	await retireFixture('agent-docs-cancel'); // 腾一个存活名额（真实路径由 finalize 退役）
+	const forked = await hubSpawn.spawnTask(
+		{ direct: true },
+		{
+			goal: '没交卷就收尾的活',
+			fork: { from: 'agent-parent', name: 'docs-blank', domain: 'docs', description: '临时卡：不会交卷的那一单', prompt: 'p' },
+		},
+		{ ...caller, workspaceId: 'ws-fork-blank2' },
+	);
+	const task = await taskStore.getTask(forked.taskId);
+	// 泄漏 ① 的原形状：没有 `result` 就走验收（以前 `memoryStep` 整步早退 → 卡 journal 里根本没这一单）。
+	await taskStore.transition(task.id, 'reported', {});
+	const done = await hubClosing.runClosing(task.id, { steps: [hubClosing.memoryStep] });
+	assert.equal(done.status, 'done', '夹具：收尾要真的走到 done');
+
+	const own = await entriesOf(forked.agent, task.id);
+	assert.equal(own.length, 1, `卡 journal 必须有这一单（泄漏 ① 的根因就是这里早退），实际 ${own.length} 条`);
+	assert.match(own[0].did, /没有交卷就收尾了/, '占位文案要说清「没交卷」');
+	// outcome 照任务自己报的那一档记（占位的是**文案**，不是终态）；空 `did` 以前会被
+	// `normalizeMemoryEntry` 的「did 不能为空」抱错、再被 `.catch()` 吞掉 → 一条不剩。
+	assert.equal(own[0].outcome, 'done', 'outcome 不篡改：条目还是任务自己报的那一档');
+
+	const parent = await entriesOf('agent-parent', task.id);
+	assert.equal(parent.length, 1, '占位条目也要搬到父卡：否则「搬无可搬」只是从一条路径挑到另一条');
+	assert.match(parent[0].did, /没有交卷就收尾了/);
+});
+
+/* ------------------------------ ⑭ 同卡两个任务并发收尾（泄漏 ②） ------------------------------ */
+
+await ok('⑭ 同卡两个任务收尾（另一个还没终态）：父卡同时含 T1 和 T2，谁都不吞', async () => {
+	await retireFixture('agent-docs-two'); // 腾一个存活名额
+	const card = await agentCards.forkAgent('agent-parent', { name: 'docs-race', description: '临时卡：两个任务先后收尾' });
+	const [first, second] = await Promise.all([
+		taskStore.createTask({ goal: 'T1', agent: card.id, parent: { sessionId: caller.sessionId }, workspaceId: 'ws-race-1' }),
+		taskStore.createTask({ goal: 'T2', agent: card.id, parent: { sessionId: caller.sessionId }, workspaceId: 'ws-race-2' }),
+	]);
+	await taskStore.transition(first.id, 'running', { sessionId: 's-race-1' });
+	await taskStore.transition(second.id, 'running', { sessionId: 's-race-2' });
+
+	const report = (id, did) =>
+		taskStore.transition(id, 'reported', {
+			result: { outcome: 'done', did, how: '', pitfalls: [], tools: [], evidence: [] },
+		});
+	// T1 先收尾，而 T2 还在 running：这正是泄漏 ② 的成因（当前任务自己还不是终态，
+	// 旧实现的 siblings 判定会让两边都跳过 → 谁都不合）。
+	await report(first.id, '第一单的结论');
+	await hubClosing.runClosing(first.id, { steps: [hubClosing.memoryStep] });
+	assert.equal((await entriesOf('agent-parent', first.id)).length, 1, 'T1 收尾就该搬，不等 T2 落终态');
+
+	// T2 后收尾；它自己的收尾会**重放一次**搬家（卡 journal 里两条都在）。
+	await report(second.id, '第二单的结论');
+	await hubClosing.runClosing(second.id, { steps: [hubClosing.memoryStep] });
+	let parent = await journalOf('agent-parent');
+	assert.equal((await entriesOf('agent-parent', first.id)).length, 1, '重放不能把 T1 写两遍');
+	assert.equal((await entriesOf('agent-parent', second.id)).length, 1, 'T2 也要到');
+
+	// 真的同时跑两个 reconcile：后到的按 `(taskId, outcome)` 去重。这里只钉「谁都不吞」（设计稿 §5 ⑭：
+	// **不是数次数**）；`appendMemoryEntry` 的去重是「读→写」，同卡真并发理论上可能多写一行重复条目
+	// （那是它自己的事，不在本单）。
+	await Promise.all([hubForkMerge.moveCardMemory(card.id), hubForkMerge.moveCardMemory(card.id)]);
+	parent = await journalOf('agent-parent');
+	const seen = new Set(
+		parent.filter((entry) => entry.taskId === first.id || entry.taskId === second.id).map((entry) => entry.taskId),
+	);
+	assert.deepEqual([...seen].sort(), [first.id, second.id].sort(), '两个任务的经验都必须在父卡上（谁都不吞）');
+});
+
+/* ------------------------------ ⑱ 单条写不进父卡（D6 前半） ------------------------------ */
+
+await ok('⑱ 单条写不进父卡（SECRET_RE）：其它条照搬、整卡标「没搬完」、卡不丢', async () => {
+	await retireFixture('agent-docs-blank'); // 腾一个存活名额
+	const card = await agentCards.forkAgent('agent-parent', { name: 'docs-secret', description: '临时卡：journal 里有一条脏数据' });
+	const before = cardLifecycle(await cardOf(card.id));
+	// 直接写盘造两条：一条正常、一条带密钥。带密钥的条目过不了 `appendMemoryEntry`，只能手工造。
+	const dir = join(paths.AGENTS_DIR, card.id, 'memory');
+	mkdirSync(dir, { recursive: true });
+	const dirty = { v: 1, ts: 2, taskId: 't-secret-entry-2', agent: card.id, workspaceId: null, outcome: 'done', did: '带了 key sk-abcdefghijklmnop1234 的那条', how: '', pitfalls: [], tools: [], evidence: [] };
+	const clean = { v: 1, ts: 1, taskId: 't-secret-entry-1', agent: card.id, workspaceId: null, outcome: 'done', did: '正常的那条', how: '', pitfalls: [], tools: [], evidence: [] };
+	writeFileSync(join(dir, 'journal.jsonl'), `${JSON.stringify(clean)}\n${JSON.stringify(dirty)}\n`, 'utf8');
+
+	const result = await hubForkMerge.moveCardMemory(card.id);
+	assert.equal(result.moved, true, '正常那条要搬成功');
+	assert.equal(result.count, 1, `只搬成 1 条（脏那条被拒），实际 ${result.count}`);
+	assert.equal(result.incomplete, true, '整卡要标「没搬完」：调用方据此不许 finalize / 删卡（D6）');
+
+	assert.equal((await entriesOf('agent-parent', clean.taskId)).length, 1, '正常那条到了父卡（单条失败不阻断其它条）');
+	assert.equal((await entriesOf('agent-parent', dirty.taskId)).length, 0, '脏那条不许落进父卡');
+	assert.ok(existsSync(cardMd(card.id)), '卡还在（记忆没搬完就不许动卡）');
+	assert.deepEqual(cardLifecycle(await cardOf(card.id)), before, '搬家不碰卡字段（D12）');
+	assert.equal(md5('agent-parent'), parentCardMd5, '父卡正文还是不变');
 });
 
 rmSync(sandbox, { recursive: true, force: true });

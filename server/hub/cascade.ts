@@ -17,7 +17,8 @@ import { appendInbox } from './inbox.ts';
 import { defaultMaxDepth, getPlan, isPlanClosed, listPlans, updatePlan } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
 import { listTasks, transition } from './task-store.ts';
-import { mergeForkCard } from './fork-merge.ts';
+import { CANCELLED_DID } from './memory.ts';
+import { recordUnreportedAndMove } from './fork-merge.ts';
 import { canCancel, owes } from './task-store.ts';
 import type { Task, TaskStatus } from './task-store.ts';
 import { clip } from './util.ts';
@@ -175,14 +176,9 @@ export async function cascadeCancel(root: Task, reason: string, hooks: CascadeHo
 					ref: `cascade:${root.id}`,
 					reason: `上游任务 ${root.id} 已取消（${reason}）`,
 				});
-				// 级联也是取消收尾：如果这个任务正好是某张临时卡的最后一张，记忆也要合回它的父卡
-				// （标 `partial`）。不抛、不阻断级联：合并失败只意味着这单经验留在临时卡自己的 journal 上。
-				await mergeForkCard({
-					cardId: cancelledTask.agent,
-					task: cancelledTask,
-					outcome: 'cancelled',
-					partial: true,
-				});
+				// 级联也是取消收尾：卡自己的 journal 先补一条，再搬去父卡（头里写着 cancelled）。
+				// 不抛、不阻断级联：记账失败只意味着这单经验留在临时卡自己的 journal 上。
+				await recordUnreportedAndMove(cancelledTask, CANCELLED_DID);
 			} catch (error) {
 				// 某个状态没有到 cancelled 的边 / 盘上被别处改过：记 warn 继续，别让整次级联失败。
 				warn(`级联取消 ${task.id} 失败（${task.status}）：${errorText(error)}`);
