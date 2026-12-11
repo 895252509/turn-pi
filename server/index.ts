@@ -90,11 +90,18 @@ import {
 	rollbackMemoryDoc,
 	writeMemoryDoc,
 } from './hub/memory.ts';
-import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
+import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, spawnTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
+import {
+	buildIntegrationGoal,
+	createMemoryIntegrationJob,
+	integrationIncomingDir,
+	MEMORY_INTEGRATION_CALLER_SESSION,
+	MEMORY_INTEGRATION_TITLE_PREFIX,
+} from './hub/memory-integration.ts';
 import { runClosing } from './hub/closing.ts';
 import { STARTUP_RECONCILE_LIMIT, startupCardReconcile } from './hub/fork-merge.ts';
 import { TRASH_RETENTION_DAYS } from './agent/cards.ts';
-import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, reconcileTasks, recoverInterruptedTasks, taskClaim, taskForSession } from './hub/task-store.ts';
+import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, occupiesSlot, reconcileTasks, recoverInterruptedTasks, taskClaim, taskForSession } from './hub/task-store.ts';
 import { applySessionArchive, archiveBlock } from './chat/archive-guard.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
 import { readSessionTodoFile } from './session-todo.ts';
@@ -168,7 +175,7 @@ const PROXY_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 
 import { createEngine } from './engine/index.ts';
 import { wireSessionContext } from './engine/wire.ts';
 import { initWakeme, stopWakeme } from './engine/wakeme.ts';
-import { WEB_DIR } from './paths.ts';
+import { WEB_DIR, AGENTS_DIR } from './paths.ts';
 // 版本号唯一真相（清单 #20）：`/api/health` 与 MCP 客户端名字都从 package.json 派生。
 // 根由 `server/repo-root.ts` 解析（容器里 `/app` 是镜像烘死的副本）。
 import { APP_VERSION, APP_VERSION_ROOT } from './app-version.ts';
@@ -1998,6 +2005,31 @@ startHubTicker(60_000, [
 	createAutoSyncJob(),
 ]);
 registerJob(
+	// 记忆整合（S3c）：**默认关闭**（job 定义里 defaultEnabled:false）—— 一次整合 = 一整个班次的
+	// token，花钱的开关由人打开；手动跑一次走 scheduler 现成的 runJob（页面「立即运行」）。
+	createMemoryIntegrationJob({
+		cardBusy: async (agentId) =>
+			(await listTasks({ limit: 1000 })).some((task) => occupiesSlot(task) && task.agent === agentId),
+		spawnIntegration: async (agentId, candidates) => {
+			const result = await spawnTask(
+				{ direct: true },
+				{
+					goal: buildIntegrationGoal(agentId, candidates.map((item) => item.name), integrationIncomingDir(agentId)),
+					title: `${MEMORY_INTEGRATION_TITLE_PREFIX}：${agentId}`,
+					agent: agentId,
+					// 卡忙时报错而不是排队？不：门槛已判过空闲，这里的排队只是竞态的兼容。
+					queue: true,
+				},
+				// 系统起的任务没有「派活者会话」：caller 用固定 sessionId，收尾叫醒找不到它也只是静默跳过。
+				// 这个 sessionId 同时是 hub_memory reason='integration' 徽章守卫的认据（只有平台侧 spawn 能写）。
+				{ sessionId: MEMORY_INTEGRATION_CALLER_SESSION, taskId: null, workspaceId: null, agent: null, domain: null },
+			);
+			return { taskId: result.taskId };
+		},
+		log: (message) => process.stdout.write(`[hub] memory-integration ${message}\n`),
+	}),
+);
+registerJob(
 	createWorktreeGcJob({
 		listSessions,
 		readArchivedSessions: readArchivedSessionRecords,
@@ -2057,6 +2089,11 @@ if (cards.orphans.length) {
 }
 if (cards.drained.length) {
 	process.stdout.write(`[hub] 回收站清理：真删 ${cards.drained.length} 个（超过 ${TRASH_RETENTION_DAYS} 天）\n`);
+}
+if (cards.drainedIncoming.length) {
+	process.stdout.write(
+		`[hub] incoming/done 清理：真删 ${cards.drainedIncoming.length} 个（超过 ${TRASH_RETENTION_DAYS} 天）：${cards.drainedIncoming.join('、')}\n`,
+	);
 }
 if (cards.reconciled.length || cards.deferred) {
 	process.stdout.write(
