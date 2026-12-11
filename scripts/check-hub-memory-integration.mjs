@@ -1,32 +1,27 @@
 #!/usr/bin/env node
 /**
- * 回归检查：记忆整合（S3c）—— scheduler job（默认关）+ 攒批门槛 + 认领（.inflight）+ done/ 清理。
+ * 回归检查：记忆整合（S3c · 简化版）—— scheduler job（默认关）+ 攒批门槛 + 父卡空闲（唯一并发判据）
+ * + 一次一张（FIFO）+ done/ 清理。
  *
  *   node scripts/check-hub-memory-integration.mjs
  *
  * 钉的是 `docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` §5 / §5.4 / §6 / §7：
- *  ①  门槛：1 份 + 未过 24h → 不起；3 份 → 起（注入时钟；候选项排除 done/ 与点目录）；
- *  ②  门槛：1 份 + 已过 24h → 起（注入时钟，不许真等）；
- *  ③  父卡忙（有 occupiesSlot 的任务）→ 不起；
- *  ④  全局并发：已有一个整合任务在跑（.inflight 的 taskId 活着）→ 第二张卡不起；
- *  ⑤  .inflight：活着的 taskId → 跳过；终态 / 不存在 → 清标记并重新排队；
- *     坏标记四形状（空 / 坏 JSON / 缺 taskId / 非字符串）→ 安全侧：不清不起（返修必改 3，原「照起」已改反）；
- *  ⑥  起会话抛错 → 不留半截状态（无 .inflight、incoming/ 原样），下次能重跑；
+ *  ①  门槛：1 份 + 未过 24h → 不起；3 份 → 起（注入时钟；候选项排除 done/ 与点目录、散文件）；
+ *  ②  门槛：1 份 + 已过 24h → 起；23h → 不起（注入时钟，不许真等）；
+ *  ③  父卡有活任务（occupiesSlot）→ 不起；空闲 → 起；判不出来（抛错）→ 安全侧不抢；
+ *  ④  一次 job 只起**一张**卡：两张都过门槛 → 只起「最老那份更老」的那张（FIFO）；
+ *  ⑤  干跑：报 would-spawn、不起会话、不落盘；
+ *  ⑥  起会话抛错 → 不留任何残留状态（incoming/ 原样、无标记文件），下次能重跑；
  *  ⑦  整合成功 → 子目录进 incoming/done/，MEMORY.md 有新版本且 reason='integration'、≤4096；
- *  ⑧  中断（不搬 done/）→ 原文仍在 incoming/（下次重跑能完成）；
+ *  ⑧  中断（不搬 done/）→ 原文仍在 incoming/（字节不变，下次重跑能完成）；
+ *      ⑧b hub_memory 写：reason=integration 只认派活会话 = memory-integration 的任务（标题前缀冒领不认）；
  *  ⑨  防递归：整合任务（agent = 父卡自己，非临时卡）收尾不产生新的 incoming；
  *  ⑩  job 默认 paused：注册进 scheduler 后 enabled=false（默认开着 = 静默烧钱，这条最关键）；
  *  ⑪  drainIncomingDone：>7 天才删（注入时钟），认不出年龄的不删；与 TRASH_RETENTION_DAYS 同参数；
- *  ⑪b 启动对账真的接上了 drainIncomingDone（注入的假实现被调用且上报）；
- *  ⑪c done/ 年龄优先认 integratedAt（搬进 done/ 的时刻，markIncomingIntegrated 写），
- *     归档很久后才整合的包回捞窗口不再≈0；
- *  ⑫ 认领写失败（spawn 成功后 .inflight 被占成目录）→ 立即结束这一跳：只起 1 个、
- *     结果带 taskId、文案不是「起会话失败」、写了 runtime 兜底标记、下一跳不再起（返修必改 1）；
- *  ⑬  并发两跳（慢 spawn + Promise.all）→ 只起 1 个（O_EXCL 并发锁，返修必改 2）；
- *      ⑬b **不对称延迟**（A 的 spawn 慢、B 的 cardBusy 更慢 → B 在 A 放锁**之后**才抢锁）
- *      → 只起 1 个 —— 对称输入永远一胜一负，证明不了锁内重判；去掉锁内重判这条必红；
- *      ⑬c 残锁（超锁 TTL）被偷走并起跳（必打 warn）；锁 TTL 内的新锁挡住这一跳；
- *  ⑭ 认领标记 TTL：超过 interval×2 且非终态 → warn 按死处理（可配置）（返修附带）。
+ *      ⑪b 启动对账真的接上了 drainIncomingDone；
+ *      ⑪c done/ 年龄优先认 integratedAt（归档很久后才整合的包回捞窗口不再≈0）；
+ *  ⑮  **没有认领也没有锁**（这一单的正文）：API 面里没有认领/锁的导出，扫描不产生任何标记文件，
+ *      模块源码的非注释行里不再出现 inflight / lock / pid 字样。
  *
  * **绝不真起会跑模型的会话**：spawn 全部注入假实现；时钟全部注入。
  * 用真的 `hub/memory-integration.ts` + 真的 `hub/memory.ts` / `hub/fork-merge.ts`（沙箱落盘）。
@@ -151,17 +146,17 @@ const donePackages = (id) => {
 	const dir = join(incomingOf(id), mi.INCOMING_DONE_DIR);
 	return existsSync(dir) ? readdirSync(dir).sort() : [];
 };
-const markerPath = (id) => join(incomingOf(id), mi.INFLIGHT_FILE);
-const readMarker = (id) => (existsSync(markerPath(id)) ? JSON.parse(readFileSync(markerPath(id), 'utf8')) : null);
 
-/** 假 deps：时钟 / 卡忙 / 判活 / 起会话全部注入 —— 这里永远不会真跑模型。 */
-function fakeDeps({ busyAgents = new Set(), states = {}, spawnImpl } = {}) {
+/** 假 deps：时钟 / 卡忙 / 起会话全部注入 —— 这里永远不会真跑模型。 */
+function fakeDeps({ busyAgents = new Set(), busyThrows = new Set(), spawnImpl } = {}) {
 	const spawned = [];
 	return {
 		spawned,
 		now: () => NOW,
-		cardBusy: async (agent) => busyAgents.has(agent),
-		taskState: async (taskId) => states[taskId] ?? 'missing',
+		cardBusy: async (agent) => {
+			if (busyThrows.has(agent)) throw new Error('模拟任务表读炸了');
+			return busyAgents.has(agent);
+		},
 		spawnIntegration: async (agent, candidates) => {
 			spawned.push(agent);
 			if (spawnImpl) return spawnImpl(agent, candidates, spawned.length);
@@ -172,13 +167,10 @@ function fakeDeps({ busyAgents = new Set(), states = {}, spawnImpl } = {}) {
 
 const GATE3 = { minPackages: 3, maxAgeHours: 24 };
 
-/** 每条用例从空沙箱开始：扫描是全局的，上一条用例留下的卡会污染下一条的判据。
- * 并发锁 / runtime 兜底标记也是全局文件，一并清。 */
+/** 每条用例从空沙箱开始：扫描是全局的，上一条用例留下的卡会污染下一条的判据。 */
 function resetAgents() {
 	rmSync(agentsDir, { recursive: true, force: true });
 	mkdirSync(agentsDir, { recursive: true });
-	rmSync(mi.INTEGRATION_LOCK_FILE, { force: true });
-	rmSync(mi.RUNTIME_CLAIM_FILE, { force: true });
 }
 
 /** 捕获 stderr（warn 走 logError → stderr）：断言「记了 warn」用，不污染真实输出。 */
@@ -198,7 +190,7 @@ async function captureWarn(fn) {
 
 /* ------------------------------ ① 门槛：1 份新 → 不起；3 份 → 起 ------------------------------ */
 
-await ok('① 门槛：1 份 + 未过 24h → 不起；3 份 → 起（done/ 与点目录不计数）', async () => {
+await ok('① 门槛：1 份 + 未过 24h → 不起；3 份 → 起（done/、点目录、散文件不计数）', async () => {
 	resetAgents();
 	makeParent('p-batch', ['child-a'], { mtimeHoursAgo: 1 });
 	// 干扰项：done/ 里一个、点目录一个、散文件一个 —— 都不算候选。
@@ -225,9 +217,9 @@ await ok('① 门槛：1 份 + 未过 24h → 不起；3 份 → 起（done/ 与
 	assert.ok(second.taskId, '①：得带 taskId');
 });
 
-/* ------------------------------ ② 门槛：1 份 + 已过 24h → 起 ------------------------------ */
+/* ------------------------------ ② 门槛：年龄那一侧 ------------------------------ */
 
-await ok('② 门槛：1 份 + 已过 24h → 起（注入时钟）', async () => {
+await ok('② 门槛：1 份 + 已过 24h → 起；23h → 不起（注入时钟）', async () => {
 	resetAgents();
 	makeParent('p-old', ['child-old'], { mtimeHoursAgo: 25 });
 	const deps = fakeDeps();
@@ -236,107 +228,71 @@ await ok('② 门槛：1 份 + 已过 24h → 起（注入时钟）', async () =
 	assert.equal(result.agent, 'p-old', `②：该起的是 p-old，实际 ${result.agent}`);
 	assert.match(result.reason ?? '', /年龄|24h/, '②：理由里得说清是年龄门槛过的');
 
-	// 另一侧边界：23h 前的 1 份不过门槛。先把 p-old 收走（模拟上一单已整合完），否则它会先被重排。
+	// 另一侧边界：23h 前的 1 份不过门槛。先把 p-old 收走（模拟上一单已整合完），否则它会先被排上。
 	rmSync(join(agentsDir, 'p-old'), { recursive: true, force: true });
 	makeParent('p-fresh', ['child-fresh'], { mtimeHoursAgo: 23 });
 	const fresh = await mi.runMemoryIntegrationScan(fakeDeps(), GATE3);
 	assert.equal(fresh.action, 'skipped', `②：23h 前不该起，实际 ${JSON.stringify(fresh)}`);
 });
 
-/* ------------------------------ ③ 父卡忙 → 不起 ------------------------------ */
+/* ------------------------------ ③ 父卡有活任务 → 不起 ------------------------------ */
 
-await ok('③ 父卡忙（有 occupiesSlot 的任务）→ 不起', async () => {
+await ok('③ 父卡有活任务（occupiesSlot）→ 不起；空闲 → 起；判不出来 → 安全侧不抢', async () => {
 	resetAgents();
 	makeParent('p-cardbusy', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
 	const deps = fakeDeps({ busyAgents: new Set(['p-cardbusy']) });
 	const result = await mi.runMemoryIntegrationScan(deps, GATE3);
-	assert.equal(result.action, 'skipped', `③：卡忙不该起，实际 ${JSON.stringify(result)}`);
+	assert.equal(result.action, 'skipped', `③：父卡忙不该起，实际 ${JSON.stringify(result)}`);
 	assert.equal(deps.spawned.length, 0, '③：不该起会话');
 	assert.ok(
 		result.details.some((item) => item.agent === 'p-cardbusy' && /忙/.test(item.reason)),
 		`③：details 里要说清是父卡忙：${JSON.stringify(result.details)}`,
 	);
+
+	// 判不出来（cardBusy 抛错）：安全侧不抢 —— 「不抢」的代价只是滞后，抢错的代价是两张卡打架。
+	resetAgents();
+	makeParent('p-throws', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	const throwing = fakeDeps({ busyThrows: new Set(['p-throws']) });
+	const { result: thrown } = await captureWarn(() => mi.runMemoryIntegrationScan(throwing, GATE3));
+	assert.equal(thrown.action, 'skipped', `③：判不出忙闲不该起，实际 ${JSON.stringify(thrown)}`);
+	assert.equal(throwing.spawned.length, 0, '③：不该起会话');
+	assert.ok(thrown.details.some((item) => /判不出来/.test(item.reason)), `③：details 要点名判不出来：${JSON.stringify(thrown.details)}`);
 });
 
-/* ------------------------------ ④ 全局并发 ≤1 ------------------------------ */
+/* ------------------------------ ④ 一次 job 只起一张（FIFO 挑最老的） ------------------------------ */
 
-await ok('④ 全局并发：已有一个整合在跑 → 第二张卡不起', async () => {
+await ok('④ 一次 job 只起一张卡：两张都过门槛 → 只起「最老那份更老」的那张', async () => {
 	resetAgents();
-	makeParent('p-running', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
-	writeFileSync(markerPath('p-running'), JSON.stringify({ taskId: 't-running', at: NOW - HOUR }), 'utf8');
-	makeParent('p-second', ['x', 'y', 'z'], { mtimeHoursAgo: 30 });
-	const deps = fakeDeps({ states: { 't-running': 'alive' } });
+	// 故意让**字母序与年龄序相反**（listIncomingParents 是字母序）：p-a-young 排在前但那份更**新**（2h），
+	// p-b-old 那份 30h 前 —— 去掉 FIFO 排序就会错起 p-a-young（变异驱动里专门有一条钉它）。
+	makeParent('p-a-young', ['y1', 'y2', 'y3'], { mtimeHoursAgo: 2 });
+	makeParent('p-b-old', ['o1', 'o2', 'o3'], { mtimeHoursAgo: 30 });
+	const deps = fakeDeps();
 	const result = await mi.runMemoryIntegrationScan(deps, GATE3);
-	assert.equal(result.action, 'skipped', `④：已有整合在跑，第二张卡不该起，实际 ${JSON.stringify(result)}`);
-	assert.equal(deps.spawned.length, 0, '④：不该起会话');
-	assert.match(result.reason ?? '', /在跑|最多 1/, `④：理由要指向已有整合：${result.reason}`);
-	assert.deepEqual(result.clearedInflight, [], '④：活着的标记不该被清');
-	assert.ok(existsSync(markerPath('p-running')), '④：活着的标记必须还在');
-	// p-second 的包是 30h 前的（单看它自己该过门槛）—— 挡住它的只能是全局并发这一条。
+	assert.equal(deps.spawned.length, 1, `④：一次 job 只能起一张卡，实际起了 ${deps.spawned.length} 张（${JSON.stringify(deps.spawned)}）`);
+	assert.equal(result.agent, 'p-b-old', `④：该起的是最老那份更老的 p-b-old（不是字母序在前的 p-a-young），实际 ${result.agent}`);
+	assert.equal(result.action, 'spawned', `④：该报 spawned：${JSON.stringify(result)}`);
+	// 反证：另一张过门槛的卡这一跳不许被动过（原文还在，留给下一轮）。
+	assert.deepEqual(topLevelPackages('p-a-young').sort(), ['y1', 'y2', 'y3'], '④：没轮到那张卡的 incoming/ 不该被动');
+	assert.equal(existsSync(join(incomingOf('p-a-young'), mi.INCOMING_DONE_DIR)), false, '④：没轮到的卡不该出现 done/');
 });
 
-/* ------------------------------ ⑤ .inflight：活的跳过；死的清掉重排 ------------------------------ */
+/* ------------------------------ ⑤ 干跑 ------------------------------ */
 
-await ok('⑤ .inflight：活着的 taskId → 跳过；终态 / 不存在 → 清标记并重新排队', async () => {
+await ok('⑤ 干跑：报 would-spawn、不起会话、不落盘', async () => {
 	resetAgents();
-	// 5a：这张卡自己的标记活着 → 跳过这张卡。
-	makeParent('p-live', ['a', 'b', 'c'], { mtimeHoursAgo: 30 });
-	writeFileSync(markerPath('p-live'), JSON.stringify({ taskId: 't-live', at: NOW - HOUR }), 'utf8');
-	const liveDeps = fakeDeps({ states: { 't-live': 'alive' } });
-	const live = await mi.runMemoryIntegrationScan(liveDeps, GATE3);
-	assert.equal(live.action, 'skipped', `⑤a：标记活着不该起，实际 ${JSON.stringify(live)}`);
-	assert.equal(liveDeps.spawned.length, 0, '⑤a：不该起会话');
-	assert.ok(existsSync(markerPath('p-live')), '⑤a：活标记不该被清');
-
-	// 5b：标记里的 taskId 已终态 → 清标记 + 重新排队（这一跳就能再起）。
-	// 先把 5a 那张卡收走：它的标记若还活着，全局并发会把 p-dead 挡住（那是 ④ 的事）。
-	rmSync(join(agentsDir, 'p-live'), { recursive: true, force: true });
-	makeParent('p-dead', ['d', 'e', 'f'], { mtimeHoursAgo: 2 });
-	writeFileSync(markerPath('p-dead'), JSON.stringify({ taskId: 't-dead-404', at: NOW - 2 * HOUR }), 'utf8');
-	const deadDeps = fakeDeps({ states: { 't-dead-404': 'terminal' } });
-	const dead = await mi.runMemoryIntegrationScan(deadDeps, GATE3);
-	assert.deepEqual(dead.clearedInflight, ['p-dead'], `⑤b：该清掉 p-dead 的死标记，实际 ${JSON.stringify(dead.clearedInflight)}`);
-	// 注意：清完标记后这一跳就把 p-dead 重新排上了 —— 标记会被**新 taskId** 重写，
-	// 所以这里不能断言「文件不存在」，只能断言里面已经不是那个死的 taskId（下一行）。
-	assert.equal(dead.action, 'spawned', `⑤b：清完标记该重新排队并起会话，实际 ${JSON.stringify(dead)}`);
-	assert.equal(readMarker('p-dead')?.taskId, dead.taskId, '⑤b：新标记该记新 taskId');
-
-	// 5c（返修必改 3，已按安全侧改反）：坏标记 ≠ 「没有认领」。四种形状（空文件 / 坏 JSON /
-	// 缺 taskId / taskId 非字符串）→ 当作有认领：不清、不起、记 warn。旧版把它钉成「照起」是错的：
-	// 模块自己写不出这些形状（tmp+rename），坏形状很可能对应一个活着的会话。
-	const shapes = [
-		['empty', ''],
-		['badjson', '{坏掉的 JSON'],
-		['notaskid', JSON.stringify({ at: NOW - HOUR })],
-		['numid', JSON.stringify({ taskId: 123, at: NOW - HOUR })],
-	];
-	for (const [suffix, content] of shapes) {
-		const id = `p-shape-${suffix}`;
-		makeParent(id, ['g', 'h', 'i'], { mtimeHoursAgo: 2 });
-		writeFileSync(markerPath(id), content, 'utf8');
-		const { result, stderr } = await captureWarn(() => mi.runMemoryIntegrationScan(fakeDeps(), GATE3));
-		assert.notEqual(result.action, 'spawned', `⑤c/${suffix}：坏标记不该照起，实际 ${JSON.stringify(result)}`);
-		assert.equal(result.clearedInflight.includes(id), false, `⑤c/${suffix}：坏标记不该被清：${JSON.stringify(result.clearedInflight)}`);
-		assert.ok(existsSync(markerPath(id)), `⑤c/${suffix}：坏标记必须原样留着（等人看，不许自愈式清掉）`);
-		assert.match(stderr, /整合认领标记读不出来/, `⑤c/${suffix}：该记 warn：${stderr}`);
-		rmSync(join(agentsDir, id), { recursive: true, force: true });
-	}
-
-	// 5d：死标记 + 这一跳**不会**重起的卡（只有 1 份新鲜的）→ 标记仍该被清。
-	// 不清的后果：这张卡被一个死的 taskId 永久挡住，而且没有红灯。
-	// 前面几条用例留下的卡先收走（它们的标记在这一份 deps 里也算死的，会干扰断言）。
-	for (const gone of ['p-dead']) rmSync(join(agentsDir, gone), { recursive: true, force: true });
-	makeParent('p-stale', ['only-one'], { mtimeHoursAgo: 1 });
-	writeFileSync(markerPath('p-stale'), JSON.stringify({ taskId: 't-stale-gone', at: NOW - HOUR }), 'utf8');
-	const stale = await mi.runMemoryIntegrationScan(fakeDeps(), GATE3);
-	assert.equal(stale.action, 'skipped', `⑤d：1 份新鲜的不该起，实际 ${JSON.stringify(stale)}`);
-	assert.ok(stale.clearedInflight.includes('p-stale'), `⑤d：起不起的卡也该清死标记：${JSON.stringify(stale.clearedInflight)}`);
-	assert.equal(existsSync(markerPath('p-stale')), false, '⑤d：死标记必须被清掉（否则这张卡被永久挡住）');
+	makeParent('p-dry', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	const deps = fakeDeps();
+	const result = await mi.runMemoryIntegrationScan(deps, { ...GATE3, dryRun: true });
+	assert.equal(result.action, 'would-spawn', `⑤：该报 would-spawn，实际 ${JSON.stringify(result)}`);
+	assert.equal(result.agent, 'p-dry', `⑤：该指 p-dry，实际 ${result.agent}`);
+	assert.equal(deps.spawned.length, 0, '⑤：干跑不该起会话');
+	assert.equal(existsSync(join(incomingOf('p-dry'), mi.INCOMING_DONE_DIR)), false, '⑤：干跑不该落盘');
 });
 
-/* ------------------------------ ⑥ 起会话抛错 → 不留半截状态 ------------------------------ */
+/* ------------------------------ ⑥ 起会话抛错 → 不留任何残留状态 ------------------------------ */
 
-await ok('⑥ 起会话抛错 → 无 .inflight、incoming/ 原样；下次能重跑', async () => {
+await ok('⑥ 起会话抛错 → incoming/ 原样、无残留标记；下次能重跑', async () => {
 	resetAgents();
 	makeParent('p-crash', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
 	const before = topLevelPackages('p-crash').sort();
@@ -348,20 +304,21 @@ await ok('⑥ 起会话抛错 → 无 .inflight、incoming/ 原样；下次能�
 			return { taskId: 't-retry-ok' };
 		},
 	});
-	const first = await mi.runMemoryIntegrationScan(deps, GATE3);
+	const { result: first, stderr } = await captureWarn(() => mi.runMemoryIntegrationScan(deps, GATE3));
 	assert.equal(first.action, 'skipped', `⑥：spawn 抛错这跳不该报 spawned，实际 ${JSON.stringify(first)}`);
-	assert.equal(existsSync(markerPath('p-crash')), false, '⑥：spawn 失败不许留下 .inflight（半截状态）');
 	assert.deepEqual(topLevelPackages('p-crash').sort(), before, '⑥：spawn 失败不该动 incoming/');
 	assert.ok(
 		first.details.some((item) => /起会话失败/.test(item.reason)),
 		`⑥：details 里要点名起会话失败：${JSON.stringify(first.details)}`,
 	);
+	assert.match(stderr, /起整合会话失败/, `⑥：失败要留一行信号（不静默）：${stderr}`);
+	// 没有认领机制之后，失败路径上根本不该出现任何标记文件。
+	assert.deepEqual(readdirSync(incomingOf('p-crash')).filter((name) => name.startsWith('.')), [], '⑥：失败不许留下点文件（半截状态）');
 
 	// 下一跳（spawn 修好了）：原样重跑，能起。
 	const second = await mi.runMemoryIntegrationScan(deps, GATE3);
 	assert.equal(second.action, 'spawned', `⑥：下次该能重跑，实际 ${JSON.stringify(second)}`);
 	assert.equal(second.taskId, 't-retry-ok', '⑥：重跑该用新 taskId');
-	assert.equal(readMarker('p-crash')?.taskId, 't-retry-ok', '⑥：重跑成功后才写标记');
 });
 
 /* ------------------------------ ⑦ 整合成功 → done/ + reason='integration' 版本 ------------------------------ */
@@ -386,8 +343,6 @@ await ok('⑦ 整合成功 → 子目录进 incoming/done/，MEMORY.md 新版本
 	const result = await mi.runMemoryIntegrationScan(deps, GATE3);
 	assert.equal(result.action, 'spawned', `⑦：该起，实际 ${JSON.stringify(result)}`);
 	assert.equal(result.agent, 'p-ok', `⑦：该是 p-ok，实际 ${result.agent}`);
-	assert.equal(readMarker('p-ok')?.taskId, 't-ok-1', '⑦：起完会话要立刻写认领标记');
-
 	assert.deepEqual(donePackages('p-ok'), ['child-1', 'child-2', 'child-3'], `⑦：吸收完的子目录该进 done/：${JSON.stringify(donePackages('p-ok'))}`);
 	assert.deepEqual(topLevelPackages('p-ok'), [], '⑦：done/ 之外不该再剩候选');
 	assert.ok(existsSync(join(incomingOf('p-ok'), mi.INCOMING_DONE_DIR, 'child-1', 'MEMORY.md')), '⑦：搬进 done/ 的是整个目录（原文还在，能回捞）');
@@ -399,11 +354,8 @@ await ok('⑦ 整合成功 → 子目录进 incoming/done/，MEMORY.md 新版本
 	assert.equal(integration.length, 1, `⑦：版本树里该有一版 reason='integration'，实际 ${JSON.stringify(versions.map((v) => v.reason))}`);
 	assert.match(integration[0].note ?? '', /吸收了 3 份/, `⑦：note 要记吸收来历，实际 ${integration[0].note}`);
 
-	// 任务终态后下一跳：清标记；候选已空 → 不再起。
-	const after = fakeDeps({ states: { 't-ok-1': 'terminal' } });
-	const next = await mi.runMemoryIntegrationScan(after, GATE3);
-	assert.ok(next.clearedInflight.includes('p-ok'), `⑦：终态后该清标记：${JSON.stringify(next)}`);
-	assert.equal(existsSync(markerPath('p-ok')), false, '⑦：清完标记');
+	// 候选已搬空 → 下一跳不再起（也不需要「清标记」这一步）。
+	const next = await mi.runMemoryIntegrationScan(fakeDeps(), GATE3);
 	assert.notEqual(next.action, 'spawned', `⑦：没有候选了不该再起：${JSON.stringify(next)}`);
 });
 
@@ -415,7 +367,6 @@ await ok('⑧ 中断（不搬 done/）→ 原文仍在 incoming/（下次重跑�
 	const docBefore = readFileSync(join(agentsDir, 'p-interrupted', 'incoming', 'keep-2', 'MEMORY.md'), 'utf8');
 	// 第一次「会话」：写了半截记忆就崩了（没搬 done/）。
 	const deps = fakeDeps({
-		states: {},
 		spawnImpl: async (agent, _candidates, attempt) => {
 			if (attempt === 1) {
 				await hubMemory.writeMemoryDoc(agent, '# 半截\n- 写了一半', { reason: 'integration' });
@@ -435,9 +386,9 @@ await ok('⑧ 中断（不搬 done/）→ 原文仍在 incoming/（下次重跑�
 	// 崩了：原文必须还在（只许 done/ 不存在，不许 incoming/ 被动过）。
 	assert.deepEqual(topLevelPackages('p-interrupted').sort(), ['keep-1', 'keep-2', 'keep-3'], '⑧：中断后原文必须还在 incoming/');
 	assert.equal(readFileSync(join(agentsDir, 'p-interrupted', 'incoming', 'keep-2', 'MEMORY.md'), 'utf8'), docBefore, '⑧：中断不许改原文字节');
+	assert.equal(existsSync(join(incomingOf('p-interrupted'), mi.INCOMING_DONE_DIR)), false, '⑧：中断不许搬 done/');
 
-	// 那个半截任务落成终态 → 下一跳清标记、重跑、这次搬完。
-	deps.taskState = async (taskId) => (taskId === 't-half' ? 'terminal' : 'missing');
+	// 下一跳：重跑，这次搬完。
 	const second = await mi.runMemoryIntegrationScan(deps, GATE3);
 	assert.equal(second.action, 'spawned', `⑧：中断后该重跑：${JSON.stringify(second)}`);
 	assert.deepEqual(donePackages('p-interrupted').sort(), ['keep-1', 'keep-2', 'keep-3'], '⑧：重跑成功后才进 done/');
@@ -529,7 +480,7 @@ await ok('⑨ 防递归：整合任务（agent=父卡自己、非临时卡）收
 
 /* ------------------------------ ⑩ job 默认 paused ------------------------------ */
 
-await ok('⑩ job 注册后默认 paused（defaultEnabled=false）；间隔 6h；门槛字段可调', async () => {
+await ok('⑩ job 注册后默认 paused（defaultEnabled=false）；间隔 6h；门槛字段可调、没有 TTL 旋钮', async () => {
 	resetAgents();
 	const job = mi.createMemoryIntegrationJob(fakeDeps());
 	assert.equal(job.defaultEnabled, false, '⑩：默认开着 = 静默烧钱的后台任务 —— defaultEnabled 必须是 false');
@@ -538,6 +489,11 @@ await ok('⑩ job 注册后默认 paused（defaultEnabled=false）；间隔 6h�
 	const byKey = Object.fromEntries(job.fields.map((field) => [field.key, field]));
 	assert.equal(byKey.minPackages?.default, 3, '⑩：攒批门槛默认 3');
 	assert.equal(byKey.maxAgeHours?.default, 24, '⑩：年龄门槛默认 24h');
+	assert.deepEqual(
+		job.fields.map((field) => field.key).sort(),
+		['maxAgeHours', 'minPackages'],
+		`⑩：只剩两个门槛旋钮（认领 TTL 那个随认领机制一起删了）：${JSON.stringify(job.fields.map((f) => f.key))}`,
+	);
 
 	// 更强的一条：注册进 scheduler 之后，快照里它就是 paused（不是只有工厂函数的返回值对）。
 	scheduler.registerJob(job);
@@ -622,164 +578,59 @@ await ok('⑪c done/ 年龄优先认 integratedAt：归档很久后才整合的�
 	assert.deepEqual(again, [`${parent}/done/late-integrated`], `⑪c：integratedAt 超 7 天的照删：${JSON.stringify(again)}`);
 });
 
-/* ------------------------------ ⑫ 认领写失败（返修必改 1） ------------------------------ */
+/* ------------------------------ ⑮ 没有认领也没有锁（这一单的正文） ------------------------------ */
 
-await ok('⑫ 认领写失败（spawn 成功后 .inflight 被占成目录）→ 只起 1 个、带 taskId、文案不是「起会话失败」、写 runtime 兜底、下一跳不再起', async () => {
+await ok('⑮ 没有认领也没有锁：API 面干净、扫描不产生标记文件、源码非注释行不再出现相关字样', async () => {
+	// a) API 面：认领 / 锁 / 兜底标记的导出都不在了（留着半截 API 迟早被人重新接上）。
+	for (const name of [
+		'readInflight',
+		'writeInflight',
+		'clearInflight',
+		'acquireIntegrationLock',
+		'releaseIntegrationLock',
+		'readRuntimeClaim',
+		'writeRuntimeClaim',
+		'clearRuntimeClaim',
+		'findIntegrationBusy',
+	]) {
+		assert.equal(mi[name], undefined, `⑮a：${name} 该随认领/锁机制一起删掉`);
+	}
+	for (const name of ['INFLIGHT_FILE', 'INTEGRATION_LOCK_FILE', 'RUNTIME_CLAIM_FILE', 'INTEGRATION_LOCK_TTL_MS', 'DEFAULT_CLAIM_TTL_HOURS']) {
+		assert.equal(mi[name], undefined, `⑮a：常量 ${name} 该随认领/锁机制一起删掉`);
+	}
+	// 依赖注入面也不该再有「查任务活没活」—— 唯一的并发判据是父卡忙闲。
+	assert.equal(typeof mi.createMemoryIntegrationJob, 'function', '⑮a：夹具前提');
+
+	// b) 行为面：跑几跳（起会话 / 起会话失败 / 干跑），incoming/ 与 runtime/jobs 下都不许多出任何文件。
 	resetAgents();
-	makeParent('p-claimfail', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	makeParent('p-clean', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	let attempts = 0;
 	const deps = fakeDeps({
-		states: { 't-claim-x': 'alive' },
-		// 模拟审核实测 p1：spawn 成功的同一瞬间，外部把 .inflight 占成目录 →
-		// writeInflight 的 rename 撞目录（EISDIR）—— 但会话已经起来了。
 		spawnImpl: async () => {
-			mkdirSync(markerPath('p-claimfail'), { recursive: true });
-			return { taskId: 't-claim-x' };
+			attempts += 1;
+			if (attempts === 1) throw new Error('先炸一次');
+			return { taskId: 't-clean' };
 		},
 	});
-	const { result: first, stderr: stderr1 } = await captureWarn(() => mi.runMemoryIntegrationScan(deps, GATE3));
-	assert.equal(deps.spawned.length, 1, `⑫：这一跳只能起 1 个：${JSON.stringify(deps.spawned)}`);
-	assert.equal(first.action, 'spawned', `⑫：会话已起就该报 spawned：${JSON.stringify(first)}`);
-	assert.equal(first.taskId, 't-claim-x', `⑫：结果里要带已起的 taskId：${JSON.stringify(first)}`);
-	assert.equal(first.claimWriteFailed, true, '⑫：该标 claimWriteFailed');
-	assert.ok(
-		first.details.some((item) => item.agent === 'p-claimfail' && item.reason.includes('t-claim-x') && !/起会话失败/.test(item.reason)),
-		`⑫：details 要带 taskId 且不是「起会话失败」：${JSON.stringify(first.details)}`,
-	);
-	assert.match(stderr1, /已起 t-claim-x，但认领写失败/, `⑫：日志要写「已起…但认领写失败」：${stderr1}`);
-	assert.doesNotMatch(stderr1, /起会话失败/, `⑫：日志不许再撒谎成「起会话失败」：${stderr1}`);
-	// runtime 兜底标记：下一跳靠它知道「有整合在跑却没认领」。
-	assert.ok(existsSync(mi.RUNTIME_CLAIM_FILE), '⑫：该写 runtime 兜底标记');
-	const claim = JSON.parse(readFileSync(mi.RUNTIME_CLAIM_FILE, 'utf8'));
-	assert.equal(claim.agent, 'p-claimfail', `⑫：兜底标记该带 agent：${JSON.stringify(claim)}`);
-	assert.equal(claim.taskId, 't-claim-x', `⑫：兜底标记该带 taskId：${JSON.stringify(claim)}`);
-	assert.equal(existsSync(mi.INTEGRATION_LOCK_FILE), false, '⑫：无论成败，并发锁都要释放');
+	await captureWarn(() => mi.runMemoryIntegrationScan(deps, GATE3)); // 失败那跳
+	await mi.runMemoryIntegrationScan(deps, GATE3); // 成功那跳
+	await mi.runMemoryIntegrationScan(deps, { ...GATE3, dryRun: true });
+	const dotfiles = readdirSync(incomingOf('p-clean')).filter((name) => name.startsWith('.'));
+	assert.deepEqual(dotfiles, [], `⑮b：incoming/ 下不许出现认领标记之类的点文件：${JSON.stringify(dotfiles)}`);
+	const jobsDir = join(sandbox, 'jobs');
+	const jobFiles = existsSync(jobsDir)
+		? readdirSync(jobsDir).filter((name) => /lock|claim|integration/i.test(name))
+		: [];
+	assert.deepEqual(jobFiles, [], `⑮b：runtime/jobs 下不许出现锁 / 兜底标记：${JSON.stringify(jobFiles)}`);
 
-	// 下一跳：不再给同一张卡起（双保险：.inflight 读不出来 → 跳；runtime 兜底活着 → 跳）。
-	const secondDeps = fakeDeps({ states: { 't-claim-x': 'alive' } });
-	const second = await mi.runMemoryIntegrationScan(secondDeps, GATE3);
-	assert.notEqual(second.action, 'spawned', `⑫：下一跳不该再起：${JSON.stringify(second)}`);
-	assert.equal(secondDeps.spawned.length, 0, '⑫：下一跳不该起会话');
-
-	// 任务终态后：runtime 兜底标记被清（重新获得排队资格）。
-	const third = await mi.runMemoryIntegrationScan(fakeDeps({ states: { 't-claim-x': 'terminal' } }), GATE3);
-	assert.equal(existsSync(mi.RUNTIME_CLAIM_FILE), false, `⑫：终态后该清 runtime 兜底标记：${JSON.stringify(third)}`);
-});
-
-/* ------------------------------ ⑬ 模块内并发（返修必改 2） ------------------------------ */
-
-await ok('⑬ 并发两跳（慢 spawn 50ms + Promise.all）→ 只起 1 个（O_EXCL 并发锁）', async () => {
-	resetAgents();
-	makeParent('p-race', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
-	const deps = fakeDeps({
-		states: { 't-race': 'alive' },
-		spawnImpl: async () => {
-			await new Promise((resolve) => setTimeout(resolve, 50));
-			return { taskId: 't-race' };
-		},
-	});
-	const [first, second] = await Promise.all([
-		mi.runMemoryIntegrationScan(deps, GATE3),
-		mi.runMemoryIntegrationScan(deps, GATE3),
-	]);
-	assert.equal(deps.spawned.length, 1, `⑬：并发两跳只能起 1 个，实际 ${deps.spawned.length}（${JSON.stringify([first.action, second.action])}）`);
-	assert.deepEqual(
-		[first.action, second.action].sort(),
-		['skipped', 'spawned'],
-		`⑬：该是一跳起、一跳被并发锁挡：${JSON.stringify([first, second])}`,
-	);
-	assert.equal(readMarker('p-race')?.taskId, 't-race', '⑬：赢的那跳要写下认领标记');
-});
-
-await ok('⑬b 不对称延迟（A 的 spawn 慢 300ms、B 的 cardBusy 慢 600ms → B 在 A 放锁后才抢锁）→ 只起 1 个（锁内重判）', async () => {
-	resetAgents();
-	makeParent('p-async', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
-	// 审核复现 p1 同卡 2 个的时序：.inflight 在锁外判过一次，锁里只判「有没有人在起」——
-	// A 抢锁正在 spawn（慢）→ B 在 A 写标记之前完成锁外对账 → A 放锁 → B 抢到锁 → 同卡 2 个。
-	// 修法：抢到锁之后再判一次（findIntegrationBusy），锁外结论会过期。
-	const shared = { spawned: [], states: {} };
-	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-	const depsA = {
-		now: () => NOW,
-		cardBusy: async () => false,
-		taskState: async (taskId) => shared.states[taskId] ?? 'missing',
-		spawnIntegration: async () => {
-			await sleep(300); // A 的 spawn 慢：锁被占 300ms
-			shared.states['t-slow'] = 'alive'; // A 起完：任务活了
-			shared.spawned.push('A');
-			return { taskId: 't-slow' };
-		},
-	};
-	const depsB = {
-		now: () => NOW,
-		cardBusy: async () => {
-			await sleep(600); // B 的 cardBusy 更慢：B 到抢锁时 A 已放锁、已写 .inflight
-			return false;
-		},
-		taskState: async (taskId) => shared.states[taskId] ?? 'missing',
-		spawnIntegration: async () => {
-			shared.spawned.push('B');
-			return { taskId: 't-late' };
-		},
-	};
-	const [first, second] = await Promise.all([
-		mi.runMemoryIntegrationScan(depsA, GATE3),
-		mi.runMemoryIntegrationScan(depsB, GATE3),
-	]);
-	assert.equal(shared.spawned.length, 1, `⑬b：不对称延迟下也只能起 1 个，实际 ${JSON.stringify(shared.spawned)}（${JSON.stringify([first.action, second.action])}）`);
-	assert.deepEqual(shared.spawned, ['A'], '⑬b：该是 spawn 慢的 A 赢（它先抢到锁）');
-	assert.equal(second.action, 'skipped', `⑬b：B 该被锁内重判挡住：${JSON.stringify(second)}`);
-	assert.match(second.reason ?? '', /在跑|读不出来/, `⑬b：B 的理由要指向已有整合/标记：${second.reason}`);
-	assert.equal(readMarker('p-async')?.taskId, 't-slow', '⑬b：赢的 A 写下认领标记');
-});
-
-await ok('⑬c 残锁（超锁 TTL）被偷走并起跳（必打 warn）；锁 TTL 内的新锁挡住这一跳', async () => {
-	// 崩溃自愈的唯一路径就是偷残锁：没它，崩一次静默停摆一个锁 TTL。
-	resetAgents();
-	makeParent('p-lockstale', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
-	mkdirSync(join(sandbox, 'jobs'), { recursive: true });
-	// 残锁：写入方自称 1 小时前抢的（at 与扫描时钟同域），远超锁 TTL（10 分钟）。
-	writeFileSync(mi.INTEGRATION_LOCK_FILE, `${JSON.stringify({ agent: 'p-gone', at: NOW - 60 * 60_000 })}\n`, 'utf8');
-	const { result, stderr } = await captureWarn(() => mi.runMemoryIntegrationScan(fakeDeps(), GATE3));
-	assert.equal(result.action, 'spawned', `⑬c：超 TTL 的残锁该被偷走并起跳：${JSON.stringify(result)}`);
-	assert.match(stderr, /偷走残并发锁/, `⑬c：偷锁必打 warn（不静默）：${stderr}`);
-	assert.equal(existsSync(mi.INTEGRATION_LOCK_FILE), false, '⑬c：起完锁该被放掉');
-	// 反证：锁 TTL 内的新锁（写入方自称刚抢的）→ 这一跳不起，也不许偷。
-	resetAgents();
-	makeParent('p-lockfresh', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
-	writeFileSync(mi.INTEGRATION_LOCK_FILE, `${JSON.stringify({ agent: 'p-live', at: NOW })}\n`, 'utf8');
-	const heldDeps = fakeDeps();
-	const held = await mi.runMemoryIntegrationScan(heldDeps, GATE3);
-	assert.equal(held.action, 'skipped', `⑬c：锁 TTL 内的新锁该挡住：${JSON.stringify(held)}`);
-	assert.equal(heldDeps.spawned.length, 0, '⑬c：不该起会话');
-	assert.match(held.reason ?? '', /并发锁被占/, `⑬c：理由要指向并发锁：${held.reason}`);
-	assert.equal(readFileSync(mi.INTEGRATION_LOCK_FILE, 'utf8').includes('p-live'), true, '⑬c：别人的锁不许被偷走/篡改');
-});
-
-/* ------------------------------ ⑭ 认领标记 TTL（返修附带） ------------------------------ */
-
-await ok('⑭ 认领标记 TTL：超 interval×2（默认 12h）且非终态 → warn 按死；TTL 内活着 → 跳；TTL 可配置', async () => {
-	// a：13h 前的标记 + taskId 还活着（超默认 TTL 12h = 间隔 6h × 2）→ warn + 按死处理，这一跳重新排上。
-	resetAgents();
-	makeParent('p-ttl', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
-	writeFileSync(markerPath('p-ttl'), JSON.stringify({ taskId: 't-zombie', at: NOW - 13 * HOUR }), 'utf8');
-	const { result, stderr } = await captureWarn(() => mi.runMemoryIntegrationScan(fakeDeps({ states: { 't-zombie': 'alive' } }), GATE3));
-	assert.ok(result.clearedInflight.includes('p-ttl'), `⑭a：超 TTL 的非终态标记该按死清掉：${JSON.stringify(result.clearedInflight)}`);
-	assert.match(stderr, /t-zombie/, `⑭a：warn 里要点名 taskId：${stderr}`);
-	assert.match(stderr, /认领 TTL/, `⑭a：warn 要说清是 TTL：${stderr}`);
-	assert.equal(result.action, 'spawned', `⑭a：按死后该重新排上：${JSON.stringify(result)}`);
-
-	// b：11h 前的标记 + 活着（TTL 内）→ 跳过、不清（没 TTL 就是永久停摆，有 TTL 才有出口）。
-	resetAgents();
-	makeParent('p-ttl2', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
-	writeFileSync(markerPath('p-ttl2'), JSON.stringify({ taskId: 't-fresh-zombie', at: NOW - 11 * HOUR }), 'utf8');
-	const within = await mi.runMemoryIntegrationScan(fakeDeps({ states: { 't-fresh-zombie': 'alive' } }), GATE3);
-	assert.equal(within.action, 'skipped', `⑭b：TTL 内活着该跳过：${JSON.stringify(within)}`);
-	assert.equal(within.clearedInflight.length, 0, `⑭b：TTL 内不许清：${JSON.stringify(within.clearedInflight)}`);
-
-	// c：TTL 可配置 —— claimTtlHours=10 时，同一个 11h 标记按死。
-	const configurable = await mi.runMemoryIntegrationScan(fakeDeps({ states: { 't-fresh-zombie': 'alive' } }), { ...GATE3, claimTtlHours: 10 });
-	assert.ok(configurable.clearedInflight.includes('p-ttl2'), `⑭c：claimTtlHours=10 时 11h 标记该按死：${JSON.stringify(configurable)}`);
-	assert.equal(configurable.action, 'spawned', `⑭c：按死后该重新排上：${JSON.stringify(configurable)}`);
+	// c) 源码面：非注释行里不再出现这些字样（注释里写「为什么不需要」是允许的，代码里不许有实现）。
+	const source = readFileSync(join(root, 'server/hub/memory-integration.ts'), 'utf8').split('\n');
+	const offenders = source
+		.map((line, index) => ({ line: line.trim(), index: index + 1 }))
+		.filter(({ line }) => line && !/^(\/\/|\/\*|\*)/.test(line))
+		.filter(({ line }) => /inflight|\block\b|_?lock|pid/i.test(line))
+		.map(({ line, index }) => `${index}: ${line}`);
+	assert.deepEqual(offenders, [], `⑮c：模块里还留着认领/锁的实现痕迹：\n${offenders.join('\n')}`);
 });
 
 rmSync(sandbox, { recursive: true, force: true });
@@ -792,7 +643,7 @@ await reportGate({
 	status: failures.length ? 'failed' : 'passed',
 	reason: failures.length
 		? `${failures.length} 项失败：${failures.join('；')}`
-		: `${passed} 项通过（S3c 返修：原子认领 + O_EXCL 并发锁 + 坏标记安全侧 + TTL + 徽章守卫认派活会话）`,
+		: `${passed} 项通过（S3c 简化：单卡恒 1 → 「父卡空闲」是唯一并发判据；认领 / 并发锁 / 兜底标记已删）`,
 	exitCode: failures.length ? 1 : 0,
 	details: { passed, failures },
 	human: { stdout: failures.length ? '' : `\n${passed} 项通过` },

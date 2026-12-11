@@ -2010,11 +2010,6 @@ registerJob(
 	createMemoryIntegrationJob({
 		cardBusy: async (agentId) =>
 			(await listTasks({ limit: 1000 })).some((task) => occupiesSlot(task) && task.agent === agentId),
-		taskState: async (taskId) => {
-			const task = await getTask(taskId);
-			if (!task) return 'missing';
-			return isTerminal(task) ? 'terminal' : 'alive';
-		},
 		spawnIntegration: async (agentId, candidates) => {
 			const result = await spawnTask(
 				{ direct: true },
@@ -2022,7 +2017,7 @@ registerJob(
 					goal: buildIntegrationGoal(agentId, candidates.map((item) => item.name), integrationIncomingDir(agentId)),
 					title: `${MEMORY_INTEGRATION_TITLE_PREFIX}：${agentId}`,
 					agent: agentId,
-					// 卡忙时报错而不是排队？不：门槛已判过空闲，这里的排队是竞态的兼容（排上队也算认领）。
+					// 卡忙时报错而不是排队？不：门槛已判过空闲，这里的排队只是竞态的兼容。
 					queue: true,
 				},
 				// 系统起的任务没有「派活者会话」：caller 用固定 sessionId，收尾叫醒找不到它也只是静默跳过。

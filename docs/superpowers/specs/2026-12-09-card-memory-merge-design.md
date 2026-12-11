@@ -246,28 +246,51 @@ job（建议每 6 小时）
 
 **不需要新工具** —— `runtime/` 在仓库里，`read` 就够。
 
-### 5.4 顺序与认领：一次一份，且要能自证「有人在弄」
+### 5.4 顺序与并发：一次一张，并发判据只有「父卡空闲」一条
 
 5.1 只回答了「什么时候起」，没回答「一次处理几份」和「并发来了怎么办」。三条补上：
 
 ```
-顺序    incoming/ 下按「最老一份的时间戳」升序（FIFO），最新的留到下一轮
-批量    每次 job 只处理 **1 张**（最多 2）—— 整合是压缩，不是打包
-全局    整合会话**最多 1 个**（不分父卡）：别跟真实工作抢 maxLive=2
-认领    起会话后立刻写 incoming/.inflight（含 taskId）；
-        job 见到 .inflight 就跳过；
-        它记的 taskId 已是终态 / 压根不存在 → 清掉标记，下次重新排队
+顺序    incoming/ 下按「最老一份的时间」升序（FIFO），最新的留到下一轮
+批量    每次 job 只起 **1 张**、起完就 return —— 整合是压缩，不是打包
+并发    判据只有一条：**父卡此刻没有活任务**（`occupiesSlot`：running 或欠 answer）
 ```
 
-**为什么要 `.inflight` 这个文件，而不是只看 `occupiesSlot`**：`occupiesSlot`
-（`task-fold.ts:687`：`running || 欠 answer`）只数**任务表里已经落表的活任务**，
-它看不到两种中间态：
+#### 为什么**不需要**认领文件，也**不需要**锁（2026-12-11 简化，给下一个人看）
 
-1. **刚 spawn 还没落表**：这一瞬间父卡看起来空闲，下一次 tick 会再起一个整合会话；
-2. **会话崩了但状态停在 running**：这一瞬间父卡看起来忙，整合就永久停摆。
+平台早就有一条不变量：**单卡恒 1** —— 同一张卡同时只能跑 1 个班次，要并发就 fork 出
+a1 / a2。而**整合任务的 agent 就是父卡自己**，于是：
 
-`.inflight` 是**会话自己的凭据**（不是从任务表现算的结论），所以两种都能自愈：
-前者靠「有标记就跳过」挡住重复起，后者靠「标记里的 taskId 已终态 / 不存在」自动清。
+```
+「父卡此刻没有活任务」  ⟺  「没有别的整合在跑」
+```
+
+也就是说 `occupiesSlot` 这一条**已经**把「同一张卡不会有两个整合」表达完了。
+在它上面再加一层守卫，不是加安全，是给一个**已经存在的约束**配一套会自己坏掉的机制：
+
+| 曾经的机制（已删） | 为什么多余 | 它自己带来的新故障源 |
+|---|---|---|
+| `incoming/.inflight` 认领文件（含 TTL、坏形状「安全侧」、tmp 残留清扫） | 单卡恒 1 已经把同一张卡串行化了 | 标记没清 → 这张卡被一个死 taskId 永久挡住；坏标记 / 读错 → 又得决定「照起还是不清」 |
+| `runtime/jobs/*.lock` 并发锁（O_EXCL） | 它挡的是「同卡两起」，而那件事不会发生 | 锁没释放 → 全局永久停摆，只有一行 `skipped`，没有任何信号 |
+| 锁 TTL / 锁龄判活 / 偷残锁打 warn | 纯粹是为了修「锁没释放」才需要存在 | 锁龄跨时钟域（注入时钟 vs 文件 mtime）误判残锁，把别人正在做的偷走 |
+| `runtime/jobs/memory-integration-claim.json` 兜底标记 | 「会话起了但认领写失败」这个状态本身就不存在了 | 同上：又一个会停摆的全局文件 |
+
+**结论：并发判据只留一条「父卡空闲」，不再有第二种真相。** 模块因此没有任何需要回收的
+状态 —— 崩在 spawn 里也不留半截标记，下一跳重算一遍即可。断言在
+`scripts/check-hub-memory-integration.mjs` 的 ⑮：API 面里没有认领/锁的导出、扫描不产生
+任何标记文件、模块源码的非注释行里不再出现这些字样。
+
+> 历史包袱说明：这一节曾经写过「必须有 `.inflight`，因为 `occupiesSlot` 看不到
+> 『刚 spawn 还没落表』和『崩了但停在 running』两种中间态」。那个推理漏掉了一件事 ——
+> 这两种中间态**都发生在同一张卡上**，而单卡恒 1 本来就不允许同一张卡有两个活任务；
+> 而「停在 running 的僵尸任务」是任务表自己的回收职责（`recoverInterruptedTasks` /
+> `ageTasks`），不该由整合模块拿一个文件去绕过它。
+
+> 删掉这一整套之后**唯一真实失去的东西**：同一张卡上，「spawn 已发起、任务还没落表」
+> 那几十毫秒里父卡看起来空闲。要撞上它，得让两跳 job 在这个窗口内重叠 —— 而 scheduler
+> 本身是**单飞**的（一个 job 跑完才排下一跳），跨进程重叠要两个 server 指同一个
+> `PI_RUNTIME_DIR`，那已经是部署错误而不是并发设计问题。真出现了也是同一张卡上多一个
+> 整合任务，不会丢数据（整合是幂等压缩，且成功才搬 `done/`）。
 
 ---
 
@@ -315,57 +338,51 @@ job（建议每 6 小时）
 
 ---
 
-## 7.1 实现记录（S3c，2026-12-11 落地；以代码为准）
+## 7.1 实现记录（S3c，2026-12-11 落地；§5.4 简化后以代码为准）
 
 整合会话已实施（`server/hub/memory-integration.ts` + `server/index.ts` 接线），回归在
-`scripts/check-hub-memory-integration.mjs`（§7 的 ⑤⑥⑦⑧⑨ 在那边展开成 12 条，编号以工单为准）。
+`scripts/check-hub-memory-integration.mjs`（§7 的 ⑤⑥⑦⑧⑨ 在那边展开成 15 条，编号以脚本为准）。
 与本文初稿不同的实现事实：
 
-1. **job 默认关闭**：`createMemoryIntegrationJob` 的 `defaultEnabled: false` —— 一次整合 =
-   一整个班次的 token（实测单班次 0.3M–5M），默认开着 = 静默烧钱。门槛两数确实做成了
+1. **并发判据只有一条：父卡空闲**（`deps.cardBusy`，`occupiesSlot` 口径）。理由与完整推导见
+   §5.4「为什么**不需要**认领文件，也**不需要**锁」。曾经的 `.inflight` 认领文件、
+   `runtime/jobs/memory-integration.lock`（O_EXCL 锁 + 锁 TTL + 锁龄判活 + 偷残锁 warn）、
+   `runtime/jobs/memory-integration-claim.json` 兜底标记**全部删掉了**，连同它们的
+   攻击用例 —— 它们守的那件事（同一张卡两个整合）由「单卡恒 1」保证，不会发生。
+   于是模块**没有任何需要回收的状态**：崩在 spawn 里也不留半截标记，下一跳重算即可。
+   依赖注入面也跟着瘦了：不再有 `taskState`（查某个 taskId 活没活），只有 `now` /
+   `cardBusy` / `spawnIntegration` / `log`；job 的可调字段只剩 `minPackages` / `maxAgeHours`
+   （认领 TTL 那个旋钮随认领机制一起删）。断言 ⑮ 三面钉住「真的删干净了」。
+2. **一次 job 只起一张卡**：候选按「最老一份的 mtime」升序（FIFO），过门槛且父卡空闲的
+   **第一张**起完就 `return`；`cardBusy` 抛错按「忙」处理（不抢是安全侧）。断言 ④ 用
+   「字母序在前但更**新**」的两张卡钉住「起的是最老那份更老的那张」。
+3. **job 默认关闭**：`createMemoryIntegrationJob` 的 `defaultEnabled: false` —— 一次整合 =
+   一整个班次的 token（实测单班次 0.3M–5M），默认开着 = 静默烧钱。两个门槛数确实做成了
    `JobField`（`minPackages` 默认 3、`maxAgeHours` 默认 24，页面可调，§9.1 已拍板）；
    手动跑一次走 scheduler 现成的 `runJob`（页面「立即运行」），没有新造入口。
-2. **起会话的三步（两轮返修后，审核 `t-mxirvie6-104a` 实测 p1/p2 + 第 1 次打回后改）**：
-   ① 先抢 **O_EXCL 并发锁** `runtime/jobs/memory-integration.lock`（`writeFile(..., {flag:'wx'})`，
-   跨进程有效；抢不到 = 有另一跳/另一进程在做，这一跳不起）—— 挡住「并发两跳给同一张卡
-   起 2 个」（断言 ⑬）。锁 TTL **独立为分钟级** `INTEGRATION_LOCK_TTL_MS`（10 分钟，不复用
-   认领的 12h：崩一次不再静默停摆 12h）；残锁被偷走时**必打 warn**（不静默）；锁内容只带
-   `agent/at`（**不带 pid** —— 不判活的字段删掉）；锁龄优先按锁内容 `at`（写入方时钟，
-   与读方同域）算、解不出回退 mtime（断言 ⑬c）；
-   **抢到锁之后再重判一次「能不能起」**（第 1 次打回必修）：候选卡自己的 `.inflight` 重读 +
-   全局 busy 判定合成到唯一判据 `findIntegrationBusy`，锁外那次结论会过期（不对称延迟下
-   实测同卡 2 个），断言 ⑬b 用不对称延迟钉住它；
-   ② spawn 与认领确认是**两个独立的 try**：spawn 抛错 = 放锁、`incoming/` 原样，下一跳干净重跑
-   （断言 ⑥）；spawn 成功但 `.inflight` 写失败 = **立即结束这一跳**、结果带已起的 taskId、
-   另写 runtime 兜底标记 `runtime/jobs/memory-integration-claim.json`（下一跳靠它知道
-   「有整合在跑却没认领」，断言 ⑫）；
-   ③ 认领标记带 **TTL**：`at` 超过 `claimTtlHours`（job 字段，默认 = 间隔 × 2 = 12h）且任务
-   非终态 → warn 并按死处理（防一个卡死/长期排队的任务永久停摆全局，断言 ⑭）。
-   另：`readInflight` 区分 `ENOENT`（确实没有）与其它读错/坏形状（安全侧：当作有认领，
-   不清不起 + warn，断言 ⑤c）。
-3. **`done/` 的年龄优先认 `meta.json` 的 `integratedAt`**（搬进 done/ 的时刻，由
+4. **`done/` 的年龄优先认 `meta.json` 的 `integratedAt`**（搬进 done/ 的时刻，由
    `markIncomingIntegrated` 在整合任务搬完后写，任务书 ④ 已带命令），没有才回退
    `deliveredAt`（归档时刻），都认不出就不删（断言 ⑪c）—— 修掉了初版「归档很久后才
    整合的包一进 done/ 就可能被真删、回捞窗口≈0」的已知差异。
-4. **`hub_memory` 工具加了 `reason` / `note` 两个可选参数**：整合会话靠它落
-   `reason='integration'` 的版本（S3b 的「整合」徽章）。防冒领（返修后收紧）：
+5. **`hub_memory` 工具加了 `reason` / `note` 两个可选参数**：整合会话靠它落
+   `reason='integration'` 的版本（S3b 的「整合」徽章）。防冒领：
    `reason='integration'` 只认 **`task.parent.sessionId === 'memory-integration'`** 的任务 ——
-   不认标题前缀（标题是任务自己起的，任何会话 hub_spawn 都能带一样的前缀，旧版防冒领
-   形同虚设；`parent.sessionId` 只有平台侧 spawn 能写）。断言 ⑧b 同时钉「冒领标题」反证。
-5. **整合任务的 caller 是系统身份**：`sessionId: 'memory-integration'`（常量
-   `MEMORY_INTEGRATION_CALLER_SESSION`，没有派活者会话；它同时是第 4 条徽章守卫的认据），
-   `queue: true`（门槛已判过空闲，排队只是竞态的兼容，排上队也算认领）。
-6. **防递归不靠约定靠断言**：整合任务的 agent 是父卡自己，而 `finalizeForkCard` 对
+   不认标题前缀（标题是任务自己起的，任何会话 hub_spawn 都能带一样的前缀；
+   `parent.sessionId` 只有平台侧 spawn 能写）。断言 ⑧b 同时钉「冒领标题」反证。
+6. **整合任务的 caller 是系统身份**：`sessionId: 'memory-integration'`（常量
+   `MEMORY_INTEGRATION_CALLER_SESSION`，没有派活者会话；它同时是第 5 条徽章守卫的认据），
+   `queue: true`（门槛已判过空闲，排队只是竞态的兼容）。
+7. **防递归不靠约定靠断言**：整合任务的 agent 是父卡自己，而 `finalizeForkCard` 对
    `ephemeral !== true` 当场 `kept('not-ephemeral')`、**不调** `deliverIncomingMemory` ——
    断言 ⑨ 同时钉住「reason 对」和「deliver 没被调」，两少一都红。
-7. **`agent/cards.ts` 在整合模块里只能动态 import**：静态 import 会接出环
+8. **`agent/cards.ts` 在整合模块里只能动态 import**：静态 import 会接出环
    `tools → custom-tools → hub-tools → memory-integration → cards → tool-discovery → tools`
    （strip-types 下当场 TDZ 炸，`check-tools` 红）。
-8. **`.inflight.tmp` 残留**：初版 tmp 名多拼了一个点（`..inflight.tmp-*`）且从不清理；
-   返修后 tmp 名为 `.inflight.tmp-*`，每跳对账时顺手清掉年龄 > TTL 的残留。
 
-返修来源：独立审核 `t-mxirvie6-104a` 在部署前实测复现三条花钱侧缺陷（p1 同跳 2 起、
-p2 并发两跳起 2 个、p4c 坏标记照起）+ 一条停摆风险（无 TTL），逐条对应上面的 2/3/4/8。
+> 变异驱动在 `scripts/memint-simplify-mutations.mjs`（可复跑）：删掉攒批门槛判据 /
+> 删掉父卡空闲判据 / 把「一次一张」改成「一跳起全部」，三条各自把回归脚本打红。
+
+---
 
 ## 8. 与姊妹篇的边界
 

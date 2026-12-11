@@ -82,7 +82,7 @@ export const REGISTRY = {
 		note: '卡记忆的 fork 复制 + 来源指纹（设计稿 §3.1 的 ①⑩）：子卡 MEMORY.md 与父卡逐字节相同（含无末行换行/CRLF）、memoryDocFrom/memoryDocHash 落盘且 hash == sha256(子卡内容)、父卡没有或只有空白 → 子卡不建空文件、字段写盘读回无损（null 读回 null）。差分过滤（§3.2）已落，整合会话见 check-hub-memory-integration',
 	},
 	'check-hub-memory-integration': {
-		note: '记忆整合（S3c，设计稿 §5/§5.4/§6/§7）：job 默认 paused（注册后快照 enabled=false）；门槛（≥3 份或最老 >24h，注入时钟）；父卡空闲；全局并发 ≤1；.inflight 认领（活的跳过 / 死的清掉重排 / spawn 抛错不留半截）；成功进 done/ 且版本树 reason=integration；中断后原文仍在；防递归；drainIncomingDone >7 天才删。绝不真起会话',
+		note: '记忆整合（S3c 简化版，设计稿 §5/§5.4/§6/§7）：单卡恒 1 → 「父卡此刻无活任务」是**唯一**并发判据（认领 / 并发锁 / 兜底标记已删）；门槛（≥3 份或最老 >24h，注入时钟）；一次 job 只起一张卡（FIFO 挑最老的）；job 默认 paused（注册后快照 enabled=false）；成功进 done/ 且版本树 reason=integration（reason 只认派活会话）；中断后原文仍在；防递归；drainIncomingDone >7 天才删。绝不真起会话',
 	},
 	'check-hub-memory-history': {
 		note: 'MEMORY.md 版本树（append-only）：写一次就留档（hash == sha256(内容) == sha256(MEMORY.md)）/ 连写三版旧版字节不变 / 回滚逐字节相同且只追加 / 回滚不改旧版 / 失败写不记账 / fork-copy 与 clear 留痕 / 并发写不互覆盖 / 老卡没有 history/ 也读得出来 / 保留策略只删内容文件不删 index 行 / 三个 API 真的接在路由上',
