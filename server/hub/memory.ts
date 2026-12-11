@@ -121,6 +121,38 @@ export async function appendMemoryEntry(raw: MemoryEntry): Promise<boolean> {
 	return true;
 }
 
+/**
+ * 「没交卷就收尾了」的占位结论。卡级搬家搬的是 journal，**没写就等于这段经验丢了**，
+ * 所以取消 / 收尾失败 / 没有委托出口这些路径也要留条目（设计稿 D10）。
+ * 两条文案分开写：取消是「被人停掉」，不是「自己没交卷」——父卡看记忆时要分得出来。
+ */
+export const UNREPORTED_DID = '（这个班次没有交卷就收尾了：只留下计时与状态）';
+export const CANCELLED_DID = '（这个班次被取消了：只留下计时与状态）';
+
+/**
+ * 给「没交卷就终态」的任务补一条卡自己的记忆（取消 / 级联取消 / 收尾失败）。
+ * outcome 一律 `partial`：`TaskOutcome` 里没有 `cancelled`，`partial` 是既有的「不完整交接」标签；
+ * 幂等键 `(taskId, outcome)` 已经能区分不同 outcome → 重复调用是 no-op。
+ */
+export async function appendUnreportedMemoryEntry(
+	task: { id: string; agent: string; workspaceId: string | null },
+	did: string,
+): Promise<boolean> {
+	return appendMemoryEntry({
+		v: 1,
+		ts: Date.now(),
+		taskId: task.id,
+		agent: task.agent,
+		workspaceId: task.workspaceId,
+		outcome: 'partial',
+		did,
+		how: '',
+		pitfalls: [],
+		tools: [],
+		evidence: [],
+	});
+}
+
 /** 读某个岗位的全部记忆；坏行跳过，不让一条脏数据堵死召回。 */
 export async function readMemoryEntries(agentId: string): Promise<MemoryEntry[]> {
 	if (!SAFE_AGENT_ID.test(agentId)) return [];
@@ -229,7 +261,11 @@ function memoryLine(entry: MemoryEntry): string {
 }
 
 /**
- * 注入给模型看的记忆摘要。只给**自己的**岗位，别人只能通过 roster 看摘要。
+ * 注入给模型看的记忆摘要。只给**自己的**岗位。
+ *
+ * 别的岗位拿不到它 —— 但也不是「通过 roster 看摘要」（roster 压根不读记忆）：
+ * 临时卡的经验是在收尾时**机械搬进父卡 journal** 的（`hub/fork-merge.ts` 的 `moveCardMemory`），
+ * 父卡下次开会话时它已经在自己的摘要里了。
  * 上限按字符近似 token（4 字符 ≈ 1 token），保新弃旧。
  */
 export async function readMemoryDigest(

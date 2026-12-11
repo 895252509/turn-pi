@@ -1,10 +1,34 @@
-# 卡（agent card）fork / 合并机制 —— 设计稿
+# 卡（agent card）fork / 合并机制 —— 设计稿（现状 + 指针）
 
-**状态**：**A+B 已实现**（临时卡生命周期：fork 任意父卡 + 合并回父卡），commit `bbb377b`（2026-12-07）。
-**不包含**：C 部分「单卡恒 1」的限流语义（`maxActive` 那套判定一行未动，见 §7）；临时卡自动过期回收也没做。
-**后续**：「卡忙自动 fork（把 fork/merge 变成 card 的基本能力）」见 `docs/hub-card-autofork.md`
-——那份的 §3 列了本实现里查出的三条回收泄漏路径（无 `result` 验收 / 并发收尾 / 合并失败无兜底），
-是本设计的前置条件。
+**状态**：**A+B+C 都已落地**，但**这份稿子已经不是细节的真相**。细节看
+[`specs/2026-12-09-fork-merge-teardown-design.md`](superpowers/specs/2026-12-09-fork-merge-teardown-design.md)
+（修订 3，含 D1–D15 与被否掉的选项）与它的实施计划
+[`plans/2026-12-09-fork-merge-teardown-phase1.md`](superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md)。
+下面 §1–§7 是**历史设计稿**，保留是为了看清「当时为什么这么定」；凡与现状冲突的地方以 §0 为准。
+
+**不包含**：C 部分「单卡恒 1」的限流语义（`maxActive` 那套判定一行未动，见 §7）。
+**后续**：「卡忙自动 fork」见 `docs/hub-card-autofork.md`（未实施；它的 §8 编号已顺延到 ㉓ 起）。
+
+---
+
+## 0. 现状（2026-12-11 之后，以代码为准）
+
+| 这件事 | 现在的实现 | 与本文旧稿的差别 |
+| --- | --- | --- |
+| 合并是什么 | **卡级搬家**：`hub/fork-merge.ts` 的 `moveCardMemory(cardId)` 读子卡自己的 `journal.jsonl`，逐条 append 到父卡 journal，provenance 从 `listTasks` 取 | 旧稿是 `mergeForkCard(task)`：不读 journal，用 `task.result` **当场现造一条**，还吃 `partial` 参数。已删除 |
+| 什么时候判 | 任务进入**终态之后**（`transition` 之后调 `reconcileForkCards`） | 旧稿在收尾流水线里判「是不是最后一个任务」——那条 siblings 判定正是泄漏 ② 的成因，已去掉（搬家不 gate 任何东西，D9） |
+| 幂等靠什么 | `(taskId, outcome)`（`appendMemoryEntry` 已有的键）→ **重放是 no-op**，所以不需要锁、也不比较收尾时刻 | 旧稿靠卡上的 `mergedAt` 锚点；现在 `mergedAt` 只是「已 finalize 的时刻」这一条信息，不承担幂等 |
+| 谁写卡字段 | 只有 `finalizeForkCard(cardId)` 写 `retired` / `mergedInto` / `mergedAt` / `pendingConfigMerge`（D12） | 旧稿由合并顺手写 |
+| 卡去哪 | 零差异 → `trashCard()` 进 `runtime/agents/.trash/<id>-<ts>`（保留 7 天）；有配置差异 → 保留 + `pendingConfigMerge` 等 ② 合回 | 旧稿一律「标 retired、目录留着」 |
+| 回收站保留期怎么算 | **按目录名里的 `<ts>` 后缀**（进站时刻），下次启动 `drainTrash()` 真删超期的；认不出 `<ts>` 的不删 | 第一版按目录 mtime —— `rename` 不改 mtime，闲置很久的卡一进站就被判超期，7 天缓冲等于 0 |
+| 谁删卡、凭什么 | `trashCard()` 四条守卫（非临时卡 / 记忆没搬完 / `MEMORY.md` 没去处 / `mergeDiff` 非空）**逐条有反例断言**（⑯-1…⑯-4） | 守卫只写在实现里、没有反例 = 删掉它两个脚本照样全绿 |
+| 没交卷的任务 | 也留占位条目（`memoryStep` 去掉早退 + 取消/收尾失败路径补写，D10） | 旧稿「有交卷内容才写」 |
+| `MEMORY.md` | 删卡前先送父卡 `incoming/<子卡>/`（`MEMORY.md` + journal 副本 + `meta.json`），送不到就不删（D15 / D6）；**整合**归姊妹稿 `2026-12-09-card-memory-merge-design.md` | 旧稿没有这一层 |
+| 启动兜底 | `startupCardReconcile()`：孤儿卡目录只报告不删、回收站超期的真删、每张临时卡对一次账（上限 20 张，多出来的记 `deferred` 留给下次）；四个依赖全抛也不抛（`index.ts` 是顶层 `await`） | 旧稿的「下一次收尾再试」不存在下一次（泄漏 ③） |
+
+**回归**：`node scripts/check-hub-fork-merge.mjs`（①–⑭⑱：fork 语义 + 卡级搬家）与
+`node scripts/check-hub-card-lifecycle.mjs`（⑮⑯⑰⑲⑳㉑㉒ + ⑯-1…⑯-4 / ⑲b：finalize / 回收站 / 守卫反例 / 启动对账 / 结构断言）。
+**每条守卫与每条新断言都有变异证据**：删掉它 → 脚本 exit 非 0 且报错指向那一条（`docs/` 的返修记录与 PR #212 描述里逐条列了变异）。
 **基线**：设计稿写于 `public/main` @ `9e714a0`；实现在 `65b9644` 之上落地，**§1 的现状已按当前代码重核**——
 失效的条目逐条列在 §1.0，别按旧稿的行号去读代码（任务侧已重写成「事件日志 + fold」）。
 **关联**：`docs/hub-known-issues.md` 的 **K17 / K18**（这条设计要解决的问题）、`docs/hub.md`（任务状态机）、
@@ -303,12 +327,13 @@ PY
 | 卡字段（forkOf / ephemeral / forkTaskId / mergedInto / mergedAt / mergedFrom / mergedPartial / retired） | `server/agent-types.ts`（`AgentCard` + `CardMetaPatch`）、`server/agent-cards.ts` 的 `parseCard` / `serializeCard` **成对**、`normalizeForWrite` 透传、`forkAgent` 落值、`patchCardMeta` 只改元数据的写入口 |
 | hub 侧读写的契约 | `server/hub/contracts.ts` 的 `HubCard`（新字段全可选）与 `HubDeps.patchCardMeta?`；`index.ts` 注入真实现 |
 | fork 分支不再写死 base | `server/index.ts` 的 `forkCard` 透传 `input.from` |
-| 合并（done / cancelled / 级联取消） | 新模块 `server/hub/fork-merge.ts` 的 `mergeForkCard`；三个调用点：`closing.ts` 的 `memoryStep`、`spawn.ts` 的 `cancelTask`、`cascade.ts` 的级联取消 |
+| 合并（done / cancelled / 级联取消） | ~~`mergeForkCard`~~ → 现在是 `server/hub/fork-merge.ts` 的 `moveCardMemory` / `reconcileForkCards`；调用点见 §0 |
 | hub_roster 标注 | `server/hub/decisions-flow.ts` 的 `RosterEntry` / `roster()` / `renderRoster`（`临时（fork of 父卡，N 分钟）` / `retired · 已合并 → 父卡`，retired 不隐藏、排最后） |
 | schema / guidelines | `server/hub-tools.ts`：`fork.from` 改 `Type.String`、`description` 必填语义、卡忙三条出路与 roster 的 retired 提示 |
 
-**回归**：`node scripts/check-hub-fork-merge.mjs`（12 项，覆盖本节全部行为；用真 `agent-cards` / `memory`
-落盘，「父卡 `CARD.md` 字节不变」按 md5 核）。旧树（`65b9644`）上这 12 项全红。
+**回归**：`node scripts/check-hub-fork-merge.mjs`（用真 `agent-cards` / `memory` 落盘，
+「父卡 `CARD.md` 字节不变」按 md5 核）。当时 12 项，现在 15 项（⑬⑭⑱ 是 teardown 设计稿的号）；
+「收尾之后去哪」那批在 `scripts/check-hub-card-lifecycle.mjs`。
 
 ### 7.2 两条实现时定死的口径（稿子没写透的地方）
 

@@ -185,7 +185,14 @@
 
 ## 8. 门禁
 
-新增回归项（可加进 `scripts/check-hub-fork-merge.mjs`，它已有 12 项、真 agent-cards/memory 落盘、父卡 md5 钉住）：
+> ⚠️ **编号顺延（2026-12-11）**：下表原本的 ⑬–⑳ 已经被
+> [`specs/2026-12-09-fork-merge-teardown-design.md`](superpowers/specs/2026-12-09-fork-merge-teardown-design.md) §5
+> 占走（那份先实施，占 ⑬–㉒；落在 `scripts/check-hub-fork-merge.mjs` 与
+> `scripts/check-hub-card-lifecycle.mjs` 两个脚本里）。**本文这一套要顺延到 ㉓ 起**再实施。
+> 这里只改编号说明，**表内容与判据一个字没动**（顺延是本文下一单的事）。
+
+新增回归项（可加进 `scripts/check-hub-fork-merge.mjs`，它已有 15 项、真 agent-cards/memory 落盘、父卡 md5 钉住；
+「收尾之后去哪」那批在 `scripts/check-hub-card-lifecycle.mjs`）：
 
 | # | 断言 |
 |---|---|

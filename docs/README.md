@@ -23,6 +23,8 @@
 | 状态 | 主题 | 文档 | 一句话 | 还没做的部分 |
 |---|---|---|---|---|
 | 🟡 | hub | [hub-card-fork-merge.md](hub-card-fork-merge.md) | 临时卡生命周期：fork 任意父卡 + 合并回父卡（A+B 已实现 `bbb377b`） | C「单卡恒 1 限流语义」未动；自动过期回收未做；三条回收泄漏路径未修（见 [hub-card-autofork](hub-card-autofork.md) §3） |
+| 🟡 | hub | [2026-12-09 临时卡收尾与有条件删除](superpowers/specs/2026-12-09-fork-merge-teardown-design.md) | 合并改成卡级搬 journal + 零配置差异就进回收站 | **任务 0–4 已落地**（`moveCardMemory` / `finalizeForkCard` / 回收站 / 启动对账；闸门 ⑬–㉒ 分在两个脚本）。**没做**：泄漏 ④（blocked/exhausted 永不 finalize）、UI 标记、`MEMORY.md` 整合（归姊妹稿） |
+| 🟡 | 计划 | [临时卡收尾 · 第一步](superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md) | 任务 0–4：搬家 → 写入点 → 搬记忆 → finalize+回收站 → ② 定位 | 任务 0 在 #203；任务 1–4 在同一分支同一 PR（A+B 合一）；已知残留在计划末尾 |
 | ✅ | hub | [hub-rollout-plan.md](hub-rollout-plan.md) | 决策 / 通信的工程切分（P0–P5） | P0–P5 六个阶段**都已标「已实现」**并附代码入口与断言脚本；顺手纠正两处断言文件名（P3 不是「扩 check-hub.mjs」、P4 的 `check-hub-closing.mjs` 实际叫 `check-closing-driver.mjs`） |
 | 🟡 | 设计稿 | [2026-11-12 AgentHub 第二步](superpowers/specs/2026-11-12-agenthub-autonomy-design.md) | 叫醒、排队与自主派活 | 文头已改成逐项现状：叫醒 / 排队 / 记忆两层 / roster ✅；**目标 4「所有 agent 都能派活」后来被反转**（`adhoc` 退役，跨会话派活 `E_FORBIDDEN`）；worker 互派、fan-out、定时记忆整理仍未做 |
 | 🟡 | 重构 | [refactor-s7-plan.md](refactor-s7-plan.md) | S7：session-engine 与两条边 | S7-0…S7-3 ✅、**S7-4 部分**、**S7-5 未开始**（收口：删兼容 re-export） |
@@ -40,7 +42,6 @@
 | 状态 | 主题 | 文档 | 一句话 | 备注 |
 |---|---|---|---|---|
 | ⬜ | hub | [hub-card-autofork.md](hub-card-autofork.md) | 卡忙自动 fork（把 fork/merge 变成 card 的基本能力） | 前置是它自己 §3 的三条回收泄漏；顺序不能反 |
-| ⬜ | hub | [2026-12-09 临时卡收尾与有条件删除](superpowers/specs/2026-12-09-fork-merge-teardown-design.md) | 合并改成卡级搬 journal + 零配置差异就进回收站 | **自动 fork 的前置**；修好四条泄漏、合并改成卡级（搬 journal）；推翻 autofork §3/§8/§11 三处 |
 | ⬜ | hub | [2026-12-09 卡记忆双向传递](superpowers/specs/2026-12-09-card-memory-merge-design.md) | fork 复制父卡 MEMORY.md + 差分归档 incoming + 空闲时起会话让模型自己整合 | 与「临时卡收尾」拆开的另一半；**不依赖它**，可独立上线；§9 五个未拍板 |
 | ⬜ | worktree | [2026-12-08 worktree 收尸](superpowers/specs/2026-12-08-worktree-cleanup-discussion.md) | 闸门 / `worktree_remove` 工具 / 与归档的关系 | 讨论稿；§7 有落地顺序、§8 六个未拍板 |
 | ⬜ | 工具 | [2026-12-08 工具拦截策略](superpowers/specs/2026-12-08-tool-policy-gate-design.md) | 配置页 + 正则规则引擎控制工具调用 | 前置：先做 worktree 那三条硬规则（§6 的落地顺序） |
@@ -78,7 +79,6 @@
 | ✅ | 计划 | [实施计划 · 第一步](superpowers/plans/2026-12-08-html-preview-bridge-phase1.md) | 任务 1–8 | 全部完成 |
 | ✅ | 计划 | [实施计划 · 第二步](superpowers/plans/2026-12-08-url-proxy-phase2.md) | 任务 9–14（URL 代理） | 全部完成 |
 | ✅ | 设计稿 | [2026-12-09 会话计划工具](superpowers/specs/2026-12-09-session-plan-tool-design.md) | `todo` 工具（旧名 `plan`）+ session JSONL 落盘 + 【待办】tab（只读） | 文头「待批准」已过期，已按此实现；2026-12 全量改名 `plan`→`todo`（含持久化键 `session-plan`→`session-todo`，改前核对历史条目 0 条） |
-| ⬜ | 计划 | [临时卡收尾 · 第一步](superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md) | 任务 0–4：搬家 → 写入点 → 搬记忆 → finalize+回收站 → ② 定位 | 未实施；承载闸门断言 ⑬–㉑ |
 
 ---
 

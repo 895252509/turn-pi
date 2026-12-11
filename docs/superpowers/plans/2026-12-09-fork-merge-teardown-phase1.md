@@ -3,7 +3,11 @@
 > 依据：[`../specs/2026-12-09-fork-merge-teardown-design.md`](../specs/2026-12-09-fork-merge-teardown-design.md)（修订 3）
 > 姊妹篇：[`../specs/2026-12-09-card-memory-merge-design.md`](../specs/2026-12-09-card-memory-merge-design.md) —— **不在本计划内**，可独立上线。
 >
-> **状态：未实施。** 每一步都要过闸门；任务 0 是纯机械搬家，单独一个 commit，方便回滚。
+> **状态：任务 0–4 已全部落地**（2026-12-11）。任务 0 单独在 PR #203；
+> **任务 1–4 在同一个分支、同一个 PR（标题带 `(A+B)`）** —— 拆开合会在中间态造成真实故障：
+> 任务 2 之后 `moveCardMemory` 不再写 `retired`（D12），而 `finalizeForkCard` 在任务 3，
+> 单独上线 = 临时卡永不退役 = `maxEphemeral` 的槽被占满 = 第 6 张临时卡直接 `E_AGENT_FORK_LIMIT`。
+> 下面各节的「断言」一栏是当时的验收口径，实际落在哪两个脚本见任务 4。
 
 ---
 
@@ -13,36 +17,42 @@
 **实施时改为不搬**：它 import `./contracts.js`、`./memory.js`、`./task-store.js` —— 全是 hub 运行层。
 搬过去会让 `server/agent/`（定义层）**反向依赖** `server/hub/`（运行层），层级就脏了。
 
-所以搬家的边界是：**只搬 6 个定义文件**，`fork-merge.ts` 留在 `server/hub/`。
+所以搬家的边界是：**只搬定义层那几个文件**，`fork-merge.ts` 留在 `server/hub/`。
 新增的两个原语（`moveCardMemory` / `finalizeForkCard`）也留在 `server/hub/fork-merge.ts`；
 `trashCard` / `scanOrphanCardDirs` 是卡目录操作，放 `server/agent/cards.ts`。
 
 ---
 
-## 任务 0：搬家（纯机械，单独 commit）
+## 任务 0：搬家 —— ✅ 已完成（PR #203 / merge `fce3da8`）
+
+**这一节原来的清单是错的**：它列了 6 个待搬文件，实际只搬过 3 个，另外 3 个从来没存在过。
+以磁盘为准（`find server -name '*agent*.ts'` 只剩 `agent-assembly.ts` / `agent-defaults.ts` / `agents.ts`，
+它们不是卡定义层）：
 
 ```
-server/agent-types.ts          → server/agent/types.ts
-server/agent-cards-schema.ts   → server/agent/schema.ts
-server/agent-cards.ts          → server/agent/cards.ts
-server/agent-prompts.ts        → server/agent/prompts.ts
-server/agent-spec.ts           → server/agent/spec.ts
-server/agent-template-loader.ts→ server/agent/template-loader.ts
+server/agent-types.ts  → server/agent/types.ts     ✅ 已搬（#203）
+server/agent-cards.ts  → server/agent/cards.ts     ✅ 已搬（#203）
+server/agent-spec.ts   → server/agent/spec.ts      ✅ 已搬（#203）
+
+server/agent-cards-schema.ts    —— 从不存在，不要造
+server/agent-prompts.ts         —— 从不存在，不要造
+server/agent-template-loader.ts —— 从不存在，不要造
 ```
 
-- 引用面很小（实测）：`agent-types` 7 个文件、`agent-spec` 6 个、`agent-cards` 2 个，
-  `agent-cards-schema` / `agent-prompts` / `agent-template-loader` 各 0 个显式 import。
-- **只改 import 路径 + 文件内的相对路径**（`./agent-cards.js` → `./cards.js` 等），
-  不改任何逻辑、不改任何导出名。
-- `server/agent/index.ts` 桶文件**不加**（YAGNI；现有代码都是按文件 import 的）。
-- 闸门脚本按路径读源文件的（`check-agent-card-templates.mjs`、`check-agent-spec.mjs`）要同步改路径。
+- `server/agent/` 下就这三个文件；**没有** `schema.ts` / `prompts.ts` / `template-loader.ts`，
+  也不要加 `server/agent/index.ts` 桶文件（YAGNI；现有代码都是按文件 import 的）。
+- 引用面很小（实测）：`agent-types` 7 个文件、`agent-spec` 6 个、`agent-cards` 2 个。
+- 已做的改动就是「只改 import 路径 + 文件内的相对路径」（`./agent-cards.js` → `./cards.js` 等），
+  没动任何逻辑、任何导出名；闸门脚本里按路径读源文件的那几个（`check-agent-card-templates.mjs`、
+  `check-agent-spec.mjs`）已同步改路径。
 
-**验证**：`npx tsc --noEmit` + `npm run check` 全绿 + `git status` 干净。
-**回滚**：`git revert` 单个 commit。
+**验证（当时过的）**：`npx tsc --noEmit` + `npm run check` 全绿。
+**回滚**：`git revert -m 1 fce3da8`（合并 commit）。
+**后续任务不要再碰这一节**：任务 1–4 都在 `server/hub/` 与 `scripts/` 里改，卡定义层只读。
 
 ---
 
-## 任务 1：写入点补齐（D10）
+## 任务 1：写入点补齐（D10） —— ✅ 已完成（A）
 
 目标：**任何终态都有 journal 条目**。今天是「有 `task.result` 才写」（`closing.ts:85`），
 而「没 result 的终态」正是最该记的（为什么没做成）。
@@ -62,7 +72,7 @@ server/agent-template-loader.ts→ server/agent/template-loader.ts
 
 ---
 
-## 任务 2：`moveCardMemory(cardId)`（卡级搬家）
+## 任务 2：`moveCardMemory(cardId)`（卡级搬家） —— ✅ 已完成（A）
 
 替换 `mergeForkCard(task)`（`hub/fork-merge.ts:54`，**退休**）。
 
@@ -85,7 +95,7 @@ moveCardMemory(cardId)
 
 ---
 
-## 任务 3：`finalizeForkCard` + 回收站 + 启动对账
+## 任务 3：`finalizeForkCard` + 回收站 + 启动对账 —— ✅ 已完成（B）
 
 ### 3.1 `server/agent/cards.ts` 新增
 
@@ -133,18 +143,24 @@ reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时�
 
 ### 3.5 清孤儿
 
-启动扫描会报出这 5 个（11-23 旧机制遗留，`readCards` 扫不到）：
+启动扫描会报出这类目录（有东西、没 `CARD.md`，`readCards` 扫不到）。落地当时是这 5 个：
 `runtime/agents/web-05601e98`、`web-8af7109f`、`web-af57952f`、`web-d17d19a6`、`web-f792612a`。
-**手工确认后删**（它们是磁盘孤儿，不是卡）。
+**数量会变**：审核时（2026-12-11 11:29）扫到的是 **6 个**，多出来的 `web-7ff50fe7` mtime 是当天 11:08
+—— 说明「全是 11-23 旧机制遗留」不成立，取消路径给已消失的卡目录补 journal 条目就会新造一个。
+以启动那行 `[hub] 孤儿卡目录 …：N 个` 的实测为准；**手工确认后删**（它们是磁盘孤儿，不是卡）。
 
-**断言**：⑯（零差异 → 进回收站、`listAgents` 不再含它、父卡 `CARD.md` md5 不变）、
-⑰（有差异 → 保留 + `pendingConfigMerge`；② 仍能合；合完后下次对账 finalize）、
-⑱（单条抛错 → 其它条照搬、整卡不删）、⑲（孤儿被报告不被删）、
-㉑（结构断言：CARD frontmatter 字段 ⊆ `mergeDiff` 字段集 ∪ 生命周期字段）。
+**断言**（落地后实际占的号，返修补的那批在括号里）：
+⑯（零差异 → 进回收站、`listAgents` 不再含它、父卡 `CARD.md` md5 不变；**⑯-1…⑯-4 四条守卫逐条反例**）、
+⑰（有差异 → 保留 + `pendingConfigMerge` + `mergedInto` / `mergedAt`；② 仍能合；合完后下次对账 finalize）、
+⑱（单条抛错 → 其它条照搬、整卡不删；**没搬完时不许 finalize、回收站零调用**）、
+⑲（孤儿被报告不被删；**⑲b 默认上限 20 + 依赖全抛也不抛**）、
+⑮（siblings 闸 + 崩溃窗口「不标 retired」）、⑳（blocked 那条也搬）、
+㉑（结构断言：CARD frontmatter 字段集 == `mergeDiff` 字段集 ∪ 生命周期字段）、
+㉒（`MEMORY.md` 先送 `incoming/` 再删；送不到就不删）。
 
 ---
 
-## 任务 4：② 的定位落地 + 闸门脚本
+## 任务 4：② 的定位落地 + 闸门脚本 —— ✅ 已完成（B）
 
 ### 4.1 注释与文案（三处过期）
 
@@ -162,9 +178,10 @@ reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时�
 
 ### 4.3 闸门
 
-- 新脚本 `scripts/check-hub-card-lifecycle.mjs`，承载 ⑬–㉑。
+- 新脚本 `scripts/check-hub-card-lifecycle.mjs`：实际承载 **⑮⑯⑰⑲⑳㉑㉒**
+  （⑬⑭⑱ 留在 `check-hub-fork-merge.mjs`，那边管「搬记忆」、这边管「删不删」）。
 - 沿用 `scripts/lib/gate.mjs` 的 `reportGate` 契约（显式 `status` + `exitCode`）。
-- 注册进 `scripts/gate.mjs` 的 REGISTRY + `hub` suite。
+- 注册进 `scripts/gate.mjs` 的 REGISTRY（+ `package.json` 的 `check:hub-card-lifecycle`）。
 - `check-hub-fork-merge.mjs` 里凡是断言 `mergeForkCard` 的条目，跟着改。
 
 ---
@@ -172,17 +189,24 @@ reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时�
 ## 验收
 
 ```bash
-npx tsc --noEmit
-npm run check                                  # 全套闸门，含新脚本
-node scripts/check-hub-card-lifecycle.mjs      # ⑬–㉑ 全绿
-node scripts/check-docs-index.mjs              # 文档索引 5 项
+npm run typecheck                              # web 的 tsc（server 没有 tsconfig）
+node scripts/check-server-undefined.mjs        # server 侧的 TS2304/2552 入口
+node scripts/check-hub-fork-merge.mjs          # ①–⑭⑱：fork 语义 + 卡级搬家（15 项）
+node scripts/check-hub-card-lifecycle.mjs      # ⑮⑯⑰⑲⑳㉑㉒：finalize / 回收站 / 孤儿 / 结构断言（7 项）
+env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR node scripts/gate.mjs --all --json   # 全套闸门，failed 必须为空
+node scripts/check-markdown.mjs && node scripts/check-docs-index.mjs                             # 文档 5 项
 git status --short                             # 干净
 ```
+
+**实际落地时的两处偏差**（与上面的原计划比）：
+1. 断言分布：⑬⑭⑱ 在 `check-hub-fork-merge.mjs`，⑮⑯⑰⑲⑳㉑㉒ 在 `check-hub-card-lifecycle.mjs`；
+2. 那 5 个孤儿目录（`runtime/agents/web-*`）本轮**只报不删** —— 它们是线上运行目录，
+   物理清理由合并阶段先备份再进回收站（D8 的口径本来就是「只报告」）。
 
 **手工验一遍**（最重要的一条）：派一张临时卡 → 跑完 → 看父卡 journal 多了条目 →
 看临时卡进了 `runtime/agents/.trash/` → 重启 → 回收站里的旧卡被真删、孤儿目录被报告。
 
-**回滚**：任务 0 单独 commit 可单独回滚；任务 1–4  each 一个 commit。
+**回滚**：任务 0 已在 `fce3da8` 落地（要回滚是 `git revert -m 1 fce3da8`）；任务 1–4 各一个 commit。
 
 ---
 

@@ -75,3 +75,6 @@ sessions.bak.*/
 
 # 旧运行产物备份（2026 迁移写在这里，76 个文件；不是源码）
 runtime/archive/
+
+# 临时卡的回收站（finalize 移进去、下次启动真删；见 server/agent/cards.ts 的 trashCard）
+runtime/agents/.trash/

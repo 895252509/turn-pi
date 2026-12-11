@@ -82,6 +82,7 @@
 		"check:hub-state-truth": "node scripts/check-hub-state-truth.mjs",
 		"check:hub-evidence": "node scripts/check-hub-evidence.mjs",
 		"check:hub-fork-merge": "node scripts/check-hub-fork-merge.mjs",
+		"check:hub-card-lifecycle": "node scripts/check-hub-card-lifecycle.mjs",
 		"check:hub-evidence-roots": "node scripts/check-hub-evidence-roots.mjs",
 		"check:hub-startup-recover": "node scripts/check-hub-startup-recover.mjs",
 		"check:hub-budget-negotiate": "node scripts/check-hub-budget-negotiate.mjs",

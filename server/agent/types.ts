@@ -49,15 +49,35 @@ export interface AgentCard {
 	ephemeral: boolean;
 	/** fork 出来那张卡承载的任务 id（派活时才知道，建卡后补写）。 */
 	forkTaskId: string | null;
-	/** 合并去向（父卡 id）；`mergedAt` 是幂等锚点（存在 = 已经合并过，别再来一遍）。 */
+	/**
+	 * 合并去向（父卡 id）。`mergedAt` 的语义是「**已 finalize** 的时刻」，
+	 * 不再是「这条记忆合过」的幂等锚点：搬家靠 `(taskId, outcome)` 去重，不需要锚点。
+	 * 这两个字段**只由 `finalizeForkCard` 写**（与 `retired` 同一处、同一批 patch）。
+	 */
 	mergedInto: string | null;
 	mergedAt: string | null;
-	/** 触发这次合并的任务 id：从哪一单的记忆合过来的。 */
+	/**
+	 * 旧字段：触发第一次合并的任务 id。卡级搬家后一张卡可能搬 N 条，它只能表达「其中一单」，
+	 * 所以**现在没有写入点**（只读老数据）；新的 provenance 在父卡 journal 的条目里。
+	 */
 	mergedFrom: string | null;
-	/** 被取消收尾的合并没有完整交接：记忆只是片段。 */
+	/**
+	 * 旧字段：当年「取消收尾的合并没有完整交接」的标记。**现在没有写入点** ——
+	 * 「搬得不完整」是**每次搬家自己的返回值**（`moveCardMemory` 的 `incomplete`），
+	 * 不该沉淀成卡字段：卡可能先搬完 A 再搬 B，一个布尔表达不了。老卡上的值只读不改。
+	 */
 	mergedPartial: boolean;
-	/** 已退役：卡留在 roster 可查，但派活报 `E_AGENT_RETIRED` 并指向 `mergedInto`。 */
+	/**
+	 * 已退役：卡留在 roster 可查，但派活报 `E_AGENT_RETIRED` 并指向 `mergedInto`。
+	 * **只由 `finalizeForkCard` 写**（D12）：搬记忆不碰它 —— 否则「记忆搬完、卡没 finalize」
+	 * 的卡会被锚点早退逻辑永久跳过。
+	 */
 	retired: boolean;
+	/**
+	 * finalize 时算出来、还等人工合回的**配置**字段名（空 = 无差异）。
+	 * 零差异的临时卡直接进回收站；有差异的保留 + 标这里，② （`mergeApply`）才能把它合回去。
+	 */
+	pendingConfigMerge?: string[];
 	/** CARD 正文 = 岗位说明 = 追加到系统提示词的片段 */
 	prompt: string;
 	path: string;
@@ -84,6 +104,8 @@ export interface CardMetaPatch {
 	mergedFrom?: string | null;
 	mergedPartial?: boolean;
 	retired?: boolean;
+	/** 待合回的字段名（finalize 的「有差异」分支）；空数组 = 无差异。 */
+	pendingConfigMerge?: string[] | null;
 }
 
 export interface AgentToolInfo {
