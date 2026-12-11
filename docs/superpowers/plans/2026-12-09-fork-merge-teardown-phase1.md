@@ -13,32 +13,38 @@
 **实施时改为不搬**：它 import `./contracts.js`、`./memory.js`、`./task-store.js` —— 全是 hub 运行层。
 搬过去会让 `server/agent/`（定义层）**反向依赖** `server/hub/`（运行层），层级就脏了。
 
-所以搬家的边界是：**只搬 6 个定义文件**，`fork-merge.ts` 留在 `server/hub/`。
+所以搬家的边界是：**只搬定义层那几个文件**，`fork-merge.ts` 留在 `server/hub/`。
 新增的两个原语（`moveCardMemory` / `finalizeForkCard`）也留在 `server/hub/fork-merge.ts`；
 `trashCard` / `scanOrphanCardDirs` 是卡目录操作，放 `server/agent/cards.ts`。
 
 ---
 
-## 任务 0：搬家（纯机械，单独 commit）
+## 任务 0：搬家 —— ✅ 已完成（PR #203 / merge `fce3da8`）
+
+**这一节原来的清单是错的**：它列了 6 个待搬文件，实际只搬过 3 个，另外 3 个从来没存在过。
+以磁盘为准（`find server -name '*agent*.ts'` 只剩 `agent-assembly.ts` / `agent-defaults.ts` / `agents.ts`，
+它们不是卡定义层）：
 
 ```
-server/agent-types.ts          → server/agent/types.ts
-server/agent-cards-schema.ts   → server/agent/schema.ts
-server/agent-cards.ts          → server/agent/cards.ts
-server/agent-prompts.ts        → server/agent/prompts.ts
-server/agent-spec.ts           → server/agent/spec.ts
-server/agent-template-loader.ts→ server/agent/template-loader.ts
+server/agent-types.ts  → server/agent/types.ts     ✅ 已搬（#203）
+server/agent-cards.ts  → server/agent/cards.ts     ✅ 已搬（#203）
+server/agent-spec.ts   → server/agent/spec.ts      ✅ 已搬（#203）
+
+server/agent-cards-schema.ts    —— 从不存在，不要造
+server/agent-prompts.ts         —— 从不存在，不要造
+server/agent-template-loader.ts —— 从不存在，不要造
 ```
 
-- 引用面很小（实测）：`agent-types` 7 个文件、`agent-spec` 6 个、`agent-cards` 2 个，
-  `agent-cards-schema` / `agent-prompts` / `agent-template-loader` 各 0 个显式 import。
-- **只改 import 路径 + 文件内的相对路径**（`./agent-cards.js` → `./cards.js` 等），
-  不改任何逻辑、不改任何导出名。
-- `server/agent/index.ts` 桶文件**不加**（YAGNI；现有代码都是按文件 import 的）。
-- 闸门脚本按路径读源文件的（`check-agent-card-templates.mjs`、`check-agent-spec.mjs`）要同步改路径。
+- `server/agent/` 下就这三个文件；**没有** `schema.ts` / `prompts.ts` / `template-loader.ts`，
+  也不要加 `server/agent/index.ts` 桶文件（YAGNI；现有代码都是按文件 import 的）。
+- 引用面很小（实测）：`agent-types` 7 个文件、`agent-spec` 6 个、`agent-cards` 2 个。
+- 已做的改动就是「只改 import 路径 + 文件内的相对路径」（`./agent-cards.js` → `./cards.js` 等），
+  没动任何逻辑、任何导出名；闸门脚本里按路径读源文件的那几个（`check-agent-card-templates.mjs`、
+  `check-agent-spec.mjs`）已同步改路径。
 
-**验证**：`npx tsc --noEmit` + `npm run check` 全绿 + `git status` 干净。
-**回滚**：`git revert` 单个 commit。
+**验证（当时过的）**：`npx tsc --noEmit` + `npm run check` 全绿。
+**回滚**：`git revert -m 1 fce3da8`（合并 commit）。
+**后续任务不要再碰这一节**：任务 1–4 都在 `server/hub/` 与 `scripts/` 里改，卡定义层只读。
 
 ---
 
@@ -182,7 +188,7 @@ git status --short                             # 干净
 **手工验一遍**（最重要的一条）：派一张临时卡 → 跑完 → 看父卡 journal 多了条目 →
 看临时卡进了 `runtime/agents/.trash/` → 重启 → 回收站里的旧卡被真删、孤儿目录被报告。
 
-**回滚**：任务 0 单独 commit 可单独回滚；任务 1–4  each 一个 commit。
+**回滚**：任务 0 已在 `fce3da8` 落地（要回滚是 `git revert -m 1 fce3da8`）；任务 1–4 各一个 commit。
 
 ---
 
