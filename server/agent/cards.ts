@@ -12,6 +12,7 @@ import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/p
 import { join, resolve, sep } from 'node:path';
 import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import { AGENTS_DIR, MAIN_AGENT_DIR } from '../paths.ts';
+import { latestMemoryVersionId, recordMemoryVersion } from '../memory-history.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from '../agent-defaults.ts';
 import { ENV_AGENT_ID, type AgentCard, type AgentKind, type CardMetaPatch } from './types.ts';
 import { DEFAULT_CUSTOM_TOOLS, SECTION_NAME_RE } from './spec.ts';
@@ -581,6 +582,17 @@ export async function forkAgent(
 	if (memoryDocHash) {
 		await mkdir(join(dir, 'memory'), { recursive: true });
 		await writeFile(memoryDocFileIn(dir), parentDoc);
+		// 版本树也要留痕：子卡这份 `MEMORY.md` 是**凭空出现的第一版**，没有它就只能靠卡上的
+		// 指纹反推「内容从哪来」。父卡的版本 id 能给就给（老卡没有 history/ 时只有父卡 id）。
+		const parentMemoryDir = join(cardDir(parent.path), 'memory');
+		const parentVersion = await latestMemoryVersionId(parentMemoryDir);
+		await recordMemoryVersion(join(dir, 'memory'), parentDoc, {
+			reason: 'fork-copy',
+			// fork 没有操作者上下文（HTTP 直调与 spawn 都不传），`by.agent` 记这次动作落在哪张卡上；
+			// 「抄自谁」在 note 里 —— 验收判据要看的就是它。
+			agent: candidate,
+			note: `fork-copy from ${parent.id}${parentVersion ? ` (parent version ${parentVersion})` : ''}`,
+		});
 	}
 	await writeFile(card.path, serializeCard(card), 'utf8');
 	return card;

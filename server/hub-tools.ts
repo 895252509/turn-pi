@@ -1408,8 +1408,14 @@ export function createHubTools(host: HubToolHost) {
 			const agentId = host.agentId?.trim();
 			if (!agentId) throw new Error('这个会话没有岗位记忆（只有 domain / variant 岗位有）');
 			if (params?.op === 'write') {
-				const result = await writeMemoryDoc(agentId, String(params?.text ?? ''));
-				return text(`已写入 MEMORY.md（${result.chars} 字符）。下一个班次生效。`);
+				// 版本树要记「谁改的」：index 的 `by` 不进正文（正文有 4096 硬上限），
+				// 但没它就分不出这一版是模型自己写的还是整合会话改的。
+				const result = await writeMemoryDoc(agentId, String(params?.text ?? ''), {
+					reason: 'manual',
+					agent: agentId,
+					taskId: host.taskId ?? null,
+				});
+				return text(`已写入 MEMORY.md（${result.chars} 字符，版本 ${result.versionId}）。下一个班次生效。`);
 			}
 			return text(await readMemoryBrief(agentId));
 		},

@@ -80,7 +80,16 @@ import { countPlans, listPlanViews, nudgeClosablePlans } from './hub/plan-store.
 import { readPlanTree } from './hub/plan-tree.ts';
 import { ageDecisions, answerDecisions, clearDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
-import { MEMORY_DOC_MAX, clearMemoryDoc, readMemoryDoc, readMemoryEntries, writeMemoryDoc } from './hub/memory.ts';
+import {
+	MEMORY_DOC_MAX,
+	clearMemoryDoc,
+	readMemoryDoc,
+	readMemoryDocVersion,
+	readMemoryDocVersions,
+	readMemoryEntries,
+	rollbackMemoryDoc,
+	writeMemoryDoc,
+} from './hub/memory.ts';
 import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import { runClosing } from './hub/closing.ts';
 import { STARTUP_RECONCILE_LIMIT, startupCardReconcile } from './hub/fork-merge.ts';
@@ -782,13 +791,59 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			try {
 				const card = await memoryCard(body.id);
 				const doc = String(body.doc ?? '');
-				// 空正文 = 清空。写入走 hub 的同一道门（长度 / 密钥校验、.bak、tmp+rename）。
-				if (doc.trim()) await writeMemoryDoc(card.id, doc);
-				else await clearMemoryDoc(card.id);
+				// 空正文 = 清空。写入走 hub 的同一道门（长度 / 密钥校验、版本树记账、tmp+rename）。
+				// `by` 记「谁改的」：页面保存是人在改，不是整合会话。
+				if (doc.trim()) await writeMemoryDoc(card.id, doc, { reason: 'manual', agent: card.id });
+				else await clearMemoryDoc(card.id, { reason: 'clear', agent: card.id });
 				return json(res, 200, await memorySnapshot(card.id));
 			} catch (error) {
 				return json(res, Number((error as any)?.status) || 400, {
 					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		/**
+		 * 记忆版本树（Agent 页的「自演进」时间树用）。
+		 *
+		 * 岗位 id 走路径段（`/api/agents/<id>/memory/history`），同时也认 `?id=`——
+		 * 现有 `/api/agents/memory` 用的是查询参数，两种都收才不会让下一单的 UI 猜。
+		 * 鉴权沿用下面统一那一层（Cookie / token），这里不另开口子。
+		 */
+		const memoryVersionCard = async (raw: unknown) => memoryCard(String(raw ?? '').trim());
+		const memoryHistoryMatch = path.match(/^\/api\/agents\/([^/]+)\/memory\/history(?:\/([^/]+))?$/);
+		if (memoryHistoryMatch) {
+			try {
+				const card = await memoryVersionCard(decodeURIComponent(memoryHistoryMatch[1]) || url.searchParams.get('id'));
+				const versionId = memoryHistoryMatch[2] ? decodeURIComponent(memoryHistoryMatch[2]) : '';
+				if (req.method !== 'GET') throw Object.assign(new Error('method not allowed'), { status: 405 });
+				if (versionId) {
+					const version = await readMemoryDocVersion(card.id, versionId);
+					return json(res, 200, { id: card.id, versionId, text: version.text, bytes: version.bytes.length });
+				}
+				const limit = Number(url.searchParams.get('limit') ?? 50);
+				return json(res, 200, { id: card.id, versions: await readMemoryDocVersions(card.id, limit) });
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+					code: (error as any)?.code ?? undefined,
+				});
+			}
+		}
+
+		/** 回滚：追加一版（`reason='rollback'`）并原子替换 `MEMORY.md`；历史永不改写。 */
+		const memoryRollbackMatch = path.match(/^\/api\/agents\/([^/]+)\/memory\/rollback$/);
+		if (memoryRollbackMatch) {
+			const body = await readBody(req);
+			try {
+				const card = await memoryVersionCard(decodeURIComponent(memoryRollbackMatch[1]) || body.id);
+				if (req.method !== 'POST') throw Object.assign(new Error('method not allowed'), { status: 405 });
+				const result = await rollbackMemoryDoc(card.id, String(body.versionId ?? ''), { reason: 'rollback', agent: card.id });
+				return json(res, 200, { ...(await memorySnapshot(card.id)), ...result });
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+					code: (error as any)?.code ?? undefined,
 				});
 			}
 		}
