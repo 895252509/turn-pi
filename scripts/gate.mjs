@@ -61,6 +61,9 @@ export const REGISTRY = {
 		note: '临时卡收尾之后去哪（⑮⑯⑰⑲⑳㉑㉒）：siblings 不删 / trashCard 抛错下次对账补上 / 零差异进回收站 / 有差异保留 + pendingConfigMerge / 孤儿只报告不删 / blocked 那条也搬 / frontmatter ⊆ mergeDiff ∪ 生命周期 / MEMORY.md 先送 incoming/',
 	},
 	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
+	'check-hub-delivery-async': {
+		note: '投递不许 await（await = 等对方跑完整轮，主脑 tool call 会被挂几分钟）：server/** 无 await chat.deliver(，server/hub/** 无 await chat.prompt(；带正反两条自检防假绿灯',
+	},
 	'check-hub-decisions': {},
 	'check-hub-decision-clear': {
 		note: '清除=留痕的不回答：三条可清除（过期/任务终态/会话不在），活着的 pending 必须拒绝；收回脚本 dry-run + 幂等',

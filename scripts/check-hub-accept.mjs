@@ -73,6 +73,8 @@ const opened = [];
 const goneSessions = new Set();
 /** 重开 / 拉回来的班次会话有没有挂上轮次钩（没挂 = 那一轮在跑但没人记账）。 */
 const hooked = [];
+/** 「投递永不结束」的会话：真实现里 deliver = 等模型跑完整轮，卡住是常事。 */
+const stalled = new Set();
 function fakeChat(sessionId) {
 	const chat = {
 		id: `hub:${sessionId}`,
@@ -83,6 +85,7 @@ function fakeChat(sessionId) {
 		},
 		async deliver(text) {
 			delivered.push({ sessionId, text, mode: 'deliver' });
+			if (stalled.has(sessionId)) return new Promise(() => {});
 		},
 		async abort() {},
 		setHubLocked() {},
@@ -243,6 +246,39 @@ await ok('打回续跑：回 running，feedback 回原班次会话（会话不�
 	const rejected2 = await hubAccept.rejectTask(cold.id, { sessionId: 'web-accept-parent' }, '还差一点');
 	assert.equal(rejected2.status, 'running');
 	assert.equal(rejected2.rejects, 2, 'rejects 累加（上限才拦）');
+});
+
+await ok('投递不拖住主脑：deliver 永不 resolve 时 rejectTask 立即返回，任务已在 running', async () => {
+	// `chat.deliver` / `chat.prompt` 的 Promise 要等模型把这一整轮（含所有工具调用）跑完才 resolve。
+	// 主脑 await 它 = 自己的 tool call 挂住几分钟（用户看到的就是「打回没反应」）。
+	// 投递的语义是「叫一声」，不是「等它干完」：状态已经落库，活由 worker 自己汇报。
+	const task = await runningTask('投递卡住的打回', 's-accept-stalled');
+	await hubSpawn.reportTask({ outcome: 'done', did: '第一版' }, { sessionId: 's-accept-stalled', taskId: task.id });
+	stalled.add('s-accept-stalled');
+	let timer;
+	try {
+		const started = Date.now();
+		const timeout = new Promise((resolve) => {
+			timer = setTimeout(() => resolve('TIMEOUT'), 100);
+		});
+		const result = await Promise.race([
+			hubAccept.rejectTask(task.id, { sessionId: 'web-accept-parent' }, '补上测试再交'),
+			timeout,
+		]);
+		assert.notEqual(
+			result,
+			'TIMEOUT',
+			`rejectTask 被投递拖住了（>${Date.now() - started}ms 没返回）：投递不要 await，走 deliverInBackground`,
+		);
+		assert.equal(result.status, 'running', '返回时任务已经在 running');
+		assert.equal((await hubStore.getTask(task.id)).status, 'running', '状态是落库的，不靠投递成功');
+		const feedback = delivered.filter((item) => item.sessionId === 's-accept-stalled').at(-1);
+		assert.ok(feedback, '投递本身照发（只是不等它）');
+		assert.match(feedback.text, /补上测试再交/);
+	} finally {
+		clearTimeout(timer);
+		stalled.delete('s-accept-stalled');
+	}
 });
 
 await ok('子任务交卷被验收后，父任务从「等执行者」里放出来继续收尾', async () => {

@@ -30,6 +30,7 @@ import { readMemoryEntries } from './memory.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask, taskView, wakeSession } from './spawn.ts';
 import { budgetChoice, grantedBudget } from './budget.ts';
+import { deliverInBackground } from './deliver.ts';
 import { runClosing } from './closing.ts';
 import {
 	DECISIONS_DIR,
@@ -378,13 +379,8 @@ async function resumeExhausted(task: Task, requests: readonly DecisionRequest[])
 		}).catch(() => undefined);
 		return;
 	}
-	if (chat.deliver) {
-		await chat.deliver(text).catch((error) => {
-			process.stderr.write(`[hub] 预算决策投递失败：${error instanceof Error ? error.message : String(error)}\n`);
-		});
-	} else {
-		await chat.prompt(text, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
-	}
+	// 投递不 await：await = 等 worker 跑完整轮，主脑的 tool call 会被挂住几分钟（server/hub/deliver.ts）。
+	deliverInBackground(chat, text, '预算决策', task.id);
 }
 
 /** 一批都能交回去了才投递；只 resume 一次（状态守卫在 waiting → running）。 */
@@ -427,13 +423,8 @@ async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void>
 		}).catch(() => undefined);
 		return;
 	}
-	if (chat.deliver) {
-		await chat.deliver(text).catch((error) => {
-			process.stderr.write(`[hub] 投递决策失败：${error instanceof Error ? error.message : String(error)}\n`);
-		});
-	} else {
-		await chat.prompt(text, chat.busy ? 'steer' : 'prompt').catch(() => undefined);
-	}
+	// 投递不 await：同上（server/hub/deliver.ts）。
+	deliverInBackground(chat, text, '投递决策', task.id);
 }
 
 /** 把一段话送到某个会话：内存里没有就按 agent 重开（主脑就是这样被唤醒的）。 */
@@ -461,8 +452,9 @@ async function deliverToSession(sessionId: string, agent: string | null, text: s
 		}
 	}
 	chat.setAwaitingDecision?.(false);
-	if (chat.deliver) await chat.deliver(text);
-	else await chat.prompt(text, chat.busy ? 'steer' : 'prompt');
+	// 投递不 await：这条路送的是「没挂任务的会话（主脑自己）问用户的问题的答案」，
+	// await 它 = 主脑的 tool call 被自己的新一轮挂住（server/hub/deliver.ts）。
+	deliverInBackground(chat, text, '决策答复', sessionId);
 }
 
 export interface AskInput {
