@@ -182,6 +182,9 @@ export async function finalizeForkCard(cardId: string): Promise<FinalizeResult> 
 		if (tasks.some((item) => item.agent === cardId && !isTerminal(item))) return kept('siblings');
 		const parentId = card.mergedInto ?? card.forkOf ?? null;
 		if (!parentId) return kept('no-parent');
+		// `retired` / `mergedInto` / `mergedAt` 三个字段只在这里写（D12）：搬家一个卡字段都不碰。
+		const retire = (patch: { pendingConfigMerge?: string[] }) =>
+			patchCardMeta(cardId, { retired: true, mergedInto: parentId, mergedAt: new Date().toISOString(), ...patch });
 
 		// 差异：算不出来就当「有差异」（只有确证零差异才删）。
 		let changes: string[] | null = null;
@@ -193,14 +196,14 @@ export async function finalizeForkCard(cardId: string): Promise<FinalizeResult> 
 
 		// 有差异：保留 + 标待合字段，②（`mergeApply`）才能把它合回去。
 		if (changes && changes.length) {
-			await patchCardMeta(cardId, { retired: true, mergedInto: parentId, pendingConfigMerge: changes });
+			await retire({ pendingConfigMerge: changes });
 			return { finalized: true, reason: 'kept-with-diff', pending: changes };
 		}
 
 		// 零差异（或算不出来）：先把 `MEMORY.md` 送进父卡 `incoming/`，送不到就不删（D6）。
 		// 注：`configChanges` 算不出来时**不走删除**，所以下面这段只在确证零差异时执行。
 		if (changes === null) {
-			await patchCardMeta(cardId, { retired: true, mergedInto: parentId });
+			await retire({});
 			return kept('kept');
 		}
 		const delivered = await deps().deliverIncomingMemory?.(cardId).catch(() => ({ delivered: false, reason: 'failed' }));
@@ -268,9 +271,21 @@ export async function startupCardReconcile(
 	// 卡目录那一层的两个扫描默认从 `agent/cards.ts` 拿（动态 import：离线用例全部注入假的）。
 	const scan = options.scanOrphans ?? (async () => (await import('../agent/cards.ts')).scanOrphanCardDirs());
 	const drain = options.drainTrash ?? (async () => (await import('../agent/cards.ts')).drainTrash());
-	const orphans = await scan();
-	const drained = await drain();
-	const all = (await list()).filter((card) => card.ephemeral === true);
+	// 三个都包 try：启动路径不能因为「卡这一层出事了」而不起（判据里写的「不抛」连依赖本身抛错也算）。
+	const orphans = await scan().catch((error: unknown) => {
+		process.stderr.write(`[hub] 孤儿卡目录扫描失败：${errorText(error)}\n`);
+		return [] as string[];
+	});
+	const drained = await drain().catch((error: unknown) => {
+		process.stderr.write(`[hub] 回收站清理失败：${errorText(error)}\n`);
+		return [] as string[];
+	});
+	const all = await list()
+		.catch((error: unknown) => {
+			process.stderr.write(`[hub] 启动卡对账读不到卡列表：${errorText(error)}\n`);
+			return [] as { id: string; ephemeral?: boolean }[];
+		})
+		.then((cards) => cards.filter((card) => card.ephemeral === true));
 	const picked = all.slice(0, Math.max(0, limit));
 	const reconciled: string[] = [];
 	for (const card of picked) {

@@ -143,14 +143,20 @@ reconcileForkCards(cardId) = moveCardMemory(cardId) →（无非终态任务时�
 
 ### 3.5 清孤儿
 
-启动扫描会报出这 5 个（11-23 旧机制遗留，`readCards` 扫不到）：
+启动扫描会报出这类目录（有东西、没 `CARD.md`，`readCards` 扫不到）。落地当时是这 5 个：
 `runtime/agents/web-05601e98`、`web-8af7109f`、`web-af57952f`、`web-d17d19a6`、`web-f792612a`。
-**手工确认后删**（它们是磁盘孤儿，不是卡）。
+**数量会变**：审核时（2026-12-11 11:29）扫到的是 **6 个**，多出来的 `web-7ff50fe7` mtime 是当天 11:08
+—— 说明「全是 11-23 旧机制遗留」不成立，取消路径给已消失的卡目录补 journal 条目就会新造一个。
+以启动那行 `[hub] 孤儿卡目录 …：N 个` 的实测为准；**手工确认后删**（它们是磁盘孤儿，不是卡）。
 
-**断言**：⑯（零差异 → 进回收站、`listAgents` 不再含它、父卡 `CARD.md` md5 不变）、
-⑰（有差异 → 保留 + `pendingConfigMerge`；② 仍能合；合完后下次对账 finalize）、
-⑱（单条抛错 → 其它条照搬、整卡不删）、⑲（孤儿被报告不被删）、
-㉑（结构断言：CARD frontmatter 字段 ⊆ `mergeDiff` 字段集 ∪ 生命周期字段）。
+**断言**（落地后实际占的号，返修补的那批在括号里）：
+⑯（零差异 → 进回收站、`listAgents` 不再含它、父卡 `CARD.md` md5 不变；**⑯-1…⑯-4 四条守卫逐条反例**）、
+⑰（有差异 → 保留 + `pendingConfigMerge` + `mergedInto` / `mergedAt`；② 仍能合；合完后下次对账 finalize）、
+⑱（单条抛错 → 其它条照搬、整卡不删；**没搬完时不许 finalize、回收站零调用**）、
+⑲（孤儿被报告不被删；**⑲b 默认上限 20 + 依赖全抛也不抛**）、
+⑮（siblings 闸 + 崩溃窗口「不标 retired」）、⑳（blocked 那条也搬）、
+㉑（结构断言：CARD frontmatter 字段集 == `mergeDiff` 字段集 ∪ 生命周期字段）、
+㉒（`MEMORY.md` 先送 `incoming/` 再删；送不到就不删）。
 
 ---
 

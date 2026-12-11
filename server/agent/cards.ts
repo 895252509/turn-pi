@@ -705,9 +705,12 @@ export interface TrashResult {
  * 四条守卫（设计稿 §4.4；任何一条不过就**不删**，不删是安全侧）：
  *  1. 卡存在且 `ephemeral === true`（长期岗位永不自动删）；
  *  2. **记忆已搬完**：卡 journal 里每个 `(taskId, outcome)` 都要在父卡 journal 里有一份（D6）；
+ *     父卡 journal 读不到、或卡有父卡 id 却查不到条目 → 同样算「没搬完」（安全侧是「不删」）；
  *  3. `MEMORY.md` 若存在，必须已经送进父卡 `incoming/<id>/`（送不到就不删）；
  *  4. **确证零差异**：`mergeDiff` 没 `blocked` 且 `changes` 为空 —— 有差异的卡得留给 ② 合回去。
- * 另加一条机械守卫：路径必须落在 `AGENTS_DIR` 内（防穿越）。
+ *
+ * 四条守卫每一条都有反例断言（`scripts/check-hub-card-lifecycle.mjs` 的 ⑯-1…⑯-4）：
+ * 守卫写在卡这一层、调用方只是「记得调」，没有断言的守卫等于不存在。
  *
  * 为什么守卫写在卡这一层而不是调用方：卡目录是这里的地盘，**删除的前置条件必须由删除的人自己核**。
  * 放在调用方就只能靠约定，而约定正是「删一半」的成因。
@@ -719,16 +722,20 @@ export async function trashCard(id: string): Promise<TrashResult> {
 		if (!card) return no('no-card');
 		if (card.ephemeral !== true) return no('not-ephemeral');
 		const dir = cardDir(card.path);
-		// 守卫：路径必须落在 AGENTS_DIR 内。`cardById` 已经校了 id 字符集，这里防的是符号链接 / 手改过的 path。
+		// 机械守卫：路径必须落在 AGENTS_DIR 内。注意 `card.path` 在生产里恒等于 `join(AGENTS_DIR, id, 'CARD.md')`，
+		// 所以这一条**平时是恒真的** —— 它防的是「id 字符集校验被放宽 / `path` 被别处改写」这两种将来
+		// （`resolve` 不解符号链接，所以别把它当防符号链接用：真被换成链接时 `rename` 搬走的是链接本身）。
 		if (resolve(dir) !== resolve(join(AGENTS_DIR, id)) || !resolve(dir).startsWith(`${resolve(AGENTS_DIR)}${sep}`)) {
 			return no('outside-agents-dir');
 		}
 		const parentId = card.mergedInto || card.forkOf || null;
 		if (!parentId) return no('no-parent');
 		// 守卫 2：记忆已搬完（父卡 journal 里要能找到每一条）。
+		// 读不到父卡 journal 时**不放行**：这张卡的条目还在不在父卡里说不清，不删是安全侧。
 		const own = await journalKeys(card.id);
 		const parent = await journalKeys(parentId);
-		if (own && own.size && parent) {
+		if (own && own.size) {
+			if (!parent) return no('memory-not-moved');
 			for (const key of own) {
 				if (!parent.has(key)) return no('memory-not-moved');
 			}
@@ -763,6 +770,20 @@ export async function trashCard(id: string): Promise<TrashResult> {
 }
 
 /**
+ * 回收站条目的年龄（毫秒）：只认**目录名里的 `<ts>` 后缀**（`trashCard` 自己写的）。
+ * 不看 mtime：`rename` 不改 mtime，一张闲置 30 天的卡今天进回收站，mtime 仍是 30 天前
+ * —— 按 mtime 算就等于「保留 7 天」对它失效，而它正是最该被保护的那类。
+ * 名字里没有 ts（人手塞进来的 / 认不出的格式）→ `null` = 算不出年龄 = **不删**。
+ */
+function trashEntryAgeMs(name: string): number | null {
+	const match = /-(\d{10,})$/.exec(name);
+	if (!match) return null;
+	const ts = Number(match[1]);
+	if (!Number.isFinite(ts)) return null;
+	return Date.now() - ts;
+}
+
+/**
  * 回收站里超过保留期的**真删**（启动时调）；其余留着。
  * 返回真删掉的目录名 —— 报错只写 stderr，不抛（启动路径不能因为回收站失败而不起）。
  */
@@ -780,7 +801,8 @@ export async function drainTrash(maxAgeDays = TRASH_RETENTION_DAYS): Promise<str
 		try {
 			const info = await stat(path);
 			if (!info.isDirectory()) continue;
-			if (Date.now() - info.mtimeMs < maxAgeMs) continue;
+			const age = trashEntryAgeMs(name);
+			if (age === null || age < maxAgeMs) continue;
 			await rm(path, { recursive: true, force: true });
 			removed.push(name);
 		} catch {

@@ -21,9 +21,11 @@
  *
  * 以下三条是 `docs/superpowers/specs/2026-12-09-fork-merge-teardown-design.md` §5 的占号
  * （本单只实施 ⑬⑭⑱；⑮⑯⑰⑲⑳㉑ 归 finalize / 回收站那一单）：
- *  ⑬ 没交卷也留条目（D10 / 泄漏 ①）：无 `result` 的收尾 → 卡 journal 有占位条目、父卡也搬到了；
+ *  ⑬ 没交卷也留条目（D10 / 泄漏 ①）：两种形状都要 ——
+ *     `reported`（有 `result` 对象、`did` 为空）**与** `exhausted`（压根没有 `result`）；
  *  ⑭ 同卡两个任务先后 / 并发收尾（泄漏 ②）：父卡 journal **同时含 T1 和 T2 两条**，谁都不吞；
- *  ⑱ 单条写不进父卡（命中 `SECRET_RE`）→ 其它条照搬、整卡标「没搬完」、卡不丢（D6 前半）。
+ *  ⑱ 单条写不进父卡（命中 `SECRET_RE`）→ 其它条照搬、整卡标「没搬完」、卡不丢（D6 前半）；
+ *     **并钉住 D6 的闸**：没搬完时 `reconcileForkCards` 不许带 `finalize` 键、回收站零调用。
  *
  *  ⚠️ 编号冲突：`docs/hub-card-autofork.md` §8 预订的 ⑬–⑳ 用的是同一批编号、已经被设计稿 §5 占走
  *  （占 ⑬–㉒：⑬⑭⑱ 在本脚本，⑮⑯⑰⑲⑳㉑㉒ 在 `check-hub-card-lifecycle.mjs`），那套要顺延到 ㉓ 起。
@@ -177,6 +179,11 @@ hubContracts.initHub({
 			prompt: input.prompt,
 		}),
 	patchCardMeta: (id, patch) => agentCards.patchCardMeta(id, patch),
+	// 只用来数次数（⑱ 的 D6 闸）：真实现照样走，但先记一笔。
+	trashCard: async (id) => {
+		trashCalls.push(id);
+		return agentCards.trashCard(id);
+	},
 	countAgents: async () => (await agentCards.listAgents()).filter((card) => card.kind !== 'environment').length,
 	// 每张卡一个独立工作区：共享目录的写锁会把派活排成队列，那是另一件事（见 check-hub-plan-binding）。
 	workspaceInfo: (id) => ({ id: id ?? 'ws', kind: 'dir', readonly: false, root: `/tmp/${id ?? 'ws'}` }),
@@ -187,6 +194,8 @@ hubContracts.initHub({
 });
 
 const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws-main' };
+/** 回收站被调用的次数/对象（⑱ 钉 D6 闸：没搬完时这里必须一直是空的）。 */
+const trashCalls = [];
 const journalOf = (agentId) => hubMemory.readMemoryEntries(agentId);
 const parentCardMd5 = md5('agent-parent');
 /** 卡的生命周期字段：搬家一个都不该碰（D12：那归 finalize）。 */
@@ -567,6 +576,32 @@ await ok('⑬ 没交卷的任务收尾（D10 / 泄漏 ①）：卡 journal 有�
 	const parent = await entriesOf('agent-parent', task.id);
 	assert.equal(parent.length, 1, '占位条目也要搬到父卡：否则「搬无可搬」只是从一条路径挑到另一条');
 	assert.match(parent[0].did, /没有交卷就收尾了/);
+
+	// 上面那一段走 `reported`，而 `reported` **一定会**造一个 `result`（`task-fold.ts` 的
+	// `reported` 分支用 `event.did ?? ''`）—— 所以它抓不住「恢复 `if (!task.result) return` 早退」这个变异。
+	// 泄漏 ① **真实可达的形状**是 `exhausted` 进收尾（额度烧光、从没交卷过）：那时 `task.result` 是 `undefined`。
+	// 这一段就是钉住那个形状的：变异回去 → 这里 `0 条`。
+	const forked2 = await hubSpawn.spawnTask(
+		{ direct: true },
+		{
+			goal: '额度烧光的那一单',
+			fork: { from: 'agent-parent', name: 'docs-exhausted', domain: 'docs', description: '临时卡：预算耗尽从没交卷', prompt: 'p' },
+		},
+		{ ...caller, workspaceId: 'ws-fork-exhausted' },
+	);
+	const burnt = await taskStore.getTask(forked2.taskId);
+	await taskStore.transition(burnt.id, 'exhausted', {});
+	assert.equal((await taskStore.getTask(burnt.id)).result ?? null, null, '夹具：`exhausted` 之后确实没有 result');
+	await hubClosing.runClosing(burnt.id, { steps: [hubClosing.memoryStep] });
+	const burntOwn = await entriesOf(forked2.agent, burnt.id);
+	assert.equal(burntOwn.length, 1, `额度耗尽的收尾也要留条目（泄漏 ① 的真实形状），实际 ${burntOwn.length} 条`);
+	assert.match(burntOwn[0].did, /没有交卷就收尾了/, '占位文案要说清「没交卷」');
+	assert.equal(burntOwn[0].outcome, 'partial', '没有 result 时 outcome 记 partial（`TaskOutcome` 里没有「没交卷」这一档）');
+	// 收尾流水线自己已经搬过一轮（`closing.ts` 的调用点）：这里再对一次账就是**重放**。
+	const moved = await hubForkMerge.reconcileForkCards(forked2.agent);
+	assert.equal((await entriesOf('agent-parent', burnt.id)).length, 1, '这条也要搬到父卡');
+	assert.equal(moved.moved, false, `重放不该再搬一次（\`(taskId,outcome)\` 去重），实际 ${JSON.stringify(moved)}`);
+	console.log(`     两种形状都留了条目：reported（有 result 对象）+ exhausted（没有）`);
 });
 
 /* ------------------------------ ⑭ 同卡两个任务并发收尾（泄漏 ②） ------------------------------ */
@@ -626,6 +661,14 @@ await ok('⑱ 单条写不进父卡（SECRET_RE）：其它条照搬、整卡标
 	assert.equal(result.moved, true, '正常那条要搬成功');
 	assert.equal(result.count, 1, `只搬成 1 条（脏那条被拒），实际 ${result.count}`);
 	assert.equal(result.incomplete, true, '整卡要标「没搬完」：调用方据此不许 finalize / 删卡（D6）');
+
+	// D6 的**闸**（`reconcileForkCards`）：没搬完就不许 finalize，更不许碰回收站。
+	// 这一条是「守卫存在」与「守卫生效」的分界：把 `moved.incomplete` 那个判断短路掉，这里会拿到
+	// 一个带 `finalize` 键的返回值，而且 `trashCalls` 会 +1。
+	trashCalls.length = 0;
+	const reconciled = await hubForkMerge.reconcileForkCards(card.id);
+	assert.ok(!('finalize' in reconciled), `没搬完就不许 finalize，实际 ${JSON.stringify(reconciled)}`);
+	assert.deepEqual(trashCalls, [], `没搬完时一次都不许碰回收站，实际调了 ${trashCalls.length} 次`);
 
 	assert.equal((await entriesOf('agent-parent', clean.taskId)).length, 1, '正常那条到了父卡（单条失败不阻断其它条）');
 	assert.equal((await entriesOf('agent-parent', dirty.taskId)).length, 0, '脏那条不许落进父卡');

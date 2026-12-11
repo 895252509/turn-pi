@@ -17,15 +17,18 @@
 | --- | --- | --- |
 | 合并是什么 | **卡级搬家**：`hub/fork-merge.ts` 的 `moveCardMemory(cardId)` 读子卡自己的 `journal.jsonl`，逐条 append 到父卡 journal，provenance 从 `listTasks` 取 | 旧稿是 `mergeForkCard(task)`：不读 journal，用 `task.result` **当场现造一条**，还吃 `partial` 参数。已删除 |
 | 什么时候判 | 任务进入**终态之后**（`transition` 之后调 `reconcileForkCards`） | 旧稿在收尾流水线里判「是不是最后一个任务」——那条 siblings 判定正是泄漏 ② 的成因，已去掉（搬家不 gate 任何东西，D9） |
-| 幂等靠什么 | `(taskId, outcome)`（`appendMemoryEntry` 已有的键）→ **重放是 no-op**，所以不需要锁、也不比较收尾时刻 | 旧稿靠卡上的 `mergedAt` 锚点；现在 `mergedAt` 的语义变成「已 finalize 的时刻」 |
+| 幂等靠什么 | `(taskId, outcome)`（`appendMemoryEntry` 已有的键）→ **重放是 no-op**，所以不需要锁、也不比较收尾时刻 | 旧稿靠卡上的 `mergedAt` 锚点；现在 `mergedAt` 只是「已 finalize 的时刻」这一条信息，不承担幂等 |
 | 谁写卡字段 | 只有 `finalizeForkCard(cardId)` 写 `retired` / `mergedInto` / `mergedAt` / `pendingConfigMerge`（D12） | 旧稿由合并顺手写 |
-| 卡去哪 | 零差异 → `trashCard()` 进 `runtime/agents/.trash/<id>-<ts>`（保留 7 天，下次启动 `drainTrash()` 真删）；有配置差异 → 保留 + `pendingConfigMerge` 等 ② 合回 | 旧稿一律「标 retired、目录留着」 |
+| 卡去哪 | 零差异 → `trashCard()` 进 `runtime/agents/.trash/<id>-<ts>`（保留 7 天）；有配置差异 → 保留 + `pendingConfigMerge` 等 ② 合回 | 旧稿一律「标 retired、目录留着」 |
+| 回收站保留期怎么算 | **按目录名里的 `<ts>` 后缀**（进站时刻），下次启动 `drainTrash()` 真删超期的；认不出 `<ts>` 的不删 | 第一版按目录 mtime —— `rename` 不改 mtime，闲置很久的卡一进站就被判超期，7 天缓冲等于 0 |
+| 谁删卡、凭什么 | `trashCard()` 四条守卫（非临时卡 / 记忆没搬完 / `MEMORY.md` 没去处 / `mergeDiff` 非空）**逐条有反例断言**（⑯-1…⑯-4） | 守卫只写在实现里、没有反例 = 删掉它两个脚本照样全绿 |
 | 没交卷的任务 | 也留占位条目（`memoryStep` 去掉早退 + 取消/收尾失败路径补写，D10） | 旧稿「有交卷内容才写」 |
 | `MEMORY.md` | 删卡前先送父卡 `incoming/<子卡>/`（`MEMORY.md` + journal 副本 + `meta.json`），送不到就不删（D15 / D6）；**整合**归姊妹稿 `2026-12-09-card-memory-merge-design.md` | 旧稿没有这一层 |
-| 启动兜底 | `startupCardReconcile()`：孤儿卡目录只报告不删、回收站超期的真删、每张临时卡对一次账（上限 20 张） | 旧稿的「下一次收尾再试」不存在下一次（泄漏 ③） |
+| 启动兜底 | `startupCardReconcile()`：孤儿卡目录只报告不删、回收站超期的真删、每张临时卡对一次账（上限 20 张，多出来的记 `deferred` 留给下次）；四个依赖全抛也不抛（`index.ts` 是顶层 `await`） | 旧稿的「下一次收尾再试」不存在下一次（泄漏 ③） |
 
 **回归**：`node scripts/check-hub-fork-merge.mjs`（①–⑭⑱：fork 语义 + 卡级搬家）与
-`node scripts/check-hub-card-lifecycle.mjs`（⑮⑯⑰⑲⑳㉑㉒：finalize / 回收站 / 孤儿 / 结构断言）。
+`node scripts/check-hub-card-lifecycle.mjs`（⑮⑯⑰⑲⑳㉑㉒ + ⑯-1…⑯-4 / ⑲b：finalize / 回收站 / 守卫反例 / 启动对账 / 结构断言）。
+**每条守卫与每条新断言都有变异证据**：删掉它 → 脚本 exit 非 0 且报错指向那一条（`docs/` 的返修记录与 PR #212 描述里逐条列了变异）。
 **基线**：设计稿写于 `public/main` @ `9e714a0`；实现在 `65b9644` 之上落地，**§1 的现状已按当前代码重核**——
 失效的条目逐条列在 §1.0，别按旧稿的行号去读代码（任务侧已重写成「事件日志 + fold」）。
 **关联**：`docs/hub-known-issues.md` 的 **K17 / K18**（这条设计要解决的问题）、`docs/hub.md`（任务状态机）、
