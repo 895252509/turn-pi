@@ -777,7 +777,9 @@ export interface TrashResult {
  *  1. 卡存在且 `ephemeral === true`（长期岗位永不自动删）；
  *  2. **记忆已搬完**：卡 journal 里每个 `(taskId, outcome)` 都要在父卡 journal 里有一份（D6）；
  *     父卡 journal 读不到、或卡有父卡 id 却查不到条目 → 同样算「没搬完」（安全侧是「不删」）；
- *  3. `MEMORY.md` 若存在，必须已经送进父卡 `incoming/<id>/`（送不到就不删）；
+ *  3. `MEMORY.md` 若存在，必须已经送进父卡 `incoming/<id>/`（送不到就不删）——
+ *     **例外**：这份 `MEMORY.md` 是父卡自己的抄本（`memoryDocState` 判 `unchanged`）时，
+ *     差分过滤**故意**不归档它，此时「没送到」是本就不必送，不该把卡永远扣在回收站外面；
  *  4. **确证零差异**：`mergeDiff` 没 `blocked` 且 `changes` 为空 —— 有差异的卡得留给 ② 合回去。
  *
  * 四条守卫每一条都有反例断言（`scripts/check-hub-card-lifecycle.mjs` 的 ⑯-1…⑯-4）：
@@ -820,11 +822,19 @@ export async function trashCard(id: string): Promise<TrashResult> {
 			if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
 		}
 		if (doc) {
-			try {
-				await stat(join(AGENTS_DIR, parentId, 'incoming', card.id, 'MEMORY.md'));
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
-				return no('memory-doc-undelivered');
+			// 抄本态：`deliverIncomingMemory` 按 §3.2 的差分过滤**不会**归档它，所以这里不能拿
+			// 「incoming/ 里没有」当「记忆没去处」。少了这一条，每张没改过 `MEMORY.md` 的临时卡
+			// 都删不掉（`.trash` 只增不减）—— 而它正是过滤器上线后 90% 的那一类。
+			const state = await memoryDocState(card);
+			if (state.delta === 'unchanged') {
+				// 抄本：不必有去处。
+			} else {
+				try {
+					await stat(join(AGENTS_DIR, parentId, 'incoming', card.id, 'MEMORY.md'));
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+					return no('memory-doc-undelivered');
+				}
 			}
 		}
 		// 守卫 4：只有「确证零差异」才删。
@@ -917,20 +927,68 @@ export async function scanOrphanCardDirs(): Promise<string[]> {
 }
 
 /**
+ * 差分过滤的判据（设计稿 §3.2）：这张卡的 `MEMORY.md` 相对**它抄来的那一份**动过没有。
+ *
+ *  - `absent`    ：没有这份文件（或只有空白）—— 没有东西可归档，不参与三态；
+ *  - `unchanged` ：有文件、卡上有 `memoryDocHash`、sha256(当前字节) 与它相同 → 父卡自己的副本；
+ *  - `changed`   ：有文件、有指纹、指纹不同 → 这张卡真的加工过；
+ *  - `unknown`   ：有文件、**没有指纹**（S1 之前 fork 的老卡）→ 判不出改没改。
+ *
+ * 三条纪律，每条都对应一种错法：
+ *  1. **按字节比，不 trim**：S1 的 ⑩b 已经证明 `trim()` 会动字节。子卡只是在末尾多一个换行时，
+ *     trim 后比较会说「没改过」→ 把真经验当副本丢掉（丢经验没有红灯）。
+ *  2. **比卡上的指纹，不现读父卡**：父卡可能在 fork 之后自己也变了。现读比的是「现在的世界」，
+ *     不是「这张卡抄来的那一份」—— 判据要钉在 fork 那一刻的事实上，否则父卡一改，
+ *     所有老实例的抄本都会被当成「改过」而重新归档。
+ *  3. **`unknown` 保守归档**：没有指纹 ≠ 没改过。省掉这一条，S1 之前 fork 的卡加工过的经验
+ *     会被静默丢掉（同样没有红灯）。
+ */
+export type MemoryDocDelta = 'absent' | 'unchanged' | 'changed' | 'unknown';
+
+export interface MemoryDocState {
+	/** `MEMORY.md` 的原始字节；没有这份文件（或只有空白）时是空 Buffer。 */
+	bytes: Buffer;
+	delta: MemoryDocDelta;
+}
+
+/** 读一张卡的 `MEMORY.md` 并给出差分判据（`deliverIncomingMemory` 与 `trashCard` 守卫 3 共用一个口径）。 */
+export async function memoryDocState(card: AgentCard): Promise<MemoryDocState> {
+	const bytes = await readMemoryDocBytes(memoryDocFileIn(cardDir(card.path)));
+	if (!bytes.length) return { bytes, delta: 'absent' };
+	if (!card.memoryDocHash) return { bytes, delta: 'unknown' };
+	const now = createHash('sha256').update(bytes).digest('hex');
+	return { bytes, delta: now === card.memoryDocHash ? 'unchanged' : 'changed' };
+}
+
+/**
  * 把这张卡的两份记忆送进父卡的 `incoming/<id>/`（D14 / D15 的自包含证据包）：
  * `MEMORY.md` + `journal.jsonl` 副本 + `meta.json`。
  *
  * 为什么要整包而不是注入摘要：注入摘要有硬上限（最近 6 条 / 6000 字符），靠它读证据会被削；
  * 而 `incoming/` 就在仓库里，模型用现成的 `read` 就能读，不需要新工具。
- * 幂等：同一个包重写一遍是同一件事（没有“已经送过”的锚点，送多了也不丢东西）。
+ *
+ * **差分过滤（设计稿 §3.2）**：子卡的 `MEMORY.md` 与卡上 `memoryDocHash` 逐字节相同 → 它就是
+ * 父卡自己的副本，**整包都不归档**（`reason: 'unchanged'`）。临时卡 90% 的情况不改 `MEMORY.md`，
+ * 无条件归档的后果是父卡 `incoming/` 攒起三份「自己是作者的文本」，攒够门槛就为它起一次整合会话。
+ * journal 的条目已经机械搬进父卡 journal（姊妹篇），所以跳过整包不会丢条目 —— 丢的只是重复副本。
+ * `memoryDocHash` 缺失（老卡）时判据是 `unknown` → **照常归档**（见 `memoryDocState` 第 3 条）。
+ *
+ * 幂等：目录名就是幂等键 `incoming/<子卡 id>`（**不带 ts**），同一个包重写一遍是同一件事
+ * —— 加了 ts 就会每次收尾多一个目录，`incoming/` 只增不减，攒批门槛反而更容易被假副本触发。
  */
-export async function deliverIncomingMemory(id: string): Promise<{ delivered: boolean; reason?: 'no-card' | 'no-parent' | 'nothing' | 'failed' }> {
+export async function deliverIncomingMemory(
+	id: string,
+): Promise<{ delivered: boolean; reason?: 'no-card' | 'no-parent' | 'nothing' | 'unchanged' | 'failed' }> {
 	try {
 		const card = await cardById(id);
 		if (!card) return { delivered: false, reason: 'no-card' };
 		const parentId = card.mergedInto || card.forkOf || null;
 		if (!parentId) return { delivered: false, reason: 'no-parent' };
 		const dir = cardDir(card.path);
+		// 差分过滤：没改过的那份不归档（判据见 `memoryDocState`）。放在建目录之前 ——
+		// 「先 mkdir 再决定不写」会在 `incoming/` 下留下一个空目录，② 的断言正是「incoming/ 是空的」。
+		const doc = await memoryDocState(card);
+		if (doc.delta === 'unchanged') return { delivered: true, reason: 'unchanged' };
 		const dest = join(AGENTS_DIR, parentId, 'incoming', id);
 		let copied = 0;
 		for (const name of ['MEMORY.md', 'journal.jsonl'] as const) {
@@ -958,6 +1016,13 @@ export async function deliverIncomingMemory(id: string): Promise<{ delivered: bo
 					forkOf: card.forkOf ?? null,
 					kind: card.kind,
 					forkTaskId: card.forkTaskId ?? null,
+					// 差异来源三件套（§3.2）：整合会话要能回答「这份跟父卡差在哪」，
+					// 而不是只拿到一份没有基准的正文。老卡没有基准指纹时 `memoryDocHashBase` 是 null、
+					// `memoryDocChanged` 也是 null —— 「判不出改没改」要显式写出来，别写成 false 让人以为确证过。
+					memoryDocFrom: card.memoryDocFrom ?? null,
+					memoryDocHashBase: card.memoryDocHash ?? null,
+					memoryDocHashNow: doc.bytes.length ? createHash('sha256').update(doc.bytes).digest('hex') : null,
+					memoryDocChanged: doc.delta === 'changed' ? true : null,
 					// 这张卡干过哪几单：整合会话要能回查“这条经验是哪一单留下的”。
 					tasks: (await journalKeys(id) ?? new Set<string>()).size
 						? [...(await journalKeys(id) ?? [])].sort()
