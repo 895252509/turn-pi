@@ -1,6 +1,7 @@
 /** 输入框上方的通用候选菜单：/ 命令和 @ 会话引用共用。 */
-import { Fragment } from 'react';
+import { Fragment, useEffect, useRef } from 'react';
 import { Command, MessageSquare } from 'lucide-react';
+import { measureScrollBox, scrollTopToReveal } from '@/lib/input-trigger/scroll';
 import type { TriggerCandidate } from '@/lib/input-trigger/types';
 
 interface Props {
@@ -13,10 +14,23 @@ interface Props {
 }
 
 export function InputTriggerMenu({ open, items, highlight, loading, onHover, onPick }: Props) {
+	const viewportRef = useRef<HTMLDivElement | null>(null);
+
+	// 高亮项看不全时把它滚进可视区：只改 scrollTop，且让开吸顶的分组标题。
+	useEffect(() => {
+		if (!open) return;
+		const viewport = viewportRef.current;
+		if (!viewport) return;
+		const item = viewport.querySelector<HTMLElement>(`#input-trigger-option-${highlight}`);
+		if (!item) return;
+		const target = scrollTopToReveal(measureScrollBox(viewport, item));
+		if (target !== viewport.scrollTop) viewport.scrollTop = target;
+	}, [open, highlight, items]);
+
 	if (!open) return null;
 	return (
 		<div className="input-trigger-menu" id="input-trigger-menu">
-			<div className="input-trigger-viewport" role="listbox" aria-label="输入建议">
+			<div className="input-trigger-viewport" ref={viewportRef} role="listbox" aria-label="输入建议">
 				{loading && items.length === 0 ? (
 					<div className="input-trigger-empty" role="status">加载中…</div>
 				) : null}
