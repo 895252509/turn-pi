@@ -7,6 +7,7 @@
  * 从 agents.ts 拆出来是为了解环：会话恢复需要 `cardById`，而 `agents.ts` 依赖
  * 预览/装配。拆开后 chat → agent-cards，agents → agent-cards，两条边都不回指 chat。
  */
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
@@ -129,6 +130,8 @@ function serializeCard(card: AgentCard): string {
 		`mergedFrom: ${card.mergedFrom ? yamlScalar(card.mergedFrom) : 'null'}`,
 		`mergedPartial: ${card.mergedPartial}`,
 		`retired: ${card.retired}`,
+		`memoryDocFrom: ${card.memoryDocFrom ? yamlScalar(card.memoryDocFrom) : 'null'}`,
+		`memoryDocHash: ${card.memoryDocHash ? yamlScalar(card.memoryDocHash) : 'null'}`,
 		// 只在真的有待合字段时写一行（和 `sections` 同一个理由：绝大多数卡没差异）。
 		...(card.pendingConfigMerge?.length ? [`pendingConfigMerge: ${yamlList(card.pendingConfigMerge)}`] : []),
 		'---',
@@ -172,6 +175,10 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		mergedFrom: asString(frontmatter.mergedFrom) || null,
 		mergedPartial: asBool(frontmatter.mergedPartial),
 		retired: asBool(frontmatter.retired),
+		// fork 时抄来的 `MEMORY.md` 指纹：`null` 就是 `null`（别把「没抄过」折成空串 ——
+		// 差分过滤拿它当判据，折掉就变成「抄过但 hash 未知」）。
+		memoryDocFrom: asString(frontmatter.memoryDocFrom) || null,
+		memoryDocHash: asString(frontmatter.memoryDocHash) || null,
 		// 可选字段：没这个键就是「没算过差异」，不等于「零差异」。
 		...(asStringList(frontmatter.pendingConfigMerge).length
 			? { pendingConfigMerge: asStringList(frontmatter.pendingConfigMerge) }
@@ -267,6 +274,9 @@ export async function environmentCard(): Promise<AgentCard> {
 		mergedFrom: null,
 		mergedPartial: false,
 		retired: false,
+		// 环境卡不是 fork 出来的，也没有「抄来的方法论」这回事。
+		memoryDocFrom: null,
+		memoryDocHash: null,
 		prompt: '',
 		path: cardPath(ENV_AGENT_ID),
 		writable: true,
@@ -357,6 +367,10 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		mergedFrom: asString(input.mergedFrom ?? existing?.mergedFrom) || null,
 		mergedPartial: asBool(input.mergedPartial, existing?.mergedPartial ?? false),
 		retired: asBool(input.retired, existing?.retired ?? false),
+		// 指纹跟其余 fork / 合并元数据同一个理：页面保存一张卡不能把它抹掉（抹掉 = 差分过滤失据，
+		// 这张卡会被当成「自己攒的经验」反复归档）。
+		memoryDocFrom: asString(input.memoryDocFrom ?? existing?.memoryDocFrom) || null,
+		memoryDocHash: asString(input.memoryDocHash ?? existing?.memoryDocHash) || null,
 		prompt: String(input.prompt ?? existing?.prompt ?? '').trim(),
 		path: cardPath(id),
 		writable: true,
@@ -449,6 +463,29 @@ function slug(value: string): string {
 		.slice(0, 40);
 }
 
+/** 卡目录下的 `MEMORY.md`（布局与 `hub/memory.ts` 一致；这里按**卡目录**算，不引 hub 那一层）。 */
+function memoryDocFileIn(dir: string): string {
+	return join(dir, 'memory', 'MEMORY.md');
+}
+
+/**
+ * 读一份 `MEMORY.md` 的**原始字节**；没有 / 读不成文本一律当「没有」。
+ *
+ * 返回 `Buffer` 而不是字符串：`forkAgent` 要**逐字节**复制它（不 trim、不动换行），
+ * 而指纹算的也是这份字节 —— 两处用同一个值才不会出现「复制的和记指纹的不是同一份」。
+ */
+async function readMemoryDocBytes(file: string): Promise<Buffer> {
+	try {
+		const raw = await readFile(file);
+		// 只有空白 / 换行的文件当「没有」：造一份注入时读成 undefined 的文件、
+		// 却在卡上记了指纹，是最难查的那类不一致。
+		return raw.length && raw.toString('utf8').trim() ? raw : Buffer.alloc(0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+		return Buffer.alloc(0);
+	}
+}
+
 /**
  * fork 一个新岗位。
  *
@@ -457,7 +494,9 @@ function slug(value: string): string {
  * - `domain` / `variant` → `variant`：临时卡（`ephemeral: true`、`forkOf` = 父卡），
  *   最后一个任务收尾时把记忆合并回父卡并 `retired`；
  * - `main` 不可 fork（E_MAIN_NOT_FORKABLE），`orchestrator` 也不 fork；
- * - **fork 深度限 1**：临时卡不能再 fork（临时工只做一件事）。
+ * - **fork 深度限 1**：临时卡不能再 fork（临时工只做一件事）；
+ * - fork 逐字节复制父卡的 `memory/MEMORY.md` 并记 `memoryDocFrom` / `memoryDocHash`；
+ *   父卡没有（或是空文件）就不建文件，也不记指纹。
  */
 export async function forkAgent(
 	id: string,
@@ -494,6 +533,14 @@ export async function forkAgent(
 	let serial = 2;
 	while (await extraIdExists(candidate)) candidate = `${prefix}${baseName}-${serial++}`;
 
+	// 父卡有 `MEMORY.md`（非空）就逐字节复制到子卡，并在卡上留来源指纹（设计稿 §3.1）：
+	// 子卡一出生就带着父卡的方法论，但它**没改过**时收尾必须认得出「这就是抄来的那份」，
+	// 不归档、不为它起整合会话（§3.2 的差分过滤）。
+	// 父卡没有 / 只有空白 → 子卡**也不创建**这个文件（不制造空文件；§9.5 对 `base → domain` 同样成立）。
+	const parentDoc = await readMemoryDocBytes(memoryDocFileIn(cardDir(parent.path)));
+	const memoryDocFrom = parentDoc.length ? parent.id : null;
+	const memoryDocHash = parentDoc.length ? createHash('sha256').update(parentDoc).digest('hex') : null;
+
 	const card: AgentCard = {
 		...parent,
 		id: candidate,
@@ -518,11 +565,23 @@ export async function forkAgent(
 		mergedFrom: null,
 		mergedPartial: false,
 		retired: false,
+		// `...parent` 会把**父卡自己的**指纹带过来（一张 domain 卡也可能是从 base fork 的，
+		// 那时它是「base 的抄本」）。这两个字段记的是本次复制的事实，必须显式覆盖。
+		memoryDocFrom,
+		memoryDocHash,
 		path: cardPath(candidate),
 		writable: true,
 		warnings: [],
 	};
-	await mkdir(card.path.replace(/\/CARD\.md$/, ''), { recursive: true });
+	// fork 复制父卡的 `MEMORY.md`（设计稿 §3.1）：逐字节，不 trim、不重写。
+	// 先落记忆、再写 CARD：反过来的话，写 CARD 失败会留下一张「指纹说有、磁盘上没有」的卡
+	//（指纹是断言，文件是事实，事实要先于断言）。
+	const dir = cardDir(card.path);
+	await mkdir(dir, { recursive: true });
+	if (memoryDocHash) {
+		await mkdir(join(dir, 'memory'), { recursive: true });
+		await writeFile(memoryDocFileIn(dir), parentDoc);
+	}
 	await writeFile(card.path, serializeCard(card), 'utf8');
 	return card;
 }
