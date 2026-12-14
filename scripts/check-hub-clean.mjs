@@ -33,6 +33,8 @@
  * 「不同 workspaceId 的漂移树 → 完全不出现」，
  * 并用桩 + 注入依赖断言 hub-clean 的远端决策：tip 已合并 → delete、tip 未合并 → skip、
  * 本地 tracking ref 陈旧但远端已合并 → 仍 delete、无凭据 → skipped-needs-credentials。
+ * 另有放弃口径四条（a–d）：cancelled / failed 任务名下未并入的树 / 分支 → remove（reason 带
+ * 「放弃处理」与 tip）、活任务照旧 skip、已并入的任何状态 → 照旧 remove（docs/hub-clean.md）。
  * 全程不碰真仓库、不联网、不调 API、不删树、不 push。
  */
 import assert from 'node:assert/strict';
@@ -810,6 +812,8 @@ async function selftest() {
 		baseHead = 'a7072d1aaaaaaa',
 	} = {}) => ({
 		baseHead,
+		// 真实 gatherFacts 总能给出本地 tip；放弃口径的 reason 要带它，夹具不能缺。
+		branchTip: { [BRANCH]: tip },
 		branchMerged: { [BRANCH]: merged },
 		localBranch: { [BRANCH]: local },
 		remoteBranch: { [BRANCH]: remote },
@@ -869,7 +873,7 @@ async function selftest() {
 		assert.equal(cleanupExitCode(summary), 0);
 	});
 
-	await ok('决策：分支未并入 base → 一律 skip(unmerged)，不动手', async () => {
+	await ok('决策：活任务（done）分支未并入 base → skip(unmerged)，不动手', async () => {
 		const plan = planCleanup({ resources: resourcesOf([tree()]), facts: factsOf({ merged: false }) });
 		assert.equal(plan.items.filter((item) => item.plan === 'remove').length, 0);
 		assert.ok(plan.items.filter((item) => item.kind !== 'session').every((item) => item.code === 'unmerged'));
@@ -1071,6 +1075,121 @@ async function selftest() {
 		});
 		assert.deepEqual(calls, []);
 		assert.ok(report.results.filter((item) => item.status === 'skipped').length >= 2);
+	});
+
+	/* ---- 放弃口径（docs/hub-clean.md「已取消 / 失败任务的产物」）：状态 ∈ {cancelled, failed} 的未并入产物也删 ---- */
+
+	const ABANDON_TIP = 'e4dede69cccc0000111122223333444455556666';
+
+	await ok('决策 a：cancelled 任务 + 未合并分支 → worktree / 本地 / 远端一律 remove，reason 带「放弃处理」与 tip', async () => {
+		const plan = planCleanup({
+			resources: resourcesOf([tree()], [task({ status: 'cancelled' })]),
+			facts: factsOf({ merged: false, remoteMerged: false, tip: ABANDON_TIP }),
+		});
+		const removes = plan.items.filter((item) => item.plan === 'remove');
+		assert.deepEqual(
+			removes.map((item) => item.kind),
+			['worktree', 'local-branch', 'remote-branch'],
+			'cancelled 名下未并入的三类资源都应 remove',
+		);
+		for (const item of removes) {
+			assert.match(item.reason, /放弃处理/, item.reason);
+			assert.match(item.reason, new RegExp(ABANDON_TIP), `reason 必须带 tip sha：${item.reason}`);
+			assert.equal(item.taskStatus, 'cancelled');
+		}
+		assert.match(plan.items.find((item) => item.kind === 'worktree').reason, /任务已取消/);
+		// 动手时「已并入 base」复核必然为假（它们本来就没并入）—— 放弃口径不走这道复核，否则永远删不掉。
+		const calls = [];
+		const report = await applyCleanup(plan, {
+			removeViaApi: async (id) => {
+				calls.push(`api:${id}`);
+				return { state: 'removed' };
+			},
+			deleteLocalBranch: async (branch) => calls.push(`local:${branch}`),
+			deleteRemoteBranch: async (branch) => calls.push(`remote:${branch}`),
+			confirmMerged: async () => false,
+		});
+		assert.deepEqual(calls, [`api:wt_aaaaaaaa`, `local:${BRANCH}`, `remote:${BRANCH}`]);
+		assert.deepEqual(summarize(report).failed, []);
+	});
+
+	await ok('决策 b：failed 任务 + 未合并分支 → 同 a（remove，reason 写「任务已失败」）', async () => {
+		const plan = planCleanup({
+			resources: resourcesOf([tree()], [task({ status: 'failed' })]),
+			facts: factsOf({ merged: false, remoteMerged: false, tip: ABANDON_TIP }),
+		});
+		const removes = plan.items.filter((item) => item.plan === 'remove');
+		assert.deepEqual(
+			removes.map((item) => item.kind),
+			['worktree', 'local-branch', 'remote-branch'],
+		);
+		for (const item of removes) {
+			assert.match(item.reason, /放弃处理/, item.reason);
+			assert.match(item.reason, new RegExp(ABANDON_TIP), item.reason);
+		}
+		assert.match(plan.items.find((item) => item.kind === 'worktree').reason, /任务已失败/);
+		const report = await applyCleanup(plan, {
+			removeViaApi: async () => ({ state: 'removed' }),
+			deleteLocalBranch: async () => {},
+			deleteRemoteBranch: async () => {},
+			confirmMerged: async () => false,
+		});
+		assert.deepEqual(summarize(report).failed, []);
+		assert.equal(summarize(report).changed.length, 3);
+	});
+
+	await ok('决策 c：活任务（running / reported）+ 未合并分支 → 仍 skip(unmerged)，不动手', async () => {
+		for (const status of ['running', 'reported']) {
+			const plan = planCleanup({
+				resources: resourcesOf([tree()], [task({ status })]),
+				facts: factsOf({ merged: false, remoteMerged: false, tip: ABANDON_TIP }),
+			});
+			assert.equal(plan.items.filter((item) => item.plan === 'remove').length, 0, `${status} 是活任务，不该 remove`);
+			const nonSession = plan.items.filter((item) => item.kind !== 'session');
+			assert.ok(nonSession.every((item) => item.code === 'unmerged'), `${status} 未并入应全记 unmerged`);
+			let called = 0;
+			const report = await applyCleanup(plan, {
+				removeViaApi: async () => {
+					called += 1;
+				},
+				deleteLocalBranch: async () => {
+					called += 1;
+				},
+				deleteRemoteBranch: async () => {
+					called += 1;
+				},
+			});
+			assert.equal(called, 0, `${status} 的未并入分支不许动手`);
+			assert.deepEqual(summarize(report).changed, []);
+		}
+	});
+
+	await ok('决策 d：已并入 base（任何状态，含 cancelled）→ 照旧 remove，行为不变', async () => {
+		for (const status of ['done', 'cancelled', 'failed']) {
+			const plan = planCleanup({
+				resources: resourcesOf([tree()], [task({ status })]),
+				facts: factsOf({ merged: true, tip: ABANDON_TIP }),
+			});
+			assert.deepEqual(
+				plan.items.filter((item) => item.plan === 'remove').map((item) => item.kind),
+				['worktree', 'local-branch', 'remote-branch'],
+				`${status} + 已并入：照旧全删`,
+			);
+			for (const item of plan.items.filter((entry) => entry.plan === 'remove' && entry.kind !== 'session')) {
+				assert.doesNotMatch(item.reason, /放弃处理/, '已并入走的是原口径，不该写「放弃处理」');
+			}
+		}
+	});
+
+	await ok('决策（远端同口径）：cancelled 任务远端 needs-credentials → 仍 skip 但 reason 带 tip，不留给人猜', async () => {
+		const facts = { ...factsOf({ local: false, remote: 'needs-credentials', remoteMerged: null, tip: null }), branchTip: { [BRANCH]: ABANDON_TIP } };
+		const plan = planCleanup({ resources: resourcesOf([tree({ state: 'removed' })], [task({ status: 'cancelled' })]), facts });
+		const remote = plan.items.find((item) => item.kind === 'remote-branch');
+		assert.equal(remote.plan, 'skip');
+		assert.equal(remote.code, 'skipped-needs-credentials');
+		assert.match(remote.reason, /PI_CRED_LEASE/, '仍要给凭据出路');
+		assert.match(remote.reason, new RegExp(ABANDON_TIP), `没凭据也要写清删的是什么：${remote.reason}`);
+		assert.ok(remote.reason.includes(BRANCH), `remote.reason 要点名分支：${remote.reason}`);
 	});
 
 	await ok('会话：三态（根有 / 已归档 / 不存在）与 done 任务不碰', async () => {

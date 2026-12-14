@@ -53,6 +53,31 @@ hub_plan close plan=p-xxxx outcome=done reason=... resourcesWaived={reason:"树�
   **不需要人下判断**；资源非空就走 `E_PLAN_RESOURCES`。
 - 远端缺凭据时落 `blocked[].needs-credentials`（不失败半截），close 仍被拒；先 `cred_use`（或跑下面的脚本）再 close。
 
+### 已取消 / 失败任务的产物：按放弃处理
+
+`cancelled` / `failed` 任务的产物视为**已被放弃**：它们名下的 worktree 与本地 / 远端分支
+**一律 remove，哪怕未并入 base**；reason 必须写清「任务已取消/失败，产物按放弃处理；tip=<sha>」。
+`running` / `reported` / `queued` 等活任务名下未并入的分支照旧 `skip(unmerged)` —— 那些是真不能动。
+
+**为什么不能只看「有没有并入 base」**：
+
+- 「未并入 base」原本被当作「可能还有用」的证据。但对一个已取消的任务，这个推断不成立 ——
+  取消本身就是「不要了」的信号。
+- 原来的规则把两件事混在一起了：① 内容是否已在 base；② 这份产物还有没有人要。
+  ② 由任务状态回答，不该再让人去猜。
+
+放弃口径**不改其他护栏**：脏树仍 `skip(dirty-worktree)`、base 判不出仍 `skip(unknown-base)`、
+merge-base 判不出（null）仍 skip；动手前的「已并入」复核（`confirmMerged`）对放弃口径豁免 ——
+它们本来就不在 base 里，复核只会让这条口径空转。
+
+远端分支同口径：有凭据且 ls-remote 判明未并入 → 照删；没凭据 → 仍
+`skip(skipped-needs-credentials)`，但 reason 会写明待删的分支与 tip（远端 tip 查不到就写本地 tip），
+不留给人猜。
+
+实现：`server/hub/plan-resources.ts` 的 `planCleanup()`（文案常量 `ABANDONED_REASON_LABEL`）；
+断言在 `scripts/check-hub-clean.mjs --selftest` 的「决策 a–d」（含变异证据：删状态判定 → a/b 红；
+把活任务也当已放弃 → c 红；拆掉复核豁免 → 动手层红）。
+
 ## 手工清理（close 报 E_PLAN_RESOURCES 时）
 
 1. `node scripts/hub-clean.mjs --workspace <id> --plan <p-xxxx> --yes` —— 释放该计划名下的资源；
@@ -92,6 +117,9 @@ hub_plan close plan=p-xxxx outcome=done reason=... resourcesWaived={reason:"树�
 
 工作区模式（不带 `--plan`）**只跑第 4 步**，而且只跑无主（`planId` 为空）的那部分：
 1–3 步（树 / 分支）一步不跑，所以也不需要工作区根目录、API 与令牌。
+
+例外（1–3 步的「已并入」自证）：`cancelled` / `failed` 任务名下未并入的资源按「产物放弃」直接删，
+见下文「已取消 / 失败任务的产物：按放弃处理」。
 
 **远端事实只认 `ls-remote`。** 本地 `refs/remotes/origin/<branch>` 是缓存：远端分支删掉后它
 还在，也可能停在旧 commit。拿它判断「远端已合并」会误判 `unmerged`、也不会发现

@@ -132,7 +132,8 @@ interface PlanStructure {
 3. 子计划全部终态 → 否则 `E_PLAN_OPEN_CHILDREN`；
 4. 资源账清空（`plan-resources.ts`）→ 否则 `E_PLAN_RESOURCES`（能清的清掉，清不掉逐条列
    `ready` / `unmerged` / `dirty` / `remote-skip`）；`dryRun` 只报账，`resourcesWaived:{reason}`
-   决定不清（理由进 `close` 判断）。
+   决定不清（理由进 `close` 判断）。其中 cancelled / failed 任务名下未并入的资源按「产物放弃」
+   直接清（口径与理由见 `docs/hub-clean.md`「已取消 / 失败任务的产物」）。
 
 关闭只写两条判断：`cleanup`（清理账）+ `close`（outcome / reason / evidence / 豁免）。
 关闭后一律只读：判断不能再追加，要接着干请新开计划 `supersedes` 指过来。
