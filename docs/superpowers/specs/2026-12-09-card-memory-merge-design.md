@@ -353,6 +353,9 @@ a1 / a2。而**整合任务的 agent 就是父卡自己**，于是：
 | ⑪ | S2 补：只差**末行换行 / 尾部空白**也算「改过」→ 必须归档（`trim()` 后比较会把真经验当副本丢掉，且没有红灯） |
 | ⑫ | S2 补：**老卡（无 `memoryDocHash`）保守归档** —— 没有指纹 ≠ 没改过；meta 里 `memoryDocHashBase` / `memoryDocChanged` 都是 `null`（判不出就写 `null`，不许写成 `false` 假装确证过） |
 
+> **版本树另有一套断言**：S3a/S3b（§11）的 11 项回归在 `scripts/check-hub-memory-history.mjs`
+> （① 写一次就留档 …… ⑪ 三条路由真的接线；**编号以脚本为准**，不在本表重复）。
+
 两条与本文初稿不同的**实现事实**（S2 落地时定下，以代码为准）：
 
 1. **目录名不带 `<ts>`**：幂等键就是 `incoming/<子卡 id>`。带 ts 的话每次收尾多一个目录，
@@ -418,6 +421,7 @@ a1 / a2。而**整合任务的 agent 就是父卡自己**，于是：
 | 卡本身 | 进 `.trash` | 不涉及 |
 | 触发 | 任务终态后 + 启动对账 | scheduler job + 攒批门槛 + 父卡空闲 |
 | 上线顺序 | **先**（修既有 bug） | S3 整合会话在后；**S1/S2（复制 + 差分过滤）是修漏油，可先上**（见下） |
+| 版本树 / 时间树 | 不涉及 | **S3 之后又加了 S3a/S3b**（§11）：它是**整合能力的前置条件**，不是附加功能 —— 见 §11.1 |
 
 **交接点只有一个**：姊妹篇的 `trashCard` 守卫 3 要求「`MEMORY.md` 若存在，必须已送进 `incoming/`」。
 本文实现 `archiveIncoming` 之后，那条守卫才真正成立。
@@ -446,6 +450,9 @@ a1 / a2。而**整合任务的 agent 就是父卡自己**，于是：
 4. **手动入口复用 `scheduler.ts` 的页面**（已有「能看 / 能手动触发 / 能暂停」），不新造。
 5. **Fork 1（base → domain）照抄同一套规则**：有 `MEMORY.md` 就复制、没有就不制造空文件。
    今天 `base` 只有 `journal.jsonl`，所以没差别；将来 base 攒了方法论自动生效，不搞两套规则。
+6. **A=3（2026-12-11 拍板，能力层变更）** —— 允许整合会话自动演进父卡的 `MEMORY.md`，
+   但必须**①留全过程记录 ②可回滚到任意版本 ③Agent 页有「自演进」历史时间树**，三条缺一不可。
+   落地见 §11。
 
 > 本篇**晚于**收尾稿上线，且不依赖它（两半可独立交付）。
 > 实施计划等收尾稿跑稳后再开，不现在写。
@@ -461,3 +468,139 @@ a1 / a2。而**整合任务的 agent 就是父卡自己**，于是：
   否则 `scripts/check-hub*.mjs` 那一票假 deps 全要改）。
 - 整合会话的提示词放哪 —— 建议放 `hub/prompts.ts`（那里已经有各阶段的提示词）。
 - `meta.json` 的字段够不够 —— 实施时如果发现整合会话需要更多来历，加字段比改结构便宜。
+
+---
+
+## 11. 记忆版本树与「自演进」视图（用户裁决 A=3，2026-12-11 落地）
+
+> 为什么编号是 11 而不是插在 §5 之后：这一节讲的是 §5 那条能力**上线时被迫补出来的前置件**，
+> 时间上晚于 S1/S2/S3，且 §5–§10 的编号已被多处文档与 PR 引用。追加在末尾不改既有编号；
+> §7 / §8 / §9 各留了一句指针指过来。
+
+### 11.1 为什么要有它（用户裁决，三条缺一不可）
+
+```
+用户裁决：整合会话可以自动演进父卡的 MEMORY.md（这是能力层变更），
+但必须：① 留全过程记录 ② 可回滚到任意版本 ③ Agent 页有「自演进」历史时间树
+```
+
+三条是**捆绑**的，所以版本树不是「顺手记个备份」，而是这条能力上线的**前置条件**：
+没有它，「整合会话改父卡 MEMORY.md」就是一次不可追溯、不可撤销的自动改写。
+
+顺带修掉的既有形状：写 `MEMORY.md` 的地方原来只留一层 `.bak` —— **写第二次，第一版就永远没了**
+（`server/memory-history.ts:11` 那句注释就是在说这件事）。
+
+### 11.2 存储与写入顺序（唯一收口 `server/memory-history.ts`）
+
+```
+runtime/agents/<卡>/memory/
+  MEMORY.md              当前版（原子写：tmp + rename）
+  MEMORY.md.bak          最近一版（兼容旧行为）
+  history/
+    index.jsonl          一行一版，**只追加**
+    <epochms>-<sha8>.md  那一版的逐字节内容
+```
+
+| 事实 | 依据 |
+|---|---|
+| `id = <epochms>-<sha8>`（时间可排序、hash 可校验内容） | `server/memory-history.ts:134` |
+| `reason ∈ manual \| fork-copy \| integration \| rollback \| clear` | `server/memory-history.ts:38`（白名单 `REASONS` 同文件，未知值当场抛错） |
+| 另记 `by.agent` / `by.taskId`，回滚另记 `rollbackOf` | `server/memory-history.ts:54`（`by`）与 `:56`（`rollbackOf`，只在 `reason='rollback'` 时出现） |
+| **顺序铁律：先写内容文件（`O_EXCL` / `'wx'`）→ 再 append index 行（`O_APPEND`）** | `server/memory-history.ts:155` 与 `server/memory-history.ts:160` |
+
+**顺序为什么是这个方向**：反过来的话 index 会引用一个不存在的版本，或者更糟 ——
+「内容变了、史没记」。那是**唯一一种没有任何红灯的错误**（同文件 `:19-20` 的注释）。
+写入侧还有一条同向的规矩：**先记账再改 `MEMORY.md`**，记账失败时旧正文还在；
+代价只是多一版「记了但没生效」，多一版无害、少一版就是丢史（`server/hub/memory.ts:231-233`）。
+
+三个写入口都走这个收口，谁都不必知道另一边的布局：
+
+- 覆盖写 `writeMemoryDoc`（`server/hub/memory.ts:245` 记账，`:258` 才原子替换正文）；
+- 清空 `clearMemoryDoc`（`server/hub/memory.ts:268`）；
+- fork 复制 `agent/cards.ts:590` 落 `reason='fork-copy'`，`note` 里带父卡 id 与父卡版本 id。
+
+路由（三条，`server/index.ts`；函数实现了没接路由只会拿到 404，属于没有红灯的错，故有断言 ⑪）：
+
+| 路由 | 干什么 | 行 |
+|---|---|---|
+| `GET /api/agents/<id>/memory/history?limit=` | 版本列表（倒序、不含正文） | `server/index.ts:821` |
+| `GET /api/agents/<id>/memory/history/<versionId>` | 单版正文（同一条正则的可选段） | `server/index.ts:827` |
+| `POST /api/agents/<id>/memory/rollback` | 回滚 = 追加一版 + 原子替换正文 | `server/index.ts:842` |
+
+### 11.3 保留策略（index 保全量，只删最老的内容文件）
+
+```
+内容文件上限 500 个 / 合计 1MB，先到先算（server/memory-history.ts:34-35）
+超了就删【最老且不是当前版】的那些（:200 显式跳过 keepId：当前版永不删）
+index 行一行不少 —— 删了行就真的不知道曾经有过哪些版本
+```
+
+被删的版本在 index 里**还在**，列表里 `available:false`（`server/memory-history.ts:229`），
+取正文报 `E_VERSION_PRUNED` / 410（`server/memory-history.ts:262`）—— 明说「历史行仍在，取不回正文」，
+**绝不返回空 Buffer 冒充「那一版是空的」**。
+
+### 11.4 回滚 = 追加一版，不是改历史
+
+```
+reason='rollback' + rollbackOf=<被回滚到的版本 id>（server/hub/memory.ts:309-310）
+旧版本一个不消失 —— 回滚本身也成为历史的一部分（:288 的注释就是这条）
+```
+
+- `clear` 记的是**被清掉的那份正文**（`server/hub/memory.ts:274` 记的是 `old`），
+  所以「回滚到 `clear` 那一版」= 撤销这次清空。记空内容会让回滚变成一次非法写。
+- 目标就是当前版**也允许**（幂等追加），返回值里用 `idempotent` 说明这次没真换内容；
+  `idempotent` 判的是「当前文件是不是已经等于目标版」，**不是**「目标是不是最后一版」
+  —— 清空之后最后一版就是 clear 那版，可文件已经没了，那时回滚是真的在恢复内容
+  （`server/hub/memory.ts:305-307` 的注释）。
+- 正文替换走 `writeMemoryDocAtomic`（tmp + rename，`server/memory-history.ts:272`），
+  放在收口里是因为回滚要用同一套写法：「先清空再写」会在中间留下一个空文件。
+
+### 11.5 整合与版本树的关系
+
+```
+整合会话改 MEMORY.md 必须落 reason='integration'
+防冒领：只认 task.parent.sessionId === 'memory-integration'（不认标题前缀）
+→ S3b 的「整合」徽章就是靠这个 reason 点亮的
+```
+
+守卫在 `server/hub-tools.ts:1428`：`bound.parent?.sessionId !== MEMORY_INTEGRATION_CALLER_SESSION`
+就抛错。**为什么不认标题前缀**：标题是任务自己起的，任何会话 `hub_spawn` 都能带一样的标题；
+`parent.sessionId` 只有平台侧 spawn 能写（常量 `server/hub/memory-integration.ts:71`）。
+回归 ⑧b 同时钉「冒领标题」的反证。
+
+### 11.6 前端（`web/src/lib/memory-history.ts` + `MemoryHistoryTree.tsx`）
+
+纯函数层 **零 import**（267 行），node 22 剥类型即可直接 import 对数 —— 这些判定不能靠读 JSX 猜。
+
+| 判定 | 为什么不能反过来 | 行 |
+|---|---|---|
+| 未知 / 缺失 reason → `未知来源（<原值>）` + `known:false` | 回落成「手动」= 把模型自己写的整合说成有人动过手（假记录） | `web/src/lib/memory-history.ts:57-58` |
+| 第一版写「首版」，不编 `0 → N` | 那是把「没有上一版」编成一个不存在的变化 | `web/src/lib/memory-history.ts:76` |
+| diff 拿 **parent** 比，不拿相邻行比 | 并发写入时相邻行未必是直系父版；parent 不在本页就说「上一版不在本页」 | `web/src/lib/memory-history.ts:146`、`:154`（`first` / `missing` / `found`） |
+| `available:false` 的版本不可回滚（按钮禁用 + 说明） | 长得和正常版一样，人就会去点一个必然失败的回滚 | `web/src/components/agents/MemoryHistoryTree.tsx:61` |
+| 取正文报 410/404 与 `available:false` 同一种表达 | 绝不能当成「这一版是空的」—— 那会回滚出一个空 `MEMORY.md` | `MemoryHistoryTree.tsx:170-171` |
+| 回滚有二次确认，文案写明「回滚会追加一版，旧版本不会消失」 | 否则人会以为回滚会抹掉历史 | `MemoryHistoryTree.tsx:264`、`:405` |
+
+行级 diff **只生成 unified patch 文本**，渲染交给既有的 `DiffPatch` + `parsePatch`
+（`web/src/lib/diff.ts`）—— 不造第二个 diff 渲染器，也就不会有第二份行号口径。
+「自演进」筛选只算 `integration` / `rollback` 两档，未知 reason 不算自演进。
+
+### 11.7 主脑可见面（与 §5.0 同一条原则）
+
+```
+版本树属于卡的基本能力：主脑不参与、也不需要知道
+对主脑的可见面仍然是两样：MEMORY.md 变了（在 Agent 页可查、可回滚）、任务列表多个班次
+不新增工具给主脑「查版本 / 触发回滚」—— 要回滚在 Agent 页点
+```
+
+也就是说 §11 这一整套没有给主脑加任何 `hub_*` 工具，实现细节（index 格式、保留策略、
+`available` 语义）也不进主脑提示词或 `runtime/mainAgent/CARD.md`。要回滚一版记忆是**人**在
+Agent 页做的动作 —— 它是一次能力层改写，本来就该过人。
+
+### 11.8 回归在哪
+
+`scripts/check-hub-memory-history.mjs`（443 行，注册在 `scripts/gate.mjs:87` 的 REGISTRY）
+共 11 项断言 ①–⑪：写一次就留档 / 连写三版旧版字节不变 / 回滚逐字节相同 / 回滚不改历史 /
+失败写不记账 / fork-copy 留痕 / index 只追加（并发两行都合法）/ 老卡无 `history/` 兼容 /
+clear 记被清掉的正文 / 保留策略删最老非当前版而 index 不少 / 三条路由真的接线（脚本 11-26 行
+是编号清单，**以脚本为准**）。用**真的** `hub/memory.ts` 与 `agent/cards.ts`，不起 HTTP 服务。
