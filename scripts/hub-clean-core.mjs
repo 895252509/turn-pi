@@ -2,7 +2,8 @@
  * `hub-clean` / `check-hub-clean` 的共用核心（P2b；P4 起实现搬到 server 侧）。
  *
  * P4 起**唯一实现**在 `server/hub/plan-resources.ts`：`hub_plan close` 与这里的 CLI 用的是
- * 同一份资源账 / 清理逻辑（归属三条路、远端现查、脏树不删、已并入才删）。本文件只保留
+ * 同一份资源账 / 清理逻辑（归属三条路、远端现查、脏树不删、已并入才删 —— 例外：
+ * cancelled / failed 任务的产物按放弃处理，未并入也删）。本文件只保留
  * CLI 专属的 `removeViaApi` 并 re-export，**不要在这里再写第二份**——
  * 两份实现不同步正是 K16 / P2c 反复踩的坑。
  *

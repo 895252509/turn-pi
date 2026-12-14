@@ -10,7 +10,8 @@
  *     远端删掉后它还在、也可能停在旧 commit（P2c 的实战 bug）。
  *
  * 这一层同时是 `scripts/hub-clean-core.mjs` 的实现来源：脚本 import 这里的函数，**不保留第二份**。
- * 两边口径（归属三条路、远端现查、脏树不删、已并入才删）必须一样，否则又是「两份真相不同步」。
+ * 两边口径（归属三条路、远端现查、脏树不删、已并入才删 —— 例外：cancelled / failed 任务的
+ * 产物按放弃处理，未并入也删）必须一样，否则又是「两份真相不同步」。
  *
  * 约定（见 docs/hub-clean.md）：
  *   - worktree 只能走 `removeWorktree()`（服务内）/ `POST /api/worktrees/remove`（CLI），
@@ -51,6 +52,19 @@ export const SKIP: Record<string, string> = {
 
 /** 会话可以归档的任务状态：只有这两种是「已收场、不会再用这条会话」。 */
 export const ARCHIVABLE_STATUSES = ['cancelled', 'failed'];
+
+/**
+ * 「产物按放弃处理」的文案：cancelled / failed 任务名下未并入 base 的树 / 分支也一律删。
+ *
+ * 「未并入 base」原本被当作「可能还有用」的证据，但对已取消的任务这个推断不成立 ——
+ * 取消本身就是「不要了」的信号。原来的规则把两件事混在一起：① 内容是否已在 base；
+ * ② 这份产物还有没有人要。② 由任务状态回答，不该再让人去猜（见 docs/hub-clean.md
+ * 「已取消 / 失败任务的产物」）。
+ */
+export const ABANDONED_REASON_LABEL: Record<string, string> = {
+	cancelled: '任务已取消，产物按放弃处理',
+	failed: '任务已失败，产物按放弃处理',
+};
 
 /** 无凭据时的统一提示：不裸 push、不静默跳过、也不算 success。 */
 export const CREDENTIAL_REASON =
@@ -135,11 +149,42 @@ export function collectPlanResources({ planId, workspaceId = null, tasks = [], w
  *
  * `sessions` 是 `gatherSessionFacts` 的结果（会话三件套在哪）；不给就只记一条「没有会话要归档」。
  * 它单独走一条事实链：git 查不到会话文件，所以不塞进 `gatherFacts`。
+ *
+ * 放弃口径：未并入 base + 任务状态 ∈ {cancelled, failed} → 动作是 `remove` 而不是 `skip`
+ * （产物已被放弃，不再留给人猜）；running / reported / queued 等活任务的未并入分支照旧 skip。
  */
 export function planCleanup({ resources, facts = {}, includeRemote = true, sessions = null }: any = {}) {
 	const items: any[] = [];
 	const branches = new Map<string, any>();
 	const baseHead = facts.baseHead ?? null;
+
+	// 放弃口径的任务状态可达性：resources.tasks 里已带 status（collectPlanResources 的既有字段），
+	// 按「树.taskId → 任务」与「任务.worktreeId → 树」两条归属反查，查不到就当活任务（保守：维持 skip）。
+	const statusByTaskId = new Map<string, string>();
+	const statusByWorktreeId = new Map<string, string>();
+	for (const task of resources?.tasks ?? []) {
+		if (!task || typeof task.status !== 'string') continue;
+		if (typeof task.id === 'string' && task.id) statusByTaskId.set(task.id, task.status);
+		if (typeof task.worktreeId === 'string' && task.worktreeId) statusByWorktreeId.set(task.worktreeId, task.status);
+	}
+	const abandonedOf = (worktree: any): string | null => {
+		const status =
+			(typeof worktree?.taskId === 'string' && statusByTaskId.get(worktree.taskId)) ||
+			(typeof worktree?.id === 'string' && statusByWorktreeId.get(worktree.id)) ||
+			null;
+		return status && ARCHIVABLE_STATUSES.includes(status) ? status : null;
+	};
+	// cancelled / failed 名下未并入的资源 → remove；reason 必带「放弃处理」与 tip sha。
+	const abandonDecision = (worktree: any, tip: string | null) => {
+		const status = abandonedOf(worktree);
+		if (!status) return null;
+		return {
+			taskStatus: status,
+			plan: 'remove' as const,
+			code: 'remove',
+			reason: `${ABANDONED_REASON_LABEL[status]}；tip=${tip ?? '未知'}`,
+		};
+	};
 
 	for (const worktree of resources?.worktrees ?? []) {
 		const merged = worktree.branch ? facts.branchMerged?.[worktree.branch] ?? null : null;
@@ -162,7 +207,9 @@ export function planCleanup({ resources, facts = {}, includeRemote = true, sessi
 		} else if (merged === true) {
 			items.push({ ...base, plan: 'remove', code: 'remove', reason: `tip 已并入 base ${baseHead.slice(0, 8)}` });
 		} else if (merged === false) {
-			items.push({ ...base, plan: 'skip', code: SKIP.unmerged, reason: `分支未并入 base ${baseHead.slice(0, 8)}` });
+			const abandon = abandonDecision(worktree, base.tip);
+			if (abandon) items.push({ ...base, ...abandon });
+			else items.push({ ...base, plan: 'skip', code: SKIP.unmerged, reason: `分支未并入 base ${baseHead.slice(0, 8)}` });
 		} else {
 			items.push({ ...base, plan: 'skip', code: SKIP.unknownBranch, reason: 'merge-base 判定失败（git 报错），不敢删树' });
 		}
@@ -183,12 +230,18 @@ export function planCleanup({ resources, facts = {}, includeRemote = true, sessi
 		} else if (exists == null) {
 			items.push({ ...base, plan: 'skip', code: SKIP.unknownBranch, reason: 'git 查不到本地分支（工作区不可用？）' });
 		} else if (merged !== true) {
-			items.push({
-				...base,
-				plan: 'skip',
-				code: merged === false ? SKIP.unmerged : SKIP.unknownBranch,
-				reason: merged === false ? '分支未并入 base，留着' : 'merge-base 判定失败，留着',
-			});
+			// 放弃口径只在「明确未并入」时生效；merge-base 判不出来（null）保守照旧 skip。
+			const abandon = merged === false ? abandonDecision(worktree, facts.branchTip?.[branch] ?? null) : null;
+			if (abandon) {
+				items.push({ ...base, ...abandon });
+			} else {
+				items.push({
+					...base,
+					plan: 'skip',
+					code: merged === false ? SKIP.unmerged : SKIP.unknownBranch,
+					reason: merged === false ? '分支未并入 base，留着' : 'merge-base 判定失败，留着',
+				});
+			}
 		} else {
 			items.push({ ...base, plan: 'remove', code: 'remove', reason: 'tip 已并入 base' });
 		}
@@ -204,16 +257,28 @@ export function planCleanup({ resources, facts = {}, includeRemote = true, sessi
 		} else if (remote === 'absent') {
 			items.push({ ...remoteBase, plan: 'skip', code: SKIP.alreadyClean, reason: '远端已无此分支' });
 		} else if (remote === 'needs-credentials') {
-			items.push({ ...remoteBase, plan: 'skip', code: SKIP.needsCredentials, reason: CREDENTIAL_REASON });
-		} else if (remote === 'present' && remoteMerged === true) {
-			items.push({ ...remoteBase, plan: 'remove', code: 'remove', reason: `远端 tip ${tipLabel} 已并入 base` });
-		} else if (remote === 'present') {
+			// 没凭据仍然是 skip，但不留给人猜：写清待删的是哪个分支、tip 是什么（远端查不到就用本地 tip）。
+			const localTip = facts.branchTip?.[branch] ?? null;
 			items.push({
 				...remoteBase,
 				plan: 'skip',
-				code: remoteMerged === false ? SKIP.unmerged : SKIP.unknownBranch,
-				reason: remoteMerged === false ? `远端 tip ${tipLabel} 未并入 base，留着` : `远端 tip ${tipLabel} 判定不了是否已并入，留着`,
+				code: SKIP.needsCredentials,
+				reason: `${CREDENTIAL_REASON}；待判定删除的分支 ${branch}（本地 tip=${localTip ?? '未知'}，远端 tip 查不到）`,
 			});
+		} else if (remote === 'present' && remoteMerged === true) {
+			items.push({ ...remoteBase, plan: 'remove', code: 'remove', reason: `远端 tip ${tipLabel} 已并入 base` });
+		} else if (remote === 'present') {
+			const abandon = remoteMerged === false ? abandonDecision(worktree, tip) : null;
+			if (abandon) {
+				items.push({ ...remoteBase, ...abandon, reason: `${abandon.reason}（远端 tip ${tipLabel} 未并入 base）` });
+			} else {
+				items.push({
+					...remoteBase,
+					plan: 'skip',
+					code: remoteMerged === false ? SKIP.unmerged : SKIP.unknownBranch,
+					reason: remoteMerged === false ? `远端 tip ${tipLabel} 未并入 base，留着` : `远端 tip ${tipLabel} 判定不了是否已并入，留着`,
+				});
+			}
 		} else {
 			items.push({
 				...remoteBase,
@@ -584,7 +649,10 @@ export async function applyCleanup(plan: any, deps: any = {}) {
 		if (item.kind === 'local-branch' || item.kind === 'remote-branch') {
 			// 动手前再自证一次：判定与动手之间 git 状态可能变了。
 			// `confirmMerged` 收到整条 item：远端要现查 ls-remote，本地看 refs/heads。
-			if (deps.confirmMerged) {
+			// 例外：cancelled / failed 任务的资源按「产物放弃」判的 remove —— 它们本来就不在 base 里，
+			// 再复核「已并入」会让这条口径永远走不到删除那一步。
+			const isAbandonRemove = item.taskStatus != null && ARCHIVABLE_STATUSES.includes(item.taskStatus);
+			if (deps.confirmMerged && !isAbandonRemove) {
 				let stillMerged = false;
 				try {
 					stillMerged = (await deps.confirmMerged(item)) === true;
