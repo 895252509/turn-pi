@@ -82,10 +82,10 @@ export const REGISTRY = {
 		note: '卡记忆的 fork 复制 + 来源指纹（设计稿 §3.1 的 ①⑩）：子卡 MEMORY.md 与父卡逐字节相同（含无末行换行/CRLF）、memoryDocFrom/memoryDocHash 落盘且 hash == sha256(子卡内容)、父卡没有或只有空白 → 子卡不建空文件、字段写盘读回无损（null 读回 null）。差分过滤（§3.2）已落，整合会话见 check-hub-memory-integration',
 	},
 	'check-hub-memory-integration': {
-		note: '记忆整合（S3c 简化版，设计稿 §5/§5.4/§6/§7）：单卡恒 1 → 「父卡此刻无活任务」是**唯一**并发判据（认领 / 并发锁 / 兜底标记已删）；门槛（≥3 份或最老 >24h，注入时钟）；一次 job 只起一张卡（FIFO 挑最老的）；job 默认 paused（注册后快照 enabled=false）；成功进 done/ 且版本树 reason=integration（reason 只认派活会话）；中断后原文仍在；防递归；drainIncomingDone >7 天才删。绝不真起会话',
+		note: '记忆整合（S3c 简化版，设计稿 §5/§5.4/§6/§7）：单卡恒 1 → 「父卡此刻无活任务」是**唯一**并发判据（认领 / 并发锁 / 兜底标记已删）；门槛（≥3 份或最老 >24h，注入时钟）；一次 job 只起一张卡（FIFO 挑最老的）；job 默认 paused（注册后快照 enabled=false）；成功进 done/ 且版本树 reason=integration（reason 只认派活会话）；中断后原文仍在；防递归；drainIncomingDone >7 天才删；③b 同卡排着队的整合任务也算忙（occupiesSlot 不认 queued）。绝不真起会话',
 	},
 	'check-hub-memory-history': {
-		note: 'MEMORY.md 版本树（append-only）：写一次就留档（hash == sha256(内容) == sha256(MEMORY.md)）/ 连写三版旧版字节不变 / 回滚逐字节相同且只追加 / 回滚不改旧版 / 失败写不记账 / fork-copy 与 clear 留痕 / 并发写不互覆盖 / 老卡没有 history/ 也读得出来 / 保留策略只删内容文件不删 index 行 / 三个 API 真的接在路由上',
+		note: 'MEMORY.md 版本树（append-only）：写一次就留档（hash == sha256(内容) == sha256(MEMORY.md)）/ 连写三版旧版字节不变 / 回滚逐字节相同且只追加 / 回滚不改旧版 / 失败写不记账 / fork-copy 与 clear 留痕 / 并发写不互覆盖 / 老卡没有 history/ 也读得出来 / 保留策略只删内容文件不删 index 行（注入递增 at，同毫秒会退回 id 字典序）/ 三个 API 真的接在路由上 / ⑫ 先内容后 index 的顺序保护 / ⑬ fork 也先记账再落正文',
 	},
 	'check-hub-pause': {},
 	'check-hub-plan': {},
@@ -135,6 +135,9 @@ export const REGISTRY = {
 	},
 	'check-web-hub-ui': {
 		note: '中枢前端：状态标签（含 paused / 未知兜底）/ waitingOn 文案 / 收件箱徽标=列表行 / 决策批不伪造已答 / api 解析失败必须抛',
+	},
+	'check-web-memory-history': {
+		note: '「自演进」时间树的前端纯函数：未知 / 缺失 reason → known:false 且不回落「手动」/ 首版写「首版」不编 0 → N / diff 按 parent 找而不拿相邻行冒充 / available:false 不渲染回滚入口（TSX 源码级）/ 前端 reason 白名单 = 服务端 REASONS。注：`hub` suite 是按 `check-hub` 前缀算的，它不在这个名单里（与 check-web-hub-ui 同一档），`--all` 会跑到',
 	},
 	'check-workspace-tools': {},
 	'check-worktree-deps': {},

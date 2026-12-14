@@ -81,7 +81,8 @@ export interface MemoryIntegrationDeps {
 	/** 时钟（可注入）：24h 门槛与 `done/` 的 7 天判据都靠它测，不许真等。 */
 	now?: () => number;
 	/**
-	 * 父卡忙不忙：有没有 `occupiesSlot` 的任务（running 或欠 answer）。
+	 * 父卡忙不忙：有没有 `occupiesSlot` 的任务（running 或欠 answer），
+	 * **加上**「同卡还排着一个整合任务」（`queuedIntegrationOnCard`）。
 	 * **这是唯一的并发判据** —— 单卡恒 1 + 整合任务的 agent 就是父卡自己，
 	 * 所以「父卡此刻没有活任务」等价于「没有别的整合在跑」（见文件头）。
 	 */
@@ -89,6 +90,36 @@ export interface MemoryIntegrationDeps {
 	/** 起一个整合任务（agent = 父卡自己），返回 taskId。测试注入假的 —— 绝不真跑模型。 */
 	spawnIntegration(agentId: string, candidates: IntegrationCandidate[]): Promise<{ taskId: string }>;
 	log?(message: string): void;
+}
+
+/* ---------------------- 并发判据的边界（queued） ---------------------- */
+
+/** 任务表里够用的最小事实（`Task` 结构上满足）。 */
+export interface QueuedTaskLike {
+	agent?: string | null;
+	status?: string | null;
+	parent?: { sessionId?: string | null } | null;
+}
+
+/**
+ * 同卡有没有**排着队**的整合任务（设计稿 §5.4 的边界，2026-12-11 复审补）。
+ *
+ * `occupiesSlot` 只认 running / 欠 answer，**不认 queued**；而整合任务自己就是 `queue: true`
+ * 派出去的（`server/index.ts`）：spawn 时撞上工作区写锁（`blockedBy`）或卡刚好变忙 → 任务落成
+ * queued → 下一跳（6h 后）父卡看起来仍然空闲 → 同一张卡再起一个整合。
+ * 后果是**多烧一个班次**（第二个起跑时 `incoming/` 大概率已被搬空，等于空跑一轮），不丢数据。
+ *
+ * 认据用 `parent.sessionId === 'memory-integration'`，**不认标题前缀**（与 §11.5 的徽章守卫同一条
+ * 理由：标题是任务自己起的，冒领得逞）。判错的方向在安全侧：误判成忙只是这一轮跳过。
+ *
+ * 这**不是第二套状态**：没有认领文件、没有锁、没有 TTL —— 它只是把「父卡空闲」这一个判据
+ * 看全一点（§5.4 末尾）。
+ */
+export function queuedIntegrationOnCard(tasks: readonly QueuedTaskLike[], agentId: string): boolean {
+	return tasks.some(
+		(task) =>
+			task.agent === agentId && task.status === 'queued' && task.parent?.sessionId === MEMORY_INTEGRATION_CALLER_SESSION,
+	);
 }
 
 /* ------------------------------ 目录扫描 ------------------------------ */
@@ -256,7 +287,7 @@ export async function runMemoryIntegrationScan(
 			continue;
 		}
 		if (cardBusy) {
-			details.push({ agent: card.agent, reason: '父卡忙（有 occupiesSlot 的任务）' });
+			details.push({ agent: card.agent, reason: '父卡忙（有 occupiesSlot 的任务，或同卡还排着队的整合任务）' });
 			continue;
 		}
 		if (options.dryRun) {
