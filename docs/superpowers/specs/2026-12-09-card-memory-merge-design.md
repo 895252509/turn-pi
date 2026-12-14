@@ -278,7 +278,7 @@ job（建议每 6 小时）
 ```
 
 **为什么要有门槛**：每次整合 = 一次会话 = token。门槛不是优化，是成本控制。
-（`occupiesSlot` 的定义见 `task-fold.ts:687`：`running || 欠 answer`。）
+（`occupiesSlot` 的定义见 `task-fold.ts:688`：`running || 欠 answer`。）
 
 ### 5.2 会话：复用现有班次机制
 
@@ -375,6 +375,11 @@ spawn 时工作区写锁被别的任务占着（isolation.blockedBy）/ 竞态�
 并发判据仍然只有一条「父卡空闲」，这一条只是把「空闲」看全一点（排着队的整合任务也是这张卡上的活）。
 断言在 `scripts/check-hub-memory-integration.mjs` 的 ③b（变异驱动 `scripts/memfix-mutations.mjs`
 的 `queued-busy-removed` 钉住「删掉它必红」）。
+
+**已知上限（不改，只记口径）**：`cardBusy` 的任务源是 `listTasks({ limit: 1000 })`
+（`server/index.ts`），与 `occupiesSlot` 同口径 —— 任务表超过 1000 条时，比 1000 条更老的
+queued 整合任务看不见，这个洞在极端量级下会重新打开。量级上不现实（一个 6h 区间内
+不会超过 1000 单），且是既有写法不是本节引入的，所以不改代码。
 
 ---
 
@@ -588,11 +593,17 @@ runtime/agents/<卡>/memory/
   **它现在也先记账**：`history/` 建不出来时 fork 直接抛错，子卡**不留 `MEMORY.md`**
   （改之前能造出「正文已落盘、index 没有这行、`CARD.md` 也没有」的孤儿目录）。
   断言 `scripts/check-hub-memory-history.mjs` 的 ⑬，变异 `fork-order-reverted` 钉住。
+  另一种半截态要认识：记账成功后、**落正文那一步**失败（如 `MEMORY.md` 被占成目录，
+  写时报 EISDIR）时，会留下「`history/` 里一条 fork-copy 史 + 一份内容文件，但没有
+  `MEMORY.md`、没有 `CARD.md`」的孤儿目录 —— 方向比改之前安全（index 指向的内容文件
+  确实存在，不悬空），孤儿目录由起手对账报告（不删）。见到这个状态别慌，它是记账
+  顺序换来的。
 
 `.bak` 的口径（初稿写成「最近一版」，不够准）：**只有 `writeMemoryDoc` / `clearMemoryDoc` 会刷新它**，
 `rollbackMemoryDoc` 不写 `.bak` —— 所以回滚之后 `.bak` 并不等于「最近一版」。
-`.bak` 全仓**没有读者**（`grep -rn "MEMORY.md.bak" server/ web/ scripts/` 只命中写它的两处与注释），
-真正的历史在 `history/`；留它只为兼容旧行为，不为它加逻辑。
+`.bak` 有一个门禁读者，**别删它的写点**：`scripts/check-hub.mjs` 的 :542 / :547 断言
+「第一版没有 `.bak`、第二版写完 `.bak` == 上一版正文」。真正的历史在 `history/`；
+`.bak` 只留一层兼容旧行为，不为它加新逻辑，但删掉写它的代码会让 check-hub 变红。
 
 顺序的两条都有断言：`server/memory-history.ts` 内部是 ⑫（`index.jsonl` 占成目录 → 抛错、
 index 一行都没有、内容文件已成孤儿；外加源码面「两步不许调包」），
@@ -686,7 +697,7 @@ Agent 页做的动作 —— 它是一次能力层改写，本来就该过人。
 
 | 脚本 | 钉什么 |
 |---|---|
-| `scripts/check-hub-memory-history.mjs` | 服务端版本树，13 项 ①–⑬（下表） |
+| `scripts/check-hub-memory-history.mjs` | 服务端版本树，14 项 ①–⑭（下表） |
 | `scripts/check-web-memory-history.mjs` | 前端纯函数，6 项 ①–⑥：未知 reason 不回落「手动」/ reason 缺失不崩也不猜 / 首版写「首版」不编 `0 → N` / `memoryPredecessor` 按 parent 找不拿相邻行冒充 / `available:false` 不渲染回滚入口（TSX 源码级）/ 前端 reason 白名单 = 服务端 `REASONS` 且纯函数层零 import |
 
 变异驱动：`scripts/memfix-mutations.mjs`（六条，每条命中恰好 1 处锚点）——
@@ -695,10 +706,12 @@ Agent 页做的动作 —— 它是一次能力层改写，本来就该过人。
 `scripts/memint-simplify-mutations.mjs`。
 
 `scripts/check-hub-memory-history.mjs`（注册在 `scripts/gate.mjs:87` 的 REGISTRY）
-共 13 项断言 ①–⑬：写一次就留档 / 连写三版旧版字节不变 / 回滚逐字节相同 / 回滚不改历史 /
-失败写不记账 / fork-copy 留痕 / index 只追加（并发两行都合法，并钉住「同毫秒时列表序按
-`(at, id)` 而不是 append 序」）/ 老卡无 `history/` 兼容 /
+共 14 项断言 ①–⑭：写一次就留档 / 连写三版旧版字节不变 / 回滚逐字节相同 / 回滚不改历史 /
+失败写不记账 / fork-copy 留痕 / index 只追加（并发两行都合法）/ 老卡无 `history/` 兼容 /
 clear 记被清掉的正文 / 保留策略删最老非当前版而 index 不少（**注入递增 `at`**：
 同毫秒时 `byTime` 退回 id 字典序兜底，「哪一版更老」不确定 —— 曾实测 20 跑 9 红）/
-三条路由真的接线 / ⑫ 先内容后 index 的顺序保护 / ⑬ fork 也先记账再落正文。
-（脚本 12-32 行是编号清单，**以脚本为准**。）用**真的** `hub/memory.ts` 与 `agent/cards.ts`，不起 HTTP 服务。
+三条路由真的接线 / ⑫ 先内容后 index 的顺序保护 / ⑬ fork 也先记账再落正文 /
+⑭ 同毫秒 `(at, id)` 排序口径（手写夹具：两版 `at` 相同、append 序与 id 字典序相反 →
+列表首行是 id 大的那版、保留策略删 id 小的那版；把 `byTime` 的 tie-break 删掉或反向，
+⑭ 必红 —— ⑩ 注入递增 `at` 后，同毫秒路径只有 ⑭ 在测）。
+（脚本头部注释是编号清单，**以脚本为准**。）用**真的** `hub/memory.ts` 与 `agent/cards.ts`，不起 HTTP 服务。

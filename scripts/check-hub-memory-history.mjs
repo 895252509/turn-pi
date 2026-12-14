@@ -23,13 +23,17 @@
  *  ⑩  保留策略：超上限只删**最老且不是当前版**的内容文件，**index 行一行不少**，
  *      读侧对缺失那版报 `available:false`，取正文报 `E_VERSION_PRUNED`；
  *      （这一条注入**递增 `at`**：同毫秒时 `byTime` 会退回 id 字典序兜底，「哪一版更老」
- *        就不确定了 —— 实测同毫秒 20 跑 9 红。同毫秒的排序口径单独在 ⑦ 里钉；）
+ *        就不确定了 —— 实测同毫秒 20 跑 9 红。同毫秒的排序口径单独在 ⑭ 里钉；）
  *  ⑪  路由接线：三个 API（history 列表 / 单版正文 / rollback）真的注册在 `server/index.ts` 里
  *      —— 函数实现了但没接路由，页面只会拿到 404，这是没有红灯的那种错。
  *  ⑫  顺序保护（设计稿 §11.2 的「唯一一种没有红灯的错误」）：先写内容文件、再 append index；
  *      index 记不成时抛错且 **index 一行都没有**（宁可多一份没人引用的内容，也不让 index 指向
  *      不存在的版本），并在源码面上钉住「两步不许调包」；
- *  ⑬  fork 也遵守同一条顺序：`history/` 建不出来时 fork 抛错，且子卡**不许留下 `MEMORY.md`**。
+ *  ⑬  fork 也遵守同一条顺序：`history/` 建不出来时 fork 抛错，且子卡**不许留下 `MEMORY.md`**；
+ *  ⑭  同毫秒 `(at, id)` 排序口径（夹具：两版 `at` 完全相同、append 序与 id 字典序相反）：
+ *      列表首行是 **id 字典序大**的那版，保留策略到上限删的是 **id 字典序小**的那版 ——
+ *      把 `byTime` 的 tie-break 删掉或反向，这一条必须红（⑩ 注入递增 `at` 之后，
+ *      同毫秒这条路径只有这里在测）。
  *
  * 用**真的** `hub/memory.ts` 与 `agent/cards.ts`（`PI_AGENTS_DIR` 指临时目录，卡与记忆都真落盘）。
  * 不起 HTTP 服务：⑪ 是静态接线断言，真起服务属于 `check-server` 那一层。
@@ -326,6 +330,7 @@ await ok('⑦ index 只追加：两路并发写，两行都在且都是合法 JS
 	// 同毫秒的排序口径（这一条就是同毫秒现场）：列表 = 全部 index 行，按时间**倒序**；
 	// `at` 相同时再按 id —— 也就是说列表序**不一定等于 append 序**，这不是 bug 而是排序口径。
 	// 所以「哪一版更老」这类断言（⑩）必须注入递增 `at` 才确定；这里只钉「不丢行 + 时间不倒流」。
+	// 同毫秒时列表序按 `(at, id)` 而不是 append 序 —— 这条口径由 ⑭ 的手写夹具钉死（这里不构造同毫秒）。
 	const listed = await memory.readMemoryDocVersions(agent, 50);
 	assert.deepEqual(
 		listed.map((row) => row.id).sort(),
@@ -394,7 +399,7 @@ await ok('⑩ 保留策略：只删最老且不是当前版的内容文件，ind
 	const dir = memoryHistory.memoryHistoryDir(join(paths.AGENTS_DIR, agent, 'memory'));
 	// 注入递增 `at`（间隔 1s）：真实时钟下连写四版很容易落在同一毫秒，而 `byTime` 对同毫秒
 	// 退回 id 字典序兜底 → 「最老的两版」不确定、列表序也不确定（实测 20 跑 9 红）。
-	// 这一条要验的是保留策略，不是时钟；同毫秒的排序口径在 ⑦ 里单独钉。
+	// 这一条要验的是保留策略，不是时钟；同毫秒的排序口径在 ⑭ 里单独钉。
 	const at0 = 1_700_000_000_000;
 	for (const [i, text] of [DOC_A, DOC_B, DOC_C, '# 岗位记忆\n\n- 第四版'].entries())
 		await memory.writeMemoryDoc(agent, text, { at: at0 + i * 1000 });
@@ -530,6 +535,48 @@ await ok('⑬ fork 先记账后落正文：history 建不出来 → 抛错且子
 	assert.deepEqual(existsSync(indexFile(candidate)) ? readIndex(candidate) : [], [], '⑬：这一版根本没记成，index 里不该有它');
 });
 
+/* ------------------------- ⑭ 同毫秒 (at, id) 排序 ------------------------- */
+
+await ok('⑭ 同毫秒 (at, id) 排序：append 序与 id 字典序相反 → 列表首行是 id 大的那版，保留策略删 id 小的那版', async () => {
+	const agent = 'agent-hist-samems';
+	writeCard(agent);
+	// 夹具：两版 **`at` 完全相同**（同毫秒）、内容不同（不同内容 → 不同 sha8 → 不同 id），
+	// 且 append 序里 **id 字典序大的先写** —— 与排序口径正好相反。
+	// id = `<at>-<sha256 前 8 位>`，所以先算出哪份内容的 id 大，再决定写入顺序（不靠运气）。
+	const at = 1_700_000_012_345;
+	const hashA = sha256(bytesOf(DOC_A));
+	const hashB = sha256(bytesOf(DOC_B));
+	const bigIsA = hashA.slice(0, 8) > hashB.slice(0, 8);
+	const bigId = `${at}-${bigIsA ? hashA.slice(0, 8) : hashB.slice(0, 8)}`;
+	const smallId = `${at}-${bigIsA ? hashB.slice(0, 8) : hashA.slice(0, 8)}`;
+	assert.notEqual(bigId, smallId, '⑭ 夹具：两份内容 hash 前 8 位撞了 —— 换夹具内容');
+	await memory.writeMemoryDoc(agent, bigIsA ? DOC_A : DOC_B, { at });
+	await memory.writeMemoryDoc(agent, bigIsA ? DOC_B : DOC_A, { at });
+	// 前提自证：两行 `at` 相同，且 index（append 序）与 id 字典序**相反**。
+	const rows = readIndex(agent);
+	assert.deepEqual(rows.map((row) => row.id), [bigId, smallId], '⑭ 夹具：append 序该是 id 大的那版在前');
+	assert.deepEqual([rows[0].at, rows[1].at], [at, at], '⑭ 夹具：两行 `at` 必须完全相同（同毫秒现场）');
+
+	// ① 排序口径：`byTime` 按 `(at, id)` 升序、列表倒序 → 首行是 **id 字典序大**的那版，
+	// **不是**最后 append 的那版。把 tie-break 删掉或反向，这一行就红。
+	const listed = await memory.readMemoryDocVersions(agent, 50);
+	assert.equal(listed.length, 2, `⑭：列表该有 2 行，实际 ${listed.length}`);
+	assert.deepEqual(
+		listed.map((row) => row.id),
+		[bigId, smallId],
+		`⑭：同毫秒时列表按 (at, id) 倒序 —— 首行该是 id 大的 ${bigId}，实际 ${JSON.stringify(listed.map((row) => row.id))}`,
+	);
+
+	// ② 保留策略删谁在同毫秒下也是确定的：到上限删 **id 字典序小**的那版（`byTime` 意义下的
+	// 「更老」），keepId 保护的不删。这条把「同毫秒删谁」钉成契约，而不只是列表显示序。
+	const dir = memoryHistory.memoryHistoryDir(join(paths.AGENTS_DIR, agent, 'memory'));
+	const removed = await memoryHistory.pruneMemoryHistory(dir, bigId, { max: 1, maxBytes: 1024 * 1024 });
+	assert.deepEqual(removed, [smallId], `⑭：同毫秒时保留策略该删 id 小的 ${smallId}，实际删了 ${JSON.stringify(removed)}`);
+	assert.equal(existsSync(join(historyDir(agent), `${smallId}.md`)), false, '⑭：该删的那版内容文件还在');
+	assert.equal(existsSync(join(historyDir(agent), `${bigId}.md`)), true, '⑭：当前版（keepId）被删了');
+	assert.equal(readIndex(agent).length, 2, '⑭：保留策略不许删 index 行');
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);
@@ -540,7 +587,7 @@ await reportGate({
 	status: failures.length ? 'failed' : 'passed',
 	reason: failures.length
 		? `${failures.length} 项失败：${failures.join('；')}`
-		: `${passed} 项通过（版本树 append-only / 回滚逐字节 / 失败不记账 / fork-copy 与 clear 留痕 / 保留策略只删内容文件 / 先内容后 index 与 fork 先记账的顺序保护）`,
+		: `${passed} 项通过（版本树 append-only / 回滚逐字节 / 失败不记账 / fork-copy 与 clear 留痕 / 保留策略只删内容文件 / 先内容后 index 与 fork 先记账的顺序保护 / 同毫秒 (at, id) 排序）`,
 	exitCode: failures.length ? 1 : 0,
 	details: { passed, failures },
 	human: { stdout: failures.length ? '' : `\n${passed} 项通过` },
