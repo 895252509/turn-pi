@@ -581,8 +581,11 @@ export async function forkAgent(
 	await mkdir(dir, { recursive: true });
 	if (memoryDocHash) {
 		await mkdir(join(dir, 'memory'), { recursive: true });
-		await writeFile(memoryDocFileIn(dir), parentDoc);
-		// 版本树也要留痕：子卡这份 `MEMORY.md` 是**凭空出现的第一版**，没有它就只能靠卡上的
+		// `memory/` 内部同样**先记账、再落正文**（与 write / clear / rollback 同一条顺序铁律，
+		// 见 `server/memory-history.ts` 文件头）：记账失败（例如 `history/` 建不出来）时
+		// 直接抛出去，子卡**不留 MEMORY.md** —— 反过来就是「文件变了、史没记」，那是设计稿
+		// §11.2 点名的「唯一一种没有任何红灯的错误」，而且这个入口真的能造出孤儿。
+		// 版本树要留痕：子卡这份 `MEMORY.md` 是**凭空出现的第一版**，没有它就只能靠卡上的
 		// 指纹反推「内容从哪来」。父卡的版本 id 能给就给（老卡没有 history/ 时只有父卡 id）。
 		const parentMemoryDir = join(cardDir(parent.path), 'memory');
 		const parentVersion = await latestMemoryVersionId(parentMemoryDir);
@@ -593,6 +596,7 @@ export async function forkAgent(
 			agent: candidate,
 			note: `fork-copy from ${parent.id}${parentVersion ? ` (parent version ${parentVersion})` : ''}`,
 		});
+		await writeFile(memoryDocFileIn(dir), parentDoc);
 	}
 	await writeFile(card.path, serializeCard(card), 'utf8');
 	return card;

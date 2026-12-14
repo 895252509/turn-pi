@@ -44,7 +44,11 @@ export interface MemoryVersionRecord {
 	at: number;
 	/** 内容文件的 sha256（十六进制）。 */
 	hash: string;
-	/** 正文字符数（`MEMORY_DOC_MAX` 用的就是它）。 */
+	/**
+	 * 这一版**内容**的字符数 —— **含末行换行**：4096 字符的正文落盘时带一个 `\n`，这里记 4097。
+	 * `MEMORY_DOC_MAX` 比的**不是**它，而是 trim 之后的正文长度（`hub/memory.ts` 的 `assertMemoryBody`）。
+	 * Agent 页显示的就是这个字段，所以它与编辑器的计数会差 1 个换行 —— 口径写在这里，别照着它改上限判定。
+	 */
 	chars: number;
 	/** 内容文件字节数。保留策略按字节算，有了它就不必 stat 500 个文件。 */
 	bytes: number;

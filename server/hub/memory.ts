@@ -209,6 +209,12 @@ export interface MemoryWriteMeta {
 	agent?: string | null;
 	taskId?: string | null;
 	note?: string | null;
+	/**
+	 * 版本时间戳（毫秒），默认 `Date.now()`。**只有回归脚本会传**：
+	 * 连写四版在真实时钟下可能落在同一毫秒，`memory-history.ts` 的排序对同毫秒会退回 id 字典序，
+	 * 「哪一版更老」就不确定了（实测 20 跑 9 红）。生产路径不传，行为不变。
+	 */
+	at?: number;
 }
 
 /**
@@ -246,6 +252,7 @@ export async function writeMemoryDoc(
 		reason: meta.reason ?? 'manual',
 		agent: meta.agent ?? null,
 		taskId: meta.taskId ?? null,
+		...(meta.at ? { at: meta.at } : {}),
 		...(meta.note ? { note: meta.note } : {}),
 	});
 	const file = memoryDocFile(agentId);

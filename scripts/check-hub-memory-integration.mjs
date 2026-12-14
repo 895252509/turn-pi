@@ -9,6 +9,7 @@
  *  ①  门槛：1 份 + 未过 24h → 不起；3 份 → 起（注入时钟；候选项排除 done/ 与点目录、散文件）；
  *  ②  门槛：1 份 + 已过 24h → 起；23h → 不起（注入时钟，不许真等）；
  *  ③  父卡有活任务（occupiesSlot）→ 不起；空闲 → 起；判不出来（抛错）→ 安全侧不抢；
+ *      ③b 同卡有 **queued** 的整合任务也算忙（occupiesSlot 不认 queued，而整合自己就是 queue:true 派的）；
  *  ④  一次 job 只起**一张**卡：两张都过门槛 → 只起「最老那份更老」的那张（FIFO）；
  *  ⑤  干跑：报 would-spawn、不起会话、不落盘；
  *  ⑥  起会话抛错 → 不留任何残留状态（incoming/ 原样、无标记文件），下次能重跑；
@@ -54,7 +55,7 @@ const scheduler = await import(join(root, 'server/scheduler.ts'));
 /* ------------------------------ 红线自证 ------------------------------ */
 
 assert.equal(paths.AGENTS_DIR, resolve(agentsDir), '夹具前提：AGENTS_DIR 必须落在临时沙箱里（不许写 runtime/）');
-for (const name of ['runMemoryIntegrationScan', 'createMemoryIntegrationJob', 'drainIncomingDone', 'integrationGate', 'listIntegrationCandidates']) {
+for (const name of ['runMemoryIntegrationScan', 'createMemoryIntegrationJob', 'drainIncomingDone', 'integrationGate', 'listIntegrationCandidates', 'queuedIntegrationOnCard']) {
 	assert.equal(typeof mi[name], 'function', `缺少 ${name}`);
 }
 assert.equal(typeof hubForkMerge.finalizeForkCard, 'function', '缺少 finalizeForkCard（⑨ 要用）');
@@ -257,6 +258,44 @@ await ok('③ 父卡有活任务（occupiesSlot）→ 不起；空闲 → 起；
 	assert.equal(thrown.action, 'skipped', `③：判不出忙闲不该起，实际 ${JSON.stringify(thrown)}`);
 	assert.equal(throwing.spawned.length, 0, '③：不该起会话');
 	assert.ok(thrown.details.some((item) => /判不出来/.test(item.reason)), `③：details 要点名判不出来：${JSON.stringify(thrown.details)}`);
+});
+
+/* ------------- ③b 同卡有 queued 的整合任务也算忙（occupiesSlot 不认 queued） ------------- */
+
+await ok('③b 同卡有 queued 的整合任务也算忙（`occupiesSlot` 不认 queued）；index.ts 的 cardBusy 真的接了它', async () => {
+	const queued = { agent: 'p-queued', status: 'queued', parent: { sessionId: mi.MEMORY_INTEGRATION_CALLER_SESSION } };
+	assert.equal(mi.queuedIntegrationOnCard([queued], 'p-queued'), true, '③b：同卡排着整合任务 → 算忙');
+	assert.equal(
+		mi.queuedIntegrationOnCard([{ ...queued, status: 'running' }], 'p-queued'),
+		false,
+		'③b：running 归 occupiesSlot 管，这一条只管 queued（不是第二套状态）',
+	);
+	assert.equal(mi.queuedIntegrationOnCard([{ ...queued, agent: 'p-other' }], 'p-queued'), false, '③b：别的卡排着队不算这张卡忙');
+	assert.equal(
+		mi.queuedIntegrationOnCard([{ ...queued, parent: { sessionId: 'someone-else' } }], 'p-queued'),
+		false,
+		'③b：认据是 parent.sessionId（不认标题前缀，与 §11.5 徽章守卫同理）',
+	);
+
+	// 端到端：把真的谓词当 cardBusy 注入 → 扫描 skipped，且 reason 说清是「排队」。
+	resetAgents();
+	makeParent('p-queued', ['a', 'b', 'c'], { mtimeHoursAgo: 1 });
+	const deps = { ...fakeDeps(), cardBusy: async (agent) => mi.queuedIntegrationOnCard([queued], agent) };
+	const result = await mi.runMemoryIntegrationScan(deps, GATE3);
+	assert.equal(result.action, 'skipped', `③b：同卡有排队的整合任务就不该再起一个，实际 ${JSON.stringify(result)}`);
+	assert.equal(deps.spawned.length, 0, '③b：不该起会话（再起一个 = 多烧一个班次）');
+	assert.ok(
+		result.details.some((item) => item.agent === 'p-queued' && /排着队/.test(item.reason)),
+		`③b：skipped 的 reason 要提到「排队」：${JSON.stringify(result.details)}`,
+	);
+
+	// 接线：真·cardBusy 在 server/index.ts 里，删掉那一条调用不会有任何红灯 —— 所以源码面钉一道。
+	const indexSource = readFileSync(join(root, 'server/index.ts'), 'utf8');
+	assert.match(
+		indexSource,
+		/queuedIntegrationOnCard\(tasks, agentId\)/,
+		'③b：server/index.ts 的 cardBusy 没把「同卡排队的整合任务」算成忙（occupiesSlot 不认 queued）',
+	);
 });
 
 /* ------------------------------ ④ 一次 job 只起一张（FIFO 挑最老的） ------------------------------ */

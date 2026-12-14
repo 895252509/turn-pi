@@ -95,6 +95,7 @@ import {
 	buildIntegrationGoal,
 	createMemoryIntegrationJob,
 	integrationIncomingDir,
+	queuedIntegrationOnCard,
 	MEMORY_INTEGRATION_CALLER_SESSION,
 	MEMORY_INTEGRATION_TITLE_PREFIX,
 } from './hub/memory-integration.ts';
@@ -2008,8 +2009,13 @@ registerJob(
 	// 记忆整合（S3c）：**默认关闭**（job 定义里 defaultEnabled:false）—— 一次整合 = 一整个班次的
 	// token，花钱的开关由人打开；手动跑一次走 scheduler 现成的 runJob（页面「立即运行」）。
 	createMemoryIntegrationJob({
-		cardBusy: async (agentId) =>
-			(await listTasks({ limit: 1000 })).some((task) => occupiesSlot(task) && task.agent === agentId),
+		cardBusy: async (agentId) => {
+			const tasks = await listTasks({ limit: 1000 });
+			// 两条合起来才是「这张卡没人在干」：在跑的（occupiesSlot）+ 还排着队的整合任务。
+			// 少了后一条：`occupiesSlot` 不认 queued，而整合自己就是 queue:true 派的 ——
+			// 落地的 queued 整合任务在 6h 后看起来像「父卡空闲」，同卡就会再起一个（多烧一个班次）。
+			return tasks.some((task) => occupiesSlot(task) && task.agent === agentId) || queuedIntegrationOnCard(tasks, agentId);
+		},
 		spawnIntegration: async (agentId, candidates) => {
 			const result = await spawnTask(
 				{ direct: true },

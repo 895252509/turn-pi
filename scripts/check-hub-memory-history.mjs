@@ -22,8 +22,14 @@
  *  ⑨  清空留痕：`clear` 那一版记的是**被清掉的正文**（回滚到它 = 撤销清空），不是空内容；
  *  ⑩  保留策略：超上限只删**最老且不是当前版**的内容文件，**index 行一行不少**，
  *      读侧对缺失那版报 `available:false`，取正文报 `E_VERSION_PRUNED`；
+ *      （这一条注入**递增 `at`**：同毫秒时 `byTime` 会退回 id 字典序兜底，「哪一版更老」
+ *        就不确定了 —— 实测同毫秒 20 跑 9 红。同毫秒的排序口径单独在 ⑦ 里钉；）
  *  ⑪  路由接线：三个 API（history 列表 / 单版正文 / rollback）真的注册在 `server/index.ts` 里
  *      —— 函数实现了但没接路由，页面只会拿到 404，这是没有红灯的那种错。
+ *  ⑫  顺序保护（设计稿 §11.2 的「唯一一种没有红灯的错误」）：先写内容文件、再 append index；
+ *      index 记不成时抛错且 **index 一行都没有**（宁可多一份没人引用的内容，也不让 index 指向
+ *      不存在的版本），并在源码面上钉住「两步不许调包」；
+ *  ⑬  fork 也遵守同一条顺序：`history/` 建不出来时 fork 抛错，且子卡**不许留下 `MEMORY.md`**。
  *
  * 用**真的** `hub/memory.ts` 与 `agent/cards.ts`（`PI_AGENTS_DIR` 指临时目录，卡与记忆都真落盘）。
  * 不起 HTTP 服务：⑪ 是静态接线断言，真起服务属于 `check-server` 那一层。
@@ -317,6 +323,22 @@ await ok('⑦ index 只追加：两路并发写，两行都在且都是合法 JS
 	);
 	// 每份内容文件都得在（同毫秒 + 不同内容 → 不同 sha8，不该互相覆盖）。
 	assert.equal(contentFiles(agent).length, 3, `⑦：该有 3 份内容文件，实际 ${contentFiles(agent).length}`);
+	// 同毫秒的排序口径（这一条就是同毫秒现场）：列表 = 全部 index 行，按时间**倒序**；
+	// `at` 相同时再按 id —— 也就是说列表序**不一定等于 append 序**，这不是 bug 而是排序口径。
+	// 所以「哪一版更老」这类断言（⑩）必须注入递增 `at` 才确定；这里只钉「不丢行 + 时间不倒流」。
+	const listed = await memory.readMemoryDocVersions(agent, 50);
+	assert.deepEqual(
+		listed.map((row) => row.id).sort(),
+		rows.map((row) => row.id).sort(),
+		`⑦：列表与 index 必须同源（3 行都在，一行不多不少）：${JSON.stringify(listed.map((row) => row.id))}`,
+	);
+	for (let i = 1; i < listed.length; i += 1) {
+		assert.ok(
+			listed[i - 1].at >= listed[i].at,
+			`⑦：列表该按时间倒序，第 ${i} 行的 at 比上一行还新（${listed[i - 1].at} < ${listed[i].at}）`,
+		);
+	}
+	assert.equal(new Set(listed.map((row) => row.available)).size, 1, '⑦：三版的内容文件都在（available 该一致）');
 });
 
 /* ------------------------------ ⑧ 老卡兼容 ------------------------------ */
@@ -370,7 +392,12 @@ await ok('⑩ 保留策略：只删最老且不是当前版的内容文件，ind
 	const agent = 'agent-hist-9';
 	writeCard(agent);
 	const dir = memoryHistory.memoryHistoryDir(join(paths.AGENTS_DIR, agent, 'memory'));
-	for (const text of [DOC_A, DOC_B, DOC_C, '# 岗位记忆\n\n- 第四版']) await memory.writeMemoryDoc(agent, text);
+	// 注入递增 `at`（间隔 1s）：真实时钟下连写四版很容易落在同一毫秒，而 `byTime` 对同毫秒
+	// 退回 id 字典序兜底 → 「最老的两版」不确定、列表序也不确定（实测 20 跑 9 红）。
+	// 这一条要验的是保留策略，不是时钟；同毫秒的排序口径在 ⑦ 里单独钉。
+	const at0 = 1_700_000_000_000;
+	for (const [i, text] of [DOC_A, DOC_B, DOC_C, '# 岗位记忆\n\n- 第四版'].entries())
+		await memory.writeMemoryDoc(agent, text, { at: at0 + i * 1000 });
 	const rows = readIndex(agent);
 	assert.equal(rows.length, 4, `⑩ 夹具：先有四版，实际 ${rows.length}`);
 	assert.equal(contentFiles(agent).length, 4, '⑩ 夹具：四份内容文件都在');
@@ -427,6 +454,82 @@ await ok('⑪ 路由接线：history 列表 / 单版正文 / rollback 都注册�
 	assert.match(tools, /writeMemoryDoc\([\s\S]{0,240}?taskId/, '⑪：hub_memory 工具写记忆时没带 taskId（index 的 by.taskId 会永远是 null）');
 });
 
+/* --------------------- ⑫ 顺序保护：先内容后 index --------------------- */
+
+await ok('⑫ 顺序保护：index 记不成 → 抛错且 index 一行都没有；源码里两步不许调包', async () => {
+	const agent = 'agent-hist-order';
+	writeCard(agent);
+	const memDir = join(paths.AGENTS_DIR, agent, 'memory');
+	const dir = memoryHistory.memoryHistoryDir(memDir);
+	mkdirSync(dir, { recursive: true });
+	// 把 `index.jsonl` 占成目录：`appendFile` 当场 EISDIR —— 这是门禁里能造出来的「index 记不成」。
+	mkdirSync(join(dir, 'index.jsonl'), { recursive: true });
+	await assert.rejects(
+		() => memoryHistory.recordMemoryVersion(memDir, bytesOf(DOC_A), { reason: 'manual' }),
+		(error) => {
+			assert.equal(error.code, 'EISDIR', `⑫：期望 EISDIR，实际 ${error.code ?? error.message}`);
+			return true;
+		},
+		'⑫：index 记不成必须抛（静默失败 = 没人知道丢了一版）',
+	);
+	// 设计选的方向（`server/memory-history.ts` 文件头第 1 条）：宁可多一份**没人引用过**的内容文件，
+	// 也不让 index 指向一个不存在的版本。反过来写（index 先 + 吞内容写失败）这一条就会变成 0 份。
+	assert.equal(
+		contentFiles(agent).length,
+		1,
+		`⑫：内容文件该已经落盘（顺序是「先内容后 index」）：${JSON.stringify(contentFiles(agent))}`,
+	);
+	assert.deepEqual(
+		await memory.readMemoryDocVersions(agent, 50),
+		[],
+		'⑫：index 记不成时列表必须是空的 —— 绝不允许出现「index 里有行、磁盘上没这份内容」的悬空引用',
+	);
+	// 源码面：内容写（`flag: 'wx'`）必须排在 append index 之前。
+	// 光靠上面的行为断言拓不住「index 先 + 吞内容写失败」那一种（那种改法下 index 自己也失败、一样没行），
+	// 所以顺序还要在源码上钉一道；锚点找不到就报错 —— 锚点失效的断言比没有断言更坏。
+	const source = readFileSync(join(root, 'server/memory-history.ts'), 'utf8');
+	const start = source.indexOf('export async function recordMemoryVersion');
+	assert.ok(start >= 0, '⑫：找不到 recordMemoryVersion（锚点失效）');
+	const body = source.slice(start, source.indexOf('export interface MemoryRetentionLimits'));
+	const writeAt = body.indexOf("{ flag: 'wx' }");
+	const appendAt = body.indexOf('appendFile(indexFileIn(dir)');
+	assert.ok(writeAt >= 0 && appendAt >= 0, `⑫：两步的锚点失效（write=${writeAt} append=${appendAt}）`);
+	assert.ok(writeAt < appendAt, '⑫：源码里 index append 跑在内容写之前 —— 「先内容后 index」被调包了');
+	// 吞 EEXIST 只包得住内容写那一句；appendFile 不得被 try/catch 包住（否则就是静默丢史）。
+	const tail = body.slice(appendAt, body.indexOf('await pruneMemoryHistory'));
+	assert.doesNotMatch(tail, /try\s*{/, '⑫：append index 那一步被 try/catch 包起来了（静默丢史）');
+});
+
+/* ------------------ ⑬ fork 也遵守「先记账再落正文」 ------------------ */
+
+await ok('⑬ fork 先记账后落正文：history 建不出来 → 抛错且子卡不留 MEMORY.md', async () => {
+	const parent = 'agent-hist-fork-parent';
+	writeCard(parent);
+	await memory.writeMemoryDoc(parent, DOC_A);
+	// 卡住子卡的 `history/`：`forkAgent` 的候选名是 `agent-<slug(name)>`（没同名卡就不会加 `-2`），
+	// 先把那个路径占成一个**普通文件**（`mkdir` 撞非目录会抛）。父卡有 `MEMORY.md`，所以 fork 必进记账分支。
+	const candidate = 'agent-hist-fork-order';
+	mkdirSync(join(paths.AGENTS_DIR, candidate, 'memory'), { recursive: true });
+	writeFileSync(join(paths.AGENTS_DIR, candidate, 'memory', 'history'), '不是目录', 'utf8');
+	const before = new Set(readdirSync(paths.AGENTS_DIR));
+	let threw = null;
+	try {
+		await agentCards.forkAgent(parent, { domain: 'docs', name: 'hist-fork-order' });
+	} catch (error) {
+		threw = error;
+	}
+	assert.ok(threw, '⑬：`history/` 建不出来时 fork 必须抛错（不许静默留下「文件变了、史没记」的子卡）');
+	const created = readdirSync(paths.AGENTS_DIR).filter((name) => !before.has(name) && !name.startsWith('.'));
+	assert.equal(created.length, 0, `⑬：卡目录本来就建好了（夹具），不该再多出卡目录：${JSON.stringify(created)}`);
+	assert.equal(
+		existsSync(join(paths.AGENTS_DIR, candidate, 'memory', 'MEMORY.md')),
+		false,
+		'⑬：记账失败时继不许落下 MEMORY.md —— 「文件变了、史没记」是设计稿 §11.2 点名的没有红灯的错',
+	);
+	assert.equal(existsSync(join(paths.AGENTS_DIR, candidate, 'CARD.md')), false, '⑬：记账失败时也不该写 CARD.md（不制造一张没指纹的卡）');
+	assert.deepEqual(existsSync(indexFile(candidate)) ? readIndex(candidate) : [], [], '⑬：这一版根本没记成，index 里不该有它');
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);
@@ -437,7 +540,7 @@ await reportGate({
 	status: failures.length ? 'failed' : 'passed',
 	reason: failures.length
 		? `${failures.length} 项失败：${failures.join('；')}`
-		: `${passed} 项通过（版本树 append-only / 回滚逐字节 / 失败不记账 / fork-copy 与 clear 留痕 / 保留策略只删内容文件）`,
+		: `${passed} 项通过（版本树 append-only / 回滚逐字节 / 失败不记账 / fork-copy 与 clear 留痕 / 保留策略只删内容文件 / 先内容后 index 与 fork 先记账的顺序保护）`,
 	exitCode: failures.length ? 1 : 0,
 	details: { passed, failures },
 	human: { stdout: failures.length ? '' : `\n${passed} 项通过` },
