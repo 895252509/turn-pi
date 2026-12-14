@@ -74,9 +74,26 @@ merge-base 判不出（null）仍 skip；动手前的「已并入」复核（`co
 `skip(skipped-needs-credentials)`，但 reason 会写明待删的分支与 tip（远端 tip 查不到就写本地 tip），
 不留给人猜。
 
+**范围限制**：这条口径只对「能归属到任务」的树生效 —— 两条反查路径是
+「树 `taskId` → 任务状态」与「任务 `worktreeId` → 树」，**都查不到就仍
+`skip(unmerged)`**（conservative，不当作放弃）。所以 L1 事故那种「既无
+`planId` 也无 `taskId`」的树（如 `wt_59e5efda`）**不会**被这条口径自动收 ——
+别以为那两次事故留下的树现在会自动清掉；它们还是要靠 `--strict` 体检点名后人工处置。
+
+**风险与找回（唯一的不可逆风险）**：这条口径唯一的新风险是
+**任务被误取消**（cancel 点错 / 误判失败）→ 未并入 base 的产物被删，
+删完不可逆。找回办法：`tip` 落在三处 —— `close.cleanup.removed[].tip`、
+`E_PLAN_RESOURCES` 报文、reason 文本（`tip=<sha>`）。删 ref 不删对象，所以
+`git branch <branch> <tip>` 还救得回来（`git gc --prune=now` 之后才真没）；
+远端已 `push --delete` 的，要在服务端对象库还在时 `git fetch origin <tip>`
+拿回对象再重新 push。
+
 实现：`server/hub/plan-resources.ts` 的 `planCleanup()`（文案常量 `ABANDONED_REASON_LABEL`）；
-断言在 `scripts/check-hub-clean.mjs --selftest` 的「决策 a–d」（含变异证据：删状态判定 → a/b 红；
-把活任务也当已放弃 → c 红；拆掉复核豁免 → 动手层红）。
+断言在 `scripts/check-hub-clean.mjs --selftest` 的「决策 a–f」（a–d 同上；e/f 守
+「查不到归属 → 保守 skip」这条安全边界）。`--selftest` 的 `ok()` 收集失败而不是遇错即停，
+一条变异能暴露**全部**红点；变异实测（跑完全部 40 项再统一 exit 1）：
+`abandonedOf` 的 null 兑底改成 `'cancelled'` → e/f 红；活任务也当放弃 → done / 决策 c /
+远端 unmerged 三条红；删掉「查不到 → skip」守卫 → 五条红。
 
 ## 手工清理（close 报 E_PLAN_RESOURCES 时）
 

@@ -33,8 +33,10 @@
  * 「不同 workspaceId 的漂移树 → 完全不出现」，
  * 并用桩 + 注入依赖断言 hub-clean 的远端决策：tip 已合并 → delete、tip 未合并 → skip、
  * 本地 tracking ref 陈旧但远端已合并 → 仍 delete、无凭据 → skipped-needs-credentials。
- * 另有放弃口径四条（a–d）：cancelled / failed 任务名下未并入的树 / 分支 → remove（reason 带
- * 「放弃处理」与 tip）、活任务照旧 skip、已并入的任何状态 → 照旧 remove（docs/hub-clean.md）。
+ * 另有放弃口径六条（a–f）：cancelled / failed 任务名下未并入的树 / 分支 → remove（reason 带
+ * 「放弃处理」与 tip）、活任务照旧 skip、已并入的任何状态 → 照旧 remove、
+ * 查不到归属（t-ghost / 无归属树）保守 skip（docs/hub-clean.md）。
+ * selftest 的 ok() 收集失败而不是 fail-fast：跑完整套再统一 exit 1，变异证据才能覆盖全部用例。
  * 全程不碰真仓库、不联网、不调 API、不删树、不 push。
  */
 import assert from 'node:assert/strict';
@@ -341,17 +343,19 @@ function listWorktreeDirs(worktreeRoot) {
 /* ------------------------------------------------------------------ selftest */
 
 let passed = 0;
-function ok(name, fn) {
-	return Promise.resolve()
-		.then(fn)
-		.then(() => {
-			passed += 1;
-			console.log('ok  :', name);
-		})
-		.catch((error) => {
-			console.error('FAIL:', name);
-			throw error;
-		});
+const failures = [];
+// 收集失败而不是 fail-fast：一条变异要能把整套用例跑完，把所有红点一次暴完
+// （fail-fast 时一条变异只暴露第一个红点，后面的用例等于没验）。
+async function ok(name, fn) {
+	try {
+		await fn();
+		passed += 1;
+		console.log('ok  :', name);
+	} catch (error) {
+		failures.push(name);
+		console.error('FAIL:', name);
+		console.error('     ', error instanceof Error ? error.message : String(error));
+	}
 }
 
 async function makeFixture({ tasks = [], worktrees = [], workspaces = [], dirs = [], plans = [], sessions = [], archived = {} }) {
@@ -1192,6 +1196,54 @@ async function selftest() {
 		assert.ok(remote.reason.includes(BRANCH), `remote.reason 要点名分支：${remote.reason}`);
 	});
 
+	// 放弃口径的安全边界：整条口径靠「查得到归属」才敢删；查不到就当活任务（保守 skip）。
+	// 树能归属到本计划（P1.5+ 的树带 planId），但两条状态反查（树.taskId → 任务 / 任务.worktreeId → 树）
+	// 都落空 —— 这才是「查不到归属」的真实形态。
+	// 没有这两条，把 plan-resources.ts abandonedOf 的 null 兑底改成 'cancelled'（查不到=放弃）零红灯。
+	await ok('决策 e：树 taskId 指向任务表里不存在的任务（t-ghost）→ 查不到归属，必须 skip，不动手', async () => {
+		const plan = planCleanup({
+			resources: resourcesOf(
+				[tree({ taskId: 't-ghost', planId: 'p-aaaa0000-0001' })],
+				[task({ id: 't-other0001', status: 'cancelled', worktreeId: 'wt_other' })],
+			),
+			facts: factsOf({ merged: false, remoteMerged: false, tip: ABANDON_TIP }),
+		});
+		assert.equal(plan.items.filter((item) => item.plan === 'remove').length, 0, '查不到归属 ≠ 放弃，不该 remove');
+		const nonSession = plan.items.filter((item) => item.kind !== 'session');
+		assert.ok(nonSession.length > 0, '夹具至少要有 worktree / 本地 / 远端三条');
+		assert.ok(nonSession.every((item) => item.code === 'unmerged'), '未并入且无归属 → 应全记 unmerged');
+		let called = 0;
+		const report = await applyCleanup(plan, {
+			removeViaApi: async () => { called += 1; },
+			deleteLocalBranch: async () => { called += 1; },
+			deleteRemoteBranch: async () => { called += 1; },
+		});
+		assert.equal(called, 0, 't-ghost 树不许动手');
+		assert.deepEqual(summarize(report).changed, []);
+	});
+
+	await ok('决策 f：树既无 taskId、也没有任务 worktreeId 指向它 → 查不到归属，同 e 必须 skip', async () => {
+		const plan = planCleanup({
+			resources: resourcesOf(
+				[tree({ planId: 'p-aaaa0000-0001' })],
+				[task({ id: 't-other0002', status: 'cancelled', worktreeId: 'wt_other' })],
+			),
+			facts: factsOf({ merged: false, remoteMerged: false, tip: ABANDON_TIP }),
+		});
+		assert.equal(plan.items.filter((item) => item.plan === 'remove').length, 0, '无归属的树不是放弃，不该 remove');
+		const nonSession = plan.items.filter((item) => item.kind !== 'session');
+		assert.ok(nonSession.length > 0);
+		assert.ok(nonSession.every((item) => item.code === 'unmerged'));
+		let called = 0;
+		const report = await applyCleanup(plan, {
+			removeViaApi: async () => { called += 1; },
+			deleteLocalBranch: async () => { called += 1; },
+			deleteRemoteBranch: async () => { called += 1; },
+		});
+		assert.equal(called, 0, '无归属树不许动手');
+		assert.deepEqual(summarize(report).changed, []);
+	});
+
 	await ok('会话：三态（根有 / 已归档 / 不存在）与 done 任务不碰', async () => {
 		const tasks = [
 			task({ id: 't-cancel0001', status: 'cancelled', sessionId: SID }),
@@ -1264,6 +1316,12 @@ async function selftest() {
 		rmSync(fx.sandbox, { recursive: true, force: true });
 	});
 
+	if (failures.length > 0) {
+		console.error(
+			`\n[check-hub-clean --selftest] ${passed} 过 / ${failures.length} 失败（共 ${passed + failures.length} 项，全部跑完）：\n  - ${failures.join('\n  - ')}`,
+		);
+		return 1;
+	}
 	console.log(`\n[check-hub-clean --selftest] ${passed} 项全过`);
 	return 0;
 }
@@ -1272,8 +1330,15 @@ async function selftest() {
 
 async function main(argv) {
 	if (argv.includes('--selftest')) {
-		await selftest();
-		return { exitCode: 0, reason: `selftest 全过（${passed} 项）`, details: { mode: 'selftest', passed } };
+		const code = await selftest();
+		return {
+			exitCode: code,
+			reason:
+				code === 0
+					? `selftest 全过（${passed} 项）`
+					: `selftest 失败：${failures.length} / ${passed + failures.length} 项（${failures.join('；')}）`,
+			details: { mode: 'selftest', passed, failed: failures },
+		};
 	}
 	const options = { planId: null, workspaceId: null, runtimeDir: null, network: true, ignoreTasks: [], strict: false };
 	for (let i = 0; i < argv.length; i += 1) {
