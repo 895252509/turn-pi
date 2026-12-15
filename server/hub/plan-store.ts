@@ -962,7 +962,7 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 		);
 	}
 	// ② 事实层还开着就不能关：稿子还在路上，收口等于把它丢了。
-	// 「开着」= 没落地且不是已经停死的那种（问 fold 的 `outcome` / `debt`，不列状态字面量）：
+	// 「开着」= 没落地且不是已经停死的那种（问 fold 的 `final` / `isLive`，不列状态字面量）：
 	// 在跑 / 交棒中 / 等验收 / 收尾中 / 被打断（还要续跑）都算。
 	const openTasks = [...current.steps.flatMap((step) => step.taskIds)].flatMap((taskId) => {
 		const task = allTasks.find((item) => item.id === taskId);

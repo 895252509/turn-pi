@@ -12,8 +12,9 @@
  *     `waitingFor.since` = 开账时刻：`usage` / `patched` / `turn` 不刷新（A6–A7）；
  *     `resumed.lostMs` 只是审计值：不进 `facts`、不改任何一维投影，未知时 `null` 不是 0（A8–A9）；
  *  B. 磁盘上**没有 status 字段**：只追加（旧行字节不变）、重载后视图一致、非法迁移不落盘；
- *  C. 迁移（`migrate-hub-minimal-tasks.mjs`）：默认 dry-run、`--yes` 才写、幂等、
- *     备份到 `runtime/.migration-backup-<ts>/`、合成行 `by:'migrated'`、旧事件逐条翻译（§G.1）；
+ *  C. 迁移（`migrate-hub-minimal-tasks.mjs`）：默认 dry-run 与显式 `--dry-run`、`--yes` 才写、
+ *     幂等、备份到 `runtime/.migration-backup-<ts>/`、合成行 `by:'migrated'`、旧事件逐条翻译（§G.1）、
+ *     旧合法边 blocked/exhausted→closing 补合成 resumed、混合好坏任务失败停（不写半份、不建备份）；
  *  D. 消费方改窄：archive-guard / plan-hints / closing / accept / cascade / web 不再引用
  *     debt / exec / outcome 三元组与 waitingOn；
  *  E. 文档：`docs/known-issues.md` 的公开状态映射表与 fold 的值域一致；
@@ -350,6 +351,67 @@ await ok('A10 格式层：`lostMs` 收非负数与 null；坏值一律落成 nul
 	assert.equal(parsed.events.at(-1).lostMs, null, 'null 不能被读成 0');
 });
 
+await ok('A11 interrupted 标记的生命周期：reported / closed 后清掉（不再是「等续跑」）', () => {
+	// 重启恢复：session_lost → reported（worker 停机前把卷交了）→ 不该再显示「等续跑」。
+	const reported = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }),
+		ev('session_lost', { ref: 'process-restart' }, 1_200),
+		ev('reported', REPORTED, 1_300),
+	]);
+	assert.equal(reported.status, 'reported');
+	assert.equal(reported.interrupted, false, 'reported 后 interrupted 必须清（否则 hints/canCancel 全错）');
+	// session_lost → closed(cancelled)：终态也不该挂着 interrupted。
+	const cancelled = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }),
+		ev('session_lost', { ref: 'process-restart' }, 1_200),
+		ev('closed', { outcome: 'cancelled' }, 1_300),
+	]);
+	assert.equal(cancelled.status, 'cancelled');
+	assert.equal(cancelled.interrupted, false, 'closed 后 interrupted 必须清');
+	// 对照：只有停在 waiting 且 interrupted 时才是 true。
+	const stuck = fold.foldTask([base, ev('started', { sessionId: 's-1' }), ev('session_lost', { ref: 'process-restart' }, 1_200)]);
+	assert.equal(stuck.interrupted, true, '停在 waiting+interrupted 时标记要在');
+});
+
+await ok('A12 收尾流水线在跑时拒收 reported（不造「待验收 + 收尾中」的矛盾现场）', async () => {
+	// reported → closing → reported：旧基线会接受且 closing 残留；新 fold 必须拒。
+	const error = await rejectionCode(
+		() => fold.foldTask([base, ...SEQUENCES.reported, ev('closing', {}, 1_300), ev('reported', REPORTED, 1_400)]),
+		'E_EVENT_ORDER',
+	);
+	assert.match(String(error.message), /收尾流水线在跑时不能再交卷/, `报错要说清原因：${error.message}`);
+	// 对照：终态后的迟到交卷不受影响（closed 已把标记清掉）。
+	fold.foldTask([base, ...SEQUENCES.reported, ev('closing', {}, 1_300), ev('closed', { outcome: 'done' }, 1_400), ev('reported', REPORTED, 1_500)]);
+});
+
+await ok('A13 waitingFor.reason 不写进 error：暂停不是报错，也不覆盖原有 error', () => {
+	// 暂停（reason=主脑暂停）：error 必须是 null——UI 不该把暂停显成红字报错。
+	const paused = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }),
+		ev('waiting', { waitingFor: { by: 'main', action: 'send', reason: '主脑暂停' } }, 1_200),
+	]);
+	assert.equal(paused.error, null, '暂停原因不是 error');
+	// 原有 error 不被覆盖（error 只由显式补丁写）。
+	const withError = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }),
+		ev('patched', { fields: { error: '原错误' } }, 1_200),
+		ev('waiting', { waitingFor: { by: 'main', action: 'send', reason: '主脑暂停' } }, 1_300),
+	]);
+	assert.equal(withError.error, '原错误', 'waiting 不许覆盖已有 error');
+	// legacy-exhausted 同理：reason 进 waitingFor，不进 error。
+	const exhausted = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }),
+		ev('waiting', { waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } }, 1_200),
+	]);
+	assert.equal(exhausted.error, null);
+	assert.equal(exhausted.waitingFor.reason, 'legacy-exhausted');
+});
+
 /* ------------------------------ B. store 只追加 ------------------------------ */
 
 const fileOf = (id) => join(tasksDir, `${id}.jsonl`);
@@ -484,6 +546,19 @@ await ok('C1 迁移默认 dry-run：一行都不写、备份目录都不建', ()
 	assert.equal(readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-')).length, 0, 'dry-run 不建备份目录');
 });
 
+await ok('C1b 显式 --dry-run：与默认 dry-run 同义（不写、不建备份）', () => {
+	const result = runMigrate(['--dry-run']);
+	assert.equal(result.code, 0, result.out);
+	assert.match(result.out, /需要迁移 1/, result.out);
+	assert.match(result.out, /dry-run/, result.out);
+	assert.equal(
+		readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8').trim(),
+		legacyEvents.map((event) => JSON.stringify(event)).join('\n'),
+		'--dry-run 一个字都不许改',
+	);
+	assert.equal(readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-')).length, 0, '--dry-run 不建备份目录');
+});
+
 await ok('C2 --yes 才写：备份到 .migration-backup-<ts> + 逐条翻译（§G.1）+ 合成行 by:migrated', () => {
 	const result = runMigrate(['--yes']);
 	assert.equal(result.code, 0, result.out);
@@ -542,6 +617,67 @@ await ok('C3 迁移幂等：再跑一次 0 改动', () => {
 	assert.match(result.out, /需要迁移 0/, result.out);
 	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8'), before1, '幂等：内容不变');
 	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8'), before2, '幂等：内容不变');
+});
+
+await ok('C4 旧合法边 blocked/exhausted → closing → closed(done)：补合成 resumed 后能翻', () => {
+	// 旧 fold ALLOWED.blocked/exhausted 含 closing（9753478 task-fold.ts:470-471）；
+	// 翻成 waiting 后新 fold 的 waiting 不认 closing——翻译器必须在 closing 前补 resumed。
+	const at = 1_700_000_000_000;
+	const mk = (id, middle) => [
+		{ kind: 'created', at, by: 'system', id, goal: '旧合法边', agent: 'agent-dev', parentSessionId: 'web-main' },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: 's-old' },
+		...middle,
+		{ kind: 'closing', at: at + 3, by: 'system' },
+		{ kind: 'closed', at: at + 4, by: 'system', outcome: 'done' },
+	];
+	writeFileSync(join(legacyTasks, 't-legacy-0003.jsonl'), `${mk('t-legacy-0003', [
+		{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'user', reason: '等决定' },
+	]).map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	writeFileSync(join(legacyTasks, 't-legacy-0004.jsonl'), `${mk('t-legacy-0004', [
+		{ kind: 'budget_exhausted', at: at + 2, by: 'system' },
+	]).map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+
+	const dry = runMigrate(['--dry-run']);
+	assert.equal(dry.code, 0, dry.out);
+	assert.match(dry.out, /需要迁移 2/, dry.out);
+	assert.match(dry.out, /补合成 resumed/, dry.out);
+
+	const wrote = runMigrate(['--yes']);
+	assert.equal(wrote.code, 0, wrote.out);
+	for (const id of ['t-legacy-0003', 't-legacy-0004']) {
+		const parsed = format.parseTaskEvents(readFileSync(join(legacyTasks, `${id}.jsonl`), 'utf8'));
+		assert.ok(parsed, `${id} 迁移产物要能被 format 解析`);
+		const view = fold.foldTask(parsed.events, { lines: parsed.lines });
+		assert.equal(view.status, 'done', `${id}：blocked/exhausted → closing → closed(done) 要翻得出来`);
+		const kinds = parsed.events.map((event) => event.kind);
+		assert.deepEqual(kinds, ['created', 'started', 'waiting', 'resumed', 'closing', 'closed'], `${id} 的序列：${kinds.join(',')}`);
+		const resume = parsed.events.find((event) => event.kind === 'resumed');
+		assert.equal(resume.ref, 'migrated-resume-for-closing', `${id}：补的 resumed 要标明是合成的`);
+		assert.equal(resume.by, 'migrated', `${id}：合成事件标 by:migrated`);
+	}
+	for (const id of ['t-legacy-0003', 't-legacy-0004']) rmSync(fileOf(id), { force: true });
+});
+
+await ok('C5 混合好坏任务 --yes：失败停——好任务不写、备份目录不建', () => {
+	const at = 1_700_000_000_000;
+	// 坏的：reported 出现在 started 之前（翻不成合法序列）。
+	writeFileSync(join(legacyTasks, 't-legacy-0005.jsonl'), `${[
+		{ kind: 'created', at, by: 'system', id: 't-legacy-0005', goal: '坏的', agent: 'agent-dev', parentSessionId: 'web-main' },
+		{ kind: 'reported', at: at + 1, by: 'worker', outcome: 'done', did: 'x' },
+		{ kind: 'started', at: at + 2, by: 'system', sessionId: 's-old' },
+	].map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	// 好的：froze → waiting（能翻）。
+	const goodBefore = readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8');
+	const backupsBefore = readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-')).length;
+
+	const result = runMigrate(['--yes']);
+	assert.equal(result.code, 1, `混合失败必须 exit 1：${result.out}`);
+	assert.match(result.out, /整批没有写盘/, result.out);
+	assert.match(result.out, /t-legacy-0005/, `报错要点名坏任务：${result.out}`);
+	// 「不写半份」的判据：备份目录数没涨、（若已迁移过的）任务内容没变。
+	assert.equal(readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-')).length, backupsBefore, '失败时不建备份目录');
+	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8'), goodBefore, '失败时好任务也不许被写');
+	rmSync(fileOf('t-legacy-0005'), { force: true });
 });
 
 /* ------------------------------ D. 消费方改窄 ------------------------------ */

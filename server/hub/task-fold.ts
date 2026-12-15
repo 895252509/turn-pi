@@ -359,6 +359,10 @@ export interface EventContext {
 export function eventAllowed(situation: TaskSituation, kind: TaskEventKind, outcome?: string, ctx: EventContext = {}): boolean {
 	if (FACT_EVENT_KINDS.includes(kind)) return true;
 	if (!allowedEvents(situation).includes(kind)) return false;
+	// 收尾流水线在跑（closing=true，公开状态 running）时不收 `reported`：
+	// 交卷只能发生在验收之前；收尾中再交卷会造出「待验收 + 收尾中」的矛盾现场（旧 fold 的
+	// ALLOWED.closing 也不含 reported）。终态后的迟到交卷不受影响（closed 已把标记清掉）。
+	if (kind === 'reported' && ctx.closing === true) return false;
 	if (kind === 'closed') {
 		const final = outcome as TaskFinal;
 		if (!CLOSED_ALLOWED[situation].includes(final)) return false;
@@ -644,7 +648,9 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 				since: event.at,
 			};
 			draft.interrupted = false;
-			if (event.waitingFor.reason) draft.error = clip(event.waitingFor.reason, 500);
+			// P1：`waitingFor.reason` 是「在等什么」（暂停原因 / legacy-exhausted 等），**不是** `error`：
+			// 写进 error 会让暂停在 UI 里显成红字报错、还会覆盖原有 error。
+			// 真要把等待原因记成错误的调用方（如 closing.ts 的 blocked）显式传 patch.error。
 			break;
 		}
 		case 'reported': {
@@ -668,6 +674,9 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 			}
 			happen('reported');
 			draft.waitingFor = null;
+			// 交卷了就不是「被打断」：interrupted 标记在这清（否则 plan-hints 会把它归回
+			// interrupted 分组、canCancelTask 会被错误地置灰）。
+			draft.interrupted = false;
 			draft.error = event.ref === 'process-restart' ? draft.error : null;
 			break;
 		}
@@ -691,8 +700,10 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 			break;
 		}
 		case 'closed': {
-			// 落地即终态：收尾标记一并清掉（流水线结束了，标记不该继续挂着）。
+			// 落地即终态：收尾标记一并清掉（流水线结束了，标记不该继续挂着）；
+			// interrupted 同理（session_lost → reported → closed(cancelled) 后不该再显示「等续跑」）。
 			draft.closing = false;
+			draft.interrupted = false;
 			happen(event.outcome);
 			draft.endedAt = event.at;
 			draft.waitingFor = null;
@@ -865,6 +876,13 @@ export function foldTask(events: readonly TaskEvent[], options: FoldOptions = {}
 					'E_EVENT_ORDER',
 					`任务事件顺序不认识（第 ${line} 行）：closed(done) 前没有收尾标记；` +
 						`done 只能从「验收通过、收尾流水线在跑」来（先写一条 closing 事件）。修正日志或补一条正确的事件，不要硬写。`,
+				);
+			}
+			if (event.kind === 'reported' && draft.closing === true) {
+				throw hubError(
+					'E_EVENT_ORDER',
+					`任务事件顺序不认识（第 ${line} 行）：收尾流水线在跑时不能再交卷；` +
+						`reported 只能发生在验收之前（收尾中要改口径就走验收打回，不是补交）。修正日志或补一条正确的事件，不要硬写。`,
 				);
 			}
 			const allowed = allowedEvents(situation).join(' / ');

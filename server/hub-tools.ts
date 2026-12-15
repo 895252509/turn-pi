@@ -13,7 +13,7 @@ import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
 import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, orphanNote, orphanOf, pauseTask, reportTask, resolveSpawnBinding, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
-import type { PauseResult, SpawnResult } from './hub/spawn.ts';
+import type { PauseReceipt, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { deps } from './hub/contracts.ts';
 import { MEMORY_INTEGRATION_CALLER_SESSION } from './hub/memory-integration.ts';
@@ -725,7 +725,7 @@ function text(value: string) {
  * `hub_pause` 的结构化回执（P1 新语义）：任务转成 `waiting{by:'main', action:'send'}`。
  * 中文句子照旧放在前面给人读，这一行单独成行、以 `{` 开头。
  */
-function renderPauseReceipt(result: PauseResult): string {
+function renderPauseReceipt(result: PauseReceipt): string {
 	return JSON.stringify({
 		taskId: result.taskId,
 		status: result.status,

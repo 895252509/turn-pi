@@ -70,7 +70,11 @@ export interface SpawnFacts {
 	tasks: readonly Task[];
 	parentSessionId: string;
 	agent: string;
-	/** 目标卡自己的 maxActive：**只用于 `maxActive = 0 = 不可激活`**。 */
+	/**
+	 * 目标卡自己的 maxActive：**只用于 `maxActive = 0 = 不可激活`**。
+	 * 阶段归属（P1 复审第 7 条）：删 CARD 的 `maxActive` 字段与这条旁路归 §D.1
+	 * （卡片字段增删那一单）——P1 不碰卡层，这里保留旧字段读取。
+	 */
 	agentMaxActive: number;
 	depth: number;
 	/** 这个任务只会排队、不起会话：不占全局并发额度。 */
@@ -1011,10 +1015,12 @@ export interface PauseInput {
 
 /**
  * `hub_pause` 的回执（P1 新语义，spec §A.4 / §B#5）：暂停 = 立即 abort 当前轮并转
- * `waiting{by:'main', action:'send'}`。旧的三态回执（`PauseStatus` / `PauseResult` /
- * `settlePause` / 120s 超时 / turn-boundary）已随暂停计时模型一起删除。
+ * `waiting{by:'main', action:'send'}`。旧的三态回执（`PauseStatus` / 旧 `PauseResult` /
+ * `settlePause` / 120s 超时 / turn-boundary）已随暂停计时模型一起删除——这里不是它们的
+ * 复活：名字按 §B#5 的「新回执可改名」叫 `PauseReceipt`，形状只有
+ * `{taskId, status:'waiting', waitingFor}`（P2 加工具层职责时再补 `cascade?`）。
  */
-export interface PauseResult {
+export interface PauseReceipt {
 	taskId: string;
 	status: 'waiting';
 	waitingFor: TaskWaitingFor;
@@ -1058,9 +1064,12 @@ export function resumeBrief(task: Task, now = Date.now()): string {
  *
  * 只接受 running；已经是「等主脑 send」的 waiting 幂等返回；queued 还没起会话
  * （没东西可停）→ E_PAUSE_STATE，让主脑改用 hub_cancel。其它状态同样是 E_PAUSE_STATE。
- * 暂停级联（后代一起转 waiting）是 P2 的工具层职责，这里只做单任务。
+ *
+ * 阶段归属（P1 复审第 7 条）：**暂停级联**（spec §A.4：根任务暂停时把 running/queued
+ * 后代 abort 并转 waiting，ref 记 pausedBy）归 P2——§J 的 P1 验收行只列「删暂停字段 /
+ * PER_CARD_CAP / HUB_LIMITS 收敛」，级联跟 hub_pause 工具重构（§B#5）同一单落地。
  */
-export async function pauseTask(input: PauseInput, caller: { sessionId: string }): Promise<PauseResult> {
+export async function pauseTask(input: PauseInput, caller: { sessionId: string }): Promise<PauseReceipt> {
 	const { registry } = deps();
 	const task = await getTask(input.task);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);

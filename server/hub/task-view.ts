@@ -5,7 +5,8 @@
  * 事件；谁需要谁 import spawn 就会成环。视图是纯派生，放这里两边都能用。
  *
  * P1 最小核心：视图跟着 fold 的新模型走——公开 7 状态 + `waitingFor` + `closing` / `interrupted`
- * 内部标记；旧的 debt / exec / final / budget / paused* / waitingOn 字段全部删除。
+ * 内部标记 + `final`（落地结果）；旧的 debt / exec / outcome 判定语义 / budget / paused* /
+ * waitingOn 字段全部删除（`outcome` 只剩「worker 交卷自述」这一栏，`final` 是 fold 现算的落地）。
  */
 import { deps } from './contracts.ts';
 // 计时口径从纯函数模块取：不反向 import task-store 的运行期符号（那会成环）。

@@ -10,8 +10,8 @@
  *  2. **合法性由 fold 判**：追加前先把「现有事件 + 这一条」丢给 `foldTask`；它抛 `E_EVENT_ORDER`
  *     就说明这个情形下不认识这条事件——不落盘。系统里没有第二张状态机白名单。
  *  3. **写侧只认意图**：`transition(id, 'running')` 这类调用把「想让它变成什么」翻译成具体事件
- *     （`paused → thawed` / `waiting → answered` / `interrupted → resumed` …），翻译表就在本文件，
- *     且只翻译、不判断合法性（判合法是 fold 的事）。
+ *     （`waiting → resumed` / `running → waiting` / `waiting → reported` …，11 事件那张表），
+ *     翻译表就在本文件，且只翻译、不判断合法性（判合法是 fold 的事）。
  *
  * 旧格式（`tasks/<id>.json`）由 `scripts/migrate-hub-tasks.mjs` 迁移，本层**只认 `.jsonl`**
  * （看到 `.json` 就吵一声并跳过：不猜、不兜底）。

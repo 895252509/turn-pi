@@ -17,6 +17,10 @@
  *
  * 这里只做纯计算，不读盘、不碰 deps：读任务 JSON 的地方把 `task` 传进来，读会话的地方把
  * `chat.stats()` 传进来，同一份数字只在这一个函数里被解释一次。
+ *
+ * 阶段归属（P1 复审第 7 条）：spec §A.4 的 **`PI_HUB_WARN_TOKENS` 软提醒**（累计用量达阀时
+ * 往父会话收件箱写一条 system 提醒，去重键 msg-warn-tokens-<taskId>）归 P2：它要读写
+ * 收件箱（碰 deps / IO），与本文件「纯计算、不读盘」的纪律相反；P1 只保留统计口径不动。
  */
 import type { Task } from './task-store.ts';
 
