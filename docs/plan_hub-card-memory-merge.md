@@ -2,7 +2,7 @@
 
 > 2026-12-09。**未实施** —— 设计稿，`server/` 下一行代码都还没动。
 >
-> 姊妹篇：[`2026-12-09-fork-merge-teardown-design.md`](2026-12-09-fork-merge-teardown-design.md)
+> 姊妹篇：[`plan_hub-card-teardown.md`](plan_hub-card-teardown.md)
 > （临时卡收尾 + 有条件删除）。**两篇可以独立上线**：那一篇修的是既有 bug（三条记忆泄漏），
 > 这一篇是新能力，不依赖它。
 

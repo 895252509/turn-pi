@@ -5,7 +5,7 @@
  * 状态推导一行都不写：`status` / `debt` / `exec` / `outcome` / 冻结 / 用量 / 收尾游标
  * 全部由 `task-fold.ts` 现算。所以「记录值≠派生值，以派生为准」在本层不存在——没有记录值。
  *
- * 三条硬约束（`docs/hub-task-storage.md`）：
+ * 三条硬约束（`docs/known-issues.md（原 docs/hub-task-storage.md）`）：
  *  1. **只追加**：一行一条 JSON，`open('a') → write → fsync → close`；不「读整份 → 改 → 写回」。
  *  2. **合法性由 fold 判**：追加前先把「现有事件 + 这一条」丢给 `foldTask`；它抛 `E_EVENT_ORDER`
  *     就说明这个情形下不认识这条事件——不落盘。系统里没有第二张状态机白名单。

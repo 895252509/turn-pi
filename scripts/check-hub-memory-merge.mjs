@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 回归检查：卡记忆的 fork 复制 + 来源指纹 + 收尾差分过滤
- * （`docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` §3.1 / §3.2）。
+ * （`docs/plan_hub-card-memory-merge.md` §3.1 / §3.2）。
  *
  *   node scripts/check-hub-memory-merge.mjs
  *

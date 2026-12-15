@@ -7,7 +7,7 @@
  * 只影响那一张卡；多张卡要共用一份文案就写成共享段（`server/shared-sections.ts`
  * 启动时注册进同一张表），而不是把同一段文本复制到每张卡。
  *
- * 为什么每段都必须是**纯常量**（docs/agent-spec.md §3.2）：pi 每轮都会把这个段和
+ * 为什么每段都必须是**纯常量**（docs/known-issues.md（原 docs/agent-spec.md） §3.2）：pi 每轮都会把这个段和
  * transcript 里的当前段对比，变了就重投影整份 leading system message
  * （`supportsMidConvoSystemMessages` 默认 false），前缀缓存从 token 0 起全失效。
  * 所以段里不许出现会话 id、时间、当前分支、worktree 状态 —— 那些要么属于 worktree 段
@@ -29,13 +29,11 @@ import { DOCS_DIR, PI_DOCS_DIR, REPO_ROOT } from './paths.ts';
  */
 export const DOCS_SECTION = [
 	`This agent runs inside Turn Pi — a self-hosted web workbench for the Pi coding agent. Product docs live in ${DOCS_DIR} (that directory is the source of truth; this list is the map):`,
-	'- agent-templates.md — CARD 模板：能力字段、fork / 合并、预览约定',
-	'- agent-spec.md — 装载契约：CARD → spec 的字段表、提示词段机制、缓存规则',
-	'- workspace-and-worktree.md — 工作区、隔离 worktree、会话 cwd 的绑定',
-	'- skills-integration.md — 技能库与 SKILL.md 的投递（正文不注入，靠 read）',
-	'- mcp.md / web-search.md / credential-manager.md / turn-file-cards.md',
-	'- git-panel.md / diff-view.md / input-triggers.md / app-shell.md / hub.md',
-	'- superpowers/specs/ — 已批准的设计基线（按日期命名）',
+	'- README.md — 最小索引：剩余文档 + 旧文档 → 新位置映射',
+	'- roadmap.md — 路线图：阶段、顺序、阻塞关系（含已完成设计归档）',
+	'- known-issues.md — 已知问题清单、门禁对齐表、契约/坑/决策归档（下次开工先看）',
+	'- plan_*.md — 尚未完成/未着手的计划与设计稿（按主题命名）',
+	'- assets/ · brand/ — 架构图 / 截图 / 品牌素材',
 	'',
 	`Server code is server/*.ts (entry: server/index.ts); the web UI is web/src/. Regression checks are ${join(REPO_ROOT, 'scripts')}/check-*.mjs, run via npm run check:* — they are the CI, not optional extras.`,
 	PI_DOCS_DIR && existsSync(PI_DOCS_DIR)

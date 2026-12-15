@@ -7,7 +7,7 @@
  *   node scripts/check-hub-clean.mjs --selftest
  *
  * 只读：不写盘、不改注册表；远端用 `git ls-remote`（`--no-network` 时改看本地 ref 并标 `unknown`）。
- * 判据（详见 docs/hub-clean.md）：
+ * 判据（详见 docs/known-issues.md（原 docs/hub-clean.md））：
  *   1. 该计划名下没有 `state !== 'removed'` 的 worktree；
  *   2. 对应本地 / 远端分支不存在（远端以 ls-remote 为准；查不到 → `unknown`，点名但不算失败）；
  *   3. 注册表与磁盘一致：没有幽灵条目，也没有未登记的目录；
@@ -35,7 +35,7 @@
  * 本地 tracking ref 陈旧但远端已合并 → 仍 delete、无凭据 → skipped-needs-credentials。
  * 另有放弃口径六条（a–f）：cancelled / failed 任务名下未并入的树 / 分支 → remove（reason 带
  * 「放弃处理」与 tip）、活任务照旧 skip、已并入的任何状态 → 照旧 remove、
- * 查不到归属（t-ghost / 无归属树）保守 skip（docs/hub-clean.md）。
+ * 查不到归属（t-ghost / 无归属树）保守 skip（docs/known-issues.md（原 docs/hub-clean.md））。
  * selftest 的 ok() 收集失败而不是 fail-fast：跑完整套再统一 exit 1，变异证据才能覆盖全部用例。
  * 全程不碰真仓库、不联网、不调 API、不删树、不 push。
  */
@@ -1081,7 +1081,7 @@ async function selftest() {
 		assert.ok(report.results.filter((item) => item.status === 'skipped').length >= 2);
 	});
 
-	/* ---- 放弃口径（docs/hub-clean.md「已取消 / 失败任务的产物」）：状态 ∈ {cancelled, failed} 的未并入产物也删 ---- */
+	/* ---- 放弃口径（docs/known-issues.md（原 docs/hub-clean.md）「已取消 / 失败任务的产物」）：状态 ∈ {cancelled, failed} 的未并入产物也删 ---- */
 
 	const ABANDON_TIP = 'e4dede69cccc0000111122223333444455556666';
 

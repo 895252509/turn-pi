@@ -56,7 +56,7 @@ export interface ToolSpec extends ToolMeta {
  *
  * 为什么必须：`promptGuidelines` 被平铺进 `<rules>`，没有分组标题也没有工具名前缀
  * （pi 的 `buildRules` 只做 `- ${rule}`），唯一的归属线索是"相邻"。pi 自己的文档
- * （docs/extensions.md:1590）要求每条规则点名工具，否则模型分不清"this tool"指谁。
+ * （Pi 扩展文档（上游，不在本仓））要求每条规则点名工具，否则模型分不清"this tool"指谁。
  * 这条归一化是兜底：写法上忘了点名也会被补上 `<name>: `，而不是静默留下歧义。
  *
  * 幂等：已经含工具名的原样返回，所以可以在多个入口重复调用。

@@ -2,7 +2,7 @@
 
 > 状态：**P0 已实现**（`node_modules` 符号链接 + 本地 ignore + 记录/自愈/删除 + 安装拦截）。
 > P1/P2（独立安装、只读挂载、多生态）见 §6，未实现。
-> 关联：`docs/workspace-and-worktree.md`（worktree 生命周期）、`server/worktrees.ts`、`server/workspaces.ts`。
+> 关联：`docs/plan_workspace-worktree.md`（worktree 生命周期）、`server/worktrees.ts`、`server/workspaces.ts`。
 
 **结论**：`git worktree add` 不复制被 ignore 的依赖目录，所以新 worktree 里没有 `node_modules`。
 P0 选择「**符号链接到主工作区**」：零成本、`npm ci` 删目录后能自动复活，代价是**可写共享**

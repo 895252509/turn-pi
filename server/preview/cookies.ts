@@ -8,7 +8,7 @@
  * 页面自己用 `document.cookie` 写的 cookie 从不经过 server —— 罐里不会有它，前缀也对不上。
  * 那两条路会把「容器页面自己存登录态」整条断掉，而那是第二步（URL 代理）的立身之本。
  * 代价：同 host 上**其它应用**的 cookie 仍会被转发过去。这是有意的取舍，
- * 记在 `docs/superpowers/plans/2026-12-08-url-proxy-phase2.md` 的偏差里。
+ * 记在 `docs/roadmap.md（已完成设计与实施计划归档）` 的偏差里。
  */
 
 import { COOKIE_NAME } from '../auth.ts';

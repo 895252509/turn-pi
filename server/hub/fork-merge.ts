@@ -1,6 +1,6 @@
 /**
  * 临时卡记忆的**去向**：把卡自己 journal 里的条目搬到父卡（设计稿
- * `docs/superpowers/specs/2026-12-09-fork-merge-teardown-design.md` §0.1 / §4.1 的 `moveCardMemory`）。
+ * `docs/plan_hub-card-teardown.md` §0.1 / §4.1 的 `moveCardMemory`）。
  *
  * 合并的本质是**卡内记账的搬运**，跟「哪一单」没有因果关系：那条经验早就躺在卡自己的
  * `memory/journal.jsonl` 里（`closing.ts` 的 `memoryStep` 写 done、`spawn.ts` 的结算写

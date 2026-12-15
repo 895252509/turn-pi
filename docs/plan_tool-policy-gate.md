@@ -1,7 +1,7 @@
 # 工具调用拦截策略（配置页 + 规则引擎）设计稿
 
 > 状态：**设计稿，未拍板、未实施**（2026-12-08）。
-> 灵感来源：worktree 收尸讨论稿 §2 的运行时闸门（`docs/superpowers/specs/2026-12-08-worktree-cleanup-discussion.md`）。
+> 灵感来源：worktree 收尸讨论稿 §2 的运行时闸门（`docs/plan_workspace-worktree.md（§11）`）。
 > 那份里闸门规则是硬编码在 `server/engine/gates.ts` 的两条；本文讨论把它变成**用户在页面上配的规则**。
 
 ---
@@ -21,7 +21,7 @@ ReDoS、死规则），见 §3。
 
 | 判断 | 说明 |
 |---|---|
-| 机制 | ✅ `tool_call` 能拦、能改参数（文档 `extensions.md:969`） |
+| 机制 | ✅ `tool_call` 能拦、能改参数（文档 `Pi 扩展文档（上游，不在本仓）`） |
 | 落点 | ✅ 已有 `pi.on('tool_call', ...)` 注入点 |
 | 磁盘扩展文件 | ❌ 走不通（SDK 会话不自动发现），但不需要它 |
 | 配置页 | ✅ 成本很低，`JobSettings.tsx` 是现成模板 |
@@ -33,7 +33,7 @@ ReDoS、死规则），见 §3。
 
 ### 1.1 pi 的 `tool_call` 能力
 
-`docs/extensions.md` §Tool Events：
+`Pi 扩展文档（上游，不在本仓）` §Tool Events：
 
 - **能拦**：返回 `{ block: true, reason?, terminate? }`；`reason` 作为工具结果回到模型 ——
   **这是唯一能"教模型正确做法"的通道**，也是本方案的主要价值来源。
@@ -49,7 +49,7 @@ ReDoS、死规则），见 §3。
 
 ```ts
 // server/session-config.ts:91 注释原文
-// codemode 是 CLI 的内置扩展，SDK 会话不会自动带上（docs/sdk.md:116），得自己注册。
+// codemode 是 CLI 的内置扩展，SDK 会话不会自动带上（Pi SDK 文档（上游，不在本仓）），得自己注册。
 extensionFactories: [...(options.extraFactories ?? []), createCodemodeExtension({ mode: 'on' }), ...]
 ```
 

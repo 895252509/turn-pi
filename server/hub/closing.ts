@@ -11,7 +11,7 @@
  *   needs-worker    → 委托一个子任务（同一个 worktree），挂 `waitingOn: worker`，交卷后重跑
  *
  * 为什么不是状态钩子：merge、删 worktree 都有副作用，必须能重试、能续跑；
- * 钩子失败一次就会把任务卡在半个终态（见 hub-decisions.md §3.3）。
+ * 钩子失败一次就会把任务卡在半个终态（见 docs/known-issues.md（原 docs/hub-decisions.md） §3.3）。
  *
  * 为什么不是通用插件框架：步骤表是固定数组。要的只是「同一流程装不同步骤」，
  * 不是「步骤可以来自任何地方」。
@@ -201,7 +201,7 @@ type Probe = { abs: string } | { state: string };
 /**
  * `stat` 失败的两种性质：ENOENT 是真的没有（缺席）；其它（EACCES / ENOTDIR / ELOOP…）是**读不了**。
  *
- * 清单 #16：以前 `catch { return { state: '不存在' } }` 把两者合成一句——与 `docs/gate.md:27` 的规矩 2
+ * 清单 #16：以前 `catch { return { state: '不存在' } }` 把两者合成一句——与 `docs/known-issues.md（原 docs/gate.md）:27` 的规矩 2
  * （「探到了但不能读仍算 failed」）相反；报文里四个字「文件不存在」还让主脑花了一整轮去猜是哪个根错了。
  * 只认 ENOENT 为缺席，其它如实报「读不了（errno）」。
  */

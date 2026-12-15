@@ -20,7 +20,7 @@
  * scrollHeight、横向溢出容器清单、画到视口外的元素清单。env() 读不到就直判失败
  * —— 上一轮就是因为在 env=0 的环境里「通过」而被假绿。
  *
- * 「纵向滚动条占位」为什么分两条上下文（K26，机制见 docs/hub-known-issues.md）：
+ * 「纵向滚动条占位」为什么分两条上下文（K26，机制见 docs/known-issues.md）：
  *   ① chromium headless 默认带 `--hide-scrollbars`，经典滚动条在渲染层就被藏了，
  *      探针盒子量出来是 0px；
  *   ② `isMobile: true` 会强制 overlay 滚动条，`offsetWidth - clientWidth` 恒为 0。

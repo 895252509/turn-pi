@@ -127,5 +127,5 @@ comm -12 <(git diff --name-only "$MB"..origin/public/main | sort) \
 
 ## 与其他文档的分工
 
-- 派活模板（goal 骨架、并行判据、经济性结论）见 `docs/hub-workflow-playbook.md`；其中的档位与流转以本文件为准。
+- 派活模板（goal 骨架、并行判据、经济性结论）见 `docs/known-issues.md（原 docs/hub-workflow-playbook.md）`；其中的档位与流转以本文件为准。
 - 两者不重复：goal 骨架是**派活前**给执行者的输入，本文件的五段/四段模板是**交卷 / 审核后**要贴出来的产出。

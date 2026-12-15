@@ -164,7 +164,7 @@ export class Session {
 	private memoryInjected = false;
 	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
 	private pendingHubContext?: string;
-	/** hub_ask 之后本轮的工具闸门：true = 后续工具调用一律拒绝（见 docs/hub-decisions.md §9）。 */
+	/** hub_ask 之后本轮的工具闸门：true = 后续工具调用一律拒绝（见 docs/known-issues.md（原 docs/hub-decisions.md） §9）。 */
 	private awaitingDecision = false;
 	private disposed = false;
 	/** 叫醒节流与积压补醒；计时器状态跟着 bridge 走。 */
@@ -836,7 +836,7 @@ export class Session {
 		this.session = assembled.session;
 		registerLiveCwd(this.sessionId, this.cwd);
 
-		// MCP 扩展在 session_start 上连服务器，SDK 不会自动 bind（docs/sdk.md:116）。
+		// MCP 扩展在 session_start 上连服务器，SDK 不会自动 bind（Pi SDK 文档（上游，不在本仓））。
 		// onError 不能省：reload() 只在 hasBindings 为真时重发 session_start，
 		// 否则改了 mcp.json 对已经在跑的会话永远不生效（agent-session.js:3040）。
 		await this.session.bindExtensions({

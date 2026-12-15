@@ -1,7 +1,7 @@
 /**
  * 记忆整合（S3c）：scheduler job + 攒批门槛 + 父卡空闲（**唯一的并发判据**）+ `done/` 清理。
  *
- * 设计稿：`docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` §5 / §5.4 / §6 / §7。
+ * 设计稿：`docs/plan_hub-card-memory-merge.md` §5 / §5.4 / §6 / §7。
  * 前置（都在 base 里）：S1 fork 复制父卡 MEMORY.md、S2 收尾差分归档（`incoming/<子卡>/`）、
  * S3a 版本树（`writeMemoryDoc(..., { reason: 'integration' })`）。
  *

@@ -7,7 +7,7 @@
  *   node scripts/migrate-hub-plans.mjs --runtime /workspace/turn-pi/runtime
  *   node scripts/migrate-hub-plans.mjs --plan p-mx8w76v5-d289  # 只迁一个计划
  *
- * 旧 → 新对照（见 docs/hub-plan-storage.md）：
+ * 旧 → 新对照（见 docs/known-issues.md（原 docs/hub-plan-storage.md））：
  *
  *   plans/<id>.json               → plans/<id>/plan.json（结构）
  *   steps[].status                → 丢掉：状态不落盘，读时由 fold 从（结构 + 判断 + 任务事实）算

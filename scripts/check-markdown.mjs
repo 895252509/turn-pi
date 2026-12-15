@@ -64,11 +64,11 @@ const codeCells = codeCellDoc.querySelectorAll('td');
 check(codeCells.length === 2, '行内代码里的裸 `|` 不切单元格', { td: codeCells.length });
 check(codeCells[0]?.querySelector('code')?.textContent === 'x|y', '裸 `|` 在代码段里原样保留', codeCells[0]?.textContent);
 
-// 真实文档：docs/hub-known-issues.md 的 K4 行必须和表头列数一致
-const knownIssues = readFileSync(join(repoDir, 'docs/hub-known-issues.md'), 'utf8');
+// 真实文档：docs/known-issues.md 的 K4 行必须和表头列数一致
+const knownIssues = readFileSync(join(repoDir, 'docs/known-issues.md'), 'utf8');
 const k4Doc = render(knownIssues);
 const k4Row = [...k4Doc.querySelectorAll('tr')].find((row) => row.textContent?.includes('resumeCount|pauseCount'));
-check(k4Row !== undefined, 'docs/hub-known-issues.md 里找到 K4 行', { found: k4Row !== undefined });
+check(k4Row !== undefined, 'docs/known-issues.md 里找到 K4 行', { found: k4Row !== undefined });
 const k4Cells = k4Row?.querySelectorAll('td').length ?? 0;
 check(k4Cells === 5, 'K4 行渲染为 5 个 td（与表 1 表头一致）', { td: k4Cells });
 check(

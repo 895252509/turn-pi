@@ -4,7 +4,7 @@
 > 关联：`server/git.ts`（`/api/git/diff`）、`server/chat.ts`（edit patch）、
 > `web/src/lib/diff.ts`、`web/src/components/diff/DiffPatch.tsx`、
 > `web/src/components/previews/DiffView.tsx`、`web/src/lib/panel.ts`。
-> 背景与取舍：`docs/git-panel.md` §5.1、`docs/turn-file-cards.md` §0。
+> 背景与取舍：`docs/known-issues.md（原 docs/git-panel.md）` §5.1、`docs/plan_turn-file-cards.md` §0。
 
 ## 1. 目标与边界
 

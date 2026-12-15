@@ -20,7 +20,7 @@
  *      `<sessions>/archive/<YYYY-MM>/`（只 move、绝不删）；done / reported / running /
  *      awaiting_accept 的一律不碰，archive 里已有同名对象就跳过（幂等）。
  *
- * 两种模式（口径不混，见 docs/hub-clean.md）：
+ * 两种模式（口径不混，见 docs/known-issues.md（原 docs/hub-clean.md））：
  *   - `--plan`：计划名下的 worktree / 本地分支 / 远端分支 / 会话；
  *   - 不带 `--plan`（工作区模式）：只归档**无主**（`planId` 为空）的 cancelled/failed 任务的
  *     会话，**不碰任何树与分支**（那是各自计划或人的事），也不需要 API / 凭据。
@@ -169,7 +169,7 @@ async function main(argv) {
 	const workspaces = readJson(workspacesFile, { version: 1, workspaces: [] });
 	const tasks = await readTasksFromHub(hubDir);
 
-	// 两种模式口径不混（见 docs/hub-clean.md）：
+	// 两种模式口径不混（见 docs/known-issues.md（原 docs/hub-clean.md））：
 	//   有 --plan → 计划名下的树 / 分支 / 会话；
 	//   没 --plan → 工作区模式，只收无主（planId 为空）的 cancelled/failed 任务会话。
 	const planMode = Boolean(options.plan);

@@ -20,7 +20,7 @@ import { formatGitError } from './git-preflight.ts';
 
 export type WorktreeState = 'creating' | 'ready' | 'missing' | 'removing' | 'removed';
 
-/** 一个"共享依赖"链接：worktree 里的相对路径 → 主工作区里的真实路径。见 docs/worktree-deps.md。 */
+/** 一个"共享依赖"链接：worktree 里的相对路径 → 主工作区里的真实路径。见 docs/plan_worktree-deps.md。 */
 export interface WorktreeLink {
 	/** worktree 内的相对路径，如 node_modules。 */
 	path: string;
@@ -320,7 +320,7 @@ async function cleanupFailedCreate(
 	}
 }
 
-// —— worktree 依赖共享（docs/worktree-deps.md）————————————————————
+// —— worktree 依赖共享（docs/plan_worktree-deps.md）————————————————————
 
 const DEFAULT_DEP_PATHS = ['node_modules'];
 const DEP_LINK_MARKER = '# turn-pi: worktree shared deps (local only)';

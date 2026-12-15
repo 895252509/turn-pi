@@ -1,7 +1,7 @@
 /**
  * agent 主动汇报的文件卡片：校验、sidecar 持久化、历史回放。
  *
- * 设计见 docs/turn-file-cards.md：
+ * 设计见 docs/plan_turn-file-cards.md：
  *   - 只接受“会话 cwd 内的普通文件”，不复制内容、不做 diff；
  *   - 每个文件带 importance（high / normal / low），前端按它排序和筛选；
  *   - sidecar 按会话一个文件：`<sessions>/.presented/<sessionId>.json`。

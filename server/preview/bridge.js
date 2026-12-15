@@ -9,7 +9,7 @@
  * 命令：ping / snapshot / click / fill / scroll / focus / mark。
  * mark 是拾取模式：用户在页面里点选元素后，bridge 主动发 mark_result 事件（非命令应答）。
  * fill_secret 在任务 6–7 追加，见
- * docs/superpowers/plans/2026-12-08-html-preview-bridge-phase1.md。
+ * docs/roadmap.md（已完成设计与实施计划归档）。
  */
 (() => {
 	const meta = document.querySelector('meta[name="pi-preview-token"]');

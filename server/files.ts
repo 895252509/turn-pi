@@ -1,5 +1,5 @@
 /**
- * 只读工作区文件 API（docs/right-panel.md 第 7 节）。
+ * 只读工作区文件 API（docs/known-issues.md「前端外壳 / Git 面板 / 输入触发器」）。
  *
  * 安全边界：所有路径都限制在注册的 workspace root 内，
  * 符号链接先 realpath 再检查 containment，写操作一律拒绝。

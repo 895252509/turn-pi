@@ -2,7 +2,7 @@
  * 右栏（Right Panel）的 tab 模型、Guide 注册表与 localStorage 持久化。
  *
  * 这里只放纯数据/纯函数，React 组件和 Zustand store 都依赖它，避免循环引用。
- * 设计见 docs/right-panel.md。
+ * 设计见 docs/known-issues.md（面板设计摘要）。
  */
 
 import { storage } from './api';

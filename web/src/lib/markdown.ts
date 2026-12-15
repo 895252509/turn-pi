@@ -112,7 +112,7 @@ const isTableSeparator = (line: string) => /^\s*\|?[\s:|-]+\|[\s:|-]*\s*$/.test(
  * 按**未转义**的 `|` 切表格单元格。
  *
  * GFM 里 `\|` 是单元格内的字面量竖线（反引号代码段里的也一样）：拆分时它不能当分隔符，
- * 拆完再还原成 `|`。之前直接 `split('|')`，`docs/hub-known-issues.md` 的 K4 行
+ * 拆完再还原成 `|`。之前直接 `split('|')`，`docs/known-issues.md` 的 K4 行
  * `grep -rn "resumeCount\|pauseCount" server/` 就被切成两半，整行比表头多出一列。
  *
  * 行首 / 行尾的裸 `|` 仍然只是表格边界，不是空单元格；`\\|`（转义的反斜杠 + 分隔符）照旧按分隔符处理。

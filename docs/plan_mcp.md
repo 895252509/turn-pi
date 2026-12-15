@@ -3,7 +3,7 @@
 > 状态：**M0 + M1 已实现**（`server/mcp.ts`、`server/index.ts`、`server/session-config.ts`、`server/chat.ts`、`web/src/components/McpView.tsx`；验证 `scripts/check-mcp.mjs` + `web/scripts/smoke.mjs`）
 > 范围：配置读盘 + 校验、会话装载、工具可达、reload 重连、只读工作区禁用、`#/mcp` 管理界面（增删改 / 启停 / 测试连接 / 应用到会话）
 > 未做：`direct` exposure、OAuth 登录、MCP 日志尾巴（`mcp.log` 只能看文件）
-> 关联：`docs/app-shell.md`（模块轴）、`docs/credential-manager.md`（凭据）、`docs/skills-integration.md`（同一套装载原则）
+> 关联：`docs/known-issues.md（原 docs/app-shell.md）`（模块轴）、`docs/plan_credential-manager.md`（凭据）、`docs/known-issues.md（原 docs/skills-integration.md）`（同一套装载原则）
 
 ---
 
@@ -12,7 +12,7 @@
 - **配置只认一份**：`$PI_RUNTIME_DIR/mcp.json`（默认 `/runtime/mcp.json`），形状与其他 MCP 客户端一致。
   不用 SDK 默认的 `$PI_AGENT_DIR/mcp.json` / 项目 `.pi/mcp.json`：前者在 compose 里没挂卷（重启就丢），后者要 project trust（会静默不生效）。
 - **默认 exposure = `codemode`**：MCP 工具**不进**模型的工具声明，模型在 codemode 脚本里用 `tools.searchTools()` 找、`describeNamespace()` 读服务器说明。平台本来就强制 codemode，所以**工具白名单不用改**。
-- **连接靠 `session_start`**：SDK 会话不会自动加载 MCP（`docs/sdk.md:116`），所以 `createSessionLoader` 注册 `createMcpExtension()`，`Chat.init` 里必须 `await session.bindExtensions({ onError })`。
+- **连接靠 `session_start`**：SDK 会话不会自动加载 MCP（`Pi SDK 文档（上游，不在本仓）`），所以 `createSessionLoader` 注册 `createMcpExtension()`，`Chat.init` 里必须 `await session.bindExtensions({ onError })`。
 - **`onError` 不能省**：`reload()` 只在 `hasBindings` 为真时重发 `session_start`（`agent-session.js:3040`）。传 `{}` 时 reload 后 MCP 永远不重连，改了配置对在跑会话不生效。
 - **只读工作区整块关**：`readonly` 只按名字过滤 `WRITE_TOOLS`（`server/workspaces.ts:501`），`mcp__*` 不在名单里，接了就是绕过只读的通道。
 
@@ -65,7 +65,7 @@
 | 工具清单 / agent 预览（dry-run 会话） | 不注册 | 为了看一眼工具就起子进程不划算 |
 | `direct` exposure | 不支持（会被工具白名单挡掉） | 需要两处改动：白名单加 `mcp__*`，且 `applyToolAllowlist`（`chat.ts` 的 `setActiveToolsByName`）会按精确名把 direct MCP 工具踢掉。管理界面里直接拒绝这个选项 |
 | OAuth 服务器（401） | 不支持 | 回调是 `127.0.0.1` loopback + "打开系统浏览器"；容器里两者都没有。要用就自己实现 `openUrl` / `promptForRedirectUrl` 的 Web 化（端口转发或中转页） |
-| python MCP 服务器（`uvx`） | 跑不了 | 镜像只有 `node:22-slim` + git，没有 python/uv。要跑就改 Dockerfile（同 `docs/worktree-deps.md:165` 的结论） |
+| python MCP 服务器（`uvx`） | 跑不了 | 镜像只有 `node:22-slim` + git，没有 python/uv。要跑就改 Dockerfile（同 `docs/plan_worktree-deps.md:165` 的结论） |
 
 已知成本：MCP 是**每会话**一份连接（会话里 N 个 stdio 服务器 = N 个子进程），冷启动取决于 server 自身。会话关掉时 SDK 会收掉子进程。
 

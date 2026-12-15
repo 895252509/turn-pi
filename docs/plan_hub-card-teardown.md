@@ -1,12 +1,12 @@
 # 设计：临时卡收尾的可靠合并 + 有条件删除
 
 > 2026-12-09。**已实施（任务 0–4，2026-12-11）** —— 落地记录与两处偏差见
-> [`../plans/2026-12-09-fork-merge-teardown-phase1.md`](../plans/2026-12-09-fork-merge-teardown-phase1.md)；
-> 现状口径看 [`docs/hub-card-fork-merge.md`](../../hub-card-fork-merge.md) §0。
+> [`plan_hub-card-teardown.md`](plan_hub-card-teardown.md)（§11 已并入第一步实施计划残留）；
+> 现状口径看 [`plan_hub-card-fork-merge.md`](plan_hub-card-fork-merge.md) §0。
 > 下面的正文保留设计时的原样（含「未实施」时期的行号与判据），别拿它当现状读。
 >
-> 上游设计：[`docs/hub-card-fork-merge.md`](../../hub-card-fork-merge.md)（A+B 已落地，12/12 绿）、
-> [`docs/hub-card-autofork.md`](../../hub-card-autofork.md)（自动 fork，未实施）。
+> 上游设计：[`plan_hub-card-fork-merge.md`](plan_hub-card-fork-merge.md)（A+B 已落地，12/12 绿）、
+> [`plan_hub-card-autofork.md`](plan_hub-card-autofork.md)（自动 fork，未实施）。
 > 本文处理的是这两者之间那段：**合并到底可不可靠、合完之后这张卡去哪**。
 >
 > **修订 2（2026-12-09）**：合并的抽象层级从「任务级」改成「卡级」——
@@ -14,7 +14,7 @@
 > 理由见 §0.1；这一处纠正改写了 §4.1 / §4.2 / §4.8，并新增 D10–D13。
 >
 > **修订 3（2026-12-09）拆稿**：`MEMORY.md` 的整合**移出本文**，另立
-> [`2026-12-09-card-memory-merge-design.md`](2026-12-09-card-memory-merge-design.md)。
+> [`plan_hub-card-memory-merge.md`](plan_hub-card-memory-merge.md)。
 > 本文只管「journal 机械搬 + `MEMORY.md` 送进 `incoming/` + 卡进回收站」；
 > **D11 作废** —— 卡不再因为「有 `MEMORY.md`」而豁免删除。
 
@@ -271,7 +271,7 @@ trashCard?(id: string): Promise<boolean>;
 
 ### 4.5 字段
 
-> ⚠️ 这一条**推翻了** `docs/hub-card-autofork.md` §11 的非目标
+> ⚠️ 这一条**推翻了** `docs/plan_hub-card-autofork.md` §11 的非目标
 > 「`ephemeral`/`forkOf`/`mergedInto`/`mergedAt`/`retired` 一个字不动」。实施时要同步改那一节。
 
 | 字段 | 变化 |
@@ -367,7 +367,7 @@ else
 
 `scripts/check-hub-fork-merge.mjs`（511 行，现有 ①–⑫，已注册在 `scripts/gate.mjs:66`）追加。
 
-> ⚠️ **编号冲突**：`docs/hub-card-autofork.md` §8 已经预订了 ⑬–⑳，用的是**同一个脚本**。
+> ⚠️ **编号冲突**：`docs/plan_hub-card-autofork.md` §8 已经预订了 ⑬–⑳，用的是**同一个脚本**。
 > 本文是前置、先实施 → **本文占 ⑬–㉑，autofork 那套要顺延到 ㉒ 起**，两份文档都要写明。
 
 | # | 断言 | 覆盖 |
@@ -408,13 +408,13 @@ else
 
 | 文件 | 改什么 |
 |---|---|
-| `docs/hub-card-autofork.md` | **三处**：§3 的「修法」列（①「把 mergeForkCard 移到早退之前」、②「比较收尾时刻 / 加锁」都被本文推翻）；§8 的断言编号顺延到 ㉒ 起；§11 的两条非目标（`retired`/`mergedAt` 那条 + 「❌ 不做卡的自动删除」与 D4 冲突） |
-| `docs/hub-card-fork-merge.md` | 补一节「合并是卡级的：搬 journal，不是现造条目」+「判定在终态之后」 |
-| `docs/agent-templates.md`、`docs/agent-spec.md` | 写清 ② 的定位：充分性工具、只对 variant 可达、Fork 1 无合并 |
+| `docs/plan_hub-card-autofork.md` | **三处**：§3 的「修法」列（①「把 mergeForkCard 移到早退之前」、②「比较收尾时刻 / 加锁」都被本文推翻）；§8 的断言编号顺延到 ㉒ 起；§11 的两条非目标（`retired`/`mergedAt` 那条 + 「❌ 不做卡的自动删除」与 D4 冲突） |
+| `docs/plan_hub-card-fork-merge.md` | 补一节「合并是卡级的：搬 journal，不是现造条目」+「判定在终态之后」 |
+| `docs/known-issues.md（原 docs/agent-templates.md）`、`docs/known-issues.md（原 docs/agent-spec.md）` | 写清 ② 的定位：充分性工具、只对 variant 可达、Fork 1 无合并 |
 | `server/agent-cards.ts:532` | 修过期注释「岗位记忆还没有存储，别假装能合」（`hub/memory.ts` 就是存储） |
 | `server/agent-types.ts:52/56/59` | `mergedAt` 语义、`mergedFrom` → `mergedMoved`、`retired` 归 finalize |
 | `server/hub/spawn.ts:112` | `retiredMessage` 的措辞跟 `retired` 新语义对齐 |
-| `docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` | **新建**（修订 3 拆稿）：`MEMORY.md` 的 fork 复制 + 差分 + `incoming/` + 整合会话 |
+| `docs/plan_hub-card-memory-merge.md` | **新建**（修订 3 拆稿）：`MEMORY.md` 的 fork 复制 + 差分 + `incoming/` + 整合会话 |
 | `docs/README.md` | 索引状态同步（两篇都登记） |
 
 ---
@@ -423,7 +423,7 @@ else
 
 **非目标**
 
-- ❌ 不做自动 fork（那是 `hub-card-autofork.md` 的事）
+- ❌ 不做自动 fork（那是 `plan_hub-card-autofork.md` 的事）
 - ❌ 不动 `maxEphemeral` / `maxLive` / `PER_CARD_CAP`
 - ❌ 不做卡的自动过期删除（`expiresAt` 仍然只是字段）
 - ❌ 不改 ② 的语义、不给 ② 加任何入口或自动化
@@ -455,7 +455,7 @@ else
 3. **`.trash` 保留期 7 天**（卡是 KB 级，且已经有回收站这层缓冲；跟记忆整合稿的
    `incoming/done/` 同参数，少一个旋钮）。
 
-> 实施顺序与任务切分见 [`../plans/2026-12-09-fork-merge-teardown-phase1.md`](../plans/2026-12-09-fork-merge-teardown-phase1.md)。
+> 实施顺序与任务切分见 [`plan_hub-card-teardown.md`](plan_hub-card-teardown.md)（§11 已并入第一步实施计划残留）。
 > **卡代码文件夹搬家（B 缩小版）并进这一轮，且先行** —— 这一轮要改的正是那些文件。
 
 ---
@@ -465,5 +465,18 @@ else
 - 三个原语放 `fork-merge.ts` 还是拆文件 —— 我倾向同文件（116 → ~250 行，仍是这条线的核心）。
 - `scanOrphanCardDirs` 与 `.trash` 回收要不要共用一次启动扫描 —— 我倾向共用（少一次 IO）。
 - `health` 里加不加计数器（`pendingMerge` / `trashedCards`）—— 我倾向加，
-  「泄漏必须可见」是 `hub-card-autofork.md` §7 的既有要求。
+  「泄漏必须可见」是 `plan_hub-card-autofork.md` §7 的既有要求。
 - 步 4 的 UI 标记样式（跟 `agents-kind` 那套徽章一致即可）。
+
+---
+
+## 11. 第一步实施计划残留（原 docs/superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md，已并入）
+
+任务 0–4 已全部落地（2026-12-11；任务 0 在 PR #203，任务 1–4 在同一个 A+B 分支/PR）。当时计划的验收口径落在 `scripts/check-hub-fork-merge.mjs`（15 项）与 `scripts/check-hub-card-lifecycle.mjs`（12 项）；两处实施偏差：`hub/fork-merge.ts` 没有搬进 `server/agent/`（避免定义层反向依赖 hub 运行层），`②` 的定位落到充分性工具、只对 `variant` 可达。
+
+**已知残留（不在本计划内，仍未完成）：**
+
+- **泄漏 ④**：`blocked` / `exhausted` / `paused` 的 `outcome` 恒为 `null` → 永远非终态 → 该卡永不 finalize，且**永久占一个 `maxEphemeral` 槽**（`spawn.ts` 数 `ephemeral && retired !== true`）。本轮只做到「记忆能搬」，槽位占用不处理。
+- **`mergeApply` 的「人确认」只在 UI 层**：`mergeApply` 自己不看 `parentApproves`；本轮不改（它不是自动路径）。
+- **`MEMORY.md` 的整合**：本计划只做到「送进 `incoming/`」，整合会话归 `plan_hub-card-memory-merge.md`。
+- **UI 标记**（`retired · 已合并 → 父卡` 等展示）与自动过期回收仍未做（见 §8 与 `plan_hub-card-fork-merge.md` §7.3）。

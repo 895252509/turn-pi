@@ -19,7 +19,7 @@
  *     review / investigate / verify / spike 步能承载 stage=develop 的任务（审核要动手跑命令，
  *     它就是 develop 形态）；非法组合仍拒且报文给可选值。报文的对照表**由表派生**：
  *     整串按字面钉死，删表里一对就红。
- *  ⑫ `docs/hub.md` 里那张 kind ↔ stage 表与 `STEP_STAGE_ALLOWED` 逐格一致（改表不改文档会红）。
+ *  ⑫ `docs/known-issues.md` 里那张 kind ↔ stage 表与 `STEP_STAGE_ALLOWED` 逐格一致（改表不改文档会红）。
  *
  * 不建模型、不碰真 git / worktree：registry / workspace 都是假的。
  */
@@ -520,11 +520,11 @@ await ok('⑪ 步骤 kind ↔ stage：表 / 报文 / 行为连着（9 kind × 3 
 	assert.deepEqual(hubSpawn.STEP_STAGE_ALLOWED, EXPECTED, 'STEP_STAGE_ALLOWED 与钉住的规则不一致');
 });
 
-await ok('⑫ docs/hub.md 的 kind ↔ stage 表与 STEP_STAGE_ALLOWED 逐格一致', async () => {
+await ok('⑫ docs/known-issues.md 的 kind ↔ stage 表与 STEP_STAGE_ALLOWED 逐格一致', async () => {
 	// 表是规则、文档是给人看的说明：不钉住就会变成三份真相（今天恰好一致，明天改一处没人红）。
-	const lines = readFileSync(join(root, 'docs/hub.md'), 'utf8').split('\n');
+	const lines = readFileSync(join(root, 'docs/known-issues.md'), 'utf8').split('\n');
 	const start = lines.findIndex((line) => line.includes('步骤 kind ↔ 允许的 stage'));
-	assert.ok(start >= 0, 'docs/hub.md 里找不到「步骤 kind ↔ 允许的 stage」那张表');
+	assert.ok(start >= 0, 'docs/known-issues.md 里找不到「步骤 kind ↔ 允许的 stage」那张表');
 	const rows = [];
 	for (const line of lines.slice(start)) {
 		const trimmed = line.trim();
@@ -556,7 +556,7 @@ await ok('⑫ docs/hub.md 的 kind ↔ stage 表与 STEP_STAGE_ALLOWED 逐格一
 	const expected = Object.fromEntries(
 		Object.keys(hubSpawn.STEP_STAGE_ALLOWED).map((kind) => [kind, hubSpawn.STEP_STAGE_ALLOWED[kind]]),
 	);
-	assert.deepEqual(fromDoc, expected, 'docs/hub.md 的 kind ↔ stage 表与 STEP_STAGE_ALLOWED 不一致：改表要一起改文档');
+	assert.deepEqual(fromDoc, expected, 'docs/known-issues.md 的 kind ↔ stage 表与 STEP_STAGE_ALLOWED 不一致：改表要一起改文档');
 });
 
 rmSync(sandbox, { recursive: true, force: true });

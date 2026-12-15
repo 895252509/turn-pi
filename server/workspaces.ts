@@ -1,7 +1,7 @@
 /**
  * Workspace 注册表（v1）。
  *
- * 设计见 docs/workspace-and-worktree.md：
+ * 设计见 docs/plan_workspace-worktree.md：
  *   - 会话的 cwd 仍然是唯一事实来源；workspace 只是 cwd 的注册表条目。
  *   - 默认登记 PI_WORKSPACE 和 /work，并在启动/手动刷新时合并一级 git 仓库。
  *   - 注册表是低频写的小 JSON，放 PI_RUNTIME_DIR，不引入数据库。
@@ -12,7 +12,7 @@ import { readFile, readdir, realpath, rename, stat, writeFile, mkdir } from 'nod
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 /**
- * worktree 依赖共享策略（见 docs/worktree-deps.md）。
+ * worktree 依赖共享策略（见 docs/plan_worktree-deps.md）。
  * P0 只实现 link：把主工作区里已存在的依赖目录符号链接进新 worktree。
  */
 export interface WorktreeDeps {
@@ -264,7 +264,7 @@ async function pruneMissingDiscovered(): Promise<boolean> {
 }
 
 /**
- * 回收「hub 自己开的 worktree」留在注册表里的孤儿行（见 docs/hub-known-issues.md K13）。
+ * 回收「hub 自己开的 worktree」留在注册表里的孤儿行（见 docs/known-issues.md K13）。
  *
  * 判据收窄到三条：`source === 'config'`、root 在 WORKTREE_ROOT 下、目录已经不在了。
  * 这类行是 worktree 被删 / 会话归档之后没人删的残留（`pruneMissingDiscovered` 只管

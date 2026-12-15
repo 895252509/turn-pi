@@ -49,7 +49,7 @@ export interface HubCard {
 	maxActive: number;
 	tools: string[];
 	/**
-	 * fork / 合并元数据（临时卡生命周期，见 `docs/hub-card-fork-merge.md`）。
+	 * fork / 合并元数据（临时卡生命周期，见 `docs/plan_hub-card-fork-merge.md`）。
 	 * 可选：离线检查的假 deps 只给前五个字段也能跑——缺 = 老卡（不是临时卡、没退役）。
 	 */
 	forkOf?: string | null;

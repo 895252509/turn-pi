@@ -230,7 +230,7 @@ await ok('⑦ 读不了 ≠ 不存在：stat 报 ENOTDIR 不能当成「文件�
 	const warning = String(out.data.warning ?? '');
 	assert.match(warning, /证据核对失败（1\/1）/, `读不了仍然要判失败：${JSON.stringify(out.data)}`);
 	assert.match(warning, /读不了（ENOTDIR）/, `要如实报「读不了」并带 errno：${warning}`);
-	assert.doesNotMatch(warning, /：文件不存在/, `读不了不许写成「不存在」（docs/gate.md 规矩 2）：${warning}`);
+	assert.doesNotMatch(warning, /：文件不存在/, `读不了不许写成「不存在」（docs/known-issues.md（原 docs/gate.md） 规矩 2）：${warning}`);
 	// 对照：真不存在的仍是「不存在」——上一档没被反过来放宽。
 	const missing = await runEvidence([{ kind: 'file', ref: 'no-such-file-enoent.ts:1', line: 1 }]);
 	assert.match(String(missing.data.warning ?? ''), /：文件不存在；/, `ENOENT 该保持原样：${missing.data.warning}`);
