@@ -4,7 +4,7 @@
  *
  *   node scripts/check-hub-card-lifecycle.mjs
  *
- * 编号取自 `docs/superpowers/specs/2026-12-09-fork-merge-teardown-design.md` §5
+ * 编号取自 `docs/plan_hub-card-teardown.md` §5
  * （⑬⑭⑱ 在 `check-hub-fork-merge.mjs` 里，那边管「搬记忆」；这里管「删不删、删完之后」）：
  *  ⑮ finalize 的两道闸 + 崩溃恢复：还有非终态任务 → `{reason:'siblings'}` 不删；
  *     `trashCard` 抛错 → 卡不丢、**不标 retired**，下次对账补上（D12 / D13）；

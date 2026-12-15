@@ -4,7 +4,7 @@
  *   import { reportGate } from './lib/gate.mjs';
  *   await reportGate({ name, status, reason, exitCode, details, human });
  *
- * 契约（docs/gate.md）：
+ * 契约（docs/known-issues.md「门禁结果契约」）：
  *   1. `status` 必须显式声明，取值 `passed | warned | failed | skipped`。
  *      没声明 = 契约违约 → 一律按 failed 处理、退出码 1。**绝不默认 passed**。
  *   2. `exitCode` 必须由调用方显式给。库不会按 status 推算再覆盖 ——

@@ -5,7 +5,7 @@
  * `import.meta.dirname + '..'` 算。文件一旦挪进子目录（`server/hub/`、`server/chat/`），
  * 那句 `..` 就会指到 `server/runtime` —— 数据「消失」但不报错，是最难查的一类故障。
  *
- * 规则（见 docs/refactor-architecture.md 硬规则 R6）：`import.meta.dirname` 只允许出现在这里。
+ * 规则（见 docs/known-issues.md 硬规则 R6）：`import.meta.dirname` 只允许出现在这里。
  * 所有 `PI_*` 环境变量的名字与语义保持不变。
  */
 import { join, resolve } from 'node:path';

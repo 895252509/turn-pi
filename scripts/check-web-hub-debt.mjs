@@ -18,7 +18,7 @@
  *   ④ 颜色仍是 `hub-tone.ts` 的语义分档（`taskTone` 由 debt / exec / outcome 推出），
  *      未知不上色；文字本身能独立识别（每个状态词都是中文、非空）；
  *   ⑤ 状态词与 `hub-status.ts` 的 `TASK_STATUS_LABELS` 一致（两份表不许漂），
- *      文档 `docs/hub-ui-status.md` 在且把「投影 / 等谁」写清楚。
+ *      文档 `docs/known-issues.md` 的「门禁对齐表 · UI 状态口径」在且把「投影 / 等谁」写清楚（该小节 ≤60 行）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -238,17 +238,22 @@ await ok('⑤ 状态词与 hub-status.ts 的 TASK_STATUS_LABELS 一致（两份�
 	assert.ok(!Object.values(hub.TASK_STATUS_LABELS).includes(debt.DEBT_UNKNOWN_LABEL), '未知文案不该混进正常标签表');
 });
 
-await ok('⑤b docs/hub-ui-status.md：状态词 = 投影，等谁 = debt.owedBy', () => {
-	assert.ok(exists('docs/hub-ui-status.md'), '缺少 docs/hub-ui-status.md（状态词与「等谁」的说明）');
-	const doc = read('docs/hub-ui-status.md');
-	assert.match(doc, /投影/, '文档要写清状态词是投影');
-	assert.match(doc, /debt\.owedBy/, '文档要写清「等谁」来自 debt.owedBy');
+await ok('⑤b docs/known-issues.md「门禁对齐表 · UI 状态口径」：状态词 = 投影，等谁 = debt.owedBy', () => {
+	assert.ok(exists('docs/known-issues.md'), '缺少 docs/known-issues.md（门禁对齐表与 UI 状态口径）');
+	const doc = read('docs/known-issues.md');
+	const start = doc.indexOf('### UI 状态口径');
+	assert.ok(start >= 0, 'docs/known-issues.md 缺少「### UI 状态口径」小节');
+	const rest = doc.slice(start + 1);
+	const next = rest.search(/\n#{2,3} /);
+	const section = next >= 0 ? rest.slice(0, next + 1) : rest;
+	assert.match(section, /投影/, 'UI 状态口径要写清状态词是投影');
+	assert.match(section, /debt\.owedBy/, 'UI 状态口径要写清「等谁」来自 debt.owedBy');
 	for (const status of fold.TASK_SITUATIONS) {
-		assert.match(doc, new RegExp(`\\b${status}\\b`), `文档要写清 ${status} 显示什么`);
+		assert.match(section, new RegExp(`\\b${status}\\b`), `UI 状态口径要写清 ${status} 显示什么`);
 	}
-	assert.match(doc, /未知（无状态依据）/, '文档要写清未知规则');
-	const lines = doc.split('\n').length;
-	assert.ok(lines <= 60, `docs/hub-ui-status.md 要 ≤60 行，实际 ${lines} 行`);
+	assert.match(section, /未知（无状态依据）/, 'UI 状态口径要写清未知规则');
+	const lines = section.split('\n').length;
+	assert.ok(lines <= 60, `UI 状态口径小节要 ≤60 行，实际 ${lines} 行`);
 });
 
 /* ------------------------------ 收尾 ------------------------------ */

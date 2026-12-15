@@ -8,7 +8,7 @@
  *       └──────reject───────┘（回 running，rejects++，反馈投递给 worker）
  *
  * 为什么收尾是显式操作而不是状态钩子：merge / 清理这些步骤有副作用，
- * 必须能重试、能续跑；状态钩子一旦失败就会把任务卡在半个终态（见 hub-decisions.md §3.3）。
+ * 必须能重试、能续跑；状态钩子一旦失败就会把任务卡在半个终态（见 docs/known-issues.md「中枢语义 / 工具 / 状态机」）。
  *
  * 收尾流水线在 closing.ts：freeze → verify → merge → remove → memory → archive。
  * **只有 merge 成功才删 worktree**——没合过就删等于把活干丢了。

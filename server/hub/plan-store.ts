@@ -11,7 +11,7 @@
  * 状态推导一行都不写：`status` / `acceptance` / `close` / 进度全部由 `plan-fold.ts` 现算。
  * 所以「记录值≠派生值，以派生为准」这句话在本层不存在——没有记录值。
  *
- * 布局与回滚见 `docs/hub-plan-storage.md`；旧格式由 `scripts/migrate-hub-plans.mjs` 迁移，
+ * 布局与回滚见 `docs/known-issues.md「计划存储 / 状态模型 / 判断 / 计划树」`；旧格式由 `scripts/migrate-hub-plans.mjs` 迁移，
  * 本层**只认新格式**（读到旧格式就吵一声并跳过：不猜、不兜底）。
  */
 import { mkdir, readFile, readdir, rename } from 'node:fs/promises';

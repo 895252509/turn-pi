@@ -1,5 +1,5 @@
 /**
- * 回归检查：worktree 依赖共享（docs/worktree-deps.md，P0）。
+ * 回归检查：worktree 依赖共享（docs/plan_worktree-deps.md，P0）。
  *
  * 真起一个临时 git 仓库当 workspace，不连服务、不碰真实工作区：
  *   node scripts/check-worktree-deps.mjs

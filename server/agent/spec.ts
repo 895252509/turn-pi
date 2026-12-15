@@ -8,7 +8,7 @@
  *   - 这里只做**翻译**：不读盘、不建会话、不碰模型。盘上的东西（技能路径、worktree 事实）
  *     由调用方通过 `SpecContext` 传进来，所以它能在 CI 里跑，也能被逐字节对比。
  *
- * 设计基线见 docs/agent-spec.md。**已接进装配路径**：`Session.init` / `previewAgent`
+ * 设计基线见 docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」。**已接进装配路径**：`Session.init` / `previewAgent`
  * 都经 `agent-assembly.ts` 调 `resolveAgentSpec` / `specLoaderOptions` / `specSections`；
  * `npm run check:agent-spec` 的逐字节对比钉住等价。
  */
@@ -171,7 +171,7 @@ function normalizeSectionTexts(value: unknown): Record<string, string> {
  * CARD → spec。纯函数：同样的 CARD 永远得到同样的 spec。
  *
  * `sections` / `sectionTexts` 已映射；`systemPrompt / excludeTools / customTools / extensions`
- * 在 CARD 里还没有对应 key（见 docs/agent-spec.md §4），所以给默认值。
+ * 在 CARD 里还没有对应 key（见 docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」），所以给默认值。
  * 默认值必须与旧路径等价 —— 逐字节对比（check:agent-spec）就是用来钉死这句话的。
  */
 export type AgentCardLike = Partial<AgentCard> & { id: string };
@@ -268,7 +268,7 @@ export function assertSpec(spec: AgentSpec, ctx: Pick<SpecContext, 'knownTools'>
  * 段的收益是**变更边界**，不是缓存：`diffSystemPromptSections` 保证段没变就不产生 patch，
  * 所以稳定段零代价、失效只落在真正变的那一块。但段一旦变化，代价取决于 transport ——
  * 默认 `supportsMidConvoSystemMessages: false` 时补丁会被折叠进头部，前缀缓存从 token 0 起全失效。
- * **每个 run 都变的内容不该进系统提示词**（用尾部 custom message），见 docs/agent-spec.md §3。
+ * **每个 run 都变的内容不该进系统提示词**（用尾部 custom message），见 docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」。
  *
  * 术语：`before_agent_start` 是**每个 run**（一次用户提示提交）一次，不是每个模型请求
  * —— run 内部有 N 个 turn（`turn_start`），这 N 个 turn 共享同一份系统提示词。

@@ -5,7 +5,7 @@
  *
  *   node scripts/check-hub-memory-integration.mjs
  *
- * 钉的是 `docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` §5 / §5.4 / §6 / §7：
+ * 钉的是 `docs/plan_hub-card-memory-merge.md` §5 / §5.4 / §6 / §7：
  *  ①  门槛：1 份 + 未过 24h → 不起；3 份 → 起（注入时钟；候选项排除 done/ 与点目录、散文件）；
  *  ②  门槛：1 份 + 已过 24h → 起；23h → 不起（注入时钟，不许真等）；
  *  ③  父卡有活任务（occupiesSlot）→ 不起；空闲 → 起；判不出来（抛错）→ 安全侧不抢；

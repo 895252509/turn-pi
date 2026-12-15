@@ -9,7 +9,7 @@
  *   - 空的 workspace 父目录顺手收掉（非空/失败忽略）；
  *   - 目录真实存在 → 不会被误标 removed（历史 missing 条目回到 ready）。
  *
- * 同时锁住 workspace 注册表的回收（K13，见 docs/hub-known-issues.md）：
+ * 同时锁住 workspace 注册表的回收（K13，见 docs/known-issues.md）：
  *   - config + root 在 WORKTREE_ROOT 下 + 目录没了 → 行被清；
  *   - config + root 在其他地方（用户自己的目录）→ 目录没了也**保留**；
  *   - discovered 的旧口径不回归；

@@ -492,7 +492,7 @@ function Editor({ server, raw, onDone }: {
 				</div>
 
 				{draft.exposure === 'direct' ? (
-					<p className="mcp-form-hint">direct 目前会被工具白名单过滤，配了也不生效；需要直连工具得先改白名单（见 docs/mcp.md）。</p>
+					<p className="mcp-form-hint">direct 目前会被工具白名单过滤，配了也不生效；需要直连工具得先改白名单（见 docs/plan_mcp.md）。</p>
 				) : null}
 				{problem ? <p className="mcp-form-hint">{problem}</p> : null}
 				{error ? <p className="mcp-form-error">{error}</p> : null}
@@ -674,7 +674,7 @@ export function McpView() {
 									<li>容器里没有 python/uv，uvx 起的服务器跑不起来；OAuth 回调也落不进来，用 header 带令牌。</li>
 									<li><code>direct</code> 暂不支持：工具白名单只认精确名。</li>
 								</ul>
-								<p className="hint">细节见仓库里的 docs/mcp.md；本页改动只写配置，不碰源码。</p>
+								<p className="hint">细节见仓库里的 docs/plan_mcp.md；本页改动只写配置，不碰源码。</p>
 							</aside>
 						)}
 					</div>

@@ -327,7 +327,7 @@ function batchReadyToResume(requests: readonly DecisionRequest[]): boolean {
  * - 收尾：回 running，但只让它 hub_report，不再做别的；
  * - 放弃：直接 cancelled，并给派活者一条系统消息。
  *
- * 不写成决策钩子：这里是**显式操作**的提交效果（docs/hub-decisions.md §3.3）。
+ * 不写成决策钩子：这里是**显式操作**的提交效果（docs/known-issues.md「中枢语义 / 工具 / 状态机」）。
  */
 async function resumeExhausted(task: Task, requests: readonly DecisionRequest[]): Promise<void> {
 	const choice = budgetChoice(requests[0].answer?.optionIds);

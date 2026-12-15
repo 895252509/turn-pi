@@ -13,7 +13,7 @@
  * 两边口径（归属三条路、远端现查、脏树不删、已并入才删 —— 例外：cancelled / failed 任务的
  * 产物按放弃处理，未并入也删）必须一样，否则又是「两份真相不同步」。
  *
- * 约定（见 docs/hub-clean.md）：
+ * 约定（见 docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」）：
  *   - worktree 只能走 `removeWorktree()`（服务内）/ `POST /api/worktrees/remove`（CLI），
  *     因为注册表要在当次更新；裸 `git worktree remove` 会留下幽灵条目；
  *   - 先在事实层面自证「已并入 base」才动手，同一件事不重复删（幂等）；
@@ -58,7 +58,7 @@ export const ARCHIVABLE_STATUSES = ['cancelled', 'failed'];
  *
  * 「未并入 base」原本被当作「可能还有用」的证据，但对已取消的任务这个推断不成立 ——
  * 取消本身就是「不要了」的信号。原来的规则把两件事混在一起：① 内容是否已在 base；
- * ② 这份产物还有没有人要。② 由任务状态回答，不该再让人去猜（见 docs/hub-clean.md
+ * ② 这份产物还有没有人要。② 由任务状态回答，不该再让人去猜（见 docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」
  * 「已取消 / 失败任务的产物」）。
  */
 export const ABANDONED_REASON_LABEL: Record<string, string> = {
@@ -318,7 +318,7 @@ export function isOrphanTask(task: any, workspaceId: string | null = null): bool
 /**
  * 工作区模式的资源：只收集「无主」的 cancelled/failed 任务，**不做任何 git 侧动作**。
  *
- * 两条路径口径分工（见 docs/hub-clean.md）：`--plan` 管计划名下的树 / 分支 / 会话，
+ * 两条路径口径分工（见 docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」）：`--plan` 管计划名下的树 / 分支 / 会话，
  * 工作区模式只管无主历史账（planId 为空）的会话归档。所以这里 `worktrees: []`：
  * 工作区级的活树该由各自的计划或人处理，不能借「无主」名义删树。
  *

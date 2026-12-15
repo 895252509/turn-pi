@@ -54,7 +54,7 @@ function stringMap(value: unknown): value is Record<string, string> {
 /**
  * 校验一条 `mcpServers` 条目。返回规范化后的 config 或一条错误。
  *
- * 与 SDK 的规则对齐（docs/mcp.md「Configuration rules」）：`command` = stdio，`url` = streamable HTTP，
+ * 与 SDK 的规则对齐（docs/plan_mcp.md「Configuration rules」）：`command` = stdio，`url` = streamable HTTP，
  * `sse` 不支持；`command` 是一个可执行文件，不是 shell 命令串。
  */
 export function validateServer(name: string, raw: unknown): { config: McpServerConfig } | { error: string } {
@@ -417,7 +417,7 @@ const STDERR_TAIL = 2_000;
 /**
  * 连一次服务器并列出工具，然后关掉。
  *
- * 不复用会话里的连接：MCP 是每会话一份（见 docs/mcp.md），探测要能测"还没保存的草稿"，
+ * 不复用会话里的连接：MCP 是每会话一份（见 docs/plan_mcp.md），探测要能测"还没保存的草稿"，
  * 而且不碰正在跑的会话。这里直接用 pi-mcp 的 client + transport，行为与 SDK 的
  * `createDefaultTransport` 对齐（env/header 解析、`~` 展开、stdio cwd 相对会话目录）。
  */

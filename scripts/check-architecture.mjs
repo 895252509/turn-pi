@@ -1,5 +1,5 @@
 /**
- * 重构边界检查：把 docs/refactor-architecture.md 的六条硬规则变成可执行断言。
+ * 重构边界检查：把 docs/known-issues.md 的六条硬规则变成可执行断言。
  *
  *   node scripts/check-architecture.mjs            # 检查 server/
  *   node scripts/check-architecture.mjs --verbose  # 打印每条规则的扫描范围

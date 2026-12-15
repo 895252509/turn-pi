@@ -1,7 +1,7 @@
 /**
  * 访问控制：bootstrap token → Cookie。
  *
- * 设计见 docs/credential-manager.md §0.1。
+ * 设计见 docs/plan_credential-manager.md §0.1。
  *   - PI_ACCESS_TOKEN 优先；
  *   - 否则读 runtime/access-token，没有就生成 32 字节 base64url；
  *   - `/?token=xxx` 校验成功后发 HttpOnly Cookie 并 302 掉 query；

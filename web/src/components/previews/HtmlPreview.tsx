@@ -8,7 +8,7 @@ import { BridgeMarkOverlay, useBridgePreview } from '@/components/previews/useBr
  * bridge 生命周期与标定共享 useBridgePreview（代理预览 ProxyPreview 同款）；
  * 沙箱刻意不含 allow-same-origin：页面拿到不透明源，跑得了脚本但碰不到
  * 主应用 DOM / cookie；安全边界见
- * docs/superpowers/specs/2026-12-08-html-preview-interactive-bridge-design.md。
+ * docs/roadmap.md（已完成设计与实施计划归档）。
  */
 export function HtmlPreview({
 	root,

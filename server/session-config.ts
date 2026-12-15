@@ -88,12 +88,12 @@ export function createSessionLoader(options: SessionLoaderOptions): DefaultResou
 			}
 			return append;
 		},
-		// codemode 是 CLI 的内置扩展，SDK 会话不会自动带上（docs/sdk.md:116），得自己注册。
+		// codemode 是 CLI 的内置扩展，SDK 会话不会自动带上（Pi SDK 文档（上游，不在本仓）），得自己注册。
 		// mode: 'on' 保留已有工具的声明，再把脚本调用方式追加到描述上；
 		// 'only' 会把 read/bash 从模型视野里藏掉，和设置里的工具开关语义冲突。
 		extensionFactories: [
 			...(options.extraFactories ?? []),
-			// MCP 是 CLI 的内置扩展，SDK 会话同样不会自动带（docs/sdk.md:116）。
+			// MCP 是 CLI 的内置扩展，SDK 会话同样不会自动带（Pi SDK 文档（上游，不在本仓））。
 			// loadConfig 换掉 SDK 的默认发现，配置来源只有平台这一份（见 server/mcp.ts）。
 			...(options.mcp?.enabled
 				? [createMcpExtension({ loadConfig: () => loadPlatformMcpConfig(options.mcp?.configFile) })]

@@ -9,7 +9,7 @@ node server/index.ts   # 需要 Node >= 22.18（原生跑 TypeScript）
 ```
 
 改 `server/**` 会由 `node --watch` 自动重启；改前端要 `npm run build:web:swap` 后刷新（或用 `npm run dev:web` 起 Vite）；
-不要 `rm -rf web/dist` 再 build，理由见 `docs/hub-known-issues.md` K28。
+不要 `rm -rf web/dist` 再 build，理由见 `docs/known-issues.md` K28。
 
 ## 提 PR 前跑这些
 

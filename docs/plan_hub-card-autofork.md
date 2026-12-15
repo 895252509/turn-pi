@@ -2,7 +2,7 @@
 
 > 状态：**设计稿，未拍板、未实施**（2026-12-08）。
 > 讨论来源：用户 2026-12-08「fork merge 这块作为 card 的基本能力，对外可以不受限制地提供并行能力」。
-> **前置**：`docs/hub-card-fork-merge.md`（A+B 已实现，commit `bbb377b`）。本文只讨论「把它变成默认路径」，
+> **前置**：`docs/plan_hub-card-fork-merge.md`（A+B 已实现，commit `bbb377b`）。本文只讨论「把它变成默认路径」，
 > 不改 A+B 已落地的语义。
 
 ---
@@ -186,7 +186,7 @@
 ## 8. 门禁
 
 > ⚠️ **编号顺延（2026-12-11）**：下表原本的 ⑬–⑳ 已经被
-> [`specs/2026-12-09-fork-merge-teardown-design.md`](superpowers/specs/2026-12-09-fork-merge-teardown-design.md) §5
+> [`plan_hub-card-teardown.md`](plan_hub-card-teardown.md) §5
 > 占走（那份先实施，占 ⑬–㉒；落在 `scripts/check-hub-fork-merge.mjs` 与
 > `scripts/check-hub-card-lifecycle.mjs` 两个脚本里）。**本文这一套要顺延到 ㉓ 起**再实施。
 > 这里只改编号说明，**表内容与判据一个字没动**（顺延是本文下一单的事）。

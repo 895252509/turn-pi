@@ -1,7 +1,7 @@
 # 路线图（roadmap）：四个阶段
 
 > **本文说「去哪」**：按什么顺序做、做到什么算完成、谁阻塞谁。
-> **本文不说「哪里有问题」**：现象、根因、现场证据在 [`docs/hub-known-issues.md`](./hub-known-issues.md)；
+> **本文不说「哪里有问题」**：现象、根因、现场证据在 [`docs/known-issues.md`](./known-issues.md)；
 > 两边不互相复制，本文只引用条目号（K11 / K16 / K17 / K18 …）。
 >
 > 状态：v0.2（2026-12-03）。代码基线 `public/main` @ `c186cbb`（代码与 v0.1 的 `4d49fc1` 相同，中间只有文档提交）。
@@ -68,8 +68,8 @@
 
 ## 1. 编号与引用约定
 
-- 本文**不用 `P**` 编号**。旧 `P0`–`P5` 是 `docs/hub-rollout-plan.md` 的落地批次（`:44` 起），已实现；
-  今天流传的 `P0a` 在仓库里**没有落点**（`docs/hub-known-issues.md:148`）。要在对话里指路，说本文章节号。
+- 本文**不用 `P**` 编号**。旧 `P0`–`P5` 是已完成的中枢落地批次（摘要见本文「已完成设计与实施计划归档」），已实现；
+  今天流传的 `P0a` 在仓库里**没有落点**（见 `docs/known-issues.md`「今天明确没做」的 P0a 行）。要在对话里指路，说本文章节号。
 - 本文章节号是稳定编号：`①A-1`、`②-0b-2`、`③-3`、`④B-2`。改内容可以，**不改编号**；
   v0.1 的 `①-1` / `①-2` / `①-3` = v0.2 的 `①A-1` / `①A-2` / `①A-3`（只改名，内容不变）。
   文首的【信任模型】与 `②-0a` 是新加的两节，前者不占编号。
@@ -179,10 +179,10 @@
   `HubPlan.parentSessionId`（`server/hub/plan-store.ts:251`）都是**会话 id**。
 - **今天的 K11 第三形态是单用户假设**：`orphanOf`（`server/hub/spawn.ts:1276`；`ORCHESTRATOR_AGENT` 在 `:1239`；
   判定在 `:1281-1290`）把「同一编排角色、不同会话」判为**可收尸的孤儿**。它的依据写在 K11 条目里：
-  「同一角色的会话边界不跨人」（`docs/hub-known-issues.md:70`，不复制正文）。
+  「同一角色的会话边界不跨人」（`docs/known-issues.md` 的 K11，不复制正文）。
   这条依据在多用户下直接失效：**A 的第二个主脑会话会被 B 当成「可收尸的孤儿」→ B 可以 `hub_cancel` A 的班次**，
   这正是【信任模型】威胁 3 的现成入口。
-- **别顺手依赖 `parent.agent`**：P14（`docs/hub-known-issues.md:135`）实测 153 个任务里 `parent.agent` 记
+- **别顺手依赖 `parent.agent`**：P14（`docs/known-issues.md` 表 5）实测 153 个任务里 `parent.agent` 记
   `main` 的只有 39 个（其余是 `web-*`），所以「同角色」这条判据本身不可靠；加 principal 时用记录而不是推断。
 - 【完成判据】
   - principal 落盘：一个 `users.json`（或等价）把 userId ↔ 会话 / 卡绑起来，旧记录缺 principal 读作 `null`、不迁移；
@@ -512,14 +512,14 @@
 5. **`hub_*` 工具 + `serialize()` 队列 —— 进程内调用**。今天 hub 工具是塞进会话工具表的普通函数：`server/custom-tools.ts:464`
    把 `createHubTools(host)`（`server/hub-tools.ts:943`）并进会话；任务写入靠两条进程内串行队列（`util.ts` 的 `serialQueue()` 实例：`enqueueWrite` 管落盘、`serialize` 管整段读改写，
    都在 `server/hub/task-store.ts`），工作区写权靠 `withWorkspaceGate`（`server/hub/spawn.ts:385`，表在 `:379`）。
-   跨进程后「进程内串行」变成「跨进程锁」——而 K19 的教训正是：只串行化落盘串不住「读-改-写」（`docs/hub-known-issues.md:78`）。
+   跨进程后「进程内串行」变成「跨进程锁」——而 K19 的教训正是：只串行化落盘串不住「读-改-写」（`docs/known-issues.md` 的 K19）。
 6. **token 流 → 前端 SSE —— 进程内 fan-out**。SDK 事件 `subscribe`（`server/engine/session.ts:850`）→ `forward` →
    `host.emit('delta')`（`server/engine/forward.ts:104`）→ `chat.on('delta')`（`server/index.ts:195`）→ `fanout` / `broadcast`
    （`:282`）→ 浏览器 SSE（响应头 `:306`，订阅表 `:166`）。拆进程后每个 delta 要过一次 IPC 序列化 / 反序列化，
    背压也变了：今天慢客户端只是拖住一个 `ServerResponse`，之后会堵住 IPC。
 
 - **风险（关键论据，不是保守）**：第 2、3 条正是上一轮（阶段 C）刚修好的东西。K20 把计量收成一个入口
-  `usageSnapshot()`（`server/hub/usage.ts:172`），`hub_status` / 越界报文 / 交卷快照都走它（`docs/hub-known-issues.md:79`）；
+  `usageSnapshot()`（`server/hub/usage.ts:172`），`hub_status` / 越界报文 / 交卷快照都走它（`docs/known-issues.md` 的 K20）；
   `activeMs` / `timerAttached` 的「没测到 ≠ 0」口径写在 `server/hub/task-store.ts:797`–`:815` 的注释里（真实现场：
   `prompt` 同步 emit `turn` → 记下起跑时间，紧接着 `running` 迁移用还没看到它的旧快照写回，一轮长任务跑完 `activeMs` 仍是 0）。
   **拆进程等于把它们重做一遍，而且是跨边界重做**：同一份「这一轮到底有没有测到」的判断，从「同一进程里的两个回调」
@@ -592,7 +592,7 @@ find /sessions -maxdepth 1 -name '*.jsonl' -mmin -180 | wc -l    # 4
   `/workspace/turn-pi` 775，owner 全是 root——共享目录没有「同组可写」、私有目录也不是按人分的，
   上表的边界今天一条都不成立。
 - `runtime/hub/**` 是「共享但**写入要过工具**」：文件权限只保证同事能读，写入顺序 / 冲突靠
-  `server/hub/task-store.ts` 的写队列与 K19 的 `rev`（`docs/hub-known-issues.md:78`，不复制正文）。
+  `server/hub/task-store.ts` 的写队列与 K19 的 `rev`（`docs/known-issues.md` 的 K19，不复制正文）。
 
 #### ①B-3 合并是唯一的「跨人写入口」
 
@@ -643,9 +643,9 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
   这类 bind mount 上。
 - **原生 Windows（不通过 Docker）今天跑不起来**，都是可复核的 Linux-only 依赖：
   - `/proc/<pid>/stat`（K10 的 pid 三值 / 重启判定）：`scripts/pull-when-idle.mjs:92`，操作流程在
-    `docs/hub-known-issues.md:133`（P12）；
-  - `ss -lptnH 'sport = :44100'`（取服务 pid）：`docs/hub-known-issues.md:133`；
-  - `env -i`（零环境复现门禁）：`docs/gate.md:69`、`scripts/check-assembly.mjs:7`；
+    `docs/known-issues.md` 表 5 的 P12；
+  - `ss -lptnH 'sport = :44100'`（取服务 pid）：`docs/known-issues.md` 表 5 的 P12；
+  - `env -i`（零环境复现门禁）：`docs/known-issues.md`「门禁结果契约」、`scripts/check-assembly.mjs:7`；
   - POSIX 形式的 git credential helper `!node scripts/git-credential-pi.mjs`：`scripts/git-credential-pi.mjs:7`
     （路径常量在 `server/paths.ts:53`）。
 - 所以 Windows 只能是「Docker / WSL2 里跑 Linux 容器」，并且还要接受上面 bind mount 的 mode 不可靠这一条；
@@ -666,7 +666,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 - **没有 `retired`**：`grep -rn 'retired' server/` 只命中 `server/worktree-gc.ts`（`:38` / `:232`，都是树的状态，不是卡）。
 - **没有记忆回写**：`grep -rn 'mergeForkMemory' server/` 0 命中；今天写记忆只有 `memoryStep`
   （`server/hub/closing.ts:81`，调 `appendMemoryEntry` @ `:85`，实现 `server/hub/memory.ts:109`）。
-- 设计稿：`docs/hub-card-fork-merge.md`（`:3` 写明「设计稿，未实现」；触发判据在 `:202`）。
+- 设计稿：`docs/plan_hub-card-fork-merge.md`（`:3` 写明「设计稿，未实现」；触发判据在 `:202`）。
 - **实测支撑（不只是理论）**：2026-12-02 01:58:09 主脑派第二个 develop 到同一张卡
   `agent-turn-pi-core`，`hub_spawn` 返回「已有 1 个班次在跑（单卡恒 1…）」，随后只能 `queue:true` 排队，
   等前一个收尾才起：
@@ -692,7 +692,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
   - **没有 base 前进检测**：树创建时记了 `baseCommit`（`server/worktrees.ts:38`，写于 `:468` / `:486`），
     但 `mergeWorktree` 里从不比对它；`grep -rn 'baseCommit' server/` 的命中只有创建 / 展示（`:785` / `:787`）
     与计划上下文快照（`server/hub/plan-store.ts:73`；行号是 2026-12 重写前的——计划存储已改成
-    「结构 + 判断日志」，见 `docs/hub-plan-storage.md`）。
+    「结构 + 判断日志」，见 `docs/known-issues.md`「计划存储 / 状态模型 / 判断 / 计划树」）。
   - **冲突回退已有**：文本冲突 → `git merge --abort`（`server/worktrees.ts:699`）→ `blocked` 且保留树
     （`server/hub/closing.ts:428`）；「已经合过」幂等（`server/worktrees.ts:679`）。这条不用新做，只用说清。
 - 【今天的实例（不是理论）】
@@ -740,7 +740,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 #### ②-0b-2 `hub-clean` 单树粒度
 
 - 【现状事实支撑】`hub-clean` 只有 `--plan` 与 `--workspace` 两种模式（`scripts/hub-clean.mjs:63-68`），
-  没有「只清这一棵树」；known issues 的 `hub-clean 单树粒度` 行写的是同一件事（`docs/hub-known-issues.md:150`）。
+  没有「只清这一棵树」；known issues 的 `hub-clean 单树粒度` 行写的是同一件事（`docs/known-issues.md`「今天明确没做」的 hub-clean 单树粒度行）。
 - 【完成判据】`node scripts/hub-clean.mjs --worktree <wt_id> --dry-run` 只报这一棵树 / 它的分支 / 远端；
   别人的树不许被碰到（反向断言进 `check-hub-clean`）；「未并入 base / 脏树」照旧拒绝。
 - 【前置依赖】①A-1（单树归属给了才能按树清理）。
@@ -768,14 +768,14 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
     `来自 <fork 卡>（<taskId>，工作 N 分钟，<终态>）`；同 `taskId` 重跑不写第二行（`mergedAt` 幂等）；
   - 任务被 `cancelled` → 合并标 `partial: true`；
   - 父卡 `CARD.md` 字节不变（sha256 对比；设计规则明写「只 append，不改父卡 CARD.md」，
-    `docs/hub-card-fork-merge.md:120`）；
+    `docs/plan_hub-card-fork-merge.md:120`）；
   - 断言：`check-hub-*` 新增一条「fork → done → 父卡 +1 行；再跑一次仍 +1 行」。
 - 【前置依赖】②-1（先有 fork 出来的卡）。
 
 ### ②-3 并行与嵌套的验收现场（这条就是触发条件）
 
 - 【现状事实支撑】K17 扫过 `runtime/hub/tasks/*.json` 的全部 history，同卡 `running` 区间重叠 **0 例**
-  （`docs/hub-known-issues.md:74`）；单卡闸门在 `server/hub/spawn.ts:126`；全局并发仍是
+  （`docs/known-issues.md` 的 K17）；单卡闸门在 `server/hub/spawn.ts:126`；全局并发仍是
   `maxLive = 2`（`server/hub/task-store.ts:240`）。
 - 【完成判据】
   - 同一 plan 的两个 `develop` 步：一个跑在 base 派生的卡 A，一个跑在 A fork 出的卡 A'，两条
@@ -783,7 +783,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
   - 两棵树 id 不同、`worktree.taskId` 各指各的任务；
   - 计划收尾时两棵树的清账都能走 `--worktree` 单树模式（②-0b-2）。
 - 【前置依赖】②-1、②-2、②-0b-1、②-0b-2、②-0a（两人并行后合并变成常态，要先有队列）。
-- 何时做：**第一次真需要在同一个 plan 里并行两个 `develop`**（设计稿 `docs/hub-card-fork-merge.md:202`
+- 何时做：**第一次真需要在同一个 plan 里并行两个 `develop`**（设计稿 `docs/plan_hub-card-fork-merge.md:202`
   的判据不变）。
 
 ## 4. 中期③ workdog（定时启动的 agent）
@@ -801,7 +801,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
   `worktree-gc`（`server/worktree-gc.ts:100`，`defaultDryRun: true` @ `:106`、6 小时 @ `:107`；
   注册在 `server/index.ts:1754`）。
 - **今天没有 workdog**：没有「定时启动一个 agent」的 job；`grep -rn 'workdog' server/ scripts/` 0 命中。
-- **今天没有评测集**：`grep -rln '评测集' docs/ server/ scripts/` 只命中 `docs/agent-ui-protocols.md`
+- **今天没有评测集**：`grep -rln '评测集' docs/ server/ scripts/` 只命中 `docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」`
   （谈 UI 协议，不是 agent 能力评测）。
 - 并发约束：`maxLive = 2` 是**全局**（`server/hub/task-store.ts:240`），workdog 自己起会话就会吃掉一半；
   单卡恒 1（`server/hub/spawn.ts:77`）还要求 workdog 有**自己的卡**，不能和用户班次挤一张。
@@ -830,7 +830,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 ### ③-3 L2 自动合并（限 `scripts/**`、`docs/**`，禁 `server/**`）
 
 - 【现状事实支撑】改 `server/**` 会触发 `node --watch` 重启，且可能静默失效（K10，
-  `docs/hub-known-issues.md:68`）；门禁命令是 `node scripts/gate.mjs --all --json`。
+  `docs/known-issues.md` 的 K10）；门禁命令是 `node scripts/gate.mjs --all --json`。
 - 【完成判据】
   - 改动路径含 `server/**` → 拒绝合并，报文点名文件；
   - 只含 `scripts/**` / `docs/**` 时：门禁全通过才合并，合并后 base 的 `HEAD` 前移且无冲突；
@@ -842,7 +842,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 ### ③-4 L3 改 prompt（必须先有评测集）
 
 - 【现状事实支撑】今天没有评测集（`grep -rln '评测集' docs/ server/ scripts/` 只命中
-  `docs/agent-ui-protocols.md`）；prompt 的改动没有回归判据，卡模板检查只查结构与工具注册
+  `docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」`）；prompt 的改动没有回归判据，卡模板检查只查结构与工具注册
   （`scripts/check-agent-card.mjs`）。
 - 【完成判据】
   - 先有固定评测集：N 个任务 × 固定模型 × 固定起始 commit，跑出基线通过率；
@@ -917,7 +917,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 
 - 【现状事实支撑】任务已有证据链：`TaskResult.evidence`（`server/hub/task-store.ts:118` / `:124`）、
   收件箱证据四种（`server/hub/inbox.ts:16`）；今天**没有任何**工作项集成：`grep -rniE 'jira|gitlab'
-  server/ scripts/` 0 命中，`issues` 的命中全是文档引用（`docs/hub-known-issues.md`）与技能市场的仓库
+  server/ scripts/` 0 命中，`issues` 的命中全是文档引用（`docs/known-issues.md`）与技能市场的仓库
   `openIssues` 计数（`server/skill-market.ts:52` / `:445`）。
 - 【完成判据】任务收尾 → 在绑定的 issue 下留一条评论（摘要 + 证据 + 任务 id），重试不重复评论
   （用 `dedupeKey` = `taskId + outcome`）；断言：同一任务重跑不产生第二条评论。
@@ -990,7 +990,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 | L2 自动合并 `server/**` | 改 `server/**` 触发 `node --watch` 重启，且可能静默失效（K10），自动合并会打断所有会话 | 直到有免重启的部署方式 |
 | 在评测集之前改 card skill prompt（L3） | 没有判据就能说「改好了」，不可验收 | 评测集就绪后 |
 | 入站 issue → 派活 先于 ④0 | 没有幂等 / principal，webhook 重投 = 重复派活 / 重复烧钱 | ④0 + ④B-1 跑稳后 |
-| 给 `P0a` 补一个定义 / 改编号 | 仓库里没有落点，**不猜**（`docs/hub-known-issues.md:148`） | 有人给出定义，或正式宣布废弃 |
+| 给 `P0a` 补一个定义 / 改编号 | 仓库里没有落点，**不猜**（`docs/known-issues.md`「今天明确没做」的 P0a 行） | 有人给出定义，或正式宣布废弃 |
 
 ## 8. 红线（写进每一班的自查）
 
@@ -1001,7 +1001,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
    （`server/hub/usage.ts:9-20`）；任务计时也是三态，`timerAttached` 的 `null` 渲染成「未知」，
    不是「未挂上」（`server/hub/task-store.ts:201`、`server/hub/decisions-flow.ts:610`）。
 3. **不要为了「并行」把工作区写锁拆掉。** 卡忙能靠 fork 解决，写锁忙是物理约束；两类排队必须分开
-   （`docs/hub-card-fork-merge.md` 第 3 节，今天代码在 `server/hub/spawn.ts:126` / `:411`）。
+   （`docs/plan_hub-card-fork-merge.md` 第 3 节，今天代码在 `server/hub/spawn.ts:126` / `:411`）。
 4. **`file:line` 必须当场复核。** 本文件行号基线是 `c186cbb`（代码与 `4d49fc1` 相同）；改代码的班次顺手更新本文件对应行，
    别让下一个人拿旧行号去 `sed`。
 5. **不要把 ①A 的 `can()` 当成多用户门禁。** 它只回答「谁该被允许」；能不能开多用户看 ①B-4 的两条实测
@@ -1022,7 +1022,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 - **只追加 / 修订，不重写历史**：判据变了就加一版，写清「为什么变」；删掉一条要先进第 7 节并给时点。
 - 每次改代码导致行号漂移：只更新 `file:line`，不改判据语义。
 - 新增阶段必须有编号 + 三栏（现状 / 判据 / 前置），否则不进本文。
-- 本文与 `docs/hub-known-issues.md` 的分工不变：**去哪看这里，哪里有问题看那边**。
+- 本文与 `docs/known-issues.md` 的分工不变：**去哪看这里，哪里有问题看那边**。
 
 ## 附录 A：未验证清单
 
@@ -1126,8 +1126,8 @@ sed -n '1161p' server/hub/task-store.ts                # attachSessionHooks
 # ①B-5 Windows：bind mount 与 Linux-only 依赖
 sed -n '61p;67p;69p' docker-compose.yml                # /workspace、/runtime、/sessions 三个 bind mount
 sed -n '92p' scripts/pull-when-idle.mjs                # /proc/<pid>/stat
-sed -n '69p' docs/gate.md                              # env -i
-sed -n '133p' docs/hub-known-issues.md                 # ss -lptnH（P12 的 pid 三值）
+grep -n 'ENOENT' docs/known-issues.md                  # 门禁缺席/跳过规矩
+grep -n 'sport = :44100' docs/known-issues.md          # P12 的 pid 三值
 sed -n '7p' scripts/git-credential-pi.mjs              # !node …（POSIX helper）
 
 # 合并队列的真实实例与口径修正
@@ -1180,3 +1180,16 @@ find /sessions -maxdepth 1 -name '*.jsonl' -mmin -180 | wc -l # 4
 grep -rn 'chat\.' server/hub/ server/index.ts --include='*.ts' | wc -l  # 113（7 个文件）
 grep -rn 'chat\.\(prompt\|on\|stats\)' server/ --include='*.ts' | wc -l  # 42
 ```
+
+---
+
+## 已完成设计与实施计划归档（原文档已删）
+
+> 文档整理（2026-12）后，已完成的实施计划/设计稿不再单独保留；仍有效的约束、坑与决策已并入 `docs/known-issues.md` 与对应 `plan_*.md`，这里保留完成记录与证据入口。
+
+- **中枢决策 / 通信 · 落地计划**：P0 隔离自证 / P1 inbox + `hub_say` / P2 决策 / P3 预算 / P4 交卷·验收·收尾 / P5 UI + 提示词——六个阶段均已标「已实现」并附代码入口与断言脚本；原文唯一「仍待定」是 A/B/C 交付节奏，随 P0–P5 全部落地已失效；已定非 git 流程 = 主脑先 `hub_ask` 再派执行者建仓，平台不执行 `git init`（不设 job / 状态机）。两处文件名纠正：P3 不是「扩 check-hub.mjs」；P4 的 `check-hub-closing.mjs` 实际叫 `scripts/check-closing-driver.mjs`。设计语义摘要见 `docs/known-issues.md`「中枢语义 / 工具 / 状态机」。
+- **Agent 装配统一**：环境卡 + 工具三层（Tool Registry / Resolver / Catalog）+ 装配审计（Assembly Report）；live 与 preview 共用 `server/agent-assembly.ts`，工具集合只算一次、`facts` 只构造一次。回归：`npm run check:assembly`、`check:agent-spec`、`check:agent-card`、`check:architecture`。当前契约摘要见 `docs/known-issues.md`「Agent 装配 / 模板 / 预览 / UI 协议」。
+- **AgentHub 第一步 · 任务闭环**：任务闭环（派活 / 收尾自述 / 回音 / 面板），已合并（PR #84）；第二步未完成范围见 `docs/plan_agenthub-autonomy.md`。
+- **HTML 预览 + 可交互 bridge + URL 代理**：第一步 PR #196、第二步 PR #197、加固 PR #198 已合并。落地要点：`html` kind 识别 + 路径式渲染端点 + 资源寻址、`HtmlPreview` 组件、preview-broker / bridge-client、`browser_*` 工具（`fill_secret` 密码不过模型）、`web-mark` 标定；URL 代理含目标任务管理、转发核心、bridge 注入、代理端口进设置、Cookie 只剥 Pi 自己的、sandbox 禁顶层导航、8MB 缓冲上限。回归：`web/scripts/preview-smoke.mjs` 等；遗留安全问题 K28（`browser_fill_secret` 不走 `cred_use` 审批）与 K29（`browser_click/fill/fill_secret` 缺 `write` 标签）仍在 `docs/known-issues.md` 未修。
+- **会话计划工具**：`todo` 工具（旧名 `plan`）+ session JSONL 落盘 + 【待办】tab（只读）；2026-12 全量改名 `plan`→`todo`（含持久化键 `session-plan`→`session-todo`，改前核对历史条目 0 条）。
+- **目标架构重构**：S0–S6 全部完成（2026-11-20，基线 `cf4cbd9`），七条硬规则由 `scripts/check-architecture.mjs` 钉死；S7 未完成范围见 `docs/plan_refactor-s7.md`；硬规则与关键约束摘要见 `docs/known-issues.md`。

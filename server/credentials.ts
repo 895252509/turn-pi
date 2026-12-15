@@ -5,7 +5,7 @@
  *   - env 层：保存时写入 process.env，Pi SDK 每次请求都会重新读取，不需要重启；
  *   - scoped 层：agent 只拿短期租约 + loopback 代理 URL，真实密钥由本模块注入。
  *
- * 设计见 docs/credential-manager.md。这里只负责数据与能力，不碰 HTTP 路由。
+ * 设计见 docs/plan_credential-manager.md。这里只负责数据与能力，不碰 HTTP 路由。
  */
 
 import {

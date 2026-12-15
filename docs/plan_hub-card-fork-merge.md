@@ -1,13 +1,13 @@
 # 卡（agent card）fork / 合并机制 —— 设计稿（现状 + 指针）
 
-**状态**：**A+B+C 都已落地**，但**这份稿子已经不是细节的真相**。细节看
-[`specs/2026-12-09-fork-merge-teardown-design.md`](superpowers/specs/2026-12-09-fork-merge-teardown-design.md)
+**状态**：**A+B 已落地（卡级搬家 + 有条件删除）**；**C「单卡恒 1 限流语义」、临时卡自动过期回收未做**（见 §7.3）。**这份稿子已经不是细节的真相**。细节看
+[`plan_hub-card-teardown.md`](plan_hub-card-teardown.md)
 （修订 3，含 D1–D15 与被否掉的选项）与它的实施计划
-[`plans/2026-12-09-fork-merge-teardown-phase1.md`](superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md)。
+[`plan_hub-card-teardown.md`](plan_hub-card-teardown.md)（§11 已并入第一步实施计划残留）。
 下面 §1–§7 是**历史设计稿**，保留是为了看清「当时为什么这么定」；凡与现状冲突的地方以 §0 为准。
 
 **不包含**：C 部分「单卡恒 1」的限流语义（`maxActive` 那套判定一行未动，见 §7）。
-**后续**：「卡忙自动 fork」见 `docs/hub-card-autofork.md`（未实施；它的 §8 编号已顺延到 ㉓ 起）。
+**后续**：「卡忙自动 fork」见 `docs/plan_hub-card-autofork.md`（未实施；它的 §8 编号已顺延到 ㉓ 起）。
 
 ---
 
@@ -31,8 +31,8 @@
 **每条守卫与每条新断言都有变异证据**：删掉它 → 脚本 exit 非 0 且报错指向那一条（`docs/` 的返修记录与 PR #212 描述里逐条列了变异）。
 **基线**：设计稿写于 `public/main` @ `9e714a0`；实现在 `65b9644` 之上落地，**§1 的现状已按当前代码重核**——
 失效的条目逐条列在 §1.0，别按旧稿的行号去读代码（任务侧已重写成「事件日志 + fold」）。
-**关联**：`docs/hub-known-issues.md` 的 **K17 / K18**（这条设计要解决的问题）、`docs/hub.md`（任务状态机）、
-`docs/hub-workflow-playbook.md`（派活模板）。
+**关联**：`docs/known-issues.md` 的 **K17 / K18**（这条设计要解决的问题）、`docs/known-issues.md「中枢语义 / 工具 / 状态机」`（任务状态机）、
+`docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」`（派活模板）。
 
 一句话：**能靠 fork 解决的排队就拒绝；不能靠 fork 解决的排队才排队。**
 下面第 3 节把这句话拆成两类，那是这份稿子里最容易做错的地方。

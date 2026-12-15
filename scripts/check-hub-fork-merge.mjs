@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 回归检查：临时卡生命周期（fork 任意父卡 + 合并回父卡，`docs/hub-card-fork-merge.md` A+B）。
+ * 回归检查：临时卡生命周期（fork 任意父卡 + 合并回父卡，`docs/plan_hub-card-fork-merge.md` A+B）。
  *
  *   node scripts/check-hub-fork-merge.mjs
  *
@@ -19,7 +19,7 @@
  *  ⑪ `hub_roster`：临时卡标「临时（fork of 父卡，N 分钟）」、已合并标「retired · 已合并 → 父卡」且**不隐藏**；
  *  ⑫ retired 卡派活 → `E_AGENT_RETIRED`，报文指向父卡；从 retired 卡 fork 同样拒绝。
  *
- * 以下三条是 `docs/superpowers/specs/2026-12-09-fork-merge-teardown-design.md` §5 的占号
+ * 以下三条是 `docs/plan_hub-card-teardown.md` §5 的占号
  * （本单只实施 ⑬⑭⑱；⑮⑯⑰⑲⑳㉑ 归 finalize / 回收站那一单）：
  *  ⑬ 没交卷也留条目（D10 / 泄漏 ①）：两种形状都要 ——
  *     `reported`（有 `result` 对象、`did` 为空）**与** `exhausted`（压根没有 `result`）；
@@ -27,9 +27,9 @@
  *  ⑱ 单条写不进父卡（命中 `SECRET_RE`）→ 其它条照搬、整卡标「没搬完」、卡不丢（D6 前半）；
  *     **并钉住 D6 的闸**：没搬完时 `reconcileForkCards` 不许带 `finalize` 键、回收站零调用。
  *
- *  ⚠️ 编号冲突：`docs/hub-card-autofork.md` §8 预订的 ⑬–⑳ 用的是同一批编号、已经被设计稿 §5 占走
+ *  ⚠️ 编号冲突：`docs/plan_hub-card-autofork.md` §8 预订的 ⑬–⑳ 用的是同一批编号、已经被设计稿 §5 占走
  *  （占 ⑬–㉒：⑬⑭⑱ 在本脚本，⑮⑯⑰⑲⑳㉑㉒ 在 `check-hub-card-lifecycle.mjs`），那套要顺延到 ㉓ 起。
- *  顺延说明已写进 `docs/hub-card-autofork.md` §8（只改编号说明，没改它的内容）。
+ *  顺延说明已写进 `docs/plan_hub-card-autofork.md` §8（只改编号说明，没改它的内容）。
  *
  * 用**真的** `agent-cards.ts` / `memory.ts`（`PI_RUNTIME_DIR` 指临时目录，卡与记忆都真落盘），
  * 只有会话注册表与工作区是假的：合并的「父卡正文不变」必须按真实文件字节核，假 deps 测不出来。

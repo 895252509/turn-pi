@@ -75,7 +75,7 @@ import type { InboxEntry } from './inbox.ts';
  *
  * 不再读卡的 `maxActive`（只有 `maxActive = 0 = 不可激活` 还留着语义）：上限写在每张卡的 YAML 里，
  * 谁写个 2 就能把两个班次挤到一张卡上——上限不该是配置。要并行请 fork 一张临时卡
- * （fork / merge 生命周期尚未实现，判据见 `docs/hub-card-fork-merge.md`）或换一张已有卡。
+ * （fork / merge 生命周期尚未实现，判据见 `docs/plan_hub-card-fork-merge.md`）或换一张已有卡。
  */
 const PER_CARD_CAP = 1;
 
@@ -1385,7 +1385,7 @@ const ORCHESTRATOR_AGENT = 'main';
  * 比 `isTerminal`（`done` / `failed` / `cancelled`，见 `task-store.ts` 的 `TERMINAL`）多算
  * **`interrupted`**：进程重启打断之后没人再推它，派活者会话也跟着没了——「A 崩了，B 谁管」
  * 恰恰是要堵的那个洞，所以不能只认终态（重启打断会记 `interrupted` + `ref=process-restart`，
- * 见 `docs/hub-known-issues.md` 的 P12 / K10）。
+ * 见 `docs/known-issues.md` 的 P12 / K10）。
  *
  * **`exhausted` 有意不算**：它还能被 `hub_budget` 加时推回 `running`，责任链没断；
  * 这时候提前把它的子任务判成孤儿，就等于在「爹可能又活过来」的时候放开取消权。

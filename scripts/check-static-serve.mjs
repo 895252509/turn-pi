@@ -507,7 +507,7 @@ try {
 	});
 } finally {
 	if (child?.pid) {
-		// 只按自己的 pid 收，严禁 pkill（同容器里命令行是共用的，见 docs/hub-known-issues.md P17）。
+		// 只按自己的 pid 收，严禁 pkill（同容器里命令行是共用的，见 docs/known-issues.md P17）。
 		try {
 			child.kill('SIGTERM');
 		} catch {

@@ -14,7 +14,7 @@
  *  C. 迁移：默认 dry-run、`--yes` 才写、幂等、备份 `<id>.bak-<ts>`、合成行 `by:'migrated'`、
  *     旧的 status / history / pause / usage / closing **一条事实不丢**；
  *  D. 消费方改窄：archive-guard / plan-hints / closing / accept / cascade / web 不再自己列状态清单；
- *  E. 文档：`docs/hub-task-storage.md` 在，且映射表与 `TASK_SITUATION_SHAPE` 逐行一致；
+ *  E. 文档：`docs/known-issues.md`「门禁对齐表」在，且任务情形映射表与 `TASK_SITUATION_SHAPE` 逐行一致；
  *  F. 端到端：隔离实例的 `/api/hub` 里任务带 `exec` / `debt` / `final` / `why`（依据行是真实行号）。
  *
  * 不建模型：deps 注入假的，HTTP 只读 `/api/hub`。
@@ -113,7 +113,7 @@ await ok('A1 fold 层不碰 IO / env：三个模块里没有 fs / process.env', 
 
 /**
  * 每个旧状态一行：最小合法事件序列 → **必须**落在表里那一格。
- * 这张表就是 `docs/hub-task-storage.md` §2 的机器版（E 段再对一次文档）。
+ * 这张表就是 `docs/known-issues.md`「门禁对齐表 · 任务情形」的机器版（E 段再对一次文档）。
  */
 const SEQUENCES = {
 	queued: [],
@@ -561,8 +561,8 @@ await ok('D4 web / 会话层：归档保护也问投影，不复制状态清单'
 
 /* ------------------------------ E. 文档 ------------------------------ */
 
-await ok('E1 docs/hub-task-storage.md 在，且映射表与 TASK_SITUATION_SHAPE 逐行一致', () => {
-	const doc = read('docs/hub-task-storage.md');
+await ok('E1 docs/known-issues.md 在，且任务情形映射表与 TASK_SITUATION_SHAPE 逐行一致', () => {
+	const doc = read('docs/known-issues.md');
 	for (const status of fold.TASK_SITUATIONS) {
 		assert.match(doc, new RegExp(`\\b${status}\\b`), `文档要写清 ${status} 落在哪一格`);
 	}
@@ -577,7 +577,7 @@ await ok('E1 docs/hub-task-storage.md 在，且映射表与 TASK_SITUATION_SHAPE
 });
 
 await ok('E2 文档写清 `resumed.lostMs`：定义 / 锚点 / 为何不进 facts / 为何未知写 null 而不是 0', () => {
-	const doc = read('docs/hub-task-storage.md');
+	const doc = read('docs/known-issues.md');
 	const at = doc.indexOf('### `resumed.lostMs`');
 	assert.ok(at > 0, '文档要有「resumed.lostMs」一节');
 	const section = doc.slice(at, at + 3000);
@@ -712,7 +712,7 @@ await ok('G5 读侧兼容：历史 migrated 行的 patched.result 仍读得出�
 });
 
 await ok('G6 文档：`patched` 的能力边界写清了（能改什么 / 谁写 / 被禁 / 为什么不是第二真相）', () => {
-	const doc = read('docs/hub-task-storage.md');
+	const doc = read('docs/known-issues.md');
 	const at = doc.indexOf('`patched` 的能力边界');
 	assert.ok(at > 0, '文档要有「patched 的能力边界」一节');
 	const section = doc.slice(at, at + 4000);

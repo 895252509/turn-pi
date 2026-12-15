@@ -91,8 +91,8 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 
 联网搜索（`web_search` / `web_fetch`）零配置可用（走 Exa 托管 MCP，query 会发给 Exa）；
 想自己掌控就配 `PI_SEARXNG_URL`、`TAVILY_API_KEY`、`BRAVE_API_KEY`、`EXA_API_KEY` 之一。
-完整清单见 [`.env.example`](.env.example) 与 [`docs/web-search.md`](docs/web-search.md)；
-`/api/health` 的 `code` 字段（启动时读到的是哪份代码）见 [`docs/health.md`](docs/health.md)。
+完整清单见 [`.env.example`](.env.example) 与 [`docs/known-issues.md`](docs/known-issues.md)；
+`/api/health` 的 `code` 字段（启动时读到的是哪份代码）见 [`docs/known-issues.md`](docs/known-issues.md)。
 
 ## 能力
 
@@ -110,7 +110,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | worktree | 新会话可开在隔离 worktree 里；共享依赖用符号链接，装依赖会写穿到主工作区时直接拦住 |
 | Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情、提交/工作区 diff |
 | 右栏 | 文件树（多 root，含只读 `/tmp`）+ Markdown / 代码 / 图片 / SVG / PDF 预览；检索面板按批次列出 `web_search` 来源 |
-| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`）；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（冻结 / 验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/hub.md`](docs/hub.md) |
+| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`）；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（冻结 / 验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/known-issues.md`](docs/known-issues.md)「中枢语义 / 工具 / 状态机」 |
 | 定时任务 | 进程内调度器，状态落 `runtime/jobs/` |
 | codemode | `codemode` 工具让模型写一段 JS 在 QuickJS 沙箱里批量调工具，中间结果不进上下文；脚本内每次工具调用在工具行下实时展开 |
 
@@ -133,7 +133,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 server/        HTTP 路由、Chat 装配、工具实现、各子系统（凭据/技能/Git/worktree/MCP/搜索/调度）
 web/src/       React 前端：store 用 zustand，SSE 单一数据源
 runtime/       agents/*/CARD.md（Agent 模板）、skillstore/、凭据索引与审计
-docs/          设计与接口说明（目录与实施状态见 docs/README.md）
+docs/          路线图、已知问题/契约归档与未完成计划（最小索引见 docs/README.md）
 scripts/       自检脚本（语法、路由、各模块 smoke）
 ```
 
@@ -187,30 +187,30 @@ npm run check:server-undefined # server 里用了但没导入的标识符（tsc 
   今天的默认行为是「只提醒、不阻塞」，这是决定，不是漏修。
 
 阶段、判据与「明确不做」清单见 [`docs/roadmap.md`](docs/roadmap.md)。
-0.3.0 修了什么、还差什么、怎么自己复算，见 [`docs/release-0.3.0.md`](docs/release-0.3.0.md)
-（逐条证据在 [`docs/release-0.3.0-checklist.md`](docs/release-0.3.0-checklist.md)）。
+0.3.0 修了什么、还差什么、怎么自己复算，见 [`docs/known-issues.md`](docs/known-issues.md)「技能库 / 联网搜索 / 预约唤醒 / 健康检查 / 发布与重构」。
 
 ## 文档
 
-- `GLOSSARY.md` —— 领域术语表（写代码/写文档前先对一遍说法）
-- `docs/adr/` —— 架构决策记录（为什么这么切边界）
+- [`GLOSSARY.md`](GLOSSARY.md) —— 领域术语表（写代码/写文档前先对一遍说法）
+- [`docs/README.md`](docs/README.md) —— 文档最小索引（剩余文档 + 旧文档 → 新位置映射）
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/mcp.md`](docs/mcp.md) | MCP 接入与管理面 |
-| [`docs/web-search.md`](docs/web-search.md) | `web_search` / `web_fetch` 的降级链与出站策略 |
-| [`docs/credential-manager.md`](docs/credential-manager.md) | 凭据 vault、租约、代理与审计 |
-| [`docs/skills-integration.md`](docs/skills-integration.md) | 技能库：内容寻址、组合、模板钉引用 |
-| [`docs/agent-templates.md`](docs/agent-templates.md) | Agent 模板（CARD）格式与 fork / 合并 |
-| [`docs/hub.md`](docs/hub.md) | 中枢：任务、派活、收尾自述、记忆与回音 |
-| [`docs/workspace-and-worktree.md`](docs/workspace-and-worktree.md) | workspace 注册表与隔离 worktree |
-| [`docs/worktree-deps.md`](docs/worktree-deps.md) | worktree 共享依赖（符号链接 + 安装拦截） |
-| [`docs/git-panel.md`](docs/git-panel.md) | Git tab：分支泳道、提交详情 |
-| [`docs/diff-view.md`](docs/diff-view.md) | diff 视图：提交 / 工作区 / edit 汇总 |
-| [`docs/input-triggers.md`](docs/input-triggers.md) | 输入框 `/` 命令与 `@` 会话引用 |
-| [`docs/turn-file-cards.md`](docs/turn-file-cards.md) | 轮末文件汇报卡片与 `pi-resource://` |
-| [`docs/wakeme.md`](docs/wakeme.md) | `wake_me`：改 `server/` 前预约一次重启后的唤醒 |
-| [`docs/app-shell.md`](docs/app-shell.md) | 应用外壳：三栏、上下文列、断点 |
+| [`docs/roadmap.md`](docs/roadmap.md) | 路线图：四个阶段、阻塞关系、明确不做；含已完成设计与实施计划归档 |
+| [`docs/known-issues.md`](docs/known-issues.md) | 已知问题清单（K/P/V/L/D）+ 门禁对齐表 + 原文档要点归档 + ADR 决策表 |
+| [`docs/plan_credential-manager.md`](docs/plan_credential-manager.md) | 凭据 vault、租约、代理与审计（未完成：P3） |
+| [`docs/plan_workspace-worktree.md`](docs/plan_workspace-worktree.md) | workspace 注册表与隔离 worktree + 收尸讨论 |
+| [`docs/plan_worktree-deps.md`](docs/plan_worktree-deps.md) | worktree 共享依赖（符号链接 + 安装拦截） |
+| [`docs/plan_diff-view.md`](docs/plan_diff-view.md) | diff 视图（A 版已落地，B 版设计） |
+| [`docs/plan_turn-file-cards.md`](docs/plan_turn-file-cards.md) | 轮末文件卡片（P0 已落地，P1/P2 设计） |
+| [`docs/plan_mcp.md`](docs/plan_mcp.md) | MCP 接入与管理面 |
+| [`docs/plan_refactor-s7.md`](docs/plan_refactor-s7.md) | S7：session-engine 与两条边 |
+| [`docs/plan_agenthub-autonomy.md`](docs/plan_agenthub-autonomy.md) | AgentHub 第二步未完成项 |
+| [`docs/plan_hub-card-fork-merge.md`](docs/plan_hub-card-fork-merge.md) | 临时卡 fork / 合并 |
+| [`docs/plan_hub-card-autofork.md`](docs/plan_hub-card-autofork.md) | 卡忙自动 fork（未着手） |
+| [`docs/plan_hub-card-teardown.md`](docs/plan_hub-card-teardown.md) | 临时卡收尾与有条件删除 |
+| [`docs/plan_hub-card-memory-merge.md`](docs/plan_hub-card-memory-merge.md) | 卡记忆双向传递（未着手） |
+| [`docs/plan_tool-policy-gate.md`](docs/plan_tool-policy-gate.md) | 工具调用拦截策略（未着手） |
 | [`docs/brand/`](docs/brand/) | 图标与品牌资源 |
 
 ## 参与

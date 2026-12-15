@@ -384,7 +384,7 @@ const PLAN_STEP_KIND_LABELS: Record<string, string> = {
 	accept: '验收',
 	merge: '合并',
 	cleanup: '清理',
-	// P1 新增的四种 kind（完成判据见 docs/hub-plan-tree.md §4）。
+	// P1 新增的四种 kind（完成判据见 docs/known-issues.md「计划存储 / 状态模型 / 判断 / 计划树」）。
 	review: '复核',
 	investigate: '调研',
 	verify: '校验',
