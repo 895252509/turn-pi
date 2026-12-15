@@ -76,6 +76,23 @@ export interface ProviderCard {
 
 const CONFIG_PATH = process.env.PI_PROVIDER_CONFIG ?? join(RUNTIME_DIR, 'providers.json');
 
+/**
+ * 模型没有声明上下文窗口 / 最大输出时的运行时兜底。
+ * 注意：这只是「占位默认」，不是模型的真实能力 —— 设置页会把它显示为
+ * 「未声明（运行时默认 128k / 16k）」，用户可以在模型行里改成真实值。
+ */
+export const FALLBACK_CONTEXT_WINDOW = 128_000;
+export const FALLBACK_MAX_TOKENS = 16_384;
+
+/** 保存时的合法范围：上下文窗口 1k–10M tokens，最大输出 1–1M tokens。 */
+const CONTEXT_WINDOW_MIN = 1_000;
+const CONTEXT_WINDOW_MAX = 10_000_000;
+const MAX_TOKENS_MIN = 1;
+const MAX_TOKENS_MAX = 1_000_000;
+
+const CONTEXT_WINDOW_KEYS = ['contextWindow', 'context_window', 'context_length', 'max_context_length', 'max_input_tokens'];
+const MAX_TOKENS_KEYS = ['maxTokens', 'max_output_tokens', 'output_token_limit'];
+
 const API_SET = new Set<string>(PROVIDER_APIS);
 const registered = new Set<string>();
 let initialised = false;
@@ -146,6 +163,28 @@ function toNumber(value: unknown): number | undefined {
 function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === 'boolean' ? value : undefined;
 }
+
+/** 按别名顺序取第一个「有值」的原始字段（空串 / null / undefined 视为未提供）。 */
+function pickRawField(item: any, keys: string[]): unknown {
+	for (const key of keys) {
+		const value = item?.[key];
+		if (value !== undefined && value !== null && String(value).trim() !== '') return value;
+	}
+	return undefined;
+}
+
+/**
+ * 保存路径专用校验：提供了就必须是范围内的正整数；没提供（undefined）= 未声明。
+ * 读旧配置的路径不走这里 —— 那边宽容丢弃坏值，不能让一条坏数据把整个供应商吞掉。
+ */
+function normalizeModelLimitStrict(raw: unknown, label: string, min: number, max: number): number | undefined {
+	if (raw === undefined) return undefined;
+	const n = Number(raw);
+	if (!Number.isInteger(n) || n < min || n > max) {
+		fail(`${label}需要 ${min}–${max} 之间的正整数（收到：${String(raw).slice(0, 40)}）`);
+	}
+	return n;
+}
 /** 尽量识别各家 /models 的能力字段；没有声明就留给用户在设置页手动指定。 */
 function remoteCapabilities(item: any): Pick<ProviderModelRecord, 'reasoning' | 'supportsImages'> {
 	const reasoning =
@@ -170,7 +209,8 @@ function remoteCapabilities(item: any): Pick<ProviderModelRecord, 'reasoning' | 
 	return { ...(reasoning !== undefined ? { reasoning } : {}), ...(supportsImages !== undefined ? { supportsImages } : {}) };
 }
 
-function normalizeModels(value: unknown): ProviderModelRecord[] {
+/** strict=true 用于保存路径（校验并报错）；缺省宽松，用于读取旧 providers.json。 */
+function normalizeModels(value: unknown, strict = false): ProviderModelRecord[] {
 	if (!Array.isArray(value)) return [];
 	const seen = new Set<string>();
 	const models: ProviderModelRecord[] = [];
@@ -183,11 +223,13 @@ function normalizeModels(value: unknown): ProviderModelRecord[] {
 		const name = String(item.name ?? item.displayName ?? item.display_name ?? '').trim();
 		const model: ProviderModelRecord = { id };
 		if (name && name !== id) model.name = name;
-		const contextWindow = toNumber(
-			item.contextWindow ?? item.context_window ?? item.context_length ?? item.max_context_length ?? item.max_input_tokens,
-		);
+		const contextWindow = strict
+			? normalizeModelLimitStrict(pickRawField(item, CONTEXT_WINDOW_KEYS), '上下文窗口', CONTEXT_WINDOW_MIN, CONTEXT_WINDOW_MAX)
+			: toNumber(pickRawField(item, CONTEXT_WINDOW_KEYS));
 		if (contextWindow) model.contextWindow = contextWindow;
-		const maxTokens = toNumber(item.maxTokens ?? item.max_output_tokens ?? item.output_token_limit);
+		const maxTokens = strict
+			? normalizeModelLimitStrict(pickRawField(item, MAX_TOKENS_KEYS), '最大输出 tokens', MAX_TOKENS_MIN, MAX_TOKENS_MAX)
+			: toNumber(pickRawField(item, MAX_TOKENS_KEYS));
 		if (maxTokens) model.maxTokens = maxTokens;
 		Object.assign(model, remoteCapabilities(item));
 		models.push(model);
@@ -252,7 +294,8 @@ async function writeConfig(records: CustomProviderRecord[]): Promise<void> {
 	await rename(tmp, CONFIG_PATH);
 }
 
-function toRuntimeConfig(record: CustomProviderRecord) {
+/** 导出给门禁回归（scripts/check-provider-models.mjs）钉住兜底常量与透传行为。 */
+export function toRuntimeConfig(record: CustomProviderRecord) {
 	return {
 		name: record.name,
 		baseUrl: record.baseUrl,
@@ -266,8 +309,9 @@ function toRuntimeConfig(record: CustomProviderRecord) {
 						id: model.id,
 						name: model.name ?? model.id,
 						input: model.supportsImages ? (['text', 'image'] as ('text' | 'image')[]) : (['text'] as ('text' | 'image')[]),
-						contextWindow: model.contextWindow ?? 128_000,
-						maxTokens: model.maxTokens ?? 16_384,
+						// 兜底常量不是模型真实值，只是运行时占位；用户可在设置页改。
+						contextWindow: model.contextWindow ?? FALLBACK_CONTEXT_WINDOW,
+						maxTokens: model.maxTokens ?? FALLBACK_MAX_TOKENS,
 						reasoning: Boolean(model.reasoning),
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 					})),
@@ -419,7 +463,7 @@ export async function saveCustomProvider(input: unknown): Promise<{ provider: Cu
 		runtime.getProviders().some((provider) => provider.id === id) && !registeredIds.has(id);
 
 	const api = normalizeApi(body.api);
-	const models = normalizeModels(body.models);
+	const models = normalizeModels(body.models, true);
 	const inheritBuiltinModels =
 		!models.length && (hasBuiltinCatalog || Boolean(existing?.useBuiltinModels));
 	if (!models.length && !inheritBuiltinModels) {

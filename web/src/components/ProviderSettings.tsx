@@ -228,6 +228,82 @@ function contextLabel(model: ProviderModelOption): string {
 	return model.contextWindow ? `${Math.round(model.contextWindow / 1000)}k context` : '';
 }
 
+/** 与 server/providers.ts 的 FALLBACK_CONTEXT_WINDOW / FALLBACK_MAX_TOKENS 对应，仅用于文案。 */
+const FALLBACK_CONTEXT_K = 128;
+
+/** tokens → 展示文本（k 单位时去掉多余的尾零：131072 → 131.072）。 */
+function limitToText(tokens: number, scale: number): string {
+	return String(Number((tokens / scale).toFixed(3)));
+}
+
+interface ModelLimitFieldProps {
+	id: string;
+	label: string;
+	/** draft 里保存的 tokens；undefined = 未声明。 */
+	value: number | undefined;
+	/** 展示与输入单位换算：上下文窗口按 k tokens（×1000），最大输出按 tokens（×1）。 */
+	scale: number;
+	unit: string;
+	minTokens: number;
+	maxTokens: number;
+	placeholder: string;
+	disabled: boolean;
+	onChange: (tokens: number | undefined) => void;
+}
+
+/**
+ * 模型行的「上下文窗口 / 最大输出」编辑框：
+ * 合法输入才提交到 draft（非法只显示错误、不落盘）；空 = 未声明（占位文案明示运行时兜底）；
+ * 提交 undefined 会显式覆盖 /models 返回值，重新拉取列表不会把手填值或清空抹掉。
+ */
+function ModelLimitField({ id, label, value, scale, unit, minTokens, maxTokens, placeholder, disabled, onChange }: ModelLimitFieldProps) {
+	const [text, setText] = useState(() => (value === undefined ? '' : limitToText(value, scale)));
+	const [invalid, setInvalid] = useState(false);
+	const commit = (next: string) => {
+		setText(next);
+		const trimmed = next.trim();
+		if (!trimmed) {
+			setInvalid(false);
+			onChange(undefined);
+			return;
+		}
+		const parsed = /^\d+(\.\d+)?$/.test(trimmed) ? Number(trimmed) : NaN;
+		// 最大输出直接按 tokens 填：只收正整数；上下文窗口按 k 填，允许小数（如 131.072k）。
+		const tokens = Number.isFinite(parsed) && !(scale === 1 && !Number.isInteger(parsed))
+			? Math.round(parsed * scale)
+			: NaN;
+		if (!Number.isFinite(tokens) || tokens < minTokens || tokens > maxTokens) {
+			setInvalid(true);
+			return;
+		}
+		setInvalid(false);
+		onChange(tokens);
+	};
+	const rangeText = `${minTokens / scale}–${maxTokens / scale}${unit}`;
+	return (
+		<span className={`provider-model-limit${invalid ? ' invalid' : ''}`}>
+			<label htmlFor={id}>{label}</label>
+			<input
+				id={id}
+				inputMode="decimal"
+				value={text}
+				placeholder={placeholder}
+				disabled={disabled}
+				aria-invalid={invalid}
+				title={disabled ? '先勾选模型，再修改' : `单位 ${unit}，范围 ${rangeText}；留空 = 未声明`}
+				autoComplete="off"
+				spellCheck={false}
+				onChange={(event) => commit(event.target.value)}
+			/>
+			{invalid ? (
+				<em className="provider-model-limit-error" role="alert">
+					需 {rangeText} 的正数
+				</em>
+			) : null}
+		</span>
+	);
+}
+
 function StatusDot({ ok }: { ok: boolean }) {
 	return <span className={`provider-dot${ok ? ' ok' : ''}`} aria-hidden="true" />;
 }
@@ -375,7 +451,7 @@ export function ProviderSettings() {
 		setNotice(null);
 	};
 
-	/** 远程默认值 + 已保存/已编辑值合并；显式 false 也必须覆盖远程默认值。 */
+	/** 远程默认值 + 已保存/已编辑值合并；显式 false 与显式清空的 undefined 都必须覆盖远程返回值。 */
 	const availableModels = useMemo(() => {
 		const selected = new Map(draft.models.map((model) => [model.id, model]));
 		const map = new Map<string, ProviderModelOption>();
@@ -526,6 +602,13 @@ export function ProviderSettings() {
 	const updateModelCapability = (id: string, key: 'reasoning' | 'supportsImages', value: boolean) => {
 		patchDraft({
 			models: draft.models.map((model) => (model.id === id ? { ...model, [key]: value } : model)),
+		});
+	};
+
+	/** 上下文窗口 / 最大输出：tokens 或 undefined（未声明）。undefined 会显式覆盖 /models 返回值。 */
+	const updateModelLimit = (id: string, key: 'contextWindow' | 'maxTokens', tokens: number | undefined) => {
+		patchDraft({
+			models: draft.models.map((model) => (model.id === id ? { ...model, [key]: tokens } : model)),
 		});
 	};
 
@@ -782,7 +865,7 @@ export function ProviderSettings() {
 							)}
 						</span>
 					</header>
-					<p className="provider-models-note">思考 / 视觉默认取 /models 返回的能力；勾选模型后可手动修改。</p>
+					<p className="provider-models-note">思考 / 视觉默认取 /models 返回的能力；上下文窗口与最大输出可手动填写（上下文按 k tokens，例如填 1000 = 100 万）；勾选模型后可修改，保存后以这里为准。</p>
 
 					{availableModels.length ? (
 						<>
@@ -838,7 +921,7 @@ export function ProviderSettings() {
 													<strong>{model.name !== model.id ? model.name : model.id}</strong>
 													<small>
 														{model.name !== model.id ? `${model.id} · ` : ''}
-														{context || '上下文未声明'}
+														{context || `上下文未声明（运行时默认 ${FALLBACK_CONTEXT_K}k）`}
 													</small>
 												</span>
 											</label>
@@ -863,6 +946,32 @@ export function ProviderSettings() {
 												>
 													视觉
 												</button>
+											</div>
+											<div className="provider-model-limits" aria-label={`${model.id} 容量`}>
+												<ModelLimitField
+													id={`provider-model-context-${encodeURIComponent(model.id)}`}
+													label="上下文"
+													value={model.contextWindow}
+													scale={1000}
+													unit="k"
+													minTokens={1000}
+													maxTokens={10_000_000}
+													placeholder={`未声明（运行时默认 ${FALLBACK_CONTEXT_K}k）`}
+													disabled={!checked}
+													onChange={(tokens) => updateModelLimit(model.id, 'contextWindow', tokens)}
+												/>
+												<ModelLimitField
+													id={`provider-model-max-tokens-${encodeURIComponent(model.id)}`}
+													label="输出"
+													value={model.maxTokens}
+													scale={1}
+													unit="tokens"
+													minTokens={1}
+													maxTokens={1_000_000}
+													placeholder="未声明（默认 16k）"
+													disabled={!checked}
+													onChange={(tokens) => updateModelLimit(model.id, 'maxTokens', tokens)}
+												/>
 											</div>
 										</div>
 									);
