@@ -38,6 +38,7 @@
 
 | 状态 | 主题 | 文档 | 一句话 | 备注 |
 |---|---|---|---|---|
+| ⬜ | hub | [plan_hub-minimal.md](plan_hub-minimal.md) | hub 最小核心目标 spec：7 状态 / 11 工具 / 清单化计划 / 卡记忆 experience.jsonl / can() 权限 | 待按 P1–P7 实施；迁移映射、删除清单与未决问题见本文 §G–§K |
 | ⬜ | hub | [plan_hub-card-autofork.md](plan_hub-card-autofork.md) | 卡忙自动 fork（把 fork/merge 变成 card 的基本能力） | 前置是它自己 §3 的回收泄漏；顺序不能反 |
 | ⬜ | hub | [plan_hub-card-memory-merge.md](plan_hub-card-memory-merge.md) | fork 复制父卡 MEMORY.md + 差分归档 incoming + 空闲时起会话让模型自己整合 | 与「临时卡收尾」拆开的另一半；**不依赖它**，可独立上线；§9 五个未拍板（注意文内 §7.1/§11 已有早期落地记录，未完成项以文首与 §9/§10 为准） |
 | ⬜ | 工具 | [plan_tool-policy-gate.md](plan_tool-policy-gate.md) | 配置页 + 正则规则引擎控制工具调用 | 前置：先做 worktree 那三条硬规则（§6 的落地顺序） |
