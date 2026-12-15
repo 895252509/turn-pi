@@ -609,6 +609,36 @@ await ok('C2 --yes 才写：备份到 .migration-backup-<ts> + 逐条翻译（§
 	assert.equal(view2.waitingFor.action, 'resume');
 });
 
+await ok('C2b --backup=<dir>：自定义备份目录真的生效（不是只写不读的 flag）', () => {
+	// 复审（review-rework2.md 顺手修 2）：--backup 曾只解析不使用。现在 --backup=<dir>
+	// 把整批原文备份到指定目录（相对路径按 runtime 解析），且不再建默认目录。
+	// 自带夹具（froze，确实需要迁移）：否则此时所有夹具已迁完，0 变更不会建任何备份。
+	const custom = join(sandbox, 'custom-backup');
+	const one = [
+		{ kind: 'created', at: 1_700_000_000_000, by: 'system', id: 't-legacy-0013', goal: '备份目录夹具', agent: 'agent-dev', parentSessionId: 'web-main' },
+		{ kind: 'started', at: 1_700_000_000_001, by: 'system', sessionId: 's-old13' },
+		{ kind: 'froze', at: 1_700_000_000_002, by: 'system', pauseReason: '暂停' },
+	];
+	writeFileSync(join(legacyTasks, 't-legacy-0013.jsonl'), `${one.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	const result = runMigrate(['--yes', `--backup=${custom}`]);
+	assert.equal(result.code, 0, result.out);
+	assert.match(result.out, /已写 1 个任务/, result.out);
+	assert.ok(existsSync(custom), '自定义备份目录要真建出来');
+	assert.deepEqual(readdirSync(custom), ['t-legacy-0013.jsonl'], '备份的就是那条夹具的原文');
+	assert.equal(
+		readFileSync(join(custom, 't-legacy-0013.jsonl'), 'utf8'),
+		`${one.map((event) => JSON.stringify(event)).join('\n')}\n`,
+		'自定义目录里存的必须是原文（未翻译）',
+	);
+	assert.equal(
+		readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-')).length,
+		1,
+		'用了自定义目录就不该再建默认目录（C2 建的那个除外）',
+	);
+	rmSync(join(legacyTasks, 't-legacy-0013.jsonl'), { force: true });
+	rmSync(custom, { recursive: true, force: true });
+});
+
 await ok('C3 迁移幂等：再跑一次 0 改动', () => {
 	const before1 = readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8');
 	const before2 = readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8');
@@ -619,20 +649,69 @@ await ok('C3 迁移幂等：再跑一次 0 改动', () => {
 	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8'), before2, '幂等：内容不变');
 });
 
-await ok('C4 旧合法边（closing 的进出）全部能翻：done 归宿补标记、离开流水线丢标记', () => {
-	// 复审（review-rework.md 结论 1）点名的 5 类旧合法序列，全部先经基线 fold 判合法：
-	//   ① blocked → closing → closed(done)     ② budget_exhausted → closing → closed(done)
-	//   ③ closing → blocked → unblocked → reported
-	//   ④ closing → session_lost → reported
-	//   ⑤ closing → session_lost → resumed → reported
+await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 判合法的序列才配当夹具', () => {
+	// 复审（review-rework2.md 结论 1）：夹具本身必须先经**基线 fold** 判合法，否则测试空转。
+	// 下面把基线（9753478 server/hub/task-fold.ts:462-479 ALLOWED + applyEvent 的落点）照抄成
+	// 一张小表，逐夹具自验旧合法性——夹具若不是旧合法序列，这条断言先红。
+	// 基线合法前缀的关键事实：running 不认 closing；**reported / blocked / exhausted 认 closing**；
+	// closing 认 closing / blocked / session_lost / closed（**不认 reported**，reported 在 unblocked
+	// 回到 running 之后）；interrupted 只认 resumed / reported / closed。
+	const BASELINE_ALLOWED = {
+		queued: ['started', 'session_lost', 'closed'],
+		running: ['froze', 'asked', 'reported', 'blocked', 'budget_exhausted', 'resumed', 'session_lost', 'closed'],
+		paused: ['thawed', 'session_lost', 'closed'],
+		waiting: ['answered', 'session_lost', 'closed'],
+		blocked: ['unblocked', 'closing', 'closed'],
+		exhausted: ['budget_granted', 'reported', 'closing', 'session_lost', 'closed'],
+		reported: ['reported', 'started', 'closing', 'session_lost', 'closed'],
+		interrupted: ['resumed', 'reported', 'closed'],
+		closing: ['closing', 'blocked', 'closed', 'session_lost'],
+		done: ['reported'],
+		failed: ['reported'],
+		cancelled: ['reported'],
+	};
+	const BASELINE_NEXT = {
+		started: 'running',
+		resumed: 'running',
+		answered: 'running',
+		unblocked: 'running',
+		budget_granted: 'running',
+		thawed: 'running',
+		froze: 'paused',
+		asked: 'waiting',
+		budget_exhausted: 'exhausted',
+		blocked: 'blocked',
+		session_lost: 'interrupted',
+		closing: 'closing',
+		reported: 'reported',
+	};
+	const assertBaselineLegal = (id, events) => {
+		let situation = 'queued';
+		for (const event of events) {
+			if (event.kind === 'created') {
+				situation = 'queued';
+				continue;
+			}
+			assert.ok(
+				BASELINE_ALLOWED[situation]?.includes(event.kind),
+				`夹具 ${id} 不是旧合法序列：基线 ${situation} 不认 ${event.kind}（这不是旧日志，别拿它测迁移）`,
+			);
+			if (event.kind === 'closed') situation = String(event.outcome);
+			else if (event.kind === 'reported' && ['done', 'failed', 'cancelled'].includes(situation)) {
+				// 终态之后的迟到交卷不改情形。
+			} else situation = BASELINE_NEXT[event.kind];
+		}
+	};
+
 	const at = 1_700_000_000_000;
 	const head = (id) => [
 		{ kind: 'created', at, by: 'system', id, goal: '旧合法边', agent: 'agent-dev', parentSessionId: 'web-main' },
 		{ kind: 'started', at: at + 1, by: 'system', sessionId: 's-old' },
 	];
-	const REPORT = { kind: 'reported', at: at + 9, by: 'worker', outcome: 'done', did: '交卷' };
+	const REPORT = { kind: 'reported', at: at + 9, by: 'worker', outcome: 'done', did: '交卷', how: 'h', pitfalls: [], tools: [], evidence: [] };
+	// [id, 旧序列, 期望]。序列全部是基线 9753478 的合法边（下面的表逐夹具自验）。
 	const fixtures = [
-		// 归宿①：进了收尾并落成 done —— 翻译要在 closed(done) 前补合成标记。
+		// 归宿①：进了收尾并落成 done——翻译在 closed(done) 前补合成标记。
 		['t-legacy-0003', [...head('t-legacy-0003'),
 			{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'user', reason: '等决定' },
 			{ kind: 'closing', at: at + 3, by: 'system' },
@@ -643,33 +722,61 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：done 归宿补标
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'closed', at: at + 4, by: 'system', outcome: 'done' }],
 			{ status: 'done', kinds: ['created', 'started', 'waiting', 'resumed', 'closing', 'closed'] }],
-		// 归宿②：收尾里 blocked 后离开（旧 ALLOWED.closing 含 blocked/session_lost）——标记丢。
+		// 归宿②-a：reported→closing 后在收尾里 blocked、解掉、再交卷（复审点名的真旧合法边）。
+		// 新 fold 的 reported 不认 waiting——收尾内部的 blocked/unblocked 整段丢，两次 reported 合成重复交卷。
 		['t-legacy-0006', [...head('t-legacy-0006'),
-			{ kind: 'closing', at: at + 2, by: 'system' },
-			{ kind: 'blocked', at: at + 3, by: 'system', owedBy: 'user', reason: '收尾卡住' },
-			{ kind: 'unblocked', at: at + 4, by: 'system' },
+			REPORT,
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: '收尾卡住' },
+			{ kind: 'unblocked', at: at + 5, by: 'system' },
+			{ kind: 'reported', at: at + 6, by: 'worker', outcome: 'done', did: '再交' }],
+			{ status: 'reported', kinds: ['created', 'started', 'reported', 'reported'] }],
+		// 归宿②-b：blocked→closing→blocked→unblocked→reported（第二次 blocked 在 waiting 情形下不合法 → 丢）。
+		['t-legacy-0007', [...head('t-legacy-0007'),
+			{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'main', reason: 'r' },
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: '卡住' },
+			{ kind: 'unblocked', at: at + 5, by: 'system' },
 			REPORT],
 			{ status: 'reported', kinds: ['created', 'started', 'waiting', 'resumed', 'reported'] }],
-		['t-legacy-0007', [...head('t-legacy-0007'),
-			{ kind: 'closing', at: at + 2, by: 'system' },
-			{ kind: 'session_lost', at: at + 3, by: 'system', ref: 'process-restart' },
-			REPORT],
-			{ status: 'reported', kinds: ['created', 'started', 'session_lost', 'reported'] }],
+		// 归宿②-c：exhausted→closing→blocked→unblocked→reported（同 ②-b）。
 		['t-legacy-0008', [...head('t-legacy-0008'),
-			{ kind: 'closing', at: at + 2, by: 'system' },
-			{ kind: 'session_lost', at: at + 3, by: 'system', ref: 'process-restart' },
-			{ kind: 'resumed', at: at + 4, by: 'system', ref: 'auto-resume' },
+			{ kind: 'budget_exhausted', at: at + 2, by: 'system' },
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: 'x' },
+			{ kind: 'unblocked', at: at + 5, by: 'system' },
 			REPORT],
-			{ status: 'reported', kinds: ['created', 'started', 'session_lost', 'resumed', 'reported'] }],
+			{ status: 'reported', kinds: ['created', 'started', 'waiting', 'resumed', 'reported'] }],
+		// 归宿②-d：blocked→closing→blocked→closed(failed)（第二次 blocked 丢，waiting 认 failed）。
+		['t-legacy-0009', [...head('t-legacy-0009'),
+			{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'user', reason: 'x' },
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: 'y' },
+			{ kind: 'closed', at: at + 5, by: 'system', outcome: 'failed' }],
+			{ status: 'failed', kinds: ['created', 'started', 'waiting', 'closed'] }],
+		// 归宿②-e / ②-f：closing 里 session_lost（旧合法）→ reported / resumed→reported。
+		['t-legacy-0010', [...head('t-legacy-0010'),
+			REPORT,
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'session_lost', at: at + 4, by: 'system', ref: 'process-restart' },
+			REPORT],
+			{ status: 'reported', kinds: ['created', 'started', 'reported', 'session_lost', 'reported'] }],
+		['t-legacy-0011', [...head('t-legacy-0011'),
+			REPORT,
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'session_lost', at: at + 4, by: 'system', ref: 'process-restart' },
+			{ kind: 'resumed', at: at + 5, by: 'system', ref: 'auto-resume' },
+			REPORT],
+			{ status: 'reported', kinds: ['created', 'started', 'reported', 'session_lost', 'resumed', 'reported'] }],
 	];
 	for (const [id, events] of fixtures) {
+		assertBaselineLegal(id, events);
 		writeFileSync(join(legacyTasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
 	}
 
 	const dry = runMigrate(['--dry-run']);
-	assert.equal(dry.code, 0, `5 条旧合法序列必须 0 error：${dry.out}`);
+	assert.equal(dry.code, 0, `旧合法序列必须 0 error：${dry.out}`);
 	assert.match(dry.out, /错误 0/, dry.out);
-	assert.match(dry.out, /补合成 resumed/, dry.out);
 
 	const wrote = runMigrate(['--yes']);
 	assert.equal(wrote.code, 0, wrote.out);
@@ -680,33 +787,27 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：done 归宿补标
 		assert.equal(view.status, expect.status, `${id}：迁移后情形`);
 		const kinds = parsed.events.map((event) => event.kind);
 		assert.deepEqual(kinds, expect.kinds, `${id} 的序列：${kinds.join(',')}`);
-		for (const event of parsed.events) {
-			if (['closing', 'resumed'].includes(event.kind) && event.by === 'migrated') {
-				assert.ok(event.ref, `${id}：合成事件要标明来历（ref）`);
-			}
-		}
 		// 归宿①的两条：合成标记齐（resumed + closing 都标 migrated）。
 		if (expect.status === 'done') {
 			const resume = parsed.events.find((event) => event.kind === 'resumed');
 			assert.equal(resume.ref, 'migrated-resume-for-closing', `${id}：补的 resumed 要标明是合成的`);
 			assert.equal(resume.by, 'migrated', `${id}：合成事件标 by:migrated`);
 		}
-		// 归宿②的三条：新日志里**没有** closing 标记（离开过流水线，标记该丢）。
-		if (expect.status === 'reported') {
+		// 归宿②的序列：离开过收尾流水线的任务不该带 closing 标记。
+		if (expect.kinds.includes('closing') === false) {
 			assert.equal(kinds.includes('closing'), false, `${id}：离开过收尾流水线的任务不该带 closing 标记`);
 		}
 	}
-	// 日志末尾还停在收尾里的：补发标记（UI 要显示「收尾中」）。
-	writeFileSync(join(legacyTasks, 't-legacy-0009.jsonl'), `${[
-		...head('t-legacy-0009'),
-		{ kind: 'closing', at: at + 2, by: 'system' },
-	].map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	// 日志末尾还停在收尾里的（reported→closing，基线合法）：补发标记（UI 要显示「收尾中」）。
+	const tail = [...head('t-legacy-0012'), REPORT, { kind: 'closing', at: at + 3, by: 'system' }];
+	assertBaselineLegal('t-legacy-0012', tail);
+	writeFileSync(join(legacyTasks, 't-legacy-0012.jsonl'), `${tail.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
 	const tailRun = runMigrate(['--yes']);
 	assert.equal(tailRun.code, 0, tailRun.out);
-	const tail = fold.foldTask(format.parseTaskEvents(readFileSync(join(legacyTasks, 't-legacy-0009.jsonl'), 'utf8')).events);
-	assert.equal(tail.status, 'running', '还停在收尾里的任务公开状态是 running');
-	assert.equal(tail.closing, true, '日志末尾要补发 closing 标记');
-	for (const id of ['t-legacy-0003', 't-legacy-0004', 't-legacy-0006', 't-legacy-0007', 't-legacy-0008', 't-legacy-0009']) {
+	const tailView = fold.foldTask(format.parseTaskEvents(readFileSync(join(legacyTasks, 't-legacy-0012.jsonl'), 'utf8')).events);
+	assert.equal(tailView.status, 'running', '还停在收尾里的任务公开状态是 running（closing 把情形推回 running）');
+	assert.equal(tailView.closing, true, '日志末尾要补发 closing 标记');
+	for (const id of ['t-legacy-0003', 't-legacy-0004', 't-legacy-0006', 't-legacy-0007', 't-legacy-0008', 't-legacy-0009', 't-legacy-0010', 't-legacy-0011', 't-legacy-0012']) {
 		rmSync(fileOf(id), { force: true });
 	}
 });

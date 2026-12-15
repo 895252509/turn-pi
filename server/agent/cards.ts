@@ -166,7 +166,7 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		expiresAt: asString(frontmatter.expiresAt) || null,
 		external: asBool(frontmatter.external),
 		// 阶段归属（P1 复审）：maxActive 的读取与字段删除归 P4（§D.1）；P1 不动卡层。
-	maxActive: asNumber(frontmatter.maxActive, kind === 'orchestrator' ? 3 : 1),
+		maxActive: asNumber(frontmatter.maxActive, kind === 'orchestrator' ? 3 : 1),
 		status: asString(frontmatter.status) || 'active',
 		// 与 `serializeCard` 成对：缺省 `null` / `false`，老卡不需要迁移。
 		forkOf: asString(frontmatter.forkOf) || null,
