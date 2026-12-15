@@ -2,7 +2,7 @@
  * 任务存储：`runtime/hub/tasks/<id>.jsonl`（事件日志，一行一条、只追加）+ 内存索引。
  *
  * 这里**只做四件事**：读事件 / 追加事件（原子 + fsync）/ 索引 / 分页与计数。
- * 状态推导一行都不写：`status` / `debt` / `exec` / `outcome` / 冻结 / 用量 / 收尾游标
+ * 状态推导一行都不写：`status` / `waitingFor` / 内部标记 / 用量
  * 全部由 `task-fold.ts` 现算。所以「记录值≠派生值，以派生为准」在本层不存在——没有记录值。
  *
  * 三条硬约束（`docs/known-issues.md「门禁对齐表 · 任务情形」`）：
@@ -30,11 +30,8 @@ import { foldTask, inClosing, isTaskSituation, isTerminal, occupiesSlot, owes } 
 import type {
 	CreatedEvent,
 	Task,
-	TaskBudget,
-	TaskDebt,
 	TaskEvent,
 	TaskEventBy,
-	TaskExec,
 	TaskPatch,
 	TaskSituation,
 	TaskStage,
@@ -52,11 +49,8 @@ import { HUB_PAGE_DEFAULT, clip, hubError, isTaskId, newTaskId, pageLimit, pageO
  * `isTerminal` / `occupiesSlot` / `owes` 这些问 fold 的函数，别再列字面量清单。
  */
 export type TaskStatus = TaskSituation;
-export type { TaskDebt, TaskExec, TaskEvent, TaskEventBy, TaskPatch, TaskView };
+export type { TaskEvent, TaskEventBy, TaskPatch, TaskView } from './task-fold.ts';
 export type {
-	TaskBudget,
-	TaskBudgetFlags,
-	TaskClosing,
 	TaskDelivery,
 	TaskEvidence,
 	TaskHistoryEntry,
@@ -65,7 +59,8 @@ export type {
 	TaskResult,
 	TaskStage,
 	TaskUsage,
-	TaskWaitingOn,
+	TaskWaitingFor,
+	WaitingBy,
 	IsolationMode,
 	Task,
 } from './task-fold.ts';
@@ -81,12 +76,13 @@ export {
 	isQueued,
 	isTerminal,
 	occupiesSlot,
+	obligation,
 	owes,
-	viewIsConsistent,
 } from './task-fold.ts';
 
 // 兼容旧的 import 面（spawn / budget / plan-tree / decisions-flow 都从这里取），实现只有 `timer.ts` 一份。
-export { activeMsOf, formatActiveMs, pausedMsOf, TIMER_STATE_LABELS, timerStateOf } from './timer.ts';
+// P1 删暂停计时：`pausedMsOf` 已随模型删除，`activeMs` 只累计轮次。
+export { activeMsOf, formatActiveMs, TIMER_STATE_LABELS, timerStateOf } from './timer.ts';
 export type { TimerState } from './timer.ts';
 
 /** 旧名字：状态值域就是情形值域（投影标签，不落盘）。 */
@@ -104,22 +100,12 @@ export const HUB_LIMITS = {
 	maxLive: positiveInt(process.env.PI_HUB_MAX_LIVE, 2),
 	maxChildren: positiveInt(process.env.PI_HUB_MAX_CHILDREN, 5),
 	maxAgents: positiveInt(process.env.PI_HUB_MAX_AGENTS, 50),
-	/**
-	 * 存活临时卡（fork 出来的 `ephemeral` 且未 `retired`）上限。
-	 * `maxAgents=50` 太宽：临时卡没人合就会长出一堆没人认识的岗位（`hub_roster` guidelines 的同一条面）。
-	 */
-	maxEphemeral: positiveInt(process.env.PI_HUB_MAX_EPHEMERAL, 5),
 	/** 同一个任务最多被打回几次：超过还是不过，说明目标写错了，该换做法而不是再返修一轮。 */
 	maxRejects: positiveInt(process.env.PI_HUB_MAX_REJECTS, 3),
-	taskMaxMs: positiveInt(process.env.PI_HUB_TASK_MAX_MS, 30 * 60_000),
-	taskMaxTokens: positiveInt(process.env.PI_HUB_TASK_MAX_TOKENS, 200_000),
 	/** 自动叫醒：首条立即醒，之后 minWakeInterval 内合并；窗口内最多 maxWakesPerHour 次。 */
 	minWakeInterval: positiveInt(process.env.PI_HUB_MIN_WAKE_MS, 2 * 60_000),
 	wakeWindowMs: positiveInt(process.env.PI_HUB_WAKE_WINDOW_MS, 60 * 60_000),
 	maxWakesPerHour: positiveInt(process.env.PI_HUB_MAX_WAKES_PER_HOUR, 30),
-	/** `hub_say` 的限频与 `now` 配额。 */
-	sayMinInterval: positiveInt(process.env.PI_HUB_SAY_MIN_INTERVAL_MS, 2 * 60_000),
-	nowQuota: positiveInt(process.env.PI_HUB_NOW_QUOTA, 5),
 } as const;
 
 /* ------------------------------ 索引 ------------------------------ */
@@ -226,19 +212,27 @@ export function taskForSession(sessionId: string): Task | undefined {
 }
 
 /**
- * 会话层要的事实：领了哪个任务、还活着吗，外加 fold 的两个投影（`exec` / `debt`）。
+ * 会话层要的事实：领了哪个任务、还活着吗，外加 fold 的等待语义与内部标记。
  * 归档保护与前端置灰都读这两个字段，**不再**传状态字面量清单（见 `chat/archive-guard.ts`）。
  */
 export function taskClaim(sessionId: string): {
 	taskId: string;
 	status: string;
 	live: boolean;
-	exec: TaskExec;
-	debt: TaskDebt | null;
+	waitingFor: TaskView['waitingFor'];
+	closing: boolean;
+	interrupted: boolean;
 } | null {
 	const task = taskForSession(sessionId);
 	if (!task) return null;
-	return { taskId: task.id, status: task.status, live: !isTerminal(task), exec: task.exec, debt: task.debt };
+	return {
+		taskId: task.id,
+		status: task.status,
+		live: !isTerminal(task),
+		waitingFor: task.waitingFor,
+		closing: task.closing,
+		interrupted: task.interrupted,
+	};
 }
 
 /* ------------------------------ 写（只追加） ------------------------------ */
@@ -252,7 +246,7 @@ function storedOrThrow(id: string): StoredTask {
 /**
  * `patched` 的能力边界：**只收非语义的补充 / 修正**。
  *
- * 语义事实（`status` / `outcome` / `debt` / `exec` / `closed` / `closedAt` / `sessionId`）
+ * 语义事实（`status` / `closing` / `interrupted` / `closed` / `closedAt` / `sessionId`）
  * 写进来直接抛 `E_PATCH_FIELD`，**一行都不落盘**（不是写完再忽略：那样日志里会留假事实）。
  * `result`（交卷正文）不在禁收列表里：它只补内容、不推情形，见 `task-format.ts` 的 `TASK_PATCH_FORBIDDEN`。
  */
@@ -319,7 +313,7 @@ export async function getTaskEvents(id: string): Promise<readonly TaskEvent[]> {
 
 /**
  * 写侧补丁面：跟旧 `Task` 的补丁一样，但**派生字段不接受**
- * （`status` / `history` / `endedAt` / `turnStartedAt` / `pausedAt` / `debt` / `exec` / `outcome`
+ * （`status` / `history` / `endedAt` / `turnStartedAt` / `closing` / `interrupted`
  * 都是 fold 算的，写进来只会得到两份互相矛盾的口径）。
  *
  * `activeMs` / `pausedMs` 留了口子（迁移补记账、测试摆现场要用），但**正常路径不该传**：
@@ -336,10 +330,8 @@ export type TaskTransitionPatch = Partial<
 		| 'history'
 		| 'endedAt'
 		| 'turnStartedAt'
-		| 'pausedAt'
-		| 'debt'
-		| 'exec'
-		| 'outcome'
+		| 'closing'
+		| 'interrupted'
 		| 'why'
 		| 'events'
 	>
@@ -357,7 +349,8 @@ const VIEW_ONLY_KEYS: readonly string[] = [
 	'history',
 	'endedAt',
 	'turnStartedAt',
-	'pausedAt',
+	'closing',
+	'interrupted',
 	'events',
 	'why',
 ];
@@ -365,11 +358,11 @@ const VIEW_ONLY_KEYS: readonly string[] = [
 /** 事件已经表达过的字段：不再重复写进 `patched`（否则同一件事两行）。 */
 const CONSUMED_BY_EVENT: Partial<Record<TaskEvent['kind'], readonly string[]>> = {
 	started: ['sessionId'],
-	froze: ['pauseReason'],
-	asked: ['waitingOn'],
+	waiting: ['waitingFor'],
 	reported: ['result'],
 	closing: [],
 	closed: [],
+	session_lost: [],
 };
 
 /** 一份事件的公共头（`at` 由调用方给，不在这里取 now）。 */
@@ -383,31 +376,17 @@ function eventBase(now: number, meta: TransitionMeta): { at: number; by: TaskEve
 	};
 }
 
-/** `running` 这个意图在不同情形下是不同的事件：恢复 / 答完 / 加时 / 解挂 / 续跑 / 起跑。 */
+/**
+ * `running` 这个意图在不同情形下是不同的事件：
+ *  - `waiting` / `running` → `resumed`（暂停恢复 / 答案到达 / 重启续跑都是它；`ref` 记恢复来源）；
+ *  - `reported`（打回重做）/ `queued`（首跑）→ `started`。
+ */
 function runningEvent(current: TaskView, patch: TaskTransitionPatch, now: number, meta: TransitionMeta): TaskEvent {
 	const base = eventBase(now, meta);
 	switch (current.status) {
-		case 'paused':
-			return { kind: 'thawed', ...base, via: 'hub_send' };
 		case 'waiting':
-			return {
-				kind: 'answered',
-				...base,
-				requestId: String(patch.waitingOn?.ref ?? current.waitingOn?.ref ?? ''),
-			};
-		case 'exhausted':
-			return {
-				kind: 'budget_granted',
-				...base,
-				maxTokens: Math.max(0, Math.round(Number(patch.budget?.maxTokens ?? current.budget.maxTokens))),
-			};
-		case 'blocked':
-			return { kind: 'unblocked', ...base };
-		case 'interrupted':
-			return { kind: 'resumed', ...base, ...lostMsField(meta) };
 		case 'running':
 			// 进程重启后原地接着跑：**没先写 `session_lost`**，事件就是 `resumed`。
-			// （其它地方不会把 running 再改成 running；这条分支专给启动续跑用。）
 			return { kind: 'resumed', ...base, ...lostMsField(meta) };
 		default:
 			return {
@@ -423,7 +402,7 @@ function runningEvent(current: TaskView, patch: TaskTransitionPatch, now: number
  * 不说「允不允许」——允不允许由 fold 判（`appendTaskEvents` 里）。
  */
 function stateEventFor(
-	next: TaskStatus,
+	next: TransitionIntent,
 	current: TaskView,
 	patch: TaskTransitionPatch,
 	now: number,
@@ -433,36 +412,17 @@ function stateEventFor(
 	switch (next) {
 		case 'running':
 			return runningEvent(current, patch, now, meta);
-		case 'paused': {
-			// 补丁里的 `pausedAt` = 「冻结就发生在这个时刻」（回填 / 测试摆历史现场用）：
-			// 它就是 `froze` 事件的时间，冻结区间照样由 fold 现算，不另存一个时间戳。
-			const at = Number((patch as { pausedAt?: number }).pausedAt);
-			const pauseReason = patch.pauseReason !== undefined ? patch.pauseReason : current.pauseReason;
-			return {
-				kind: 'froze',
-				...base,
-				...(Number.isFinite(at) && at > 0 ? { at } : {}),
-				...(pauseReason !== undefined ? { pauseReason } : {}),
-			};
-		}
 		case 'waiting': {
-			const waitingOn = patch.waitingOn ?? current.waitingOn ?? undefined;
-			const owedBy = waitingOn?.owner === 'user' ? 'user' : 'main';
+			// 等待语义必带 `waitingFor`：补丁没给就用「在等的还是原来那个」，再没有就按「等主脑答」兜底。
+			const waitingFor =
+				patch.waitingFor ?? current.waitingFor ?? { by: 'main' as const, action: 'answer', ...(meta.ref ? { ref: clip(meta.ref, 200) } : {}) };
 			return {
-				kind: 'asked',
+				kind: 'waiting',
 				...base,
-				requestId: String(waitingOn?.ref ?? meta.ref ?? ''),
-				owedBy,
-				...(waitingOn ? { waitingOn } : {}),
+				waitingFor,
+				...(waitingFor.ref ? { requestId: String(waitingFor.ref) } : {}),
 			};
 		}
-		case 'exhausted':
-			return {
-				kind: 'budget_exhausted',
-				...base,
-				tokens: current.usage.tokens,
-				limit: Math.max(0, Math.round(Number(current.budget.maxTokens) || 0)),
-			};
 		case 'reported': {
 			const result = patch.result ?? current.result;
 			return {
@@ -479,19 +439,10 @@ function stateEventFor(
 				...(result?.late ? { late: true } : {}),
 			};
 		}
-		case 'blocked':
-			return {
-				kind: 'blocked',
-				...base,
-				reason: clip(String(patch.error ?? meta.reason ?? ''), 500),
-				...(patch.waitingOn?.owner === 'user' || patch.waitingOn?.owner === 'main'
-					? { owedBy: patch.waitingOn.owner }
-					: {}),
-				...(patch.waitingOn ? { waitingOn: patch.waitingOn } : {}),
-			};
 		case 'closing':
-			return { kind: 'closing', ...base, stage: String(patch.closing?.step ?? current.stage) };
-		case 'interrupted':
+			// 收尾流水线：公开仍是 running，`closing` 事件置内部标记。
+			return { kind: 'closing', ...base, stage: String(current.stage) };
+		case 'session_lost':
 			// `ref` 只在**真知道为什么**时写：`meta.ref` 显式给，或者 patch 的 error 里带着
 			// `process-restart`（`sessionLost` 就是这么写的）。默认不写——`autoResumable`
 			// 只认 `ref=process-restart`，凭空盖这个 ref 会让「被人为中断的任务」在重启时被拉起来。
@@ -567,8 +518,7 @@ export async function activeTasksInWorktree(worktreeId: string, exceptId?: strin
 	return [...index!.values()]
 		.map((stored) => stored.view)
 		.filter(
-			(task) =>
-				task.id !== exceptId && task.worktreeId === worktreeId && !isTerminal(task) && task.status !== 'interrupted',
+			(task) => task.id !== exceptId && task.worktreeId === worktreeId && !isTerminal(task) && !task.interrupted,
 		);
 }
 
@@ -585,7 +535,6 @@ export interface CreateTaskInput {
 	workspaceId?: string | null;
 	worktreeId?: string | null;
 	isolation?: Task['isolation'];
-	budget?: Partial<TaskBudget>;
 	now?: number;
 }
 
@@ -629,10 +578,6 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
 		...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
 		...(input.isolation ? { isolation: input.isolation } : {}),
-		budget: {
-			maxMs: positiveInt(input.budget?.maxMs, HUB_LIMITS.taskMaxMs),
-			maxTokens: positiveInt(input.budget?.maxTokens, HUB_LIMITS.taskMaxTokens),
-		},
 	};
 	return appendTaskEvent(id, created);
 }
@@ -719,16 +664,20 @@ function lostMsField(meta: TransitionMeta): { lostMs?: number | null } {
  */
 const serialize = serialQueue();
 
+/** 写侧意图：7 个公开状态 + 两个内部标记操作（`closing` / `session_lost` 有专属事件，不是状态）。 */
+export type TransitionIntent = TaskStatus | 'closing' | 'session_lost';
+
 /**
- * 改情形。`patch` 不能覆盖 id / status / createdAt / 派生的计时与 history。
+ * 改情形。`patch` 不能覆盖 id / status / createdAt / 派生的计时与 history / 内部标记。
  *
- * 翻译：`running` 由当前情形决定是 `started` / `thawed` / `answered` / `budget_granted` /
- * `unblocked` / `resumed`；`done|failed|cancelled` 是一条 `closed`。合法性由 fold 判
- * （不认识的组合抛 `E_TRANSITION`）。终态顺手写一行效率统计（`metrics.ts` 按 taskId 幂等）。
+ * 翻译：`running` 由当前情形决定是 `started`（queued / reported 打回）还是 `resumed`（waiting / running）；
+ * `waiting` 是一条 `waiting` 事件（必带 `waitingFor`）；`done|failed|cancelled` 是一条 `closed`；
+ * `closing` / `session_lost` 是内部标记事件。合法性由 fold 判（不认识的组合抛 `E_TRANSITION`）。
+ * 终态顺手写一行效率统计（`metrics.ts` 按 taskId 幂等）。
  */
 export function transition(
 	id: string,
-	next: TaskStatus,
+	next: TransitionIntent,
 	patch: TaskTransitionPatch = {},
 	now = Date.now(),
 	meta: TransitionMeta = {},
@@ -841,8 +790,11 @@ export async function markTimerUnhooked(taskId: string, reason: string): Promise
 	process.stderr.write(`[hub] 任务 ${taskId} 计时未挂上（activeMs 的 0 是没测到）：${reason}\n`);
 }
 
-/** 只改纯字段、不动情形；给 `waitingOn` / 收尾游标这类「不是状态迁移」的补齐用。 */
+/** 只改纯字段、不动情形；给 `waitingFor` / 提醒时间戳这类「不是状态迁移」的补齐用。 */
 export async function patchTask(id: string, patch: TaskTransitionPatch): Promise<Task> {
+	// 写侧拒收要挡在入口：禁字段（语义事实 / 已删模型字段）在 leftoverPatch 里会被静默丢掉，
+	// 「丢掉」等于把假事实烂在调用方手里——直接抛 E_PATCH_FIELD，一行都不落盘。
+	assertPatchWritable(patch);
 	return serialize(async () => {
 		await ensureLoaded();
 		storedOrThrow(id);
@@ -865,8 +817,8 @@ export async function patchTask(id: string, patch: TaskTransitionPatch): Promise
  *
  * 顺序是：`recoverInterruptedTasks()`（已交卷的补记账）→ `autoResumeInterrupted()`（没交卷的试续跑）
  * → 这里。所以同一轮启动里**能接回来的不会留下 `session_lost`**；这里只把剩下那些确实接不回来的
- * （会话打不开 / 没会话 / 开关关掉 / 槽满等补拉）落成 `session_lost`，并落到明确欠账：
- * `interrupted` 的形状就是 `owedBy:'system'` / `actions:['resume']`（见 `TASK_SITUATION_SHAPE`）。
+ * （会话打不开 / 没会话 / 开关关掉 / 槽满等补拉）落成 `session_lost`：内部标记 `interrupted=true`，
+ * 对外 `waiting{by:'system', action:'resume'}`（见 `task-fold.ts` 的 `session_lost`）。
  *
  * `options.except` = 本轮已经续跑成功的 id：它们也是 `running`，但不能被再判成中断。
  */
@@ -883,7 +835,7 @@ export async function reconcileTasks(
 		if (except.has(task.id)) continue;
 		// 收尾中（P4-6）：没在等谁就接着跑，别让「验收后重启」永远停在 closing。
 		if (inClosing(task)) {
-			if (!task.waitingOn) closing.push(task.id);
+			if (!task.waitingFor) closing.push(task.id);
 			continue;
 		}
 		// 已交卷待验收：worker 那边做完了，重启不该把它判成中断。
@@ -898,7 +850,7 @@ export async function reconcileTasks(
 }
 
 /**
- * 记一笔「会话丢了」：`session_lost` + 明确欠账（`interrupted` 的形状就是 system 欠 `resume`）。
+ * 记一笔「会话丢了」：`session_lost` 事件（`interrupted=true` + `waitingFor{by:'system',action:'resume'}`）。
  *
  * 只在**确认接不回来**时调用（会话打不开 / 没会话 / 过期不再补记账 / 续跑失败）；
  * 能续跑成功的不许走这里（否则事件就在说谎）。停机时在飞的那一轮算不清跑了多久：
@@ -911,7 +863,7 @@ async function sessionLost(task: Task, now: number, reason: string): Promise<voi
 	if (lostNote) process.stderr.write(`[hub] 任务 ${task.id} 重启对账${lostNote}，已标「计时未挂上」\n`);
 	await transition(
 		task.id,
-		'interrupted',
+		'session_lost',
 		{ timerAttached: false, error: 'process-restart' },
 		now,
 		{ by: 'system', ref: 'process-restart', reason: `${reason}${lostNote}` },
@@ -953,8 +905,8 @@ export async function recoverInterruptedTasks(now = Date.now()): Promise<Startup
 	const staleMs = positiveInt(process.env.PI_HUB_STARTUP_RECOVER_STALE_MS, 30 * 60_000);
 	const affected = [...index!.values()]
 		.map((stored) => stored.view)
-		// 旧数据可能是 interrupted；新流程里第一步跑在 `reconcileTasks` 之前，残留还是 running。
-		.filter((task) => task.status === 'running' || owes(task, 'resume'))
+		// 被打断的任务现在是 `waiting + interrupted`；新流程里第一步跑在 `reconcileTasks` 之前，残留还是 running。
+		.filter((task) => task.status === 'running' || (task.status === 'waiting' && task.interrupted))
 		.sort((a, b) => a.createdAt - b.createdAt);
 	for (const task of affected) {
 		if (!task.result?.did?.trim()) {
@@ -979,10 +931,10 @@ export async function recoverInterruptedTasks(now = Date.now()): Promise<Startup
 			continue;
 		}
 		// 进程重启残留的 running：停机时在飞的那一轮算不清了，先按零时长结掉（不把停机算成在干活），
-		// 再补记账；旧数据（interrupted）在 `session_lost` 时已经结过。
+		// 再补记账；被打断的任务（waiting+interrupted）在 `session_lost` 时已经结过。
 		if (task.status === 'running') await discardInFlightTurn(task);
 		// 只改情形：`process-restart` 那条 ref 是旧原因，补记账后就不成立了（交卷正文保留）。
-		await transition(task.id, 'reported', { error: null, waitingOn: null }, now);
+		await transition(task.id, 'reported', { error: null, waitingFor: null }, now);
 		outcome.reported.push(task.id);
 	}
 	return outcome;
@@ -1042,14 +994,14 @@ function autoResumeEnabled(): boolean {
  * 两种候选：
  *  - `running`：新流程里第一步（`recover` / `autoResume`）跑在 `reconcileTasks` 之前，
  *    进程重启的残留还是 running——它就是「干到一半被打断」；
- *  - `interrupted` 且末条 history 的 `ref === 'process-restart'`：旧数据 / 槽满后被对账落了 shadow 的那条。
- *    `hub_cancel` / 手动迁移出来的 `interrupted` 不是「被打断」，不能自作主张拉起来。
+ *  - `waiting + interrupted` 且末条 history 的 `ref === 'process-restart'`：槽满后被对账落了
+ *    `session_lost` 的那条。手动取消 / 迁移出来的等待不是「被打断」，不能自作主张拉起来。
  * 已交卷（`result.did` 有正文）的归 `recoverInterruptedTasks`（补成 `reported`），这里不碰。
  */
 function autoResumable(task: Task): boolean {
 	if (task.result?.did?.trim()) return false;
 	if (task.status === 'running') return true;
-	if (task.status !== 'interrupted') return false;
+	if (task.status !== 'waiting' || !task.interrupted) return false;
 	return task.history.at(-1)?.ref === 'process-restart';
 }
 
@@ -1204,7 +1156,7 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
  */
 async function markResumeFailed(task: Task, now: number, error: unknown): Promise<void> {
 	const current = index!.get(task.id)?.view;
-	if (!current || current.status !== 'running') return;
+	if (!current || isTerminal(current)) return;
 	const why = error instanceof Error ? error.message : String(error);
 	await sessionLost(current, now, `自动续跑失败（会话打不开 / 起不来）：${why}`);
 }

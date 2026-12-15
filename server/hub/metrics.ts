@@ -13,11 +13,11 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { HUB_DIR } from '../paths.ts';
-import type { Task, TaskBudgetFlags, TaskDelivery, TaskStage, TaskStatus } from './task-store.ts';
+import type { Task, TaskDelivery, TaskStage, TaskStatus } from './task-store.ts';
 // 计量统一入口（K20）：这里不自己解释 `task.usage`，四项明细 / 总领都从快照取。
 import { usageKeyOf, usageSnapshotFromTask } from './usage.ts';
-// 计时 / 冻结口径的唯一入口（清单 #3/#12）：纯函数模块，不反向 import 本文件。
-import { activeMsOf, pausedMsOf } from './timer.ts';
+// 计时口径的唯一入口：纯函数模块，不反向 import 本文件。P1 删暂停计时后只剩 activeMs。
+import { activeMsOf } from './timer.ts';
 import type { UsageKey, UsageSnapshot } from './usage.ts';
 
 export const METRICS_FILE = join(HUB_DIR, 'metrics.jsonl');
@@ -68,35 +68,17 @@ export interface MetricRow {
 	parentUsage: UsageSnapshot | null;
 	/** 派活者会话 id：聚合主脑开销时按它去重（同一颗主脑带多单不能重复算）。 */
 	parentSessionId: string | null;
-	/** 模型真在跑的毫秒（等答案 / 等审批 / 停机都不算）。 */
+	/** 模型真在跑的毫秒（等答案 / 等审批 / 停机都不算；`activeMs` 只累计轮次）。 */
 	activeMs: number;
-	/** 累计冻结（paused）毫秒（P2d1）；旧行没有这个字段，读作 0。 */
-	pausedMs: number;
-	/** 墙钟扣除冻结：`startedAt`（缺省 `createdAt`）→ `endedAt` 再减 `pausedMs`，永不为负。 */
+	/** 墙钟：`startedAt`（缺省 `createdAt`）→ `endedAt`，永不为负。P1 删暂停计时后不再扣冻结段。 */
 	elapsedMs: number | null;
 	/** 墙钟：createdAt → endedAt。 */
 	wallMs: number | null;
 	rejects: number;
 	createdAt: number;
 	endedAt: number | null;
-	/** 只记账模式下越界过的维度；null = 没越界过。 */
-	budgetFlags: TaskBudgetFlags | null;
+	/** 旧行（P1 前）可能带 `pausedMs` / `budgetFlags` / `closingSteps`：读侧容忍，新行不再写。 */
 	closingSteps?: ClosingStepMetric[];
-}
-
-/** 收尾轨迹：`closing.data.trace` / `closing.data.steps` 里如果有 `{ step, ms }` 就带上。 */
-function closingStepsOf(task: Task): ClosingStepMetric[] | undefined {
-	const data = task.closing?.data as Record<string, unknown> | undefined;
-	const trace = data?.steps ?? data?.trace;
-	if (!Array.isArray(trace)) return undefined;
-	const steps: ClosingStepMetric[] = [];
-	for (const item of trace) {
-		if (!item || typeof item !== 'object') continue;
-		const step = (item as any).step ?? (item as any).name;
-		const ms = Number((item as any).ms ?? (item as any).tookMs);
-		if (typeof step === 'string' && step && Number.isFinite(ms) && ms >= 0) steps.push({ step, ms: Math.round(ms) });
-	}
-	return steps.length ? steps : undefined;
 }
 
 /** 任务 → 一行。终态之外的调用由 `recordMetric` 挡掉。`rootPlanId` 由调用方解析好传进来（缺省 = 自己）。 */
@@ -108,10 +90,7 @@ export function rowFromTask(
 ): MetricRow {
 	const endedAt = task.endedAt ?? now;
 	const activeMs = activeMsOf(task, now);
-	const pausedMs = pausedMsOf(task, now);
-	// 暂停不该被算成「在干活」：墙钟（startedAt → endedAt）里扣掉冻结那段。
 	const startedAt = task.startedAt ?? task.createdAt;
-	const closingSteps = closingStepsOf(task);
 	// 用量只从统一入口解释一次：四项明细要么全有、要么全是 null（见 `usage.ts`）。
 	const usage = usageSnapshotFromTask(task, now);
 	return {
@@ -137,14 +116,11 @@ export function rowFromTask(
 		parentUsage,
 		parentSessionId: task.parent.sessionId || null,
 		activeMs,
-		pausedMs,
-		elapsedMs: Math.max(0, endedAt - startedAt - pausedMs),
+		elapsedMs: Math.max(0, endedAt - startedAt),
 		wallMs: endedAt >= task.createdAt ? endedAt - task.createdAt : null,
 		rejects: Math.max(0, Math.floor(Number(task.rejects) || 0)),
 		createdAt: task.createdAt,
 		endedAt: task.endedAt ?? null,
-		budgetFlags: task.budgetFlags ?? null,
-		...(closingSteps ? { closingSteps } : {}),
 	};
 }
 
@@ -274,8 +250,7 @@ export async function readMetrics(options: ReadMetricsOptions = {}): Promise<{ r
 		if (typeof row.usageKey !== 'string' || !row.usageKey) row.usageKey = usageKeyOf({ taskId: row.taskId });
 		if (!row.parentUsage || typeof row.parentUsage !== 'object') row.parentUsage = null;
 		if (typeof row.parentSessionId !== 'string' || !row.parentSessionId) row.parentSessionId = null;
-		// 旧行没有 pausedMs / elapsedMs（P2d1）：读作 0 / null，同样不重写历史行。
-		if (!Number.isFinite(Number(row.pausedMs)) || Number(row.pausedMs) < 0) row.pausedMs = 0;
+		// 旧行没有 elapsedMs：读作 null，同样不重写历史行。（pausedMs / budgetFlags 是 P1 前的旧字段，读侧容忍。）
 		if (!Number.isFinite(Number(row.elapsedMs))) row.elapsedMs = null;
 		if (options.since != null && (row.endedAt ?? row.createdAt ?? 0) < options.since) continue;
 		rows.push(row);

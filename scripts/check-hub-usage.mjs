@@ -104,8 +104,8 @@ const parent = { sessionId: parentSession, taskId: null };
 const card = { agent: 'agent-usage', parent };
 let seq = 0;
 
-async function running(goal, sessionId, budget = { maxMs: 30 * 60_000, maxTokens: 400_000 }) {
-	const task = await hubStore.createTask({ goal: `${goal} ${(seq += 1)}`, ...card, budget });
+async function running(goal, sessionId) {
+	const task = await hubStore.createTask({ goal: `${goal} ${(seq += 1)}`, ...card });
 	await hubStore.transition(task.id, 'running', { sessionId });
 	return hubStore.getTask(task.id);
 }
@@ -121,26 +121,23 @@ const T = 1_795_784_124_228;
 
 /* ------------------------------ ① 同一时刻两处逐位一致 ------------------------------ */
 
-await ok('① 同一时刻：越界报文与 hub_status 的用量输出逐位相同（同一个入口、同一个 at）', async () => {
-	const task = await running('K20 首次越界', 's-usage-1');
-	// 首次越界那一刻的数字：501130 / 上限 400000（真实报文里的值）。
+await ok('① 同一时刻：hub_status 与 usageSnapshot 的用量输出逐位相同（同一个入口、同一个 at）；sweep 不再发越界报文', async () => {
+	// P1 改了口径：预算模型删除 → 越界报文（「首次越界那一刻」的 system 消息）整个没了。
+	// 由谁接住：不再需要接——K20 剩下的性质是「一个入口」（usageSnapshot = hub_status 的渲染源）。
+	const task = await running('K20 同一入口', 's-usage-1');
 	await hubStore.patchTask(task.id, {
 		activeMs: 60_000,
 		usage: { tokens: 501_130, calls: 3, input: 100_000, output: 10_000, cacheRead: 391_130, cacheWrite: 0 },
 	});
 	const before = await hubStore.getTask(task.id);
-	// sweep 只记账（默认），且 worker 会话不在内存 → 用量不会被 syncUsage 改写。
+	// sweep 只同步用量 / 审批等待（默认），且 worker 会话不在内存 → 用量不会被改写、也没有报文。
 	await hubSpawn.sweepHubTimeouts(T);
 	const after = await hubStore.getTask(task.id);
-	assert.equal(after.usage.tokens, before.usage.tokens, '只记账不该改用量');
+	assert.equal(after.usage.tokens, before.usage.tokens, 'sweep 不该改用量');
+	assert.equal((await systemNotes(task.id)).length, 0, 'P1 删除预算后不再发越界 system 消息');
 	const snapshot = hubUsage.usageSnapshot({ task: after }, T);
 	const rendered = hubUsage.renderUsage(snapshot, { detail: true });
 	assert.match(rendered, /^501130 tokens（input 100000 \/ output 10000 \/ cacheRead 391130 \/ cacheWrite 0）· 读取时刻 1795784124228 · 来源 task$/);
-	const notes = await systemNotes(task.id);
-	assert.equal(notes.length, 1, '首次越界发一条 system 消息');
-	assert.ok(notes[0].text.includes(rendered), `报文里的用量块要与同一入口逐位相同，实际：${notes[0].text}`);
-	assert.match(notes[0].text, /首次越界那一刻/, '要明写这是首次越界那一刻的快照');
-	assert.match(notes[0].text, /以 hub_status 为准/, '要给当前值的出处（报文只发一次，不可能自己实时刷新）');
 	const status = hubFlow.renderStatus([after], { detail: true, at: T });
 	assert.ok(status.includes(rendered), `hub_status 必须渲染同一份快照，实际：${status}`);
 });
@@ -152,7 +149,6 @@ await ok('① 不同时刻：报文保持那一刻的快照（带 at），hub_st
 		usage: { tokens: 501_130, calls: 3, input: 100_787, output: 40_499, cacheRead: 359_844, cacheWrite: 0 },
 	});
 	await hubSpawn.sweepHubTimeouts(T);
-	const first = (await systemNotes(task.id))[0].text;
 	// 之后 token 涨到终值（真实 docs 单：2,725,222）。
 	const later = T + 600_000;
 	await hubStore.patchTask(task.id, {
@@ -169,8 +165,9 @@ await ok('① 不同时刻：报文保持那一刻的快照（带 at），hub_st
 	const status = hubFlow.renderStatus([after], { detail: true, at: later });
 	assert.match(status, /2725222 tokens（input 100787 \/ output 40499 \/ cacheRead 2583936 \/ cacheWrite 0）/);
 	assert.ok(status.includes(`读取时刻 ${later}`), '现值要带新的读取时刻');
-	assert.ok(first.includes('501130 tokens') && first.includes(`读取时刻 ${T}`), '报文不该被改写：它就是对那一刻的快照');
-	assert.doesNotMatch(first, /2725222 tokens/, '报文不是现值，别假装是');
+	// 旧断言「报文不被改写」随越界报文删除：快照语义由 usageSnapshot({task}, T) 的 at 参数接住。
+	const frozen = hubUsage.usageSnapshot({ task: after }, T);
+	assert.equal(frozen.total, 2_725_222, '给旧 at 也能算：快照口径与读取时刻解耦');
 });
 
 /* ------------------------------ 四项明细自洽 ------------------------------ */
@@ -229,6 +226,7 @@ await ok('③ 没有可信用量：total 是 null、渲染「用量未知」，�
 await ok('③ 主脑开销取不到 → metrics 里是 unknown + 原因，聚合不给 0', async () => {
 	const task = await running('主脑不在内存', 's-usage-5');
 	chats.delete(parentSession);
+	await hubStore.transition(task.id, 'closing');
 	await hubStore.transition(task.id, 'done');
 	const { rows } = await hubMetrics.readMetrics();
 	const row = rows.find((item) => item.taskId === task.id);
@@ -252,6 +250,7 @@ await ok('③ 主脑开销取得到 → 与班次并列记一列，不并进 tok
 	// 班次只烧了 120；主脑（派活者会话）烧了 4000。
 	await hubStore.recordUsage(task.id, 120, 2, { input: 100, output: 20, cacheRead: 0, cacheWrite: 0 });
 	fakeChat(parentSession, { usage: { input: 1_000, output: 1_000, cacheRead: 2_000, cacheWrite: 0, total: 4_000 }, toolCalls: 5 });
+	await hubStore.transition(task.id, 'closing');
 	await hubStore.transition(task.id, 'done');
 	const { rows } = await hubMetrics.readMetrics();
 	const row = rows.find((item) => item.taskId === task.id);
@@ -265,6 +264,7 @@ await ok('③ 主脑开销取得到 → 与班次并列记一列，不并进 tok
 
 	// 同一颗主脑（同一个派活者会话）带两单：会话累计用量是同一个数，聚合只能算一次。
 	const second = await running('主脑在内存 B', 's-usage-6b');
+	await hubStore.transition(second.id, 'closing');
 	await hubStore.transition(second.id, 'done');
 	const again = await hubMetrics.readMetrics();
 	assert.equal(hubMetrics.summarize(again.rows).parent.tokens, 4_000, '同一派活者会话不重复相加（不是 8000）');

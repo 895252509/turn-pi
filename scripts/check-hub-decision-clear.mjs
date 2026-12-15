@@ -235,6 +235,8 @@ await ok('④ 请求方任务已终态：eligible=task-ended，摘要写「请�
 	writeSession('s-ended');
 	const { task, id } = await askFrom('s-ended', { goal: '任务已结束' });
 	// `outcome` 不在补丁面里（它是 `closed` 事件自带的）：写进来会被 `E_PATCH_FIELD` 拒收。
+	// P1：done 只能从收尾标记置位后来——先走 closing 事件再落地。
+	await store.transition(task.id, 'closing', {});
 	await store.transition(task.id, 'done', { endedAt: Date.now() });
 	const view = await viewOf(id);
 	assert.equal(view.clear.eligible, true);

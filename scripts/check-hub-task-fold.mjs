@@ -1,21 +1,24 @@
 #!/usr/bin/env node
 /**
- * 回归检查：任务侧是**事件日志 + fold**（2026-12 重写）。
+ * 回归检查：任务侧是**事件日志 + fold**（P1 最小核心：7 状态 / 11 事件）。
  *
  *   node scripts/check-hub-task-fold.mjs
  *
  * 守住的边界（改一条就在这里加一条；红过之后再变绿才算数）：
  *
- *  A. fold 是纯函数、零 IO：12 个情形 ↔ (exec, debt, outcome) 的映射表逐行对得上；
- *     非法事件顺序抛 `E_EVENT_ORDER`（`queued → froze` / `done → started` / `exhausted → done`）；
- *     `debt.since` = 开账时刻：`usage` / `patched` / `turn` 不刷新，`resumed` 不重开账（A6–A9）；
- *     `resumed.lostMs` 只是审计值：不进 `facts`、不改任何一维投影，未知时 `null` 不是 0（A10–A11）；
+ *  A. fold 是纯函数、零 IO：7 个公开状态 ↔ (waitingFor, closing, interrupted, final) 的映射表
+ *     逐行对得上；11 种事件一个不多一个不少；非法事件顺序抛 `E_EVENT_ORDER`
+ *     （`queued → waiting` / `done → started` / `waiting → waiting` / `closed(done)` 无收尾标记）；
+ *     `waitingFor.since` = 开账时刻：`usage` / `patched` / `turn` 不刷新（A6–A7）；
+ *     `resumed.lostMs` 只是审计值：不进 `facts`、不改任何一维投影，未知时 `null` 不是 0（A8–A9）；
  *  B. 磁盘上**没有 status 字段**：只追加（旧行字节不变）、重载后视图一致、非法迁移不落盘；
- *  C. 迁移：默认 dry-run、`--yes` 才写、幂等、备份 `<id>.bak-<ts>`、合成行 `by:'migrated'`、
- *     旧的 status / history / pause / usage / closing **一条事实不丢**；
- *  D. 消费方改窄：archive-guard / plan-hints / closing / accept / cascade / web 不再自己列状态清单；
- *  E. 文档：`docs/known-issues.md`「门禁对齐表」在，且任务情形映射表与 `TASK_SITUATION_SHAPE` 逐行一致；
- *  F. 端到端：隔离实例的 `/api/hub` 里任务带 `exec` / `debt` / `final` / `why`（依据行是真实行号）。
+ *  C. 迁移（`migrate-hub-minimal-tasks.mjs`）：默认 dry-run、`--yes` 才写、幂等、
+ *     备份到 `runtime/.migration-backup-<ts>/`、合成行 `by:'migrated'`、旧事件逐条翻译（§G.1）；
+ *  D. 消费方改窄：archive-guard / plan-hints / closing / accept / cascade / web 不再引用
+ *     debt / exec / outcome 三元组与 waitingOn；
+ *  E. 文档：`docs/known-issues.md` 的公开状态映射表与 fold 的值域一致；
+ *  F. 端到端：隔离实例的 `/api/hub` 里任务带 `status` / `waitingFor` / `final` / `why`（依据行是真实行号）；
+ *  G. `patched` 的能力边界：能改什么（只有非语义事实）、写不进去时会不会留假事实（拒收 + 无副作用）。
  *
  * 不建模型：deps 注入假的，HTTP 只读 `/api/hub`。
  */
@@ -70,8 +73,7 @@ process.env.PI_HUB_STARTUP_RECOVER = 'off';
 
 /**
  * 三份被测模块：缺任何一个都直接判红（并说清缺什么）。
- * 为什么包一层：这次重写之前根本没有 `task-fold.ts` / `task-format.ts`——「先红」要红在一句人话上，
- * 而不是一段 `ERR_MODULE_NOT_FOUND` 栈。
+ * 为什么包一层：模块不存在时「先红」要红在一句人话上，而不是一段 `ERR_MODULE_NOT_FOUND` 栈。
  */
 const missing = [];
 const load = async (relative) => {
@@ -99,6 +101,7 @@ if (missing.length) {
 
 const base = { kind: 'created', at: 1_000, by: 'system', ref: 'created', id: 't-fold-0001', goal: '干点活', agent: 'agent-dev', parentSessionId: 'web-main' };
 const ev = (kind, extra = {}, at = 1_100) => ({ kind, at, by: 'system', ...extra });
+const REPORTED = { did: '做了', how: '这么做的', pitfalls: [], tools: [], evidence: [] };
 
 /* ------------------------------ A. fold 纯函数 ------------------------------ */
 
@@ -112,75 +115,79 @@ await ok('A1 fold 层不碰 IO / env：三个模块里没有 fs / process.env', 
 });
 
 /**
- * 每个旧状态一行：最小合法事件序列 → **必须**落在表里那一格。
- * 这张表就是 `docs/known-issues.md`「门禁对齐表 · 任务情形」的机器版（E 段再对一次文档）。
+ * 每个公开状态一行：最小合法事件序列 → **必须**落在表里那一格。
+ * 这张表就是 `docs/known-issues.md`「门禁对齐表 · 任务公开状态」的机器版（E 段再对一次文档）。
  */
 const SEQUENCES = {
 	queued: [],
 	running: [ev('started', { sessionId: 's-1' })],
-	paused: [ev('started', { sessionId: 's-1' }), ev('froze', {}, 1_200)],
-	waiting: [ev('started', { sessionId: 's-1' }), ev('asked', { requestId: 'b-1' }, 1_200)],
-	blocked: [ev('started', { sessionId: 's-1' }), ev('blocked', { reason: '要人决定' }, 1_200)],
-	exhausted: [ev('started', { sessionId: 's-1' }), ev('budget_exhausted', { tokens: 10, limit: 10 }, 1_200)],
-	reported: [
-		ev('started', { sessionId: 's-1' }),
-		ev('reported', { did: '做了', how: '这么做的', pitfalls: [], tools: [], evidence: [] }, 1_200),
-	],
-	closing: [
-		ev('started', { sessionId: 's-1' }),
-		ev('reported', { did: '做了', how: '这么做的', pitfalls: [], tools: [], evidence: [] }, 1_200),
-		ev('closing', { stage: 'merge' }, 1_300),
-	],
-	done: [
-		ev('started', { sessionId: 's-1' }),
-		ev('reported', { did: '做了', how: '这么做的', pitfalls: [], tools: [], evidence: [] }, 1_200),
-		ev('closing', { stage: 'merge' }, 1_300),
-		ev('closed', { outcome: 'done' }, 1_400),
-	],
+	// waiting 的四种细分 + 内部标记（序列 → 期望投影在 A2 的表里逐行给）。
+	waitingSend: [ev('started', { sessionId: 's-1' }), ev('waiting', { waitingFor: { by: 'main', action: 'send' } }, 1_200)],
+	waitingAnswer: [ev('started', { sessionId: 's-1' }), ev('waiting', { waitingFor: { by: 'user', action: 'answer' }, requestId: 'b-1' }, 1_200)],
+	waitingDecide: [ev('started', { sessionId: 's-1' }), ev('waiting', { waitingFor: { by: 'user', action: 'decide', reason: '要人决定' } }, 1_200)],
+	waitingInterrupted: [ev('started', { sessionId: 's-1' }), ev('session_lost', { ref: 'process-restart' }, 1_200)],
+	waitingExhausted: [ev('started', { sessionId: 's-1' }), ev('waiting', { waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } }, 1_200)],
+	reported: [ev('started', { sessionId: 's-1' }), ev('reported', REPORTED, 1_200)],
+	closing: [ev('started', { sessionId: 's-1' }), ev('reported', REPORTED, 1_200), ev('closing', { stage: 'merge' }, 1_300)],
+	done: [ev('started', { sessionId: 's-1' }), ev('reported', REPORTED, 1_200), ev('closing', { stage: 'merge' }, 1_300), ev('closed', { outcome: 'done' }, 1_400)],
 	failed: [ev('started', { sessionId: 's-1' }), ev('closed', { outcome: 'failed' }, 1_200)],
 	cancelled: [ev('started', { sessionId: 's-1' }), ev('closed', { outcome: 'cancelled' }, 1_200)],
-	interrupted: [ev('started', { sessionId: 's-1' }), ev('session_lost', { ref: 'process-restart' }, 1_200)],
 };
 
-await ok('A2 12 个情形 ↔ (exec, debt, outcome) 全域映射（一个不漏）', () => {
+await ok('A2 7 个公开状态 ↔ (waitingFor, closing, interrupted, final) 全域映射（一个不漏）', () => {
 	const expected = {
-		queued: { exec: 'none', owedBy: null, outcome: null },
-		running: { exec: 'running', owedBy: 'executor', outcome: null },
-		paused: { exec: 'frozen', owedBy: 'main', outcome: null },
-		waiting: { exec: 'frozen', owedBy: 'main', outcome: null },
-		blocked: { exec: 'none', owedBy: 'user', outcome: null },
-		exhausted: { exec: 'frozen', owedBy: 'budget', outcome: null },
-		reported: { exec: 'none', owedBy: 'main', outcome: null },
-		closing: { exec: 'none', owedBy: 'system', outcome: null },
-		done: { exec: 'none', owedBy: null, outcome: 'done' },
-		failed: { exec: 'none', owedBy: null, outcome: 'failed' },
-		cancelled: { exec: 'none', owedBy: null, outcome: 'cancelled' },
-		interrupted: { exec: 'none', owedBy: 'system', outcome: null },
+		queued: { status: 'queued', waitingFor: null, closing: false, interrupted: false, final: null },
+		running: { status: 'running', waitingFor: null, closing: false, interrupted: false, final: null },
+		waitingSend: { status: 'waiting', waitingFor: { by: 'main', action: 'send' }, closing: false, interrupted: false, final: null },
+		waitingAnswer: { status: 'waiting', waitingFor: { by: 'user', action: 'answer' }, closing: false, interrupted: false, final: null },
+		waitingDecide: { status: 'waiting', waitingFor: { by: 'user', action: 'decide' }, closing: false, interrupted: false, final: null },
+		waitingInterrupted: { status: 'waiting', waitingFor: { by: 'system', action: 'resume' }, closing: false, interrupted: true, final: null },
+		waitingExhausted: { status: 'waiting', waitingFor: { by: 'main', action: 'decide' }, closing: false, interrupted: false, final: null },
+		reported: { status: 'reported', waitingFor: null, closing: false, interrupted: false, final: null },
+		closing: { status: 'running', waitingFor: null, closing: true, interrupted: false, final: null },
+		done: { status: 'done', waitingFor: null, closing: false, interrupted: false, final: 'done' },
+		failed: { status: 'failed', waitingFor: null, closing: false, interrupted: false, final: 'failed' },
+		cancelled: { status: 'cancelled', waitingFor: null, closing: false, interrupted: false, final: 'cancelled' },
 	};
 	assert.deepEqual(
-		[...fold.TASK_SITUATIONS].sort(),
-		Object.keys(expected).sort(),
-		'情形值域要跟这张表一样（多一个少一个都是漏映射）',
+		[...fold.TASK_SITUATIONS],
+		['queued', 'running', 'waiting', 'reported', 'done', 'failed', 'cancelled'],
+		'公开状态就是这 7 个（多一个少一个都是没收敛）',
 	);
-	for (const [status, shape] of Object.entries(expected)) {
-		const view = fold.foldTask([base, ...SEQUENCES[status]]);
-		assert.equal(view.status, status, `${status}：序列推出来的情形不对`);
-		assert.equal(view.exec, shape.exec, `${status} 的 exec`);
-		assert.equal(view.outcome, shape.outcome, `${status} 的 outcome`);
-		if (shape.owedBy === null) assert.equal(view.debt, null, `${status} 不该欠账`);
+	assert.deepEqual(
+		[...fold.TASK_EVENT_KINDS],
+		['created', 'started', 'waiting', 'resumed', 'reported', 'closing', 'closed', 'session_lost', 'usage', 'turn', 'patched'],
+		'事件就是这 11 种（旧 froze/thawed/asked/answered/blocked/unblocked/budget_* 都不该在）',
+	);
+	for (const [name, shape] of Object.entries(expected)) {
+		const view = fold.foldTask([base, ...SEQUENCES[name]]);
+		assert.equal(view.status, shape.status, `${name}：序列推出来的公开状态不对`);
+		assert.equal(view.closing, shape.closing, `${name} 的 closing 标记`);
+		assert.equal(view.interrupted, shape.interrupted, `${name} 的 interrupted 标记`);
+		// fold 视图不存 final（task-view.ts 才派生）：终态 = status 本身。
+		assert.equal(fold.isTerminal(view) ? view.status : null, shape.final, `${name} 的 final`);
+		if (shape.waitingFor === null) assert.equal(view.waitingFor, null, `${name} 不该挂着等待语义`);
 		else {
-			assert.ok(view.debt, `${status} 必须欠一笔账（零号原则：非终态要答得出在等谁）`);
-			assert.equal(view.debt.owedBy, shape.owedBy, `${status} 的 owedBy`);
+			assert.ok(view.waitingFor, `${name} 必须答得出在等谁（零号原则）`);
+			assert.equal(view.waitingFor.by, shape.waitingFor.by, `${name} 的 waitingFor.by`);
+			assert.equal(view.waitingFor.action, shape.waitingFor.action, `${name} 的 waitingFor.action`);
 		}
-		assert.ok(fold.viewIsConsistent(view), `${status} 的 status 与 (debt, exec, outcome) 自洽`);
+		// 旧 debt 的同义物：obligation() 答得出「现在该谁动什么」。
+		const owed = fold.obligation(view);
+		if (shape.status === 'queued' || shape.final) assert.equal(owed, null, `${name} 不欠任何动作`);
+		else assert.ok(owed, `${name} 的 obligation 不能是 null`);
 	}
+	// 迁移期的旧「预算烧完」：obligation 仍是 decide，但 owes(budget) 认这个遗留别名（P2 删预算时一并清）。
+	const exhausted = fold.foldTask([base, ...SEQUENCES.waitingExhausted]);
+	assert.equal(fold.owes(exhausted, 'budget'), true, 'legacy-exhausted 要认旧 budget 别名');
 });
 
 await ok('A3 非法事件顺序抛 E_EVENT_ORDER（不猜、不静默忽略）', async () => {
 	const cases = [
-		['queued → froze', [base, ev('froze')]],
+		['queued → waiting', [base, ev('waiting', { waitingFor: { by: 'main', action: 'send' } })]],
 		['done → started', [base, ...SEQUENCES.done, ev('started', { sessionId: 's-1' })]],
-		['exhausted → done', [base, ...SEQUENCES.exhausted, ev('closed', { outcome: 'done' })]],
+		['waiting → waiting（等两份答案）', [base, ...SEQUENCES.waitingAnswer, ev('waiting', { waitingFor: { by: 'main', action: 'send' } }, 1_300)]],
+		['closed(done) 无收尾标记', [base, ev('started', { sessionId: 's-1' }), ev('closed', { outcome: 'done' }, 1_200)]],
 		['第一行不是 created', [{ ...base, kind: 'started' }]],
 		['不认识的 kind', [base, { kind: 'teleported', at: 1_100, by: 'system' }]],
 	];
@@ -188,89 +195,106 @@ await ok('A3 非法事件顺序抛 E_EVENT_ORDER（不猜、不静默忽略）',
 		const error = await rejectionCode(() => fold.foldTask(events), 'E_EVENT_ORDER');
 		assert.match(String(error.message), /事件顺序|第一行/, `${name} 的报错要说清是哪一行`);
 	}
-	// 对照：合法边都认（`reported → reported` / `interrupted → resumed` / `blocked → closing`）。
+	// `closed(done)` 无标记的报错要点名真正的原因（不是笼统的「不认识 closed」）。
+	const doneError = await rejectionCode(
+		() => fold.foldTask([base, ev('started', { sessionId: 's-1' }), ev('closed', { outcome: 'done' }, 1_200)]),
+		'E_EVENT_ORDER',
+	);
+	assert.match(String(doneError.message), /收尾标记/, `closed(done) 的报错要说「没有收尾标记」：${doneError.message}`);
+	// 对照：合法边都认（`reported → reported` / `waiting → resumed` / `waiting → reported`）。
 	fold.foldTask([base, ...SEQUENCES.reported, ev('reported', { did: '再来一次', how: '', pitfalls: [], tools: [], evidence: [] }, 1_300)]);
-	fold.foldTask([base, ...SEQUENCES.interrupted, ev('resumed', {}, 1_300)]);
-	fold.foldTask([base, ...SEQUENCES.blocked, ev('closing', { stage: 'cleanup' }, 1_300)]);
+	fold.foldTask([base, ...SEQUENCES.waitingSend, ev('resumed', {}, 1_300)]);
+	fold.foldTask([base, ...SEQUENCES.waitingDecide, ev('reported', REPORTED, 1_300)]);
 });
 
-await ok('A4 why：依据行 = 真实行号，末条说了当前 debt / exec', () => {
-	const events = [base, ...SEQUENCES.paused];
+await ok('A4 why：依据行 = 真实行号，末条说了当前等待语义', () => {
+	const events = [base, ...SEQUENCES.waitingSend];
 	const view = fold.foldTask(events);
-	assert.deepEqual(view.why.facts.map((fact) => fact.event), [2, 3], 'started@2 + froze@3');
-	assert.equal(view.why.facts.at(-1).kind, 'froze');
-	assert.match(view.why.facts.at(-1).effect, /debt/, '决定当前 debt 的是最后一条');
-	assert.match(view.why.summary, /欠 main 的 send/, view.why.summary);
+	assert.deepEqual(view.why.facts.map((fact) => fact.event), [2, 3], 'started@2 + waiting@3');
+	assert.equal(view.why.facts.at(-1).kind, 'waiting');
+	assert.match(view.why.facts.at(-1).effect, /status|waitingFor/, '决定当前情形的是最后一条');
+	assert.match(view.why.summary, /等 main 的 send/, view.why.summary);
 	// 空日志 / 只有 created：没有依据行也是答案（不编）。
 	assert.deepEqual(fold.foldTask([base]).why.facts, []);
-	assert.match(fold.foldTask([base]).why.summary, /不欠任何动作/);
+	assert.match(fold.foldTask([base]).why.summary, /不欠任何动作|等系统起会话/);
 });
 
-await ok('A5 计时由事件现算：turn 起止 / 冻结区间 / 落地结算', () => {
+await ok('A5 计时由事件现算：turn 起止 / 进等待结算 / session_lost 丢弃在飞轮次', () => {
 	const view = fold.foldTask([
 		base,
 		ev('started', { sessionId: 's-1' }, 1_100),
 		ev('turn', { phase: 'start' }, 1_200),
 		ev('turn', { phase: 'end' }, 1_800),
 		ev('turn', { phase: 'start' }, 2_000),
-		ev('froze', {}, 2_500),
-		ev('thawed', { via: 'hub_send' }, 3_000),
+		ev('waiting', { waitingFor: { by: 'main', action: 'send' } }, 2_500),
 	]);
-	assert.equal(view.activeMs, 600 + 500, '结算两轮：600 + （冻结那一刻结算的）500');
-	assert.equal(view.pausedMs, 500, '冻结区间 = thawed − froze');
-	assert.equal(view.pausedAt, null, '恢复后不再挂着冻结时间戳');
-	assert.equal(view.turnStartedAt, null);
+	// 进等待会把在飞那一轮结算掉：600 + 500。
+	assert.equal(view.activeMs, 600 + 500, '结算两轮：600 +（进等待那一刻结算的）500');
+	assert.equal(view.turnStartedAt, null, '进等待后不再有在飞轮次');
 	assert.equal(view.startedAt, 1_100);
+	// session_lost 丢掉在飞轮次（不算进 activeMs——停机时间算不清）。
+	const lost = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('turn', { phase: 'start' }, 1_200),
+		ev('turn', { phase: 'end' }, 1_800),
+		ev('turn', { phase: 'start' }, 2_000),
+		ev('session_lost', { ref: 'process-restart' }, 2_500),
+	]);
+	assert.equal(lost.activeMs, 600, 'session_lost 只保留已结算的 600，在飞的 500 丢掉');
+	assert.equal(lost.turnStartedAt, null);
+	// P1 没有暂停计时：视图里不该再有 pausedMs / pausedAt。
+	assert.equal('pausedMs' in view, false, '视图不该再有 pausedMs');
+	assert.equal('pausedAt' in view, false, '视图不该再有 pausedAt');
 });
 
-/* ---------------------- A6–A9. debt.since = 开账时刻 ---------------------- */
+/* ---------------------- A6–A7. waitingFor.since = 开账时刻 ---------------------- */
 
 await ok('A6 since = 开账时刻：后续 usage / patched / turn 事件不刷新它', () => {
 	const view = fold.foldTask([
 		base,
 		ev('started', { sessionId: 's-1' }, 1_100),
-		ev('asked', { requestId: 'b-1' }, 1_200),
+		ev('waiting', { waitingFor: { by: 'user', action: 'answer' }, requestId: 'b-1' }, 1_200),
 		ev('usage', { tokens: null, calls: 1 }, 1_300),
 		ev('patched', { fields: { nudgedAt: 1_400 } }, 1_400),
 		ev('turn', { phase: 'start' }, 1_500),
 	]);
 	assert.equal(view.status, 'waiting');
-	assert.equal(view.debt.since, 1_200, 'since 该是 asked 的开账时刻');
-	assert.match(view.why.summary, /自 1970-01-01T00:00:01\.200Z/, `summary 要按开账时刻说，实际：${view.why.summary}`);
+	assert.equal(view.waitingFor.since, 1_200, 'since 该是 waiting 的开账时刻');
+	assert.match(view.why.summary, /等 user 的 answer/, `summary 要说清在等谁，实际：${view.why.summary}`);
 });
 
-await ok('A7 重新开账：budget_exhausted → reported，since 变成 reported 的 at', () => {
+await ok('A7 重新开账：waiting → resumed → 再 waiting，since 变成新等待的开账时刻', () => {
 	const view = fold.foldTask([
 		base,
 		ev('started', { sessionId: 's-1' }, 1_100),
-		ev('budget_exhausted', { tokens: 10, limit: 10 }, 1_200),
-		ev('reported', { did: '写完了', how: 'h', pitfalls: [], tools: [], evidence: [] }, 1_300),
+		ev('waiting', { waitingFor: { by: 'user', action: 'decide' } }, 1_200),
+		ev('resumed', {}, 1_300),
+		ev('waiting', { waitingFor: { by: 'main', action: 'send' } }, 1_400),
 	]);
-	assert.equal(view.status, 'reported');
-	assert.equal(view.debt.owedBy, 'main');
-	assert.deepEqual(view.debt.actions, ['accept']);
-	assert.equal(view.debt.since, 1_300, 'reported 是新的一笔账（等主脑验收），since 就是它');
+	assert.equal(view.status, 'waiting');
+	assert.equal(view.waitingFor.action, 'send');
+	assert.equal(view.waitingFor.since, 1_400, '新一笔等待，since 就是它的开账时刻');
+	// resumed 自己不改情形（waiting → running）：单独验一条「resumed 后 running、无等待语义」。
+	const running = fold.foldTask([base, ev('started', { sessionId: 's-1' }, 1_100), ev('waiting', { waitingFor: { by: 'main', action: 'send' } }, 1_200), ev('resumed', {}, 1_300)]);
+	assert.equal(running.status, 'running');
+	assert.equal(running.waitingFor, null, '恢复后等待语义清空');
+	assert.deepEqual(running.why.facts.map((fact) => fact.event), [2, 3, 4], 'started / waiting / resumed 都改了情形，都要进依据行');
 });
 
-await ok('A8 重启续跑不重开账：running --resumed--> since 仍是第一次起跑', () => {
-	const view = fold.foldTask([base, ev('started', { sessionId: 's-1' }, 1_100), ev('resumed', {}, 1_700)]);
-	assert.equal(view.status, 'running');
-	assert.equal(view.debt.since, 1_100, 'resumed 只是接着干，不是新账');
-	assert.deepEqual(view.why.facts.map((fact) => fact.event), [2], '没改任何一维的事件不该进依据行');
-});
-
-await ok('A9 会话丢了再续跑：since 停在 session_lost 那一刻（不是 resumed 时刻）', () => {
+await ok('A8 会话丢了再续跑：waitingFor 停在 session_lost 那一刻的 {system, resume}', () => {
 	const view = fold.foldTask([
 		base,
 		ev('started', { sessionId: 's-1' }, 1_100),
 		ev('session_lost', { ref: 'process-restart' }, 1_200),
-		ev('resumed', { ref: 'auto-resume' }, 1_300),
 	]);
-	assert.equal(view.status, 'running');
-	assert.equal(view.debt.since, 1_200, 'session_lost 开了这笔账，resumed 不重开');
+	assert.equal(view.status, 'waiting');
+	assert.equal(view.interrupted, true);
+	assert.deepEqual({ by: view.waitingFor.by, action: view.waitingFor.action }, { by: 'system', action: 'resume' });
+	assert.equal(view.waitingFor.since, 1_200, 'since 停在 session_lost 那一刻');
 });
 
-await ok('A10 `lostMs` 不进投影：带数字 / 带 null 与不带，情形、欠账、依据行、历史完全相同', () => {
+await ok('A9 `lostMs` 不进投影：带数字 / 带 null 与不带，情形、等待语义、依据行、历史完全相同', () => {
 	const events = (lostMs) => [
 		base,
 		ev('started', { sessionId: 's-1' }, 1_100),
@@ -281,12 +305,13 @@ await ok('A10 `lostMs` 不进投影：带数字 / 带 null 与不带，情形、
 			1_300,
 		),
 	];
-	// 对比面按验收要求来：debt / exec / outcome / why.summary / why.facts（再加 status 与 history）。
+	// 对比面按验收要求来：status / waitingFor / closing / interrupted / final / why / history。
 	const projection = (view) => ({
 		status: view.status,
-		exec: view.exec,
-		outcome: view.outcome,
-		debt: view.debt,
+		waitingFor: view.waitingFor,
+		closing: view.closing,
+		interrupted: view.interrupted,
+		final: view.final,
 		why: view.why,
 		history: view.history,
 	});
@@ -301,10 +326,9 @@ await ok('A10 `lostMs` 不进投影：带数字 / 带 null 与不带，情形、
 		assert.ok(!('lostMs' in view), `视图里不该出现 lostMs（lostMs=${label}）`);
 	}
 	assert.equal(without.status, 'running');
-	assert.deepEqual(without.why.facts.map((fact) => fact.event), [2], 'resumed 没改哪一维，不进依据行');
 });
 
-await ok('A11 格式层：`lostMs` 收非负数与 null；坏值一律落成 null（绝不 0）；缺省不补字段', () => {
+await ok('A10 格式层：`lostMs` 收非负数与 null；坏值一律落成 null（绝不 0）；缺省不补字段', () => {
 	const resumed = (extra = {}) =>
 		format.normalizeTaskEvent({ kind: 'resumed', at: 1_300, by: 'system', ref: 'auto-resume', reason: 'process-restart', ...extra });
 	assert.equal(resumed({ lostMs: 420_000 }).lostMs, 420_000, '数字原样读回');
@@ -364,27 +388,31 @@ await ok('B2 只追加：旧行一个字节都不变，行数只增不减', asyn
 await ok('B3 重载后视图一致（fold 只依赖盘上的事件）', async () => {
 	const task = await store.createTask({ goal: '重载', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
 	await store.transition(task.id, 'running', { sessionId: 's-1' });
-	await store.transition(task.id, 'waiting', { waitingOn: { kind: 'decision', ref: 'b-1', owner: 'main', since: Date.now() } });
+	await store.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'answer', ref: 'b-1' } });
 	const live = await store.getTask(task.id);
 	await store.reloadTasks();
 	const reloaded = await store.getTask(task.id);
 	assert.deepEqual(
-		{ status: reloaded.status, exec: reloaded.exec, debt: reloaded.debt, outcome: reloaded.outcome },
-		{ status: live.status, exec: live.exec, debt: live.debt, outcome: live.outcome },
-		'重载后三个投影必须逐位相同',
+		{ status: reloaded.status, waitingFor: reloaded.waitingFor, closing: reloaded.closing, interrupted: reloaded.interrupted, final: reloaded.status },
+		{ status: live.status, waitingFor: live.waitingFor, closing: live.closing, interrupted: live.interrupted, final: live.status },
+		'重载后投影必须逐位相同',
 	);
 	assert.equal(reloaded.status, 'waiting');
-	assert.deepEqual(reloaded.debt.actions, ['answer']);
+	assert.equal(reloaded.waitingFor.action, 'answer');
 });
 
 await ok('B4 非法迁移被 fold 拦下（E_TRANSITION）且**没有**落盘', async () => {
 	const task = await store.createTask({ goal: '非法', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
 	const before = readFileSync(fileOf(task.id), 'utf8');
-	const error = await rejectionCode(() => store.transition(task.id, 'paused'), 'E_TRANSITION');
-	assert.match(String(error.message), /不能从 queued 变成 paused/, String(error.message));
+	const error = await rejectionCode(() => store.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'send' } }), 'E_TRANSITION');
+	assert.match(String(error.message), /不能从 queued 变成 waiting/, String(error.message));
 	assert.equal(readFileSync(fileOf(task.id), 'utf8'), before, '被拒绝的迁移不该写盘');
 	await rejectionCode(() => store.transition(task.id, 'done'), 'E_TRANSITION');
 	assert.equal(readFileSync(fileOf(task.id), 'utf8'), before, 'queued → done 同样不落盘');
+	// running 上直接 closed(done)（无收尾标记）也被拒。
+	await store.transition(task.id, 'running', { sessionId: 's-b4' });
+	await rejectionCode(() => store.transition(task.id, 'done'), 'E_TRANSITION');
+	assert.equal(linesOf(task.id).length, 2, 'created + started，被拒的 done 不落盘');
 });
 
 await ok('B5 分页 / 计数仍按 createdAt（存储层只剩读事件 + 索引）', async () => {
@@ -401,179 +429,182 @@ await ok('B5 分页 / 计数仍按 createdAt（存储层只剩读事件 + 索引
 	assert.equal(offset[0].id, page[1].id, 'offset 接着上一页');
 });
 
-/* ------------------------------ C. 迁移 ------------------------------ */
+/* ------------------------------ C. 迁移（P1 最小核心） ------------------------------ */
 
 const legacyDir = join(sandbox, 'legacy');
 const legacyHub = join(legacyDir, 'hub');
 const legacyTasks = join(legacyHub, 'tasks');
 mkdirSync(legacyTasks, { recursive: true });
 
-const legacyTask = {
-	v: 1,
-	id: 't-legacy-0001',
-	title: '旧任务',
-	goal: '旧的活',
-	status: 'paused',
-	agent: 'agent-dev',
-	sessionId: 's-old',
-	parent: { sessionId: 'web-main', taskId: null, agent: null, domain: null },
-	depth: 1,
-	delivery: 'shared',
-	stage: 'develop',
-	planId: null,
-	stepId: null,
-	workspaceId: null,
-	worktreeId: null,
-	createdAt: 1_700_000_000_000,
-	updatedAt: 1_700_000_100_000,
-	startedAt: 1_700_000_010_000,
-	// 冻结 90 秒后被「写入记录」，但 pausedMs 还是 0（旧实现的现场：离开 paused 时没累加）。
-	pausedAt: 1_700_000_050_000,
-	pausedMs: 0,
-	pauseReason: '等人决定',
-	pauseRequestedAt: null,
-	turnStartedAt: null,
-	timerAttached: false,
-	activeMs: 42_000,
-	endedAt: null,
-	budget: { maxMs: 1_800_000, maxTokens: 200_000 },
-	budgetFlags: { overTokens: true, firstSeenAt: 1_700_000_060_000 },
-	usage: { tokens: 1_234, calls: 7, input: 1_000, output: 200, cacheRead: 30, cacheWrite: 4 },
-	rejects: 1,
-	closing: null,
-	result: null,
-	inboxedAt: null,
-	nudgedAt: null,
-	error: null,
-	waitingOn: null,
-	isolation: { mode: 'shared', reason: '旧记录', write: true, blockedBy: null },
-	history: [
-		{ t: 1_700_000_000_000, s: 'queued', by: 'system', ref: 'created' },
-		{ t: 1_700_000_010_000, s: 'running', by: 'system' },
-		{ t: 1_700_000_020_000, s: 'waiting', by: 'worker', reason: '要问一句' },
-		{ t: 1_700_000_030_000, s: 'running', by: 'system' },
-		{ t: 1_700_000_050_000, s: 'paused', by: 'system', ref: 'turn-boundary', reason: '主脑要求暂停' },
-	],
-};
-writeFileSync(join(legacyTasks, `${legacyTask.id}.json`), `${JSON.stringify(legacyTask, null, 2)}\n`, 'utf8');
+/** 旧事件日志（12 情形时代）：覆盖了 §G.1 的每一条翻译规则 + 两个「已删模型字段」。 */
+const legacyEvents = [
+	{ kind: 'created', at: 1_700_000_000_000, by: 'system', ref: 'created', id: 't-legacy-0001', goal: '旧的活', title: '旧任务', agent: 'agent-dev', parentSessionId: 'web-main', depth: 1, sessionId: 's-old', budget: { maxMs: 1_800_000, maxTokens: 200_000 } },
+	{ kind: 'started', at: 1_700_000_010_000, by: 'system', sessionId: 's-old' },
+	{ kind: 'asked', at: 1_700_000_020_000, by: 'worker', requestId: 'b-old', owedBy: 'main' },
+	{ kind: 'answered', at: 1_700_000_030_000, by: 'main', requestId: 'b-old' },
+	{ kind: 'patched', at: 1_700_000_040_000, by: 'system', fields: { pauseReason: '等人决定', budgetFlags: { overTokens: true } } },
+	{ kind: 'froze', at: 1_700_000_050_000, by: 'system', pauseReason: '主脑要求暂停' },
+	{ kind: 'thawed', at: 1_700_000_060_000, by: 'main', via: 'hub_send' },
+	{ kind: 'budget_exhausted', at: 1_700_000_070_000, by: 'system', tokens: 200_001, limit: 200_000 },
+	{ kind: 'reported', at: 1_700_000_080_000, by: 'worker', outcome: 'done', did: '稿子在手上', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	// 旧时代的直达落地：running → closed(done) 没有 closing —— 迁移要补合成 closing。
+	{ kind: 'closed', at: 1_700_000_090_000, by: 'system', outcome: 'failed' },
+];
+writeFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), `${legacyEvents.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+// 第二条夹具：旧 interrupted（session_lost）→ waiting + interrupted + session_lost。
+const legacyInterrupted = [
+	{ kind: 'created', at: 1_700_000_000_000, by: 'system', id: 't-legacy-0002', goal: '断掉的活', agent: 'agent-dev', parentSessionId: 'web-main', sessionId: 's-old2' },
+	{ kind: 'started', at: 1_700_000_010_000, by: 'system', sessionId: 's-old2' },
+	{ kind: 'session_lost', at: 1_700_000_020_000, by: 'system', ref: 'process-restart' },
+];
+writeFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), `${legacyInterrupted.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
 
-const migrateScript = join(root, 'scripts/migrate-hub-tasks.mjs');
-const runMigrate = (args = []) => {
-	const out = spawnSync(process.execPath, [migrateScript, ...args], {
+const migrateScript = join(root, 'scripts/migrate-hub-minimal-tasks.mjs');
+const runMigrate = (extraArgs = []) => {
+	const out = spawnSync(process.execPath, [migrateScript, ...extraArgs], {
 		env: { ...process.env, PI_RUNTIME_DIR: legacyDir, PI_HUB_DIR: legacyHub },
 		encoding: 'utf8',
 	});
 	return { code: out.status, out: `${out.stdout ?? ''}${out.stderr ?? ''}` };
 };
 
-await ok('C1 迁移默认 dry-run：一行都不写', () => {
+await ok('C1 迁移默认 dry-run：一行都不写、备份目录都不建', () => {
 	const result = runMigrate();
 	assert.equal(result.code, 0, result.out);
+	// t-legacy-0001 需要迁移；t-legacy-0002（created/started/session_lost）全是新事件，本来就是新格式。
 	assert.match(result.out, /需要迁移 1/, result.out);
+	assert.match(result.out, /已是新格式 1/, result.out);
 	assert.match(result.out, /dry-run/, result.out);
-	assert.equal(existsSync(join(legacyTasks, `${legacyTask.id}.jsonl`)), false, 'dry-run 不许写 .jsonl');
-	assert.equal(existsSync(join(legacyTasks, `${legacyTask.id}.json`)), true, 'dry-run 也不许动旧文件');
+	assert.equal(readdirSync(legacyTasks).filter((name) => name.endsWith('.jsonl')).length, 2, '不许多写文件');
+	assert.equal(
+		readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8').trim(),
+		legacyEvents.map((event) => JSON.stringify(event)).join('\n'),
+		'dry-run 一个字都不许改',
+	);
+	assert.equal(readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-')).length, 0, 'dry-run 不建备份目录');
 });
 
-await ok('C2 --yes 才写：备份 <id>.bak-<ts> + 翻译出一份能 fold 的事件日志', async () => {
+await ok('C2 --yes 才写：备份到 .migration-backup-<ts> + 逐条翻译（§G.1）+ 合成行 by:migrated', () => {
 	const result = runMigrate(['--yes']);
 	assert.equal(result.code, 0, result.out);
 	assert.match(result.out, /已写 1 个任务/, result.out);
-	const backups = readdirSync(legacyTasks).filter((name) => name.startsWith(`${legacyTask.id}.bak-`));
-	assert.equal(backups.length, 1, `要留一份备份：${readdirSync(legacyTasks).join(',')}`);
-	assert.equal(existsSync(join(legacyTasks, `${legacyTask.id}.json`)), false, '旧平铺文件要移走（rename 才幂等）');
-	const parsed = format.parseTaskEvents(readFileSync(join(legacyTasks, `${legacyTask.id}.jsonl`), 'utf8'));
+	const backups = readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-'));
+	assert.equal(backups.length, 1, `要留一份备份目录：${readdirSync(legacyDir).join(',')}`);
+	const backupFiles = readdirSync(join(legacyDir, backups[0]));
+	assert.equal(backupFiles.length, 1, '只备份真正写过的任务');
+	// 备份的就是原文。
+	assert.equal(
+		readFileSync(join(legacyDir, backups[0], 't-legacy-0001.jsonl'), 'utf8').trim(),
+		legacyEvents.map((event) => JSON.stringify(event)).join('\n'),
+		'备份 = 原文',
+	);
+
+	// 任务 1：翻译后的日志必须能被新 fold 读，且终局是 failed（旧终态保留）。
+	const parsed = format.parseTaskEvents(readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8'));
 	assert.ok(parsed, '迁移产物必须能被 format 层解析');
 	const view = fold.foldTask(parsed.events, { lines: parsed.lines });
-	assert.equal(view.status, 'paused');
-	assert.equal(view.exec, 'frozen');
-	assert.deepEqual(view.debt.actions, ['send']);
-	assert.equal(view.sessionId, 's-old', '会话事实要搬过来');
-	assert.equal(view.activeMs, 42_000, 'activeMs 是事实，必须搬过来');
-	assert.equal(view.usage.tokens, 1_234, '用量要搬过来');
-	assert.equal(view.usage.input, 1_000, '四项明细也要搬（缺 0 会变成「测到 0」）');
-	assert.equal(view.rejects, 1);
-	assert.equal(view.pauseReason, '等人决定', '冻结那一刻的 pauseReason 原样带上（history 的 reason 是另一栏审计）');
-	assert.equal(view.budgetFlags.overTokens, true);
-	assert.equal(view.isolation.write, true);
-	// 历史一条不丢：5 条 history → 5 条状态事件（created 之外）。
-	const stateKinds = parsed.events.filter((event) => !['created', 'usage', 'turn', 'patched'].includes(event.kind));
-	// 旧 history 5 条：第 1 条（queued）由 created 表达，其余 4 条一条不少。
-	assert.equal(stateKinds.length, 4, `history 要一条不少：${stateKinds.map((event) => event.kind).join(',')}`);
+	assert.equal(view.status, 'failed', '旧终态保留');
+	assert.equal('budget' in parsed.events[0], false, 'created 上的 budget 字段要删');
+	// asked → waiting(answer, ref)；answered → resumed；froze → waiting(send)；thawed → resumed；
+	// budget_exhausted → waiting(decide, legacy-exhausted)。
+	const kinds = parsed.events.map((event) => event.kind);
 	assert.deepEqual(
-		stateKinds.map((event) => event.at),
-		[1_700_000_010_000, 1_700_000_020_000, 1_700_000_030_000, 1_700_000_050_000],
-		'最先那条（queued）由 created 表达，其余原 t 保留',
+		kinds,
+		['created', 'started', 'waiting', 'resumed', 'waiting', 'resumed', 'waiting', 'reported', 'closed'],
+		`事件序列要逐条对上 §G.1：${kinds.join(',')}`,
 	);
-	// 合成出来的 `patched` 标 by:migrated。
-	const patched = parsed.events.filter((event) => event.kind === 'patched');
-	assert.ok(patched.length >= 1);
-	for (const event of patched) assert.equal(event.by, 'migrated');
+	const waits = parsed.events.filter((event) => event.kind === 'waiting');
+	assert.deepEqual({ by: waits[0].waitingFor.by, action: waits[0].waitingFor.action, ref: waits[0].waitingFor.ref }, { by: 'main', action: 'answer', ref: 'b-old' });
+	assert.equal(waits[1].waitingFor.action, 'send');
+	assert.match(waits[1].waitingFor.reason, /主脑要求暂停/);
+	assert.deepEqual({ by: waits[2].waitingFor.by, action: waits[2].waitingFor.action, reason: waits[2].waitingFor.reason }, { by: 'main', action: 'decide', reason: 'legacy-exhausted' });
+	// 合成的翻译事件标 by:'migrated'；原样的事件保留原 by。
+	for (const event of parsed.events) {
+		if (['waiting', 'resumed'].includes(event.kind)) assert.equal(event.by, 'migrated', `${event.kind} 是翻译产物，要标 migrated`);
+	}
+	assert.equal(parsed.events[0].by, 'system', 'created 原样保留 by');
+	// 旧 patched（只剩已删字段）整条删除：不在 kinds 里。
+	assert.equal(kinds.filter((kind) => kind === 'patched').length, 0, '删空的 patched 事件要丢掉');
+
+	// 任务 2：interrupted → waiting + interrupted 标记（session_lost 事件保留）。
+	const parsed2 = format.parseTaskEvents(readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8'));
+	const view2 = fold.foldTask(parsed2.events, { lines: parsed2.lines });
+	assert.equal(view2.status, 'waiting');
+	assert.equal(view2.interrupted, true);
+	assert.equal(view2.waitingFor.action, 'resume');
 });
 
-await ok('C3 迁移幂等：再跑一次什么都不写', () => {
-	const before = readFileSync(join(legacyTasks, `${legacyTask.id}.jsonl`), 'utf8');
+await ok('C3 迁移幂等：再跑一次 0 改动', () => {
+	const before1 = readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8');
+	const before2 = readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8');
 	const result = runMigrate(['--yes']);
 	assert.equal(result.code, 0, result.out);
 	assert.match(result.out, /需要迁移 0/, result.out);
-	assert.equal(readFileSync(join(legacyTasks, `${legacyTask.id}.jsonl`), 'utf8'), before, '幂等：内容不变');
+	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8'), before1, '幂等：内容不变');
+	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8'), before2, '幂等：内容不变');
 });
 
 /* ------------------------------ D. 消费方改窄 ------------------------------ */
 
-await ok('D1 archive-guard：判定问 fold 的 exec / debt，没有状态清单', () => {
+await ok('D1 archive-guard：按公开状态 + waitingFor 判，不再引用 debt / exec', () => {
 	const source = read('server/chat/archive-guard.ts');
-	assert.doesNotMatch(source, /ARCHIVE_BLOCKING_TASK_STATUSES/, '状态清单要删掉');
-	assert.match(source, /archiveBlockingTask/, '改为问 fold 的投影');
-	assert.match(source, /actions\.includes\('answer'\)/, '「答了就续跑」按 debt 判');
-	assert.doesNotMatch(source, /status === 'running'/, '不许再判状态字面量');
+	assert.match(source, /archiveBlockingTask/, '判定入口还在');
+	assert.doesNotMatch(source, /\bdebt\b/, '不该再引用 debt');
+	assert.doesNotMatch(source, /\bexec\b/, '不该再引用 exec');
+	assert.match(source, /action === 'answer'/, '「答了就续跑」按 waitingFor.action 判');
+	assert.match(source, /action === 'send'/, '「可恢复的暂停」按 waitingFor 判');
 });
 
-await ok('D2 plan-hints：按情形（debt / outcome）分支，不按状态字面量', () => {
+await ok('D2 plan-hints：按 (status, waitingFor, 内部标记) 分支，不再引用三元组', () => {
 	const source = read('server/hub/plan-hints.ts');
 	assert.match(source, /hintSituationOf/, '情形从投影推出来');
-	assert.match(source, /actions\.includes\('resume'\)/, '「等续跑」按 debt 判');
-	assert.doesNotMatch(source, /fact\.status ===|task\.status ===/, '分支键不该是任务的状态字面量');
-	assert.match(source, /switch \(situation\)/, '分支键是情形（由 debt / outcome 推出来）');
+	assert.match(source, /waitingFor\?\.action/, '「等谁」按 waitingFor 判');
+	assert.match(source, /interrupted === true/, '「被打断」按内部标记判');
+	assert.doesNotMatch(source, /\.debt\b|\.exec\b|outcome === /, '不该再引用 debt / exec / outcome 投影');
+	assert.match(source, /switch \(situation\)/, '分支键是情形（由投影推出来）');
 });
 
 await ok('D3 closing / accept / cascade 不再自己列「哪些状态能验收 / 能收尾 / 能取消」', () => {
 	const closing = read('server/hub/closing.ts');
-	assert.doesNotMatch(closing, /task\.status === 'reported'/, 'closing 不算状态');
 	assert.match(closing, /awaitsAcceptance|inClosing/, 'closing 问 fold');
+	assert.doesNotMatch(closing, /task\.debt\b|task\.exec\b/, 'closing 不读三元组');
 	const accept = read('server/hub/accept.ts');
-	assert.doesNotMatch(accept, /task\.status === 'reported'/, 'accept 不算状态');
 	assert.match(accept, /awaitsAcceptance|inClosing/, 'accept 问 fold');
+	assert.doesNotMatch(accept, /task\.debt\b|task\.exec\b/, 'accept 不读三元组');
 	const cascade = read('server/hub/cascade.ts');
 	assert.doesNotMatch(cascade, /CANCELLABLE\.includes|const CANCELLABLE/, 'cascade 的取消清单要删掉');
-	assert.match(cascade, /canCancel/, 'cascade 问 fold 的 canCancel');
+	assert.doesNotMatch(cascade, /task\.debt\b|task\.exec\b/, 'cascade 不读三元组');
 });
 
-await ok('D4 web / 会话层：归档保护也问投影，不复制状态清单', () => {
+await ok('D4 web / 会话层：归档保护也读公开状态 + waitingFor，taskClaim 不再下发 exec / debt', () => {
 	const web = read('web/src/lib/hub-status.ts');
-	assert.doesNotMatch(web, /ARCHIVE_BLOCKING_TASK_STATUSES/, '前端也要删掉状态清单');
+	assert.doesNotMatch(web, /\.debt\b|debt:/, '前端 hub-status 不该再引用 debt 字段（debtLabel 这个函数名 P5 再清）');
 	assert.match(web, /archiveBlockingTask/, '前端问同一份投影');
 	const claim = read('server/hub/task-store.ts');
-	const claimBlock = claim.slice(claim.indexOf('export function taskClaim'), claim.indexOf('export function taskClaim') + 600);
-	assert.match(claimBlock, /exec: TaskExec/, 'taskClaim 要带 fold 的 exec');
-	assert.match(claimBlock, /debt: TaskDebt/, 'taskClaim 要带 fold 的 debt');
+	const claimBlock = claim.slice(claim.indexOf('export function taskClaim'), claim.indexOf('export function taskClaim') + 700);
+	assert.match(claimBlock, /waitingFor/, 'taskClaim 要带 fold 的 waitingFor');
+	assert.match(claimBlock, /closing/, 'taskClaim 要带 closing 标记');
+	assert.doesNotMatch(claimBlock, /\bexec: |debt: /, 'taskClaim 不该再下发 exec / debt');
 });
 
 /* ------------------------------ E. 文档 ------------------------------ */
 
-await ok('E1 docs/known-issues.md 在，且任务情形映射表与 TASK_SITUATION_SHAPE 逐行一致', () => {
+await ok('E1 docs/known-issues.md 在，且公开状态映射与 fold 的值域一致', () => {
 	const doc = read('docs/known-issues.md');
 	for (const status of fold.TASK_SITUATIONS) {
-		assert.match(doc, new RegExp(`\\b${status}\\b`), `文档要写清 ${status} 落在哪一格`);
+		assert.match(doc, new RegExp(`\`?${status}\`?`), `文档要写清 ${status}`);
 	}
 	assert.match(doc, /只追加/, '文档要写「只追加」');
 	assert.match(doc, /dry-run/, '文档要写迁移默认 dry-run');
 	assert.match(doc, /by:'migrated'/, '文档要写合成事件标 by:migrated');
-	// 文档里的映射表逐行对：`| 情形 | exec | owedBy | outcome |`。
-	for (const [status, shape] of Object.entries(fold.TASK_SITUATION_SHAPE)) {
-		const row = new RegExp(`\\|\\s*\`?${status}\`?\\s*\\|\\s*\`?${shape.exec}\`?\\s*\\|\\s*\`?${shape.owedBy ?? '—'}\`?\\s*\\|\\s*\`?${shape.outcome ?? '—'}\`?`);
-		assert.match(doc, row, `文档表格里 ${status} 那一行要跟 TASK_SITUATION_SHAPE 一致`);
+	assert.match(doc, /migrate-hub-minimal-tasks\.mjs/, '文档要指向 P1 迁移脚本');
+	// 文档里的映射表逐行对：7 个公开状态都要出现在表格行里（done/failed/cancelled 可以合一行）。
+	for (const status of fold.TASK_SITUATIONS) {
+		const row = new RegExp(`\\|[^\\n]*\`?${status}\`?[^\\n]*\\|`);
+		assert.match(doc, row, `文档表格里要有 ${status} 那一行`);
 	}
+	// 旧 12 情形不许再以「公开状态」的口吻出现（映射表里只作为「旧情形 → 新状态」的迁移说明）。
+	assert.doesNotMatch(doc, /TASK_SITUATION_SHAPE/, '文档不该再引用已删的 TASK_SITUATION_SHAPE');
 });
 
 await ok('E2 文档写清 `resumed.lostMs`：定义 / 锚点 / 为何不进 facts / 为何未知写 null 而不是 0', () => {
@@ -604,20 +635,19 @@ await ok('G1 允许的字段：patched 生效，且改不动情形', async () =>
 		error: 'process-restart',
 		timerAttached: false,
 		timerTracked: true,
-		budget: { maxMs: 60_000, maxTokens: 1_000 },
 		isolation: { mode: 'worktree', reason: 'g1', write: true },
 		startedAt: 1_234,
 	});
 	const view = await store.getTask(task.id);
 	assert.equal(view.error, 'process-restart', 'error 是事实，允许补');
 	assert.equal(view.timerAttached, false);
-	assert.equal(view.timerTracked, true);
-	assert.equal(view.budget.maxTokens, 1_000);
 	assert.equal(view.isolation.mode, 'worktree');
 	assert.equal(view.startedAt, 1_234);
 	assert.equal(linesOf(task.id).length, before + 1, '一条允许的补丁只多一行');
 	assert.equal(view.status, 'running', 'patched 不推情形（只有状态事件能改）');
-	assert.equal(view.exec, 'running');
+	// 旧的预算 / 暂停字段随模型删除：写侧直接拒收。
+	await rejectionCode(() => store.patchTask(task.id, { budget: { maxMs: 60_000 } }), 'E_PATCH_FIELD');
+	await rejectionCode(() => store.patchTask(task.id, { pauseReason: 'x' }), 'E_PATCH_FIELD');
 });
 
 await ok('G2 禁止的字段：追加被拒（E_PATCH_FIELD）且**无副作用**（行数 / md5 都不变）', async () => {
@@ -632,6 +662,9 @@ await ok('G2 禁止的字段：追加被拒（E_PATCH_FIELD）且**无副作用*
 		['sessionId', 's-evil'],
 		['closed', 'done'],
 		['closedAt', 1],
+		// P1 新增：内部标记只能由事件表达。
+		['closing', true],
+		['interrupted', true],
 	];
 	for (const [key, value] of cases) {
 		const error = await rejectionCode(() => store.patchTask(task.id, { [key]: value }), 'E_PATCH_FIELD');
@@ -653,42 +686,41 @@ await ok('G2 禁止的字段：追加被拒（E_PATCH_FIELD）且**无副作用*
 await ok('G3 result（交卷正文）：可以补内容，但改不动情形（情形只认 reported / closed）', async () => {
 	const task = await store.createTask({ goal: '交卷正文', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
 	await store.transition(task.id, 'running', { sessionId: 's-g3' });
-	// 为什么要留这条口子：`exhausted + 正文` / `interrupted + 正文` 这两种真形态只能靠它补（迁移也是这么写）。
+	// 为什么要留这条口子：`waiting(interrupted) + 正文` 这种真形态只能靠它补（迁移也是这么写）。
 	await store.patchTask(task.id, {
 		result: { outcome: 'done', did: '稿子在手上', how: 'h', pitfalls: [], tools: [], evidence: [] },
 	});
 	const after = await store.getTask(task.id);
 	assert.equal(after.result.did, '稿子在手上', '正文补得进去（`hub_accept` / 读侧提示要读它）');
 	assert.equal(after.status, 'running', '正文不是交卷：情形仍由 reported / closed 事件推');
-	assert.equal(after.outcome, null, '落地结果没被正文带走');
-	assert.deepEqual(after.debt.actions, ['execute'], '欠账还是「干活」');
+	assert.equal(after.waitingFor, null, '补正文不产生等待语义');
 	// 想改落地的，得走事件；写进 patched 会被拒（G2 已验）。
 	await rejectionCode(() => store.patchTask(task.id, { outcome: 'done' }), 'E_PATCH_FIELD');
 	assert.equal((await store.getTask(task.id)).status, 'running');
 });
 
-await ok('G4 反向断言：fold 里没有「fields.status/outcome/debt/exec 覆盖派生状态」的分支', () => {
+await ok('G4 反向断言：fold 里没有「fields.status/outcome/debt/exec/closing/interrupted 覆盖派生状态」的分支', () => {
 	const source = read('server/hub/task-fold.ts');
 	const at = source.indexOf('function applyPatch');
 	assert.ok(at > 0, '找不到 applyPatch');
 	const apply = source.slice(at, at + 3000);
-	for (const key of ['status', 'outcome', 'debt', 'exec', 'sessionId', 'closedAt']) {
+	for (const key of ['status', 'outcome', 'debt', 'exec', 'sessionId', 'closedAt', 'closing', 'interrupted']) {
 		assert.doesNotMatch(apply, new RegExp(`fields\\.${key}\\b`), `applyPatch 不该有 fields.${key} 这个分支`);
 	}
 	assert.equal(typeof format.forbiddenPatchKeys, 'function', '缺少 task-format 的 forbiddenPatchKeys（写侧边界）');
-	for (const key of ['status', 'outcome', 'debt', 'exec', 'sessionId', 'closed', 'closedAt']) {
+	for (const key of ['status', 'outcome', 'debt', 'exec', 'sessionId', 'closed', 'closedAt', 'closing', 'interrupted']) {
 		assert.ok(format.TASK_PATCH_FORBIDDEN.includes(key), `TASK_PATCH_FORBIDDEN 要含 ${key}`);
 	}
 	assert.ok(!format.TASK_PATCH_FIELDS.includes('sessionId'), '白名单里不该再有 sessionId（它走 started 事件）');
+	assert.ok(format.TASK_PATCH_FIELDS.includes('waitingFor'), '白名单里要有 waitingFor（等待语义可以补写修正）');
 	// 就算有人手工把 status 写进日志，fold 也只认事件顺序：情形不变。
 	const view = fold.foldTask([
 		base,
 		ev('started', { sessionId: 's-1' }),
-		{ kind: 'patched', at: 1_200, by: 'system', fields: { status: 'done', outcome: 'done', exec: 'none' } },
+		{ kind: 'patched', at: 1_200, by: 'system', fields: { status: 'done', outcome: 'done', exec: 'none', closing: true } },
 	]);
 	assert.equal(view.status, 'running', 'patched 不许把 running 改成 done');
-	assert.equal(view.outcome, null, 'patched 不许写落地结果');
-	assert.equal(view.exec, 'running');
+	assert.equal(view.closing, false, 'patched 不许置 closing 标记（只能由 closing 事件）');
 	// 读侧也不把禁字段收进视图（不静默「收下有假事实」）。
 	assert.equal('status' in (format.normalizePatch({ status: 'done' }) ?? {}), false);
 });
@@ -697,7 +729,7 @@ await ok('G5 读侧兼容：历史 migrated 行的 patched.result 仍读得出�
 	const view = fold.foldTask([
 		base,
 		ev('started', { sessionId: 's-1' }),
-		ev('reported', { did: '做了', how: '', pitfalls: [], tools: [], evidence: [] }, 1_200),
+		ev('reported', REPORTED, 1_200),
 		ev('closing', { stage: 'merge' }, 1_250),
 		ev('closed', { outcome: 'done' }, 1_300),
 		{
@@ -740,12 +772,12 @@ function freePort() {
 	});
 }
 
-await ok('F 隔离实例：/api/hub 的任务带 exec / debt / final / why（依据行是真行号）', async () => {
+await ok('F 隔离实例：/api/hub 的任务带 status / waitingFor / final / why（依据行是真行号）', async () => {
 	const e2eDir = join(sandbox, 'e2e');
 	const e2eHub = join(e2eDir, 'hub');
 	const e2eTasks = join(e2eHub, 'tasks');
 	mkdirSync(e2eTasks, { recursive: true });
-	// 夹具：一个「等验收」的任务（reported），why 必须指回它的两行事件。
+	// 夹具：一个「等验收」的任务（reported），why 必须指回它的事件行。
 	await writeTaskFixture(e2eTasks, { id: 't-e2e-0001', status: 'reported', goal: '端到端', agent: 'agent-dev', parent: { sessionId: 'web-e2e' } });
 	const port = await freePort();
 	const token = 'task-fold-test-token';
@@ -777,19 +809,22 @@ await ok('F 隔离实例：/api/hub 的任务带 exec / debt / final / why（依
 		const body = await res.json();
 		const row = (body.tasks ?? []).find((task) => task.id === 't-e2e-0001');
 		assert.ok(row, `/api/hub 要列出这个任务：${JSON.stringify(body).slice(0, 300)}`);
-		assert.equal(row.status, 'reported', '投影标签');
-		assert.equal(row.exec, 'none', 'fold 的 exec 要下发');
+		assert.equal(row.status, 'reported', '公开状态');
 		assert.equal(row.final, null, '还没落地');
-		assert.equal(row.debt.owedBy, 'main');
-		assert.deepEqual(row.debt.actions, ['accept']);
+		assert.equal(row.closing, false, '不在收尾');
+		assert.equal(row.interrupted, false, '没被打断');
+		assert.equal(row.waitingFor, null, 'reported 不挂等待语义（欠 accept 由 obligation 表达）');
 		assert.ok(Array.isArray(row.why?.facts) && row.why.facts.length >= 1, 'why 要带依据行');
-		assert.match(row.why.summary, /欠 main 的 accept/, row.why.summary);
+		assert.match(row.why.summary, /reported|accept/, row.why.summary);
 		// 依据行是真行号：指的那一行在盘上存在、且是它说的那条事件。
 		const lines = readFileSync(join(e2eTasks, 't-e2e-0001.jsonl'), 'utf8').trimEnd().split('\n');
 		for (const fact of row.why.facts) {
 			const parsed = JSON.parse(lines[fact.event - 1]);
 			assert.equal(parsed.kind, fact.kind, `why 指的第 ${fact.event} 行应该是 ${fact.kind}`);
 		}
+		// 旧三元组不许再下发。
+		assert.equal('debt' in row, false, '/api/hub 不该再有 debt');
+		assert.equal('exec' in row, false, '/api/hub 不该再有 exec');
 	} finally {
 		child.kill('SIGTERM');
 		await new Promise((r) => setTimeout(r, 200));
@@ -806,6 +841,6 @@ await reportGate({
 	exitCode: failures.length ? 1 : 0,
 	reason: failures.length
 		? `失败 ${failures.length} 项：${failures.join('；')}`
-		: '任务侧事件日志 + fold：映射表 / 只追加 / 迁移 / 消费方改窄 / why / 端到端',
+		: '任务侧事件日志 + fold（P1：7 状态 / 11 事件）：映射表 / 只追加 / 迁移 / 消费方改窄 / why / 端到端',
 	details: { failures },
 });

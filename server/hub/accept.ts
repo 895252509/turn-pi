@@ -26,18 +26,14 @@ import {
 	awaitsAcceptance,
 	getTask,
 	inClosing,
-	owes,
+	isTerminal,
 	patchTask,
 	transition,
 } from './task-store.ts';
 import { spawnTask } from './spawn.ts';
 import type { SpawnBinding } from './spawn.ts';
-import { isTaskOverBudget } from './spawn.ts';
-import { budgetEnforceEnabled } from './budget.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
-// 计量统一入口（K20）：报文里的用量也走同一个函数，不自己读 `task.usage.tokens`。
-import { renderUsage, usageSnapshot } from './usage.ts';
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	const { registry, wire } = deps();
@@ -81,8 +77,9 @@ async function resumeParentOf(task: Task): Promise<void> {
 	if (!parentId) return;
 	const parent = await getTask(parentId);
 	if (!parent || !inClosing(parent)) return;
-	if (parent.waitingOn?.kind !== 'worker' || parent.waitingOn.ref !== task.id) return;
-	await patchTask(parent.id, { waitingOn: null });
+	if (parent.waitingFor?.by !== 'worker' || parent.waitingFor.action !== 'decide' || parent.waitingFor.ref !== task.id) return;
+	// 不先清 waitingFor：`reason: 'closing:<step>'` 是 runClosing 重跑那一步的依据
+	// （P1 游标不落盘，只能从 waitingFor 里读）；resume 事件自己会把等待清掉。
 	await runClosing(parent.id);
 }
 
@@ -123,12 +120,12 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	assertParent(task, caller);
-	if (task.outcome !== null) return task;
-	// 已经在收尾（欠 merge / cleanup）：接着跑流水线，幂等。
+	if (isTerminal(task)) return task;
+	// 已经在收尾（closing 标记）：接着跑流水线，幂等。
 	if (inClosing(task)) return runClosing(task.id);
-	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported` / `exhausted` 都欠 `accept`）。
+	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported`；迁移期的 legacy-exhausted 也能直接验收）。
 	if (!awaitsAcceptance(task)) {
-		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported / exhausted 能验收`);
+		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能验收`);
 	}
 	try {
 		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。
@@ -186,7 +183,7 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 	if (task.status !== 'reported') {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能打回`);
 	}
-	// 打回只认「已交卷、还没进收尾」：`exhausted` 也欠 `accept`，但它还没交卷（见 escalation 文案）。
+	// 打回只认「已交卷、还没进收尾」。
 	const reason = clip(String(note ?? '').trim() || '验收未通过，按原目标重做', 1_000);
 	if ((task.rejects ?? 0) >= HUB_LIMITS.maxRejects) {
 		// 打回是有成本的：每一轮都重新烧一次模型的上下文。到上限还不说「怎么办」，只会无限返修。
@@ -195,14 +192,8 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 			`任务 ${task.id} 已经被打回 ${task.rejects} 次（上限 ${HUB_LIMITS.maxRejects}）：再打回只会再烧一轮。现在选一个：accept 收下当前版本 / hub_cancel 后把目标写清重派 / 用 hub_ask 让用户决定「按哪条判据继续」。`,
 		);
 	}
-	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
-		throw hubError(
-			'E_BUDGET',
-			`任务 ${task.id} 已超出 token 预算（${renderUsage(usageSnapshot({ task }), { detail: true })}，上限 ${task.budget.maxTokens}）：打回会再烧一轮。先加预算或 hub_cancel 后把目标写清重派。`,
-		);
-	}
 	const rejects = (task.rejects ?? 0) + 1;
-	const running = await transition(task.id, 'running', { error: null, waitingOn: null, rejects });
+	const running = await transition(task.id, 'running', { error: null, rejects });
 	emitTask(running, 'resumed');
 	const text = `验收未通过（第 ${rejects} 次打回）：${reason}\n按反馈改完再调用 hub_report，写清楚这次改了什么。`;
 	const chat = await openTaskChat(task);

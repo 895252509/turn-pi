@@ -11,7 +11,6 @@ import {
 	endTurn,
 	getTask,
 	isActive,
-	isFrozen,
 	isQueued,
 	isTerminal,
 	listTasks,
@@ -27,11 +26,9 @@ import {
 	startTurn,
 	transition,
 } from './task-store.ts';
-import { activeMsOf, pausedMsOf } from './timer.ts';
 import type {
 	IsolationMode,
 	Task,
-	TaskBudget,
 	TaskDelivery,
 	TaskIsolation,
 	TaskStage,
@@ -39,7 +36,7 @@ import type {
 	TaskResult,
 	TaskStatus,
 	TaskUsage,
-	TaskWaitingOn,
+	TaskWaitingFor,
 } from './task-store.ts';
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
 import { getPlan, listPlans } from './plan-store.ts';
@@ -50,7 +47,6 @@ import { cascadeCancel } from './cascade.ts';
 import type { CascadeResult } from './cascade.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
-import { budgetEnforceEnabled, ensureExhaustedDecision, exhaustTask } from './budget.ts';
 export { emitTask, taskView } from './task-view.ts';
 export type { TaskView } from './task-view.ts';
 import type { HubCard, HubChat } from './contracts.ts';
@@ -70,42 +66,18 @@ import type { InboxEntry } from './inbox.ts';
 
 /* ------------------------------ 纯判定 ------------------------------ */
 
-/**
- * 单卡并发上限：**恒为 1**（P0b）。
- *
- * 不再读卡的 `maxActive`（只有 `maxActive = 0 = 不可激活` 还留着语义）：上限写在每张卡的 YAML 里，
- * 谁写个 2 就能把两个班次挤到一张卡上——上限不该是配置。要并行请 fork 一张临时卡
- * （fork / merge 生命周期尚未实现，判据见 `docs/plan_hub-card-fork-merge.md`）或换一张已有卡。
- */
-const PER_CARD_CAP = 1;
-
 export interface SpawnFacts {
 	tasks: readonly Task[];
 	parentSessionId: string;
 	agent: string;
-	/** 目标卡自己的 maxActive：**只用于 `maxActive = 0 = 不可激活`**，不再决定单卡并发（恒为 1）。 */
+	/** 目标卡自己的 maxActive：**只用于 `maxActive = 0 = 不可激活`**。 */
 	agentMaxActive: number;
 	depth: number;
-	/** 这个任务只会排队、不起会话：不占全局并发额度。卡忙那道照查（见 `cardQueue`）。 */
+	/** 这个任务只会排队、不起会话：不占全局并发额度。 */
 	queueing?: boolean;
-	/** 调用方显式 `queue: true`：卡忙时排队而不是报错（报文里的第二条出路）。 */
-	cardQueue?: boolean;
 }
 
-export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children' | 'agent-busy'; message: string };
-
-/**
- * 卡忙报文：三条出路一次说清（fork / queue:true / 换卡），别让模型自己猜该等还是该换卡。
- * 和「工作区写锁忙」是两件事：后者排队（物理约束），前者必须显式选择。
- */
-export function agentBusyMessage(agent: string, active: number): string {
-	return (
-		`岗位 ${agent} 已有 ${active} 个班次在跑（单卡恒 ${PER_CARD_CAP}，卡的 maxActive 不再放宽）：三条出路——` +
-		'① fork 一张临时卡专门跑它（`fork:{from:<这张卡>}`，卡上最后一个任务收尾时自动把记忆合并回父卡）；' +
-		'② 加 queue:true 显式排队，等这张卡空出来自动起；' +
-		'③ hub_roster 换一张已有的卡'
-	);
-}
+export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children'; message: string };
 
 /**
  * 退役卡的派活报文：说清「它把活儿干完了、记忆在哪儿、下一单去哪儿」，不给「重试一下」的错路。
@@ -141,33 +113,7 @@ export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: 
 	if (children >= limits.maxChildren) {
 		return { ok: false, code: 'children', message: `这个会话派出的班次已达上限（${limits.maxChildren}）` };
 	}
-	// 卡忙**始终**检查：工作区锁忙导致的排队（`queueing`）不能把「两个班次挤一张卡」变成合法。
-	// `queue:true` 只是把「报错」换成「排队」，闸门本身一点不放宽。
-	const sameAgent = live.filter((task) => task.agent === facts.agent).length;
-	if (sameAgent >= PER_CARD_CAP && facts.cardQueue !== true) {
-		return { ok: false, code: 'agent-busy', message: agentBusyMessage(facts.agent, sameAgent) };
-	}
 	return { ok: true };
-}
-
-/**
- * 等审批时**不算超时**：`cred_use` 挂着等人点，人睡一觉不该把任务判死。
- * 调用方传 `pendingApprovalSessionIds()` 的结果。
- */
-export function isTaskTimedOut(
-	task: Task,
-	now = Date.now(),
-	options: { approvalPending?: boolean } = {},
-): boolean {
-	if (task.exec !== 'running' || options.approvalPending) return false;
-	// 只算模型真在跑的时间：等答案、等审批、停机都不该烧预算。
-	return activeMsOf(task, now) > task.budget.maxMs;
-}
-
-/** 软预算：轮内停不了 provider 流，只能拦住下一次发话。 */
-export function isTaskOverBudget(task: Task, extraTokens = 0): boolean {
-	if (!task.budget.maxTokens) return false;
-	return (task.usage.tokens ?? 0) + extraTokens > task.budget.maxTokens;
 }
 
 export interface SpawnCaller {
@@ -201,15 +147,9 @@ export interface SpawnInput {
 	workspaceId?: string;
 	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
 	allowShared?: boolean;
-	/**
-	 * 卡忙时排队而不是报错（默认 false = 当场报 `E_LIMIT_AGENT-BUSY` 并给三条出路）。
-	 * 和 `allowShared` 不是一回事：`allowShared` 是无视工作区写锁，`queue` 是「等卡空出来」。
-	 */
-	queue?: boolean;
 	/** 交付方式与流程位置；不传时按工作区/岗位自动判断，保持旧调用兼容。 */
 	delivery?: TaskDelivery;
 	stage?: TaskStage;
-	budget?: Partial<TaskBudget>;
 }
 
 export interface SpawnResult {
@@ -426,18 +366,13 @@ export async function resolveSpawnBinding(
 }
 
 /**
- * 谁真占着工作区的串行写槽（K7）：只有「随时会接着写」的那几个状态。
+ * 谁真占着工作区的串行写槽（K7）：**只由 `running` 持有**（P1 最小核心，spec §A.4）。
  *
- *  - `running`：正在写；`waiting` / `blocked`：班次还在，一句 `hub_send` 就回 running；
- *  - **`paused` 不占槽**：冻结就是「这一轮停在这里等人」，再算它占着槽，槽就被永久钉死了
- *    —— 孙任务被冻时，主脑既不是派活者（`hub_send` / `hub_cancel` 都是 E_FORBIDDEN），
- *    谁也放不掉槽（实测 `t-mwyt6gmc-3c2a` 占着 `/workspace`）。
- *
- * 故意不直接用 `isLive`：那个判定回答的是「班次还在不在」（防重复派活，paused 必须是 true），
- * 跟「占不占写权」是两件事，合在一起写就必然出 K7。
+ * 等待（`waiting`）不占槽：暂停 / 交棒 / 阻塞都是「这一轮停在这里等人」，再算它占着槽，
+ * 槽就被永久钉死了（实测 `t-mwyt6gmc-3c2a` 占着 `/workspace`）。
  */
-function holdsSerialSlot(task: Pick<Task, 'exec' | 'debt'>): boolean {
-	return task.exec === 'running' || owes(task, 'answer', 'decide', 'fix');
+function holdsSerialSlot(task: Pick<Task, 'status'>): boolean {
+	return task.status === 'running';
 }
 
 async function serialWriter(workspaceId: string | null, exceptId?: string): Promise<Task | undefined> {
@@ -505,21 +440,10 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
 		.filter((task) => (task.workspaceId ?? null) === workspaceId && isQueued(task))
 		.sort((a, b) => a.createdAt - b.createdAt);
 	if (!scoped.length) return null;
-	// 卡忙的排队任务不能被提上来：提上来就是把两个班次挤到同一张卡上（单卡恒 1，K18）。
-	// 这里只**跳过**它、不报错，也不空转重试：pump 只在事件里跑（收尾 / 取消 / 超时 / 心跳），
-	// 这张卡一空出来，下一次 pump 自然就把它提上去了——不会绕成死循环。
-	const busyAgents = new Set(
-		(await listTasks({ limit: 1000 })).filter((task) => occupiesSlot(task)).map((task) => task.agent),
-	);
-	// 共享目录的写任务必须按 FIFO：队首的卡忙就都别动（否则后来的会插队写同一棵树）。
-	// 其余（worktree / 只读）各占各的目录，挑最早那个卡空着的提。
+	// 共享目录的写任务必须按 FIFO：队首就是它（P1 删卡忙闸门后，提不上来的唯一原因是写锁还被人占着，
+	// 而那种情况在上面的 `serialWriter` 已经挡掉了）。其余（worktree / 只读）各占各的目录。
 	const serialHead = scoped.find((task) => task.isolation.write && task.isolation.mode === 'shared');
-	const next =
-		serialHead && !busyAgents.has(serialHead.agent)
-			? serialHead
-			: scoped.find(
-					(task) => !(task.isolation.write && task.isolation.mode === 'shared') && !busyAgents.has(task.agent),
-				);
+	const next = serialHead ?? scoped[0];
 	if (!next) return null;
 	// 读队列到起班之间它可能已经被取消/被别的 pump 提走：只认还在 queued 的，别把终态任务拉起来。
 	if ((await getTask(next.id))?.status !== 'queued') return null;
@@ -567,8 +491,7 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 		sawTurn = true;
 		void startTurn(task.id, at).catch(() => undefined);
 	});
-	// 轮次结束：先结算这一轮，再消化暂停请求（安全点 = 这一轮的边界）。
-	// 两步必须在同一个回调里串着做：分开注册时 endTurn 与 transition 会抢着写同一份快照。
+	// 轮次结束：结算这一轮（`activeMs` 只累计轮次）。
 	chat.on?.('settled', () => {
 		void (async () => {
 			const turned = sawTurn;
@@ -576,18 +499,13 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 			const settled = await endTurn(task.id).catch(() => undefined);
 			if (!turned && settled === false) {
 				// 这一轮结束了却没有开着的轮次（`turn` 根本没记到）。
-				// 终态 / 轮次边界冻结（`settlePause`）会在 `transition` 里先结算，那里 `endTurn`
+				// 终态 / 进入等待会在 `transition` 里先结算，那里 `endTurn`
 				// 返回 false 是正常的，所以这两类不算「没测到」。
 				const current = await getTask(task.id);
 				if (current && !isTerminal(current)) {
 					await markTimerUnhooked(task.id, 'settled 时 turn 一次都没记到（钩子没生效）').catch(() => undefined);
 				}
 			}
-			await settlePause(task.id, { ref: 'turn-boundary' }).catch((error) => {
-				process.stderr.write(
-					`[hub] 暂停消化失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
-				);
-			});
 		})();
 	});
 	chat.on?.('settled', syncUsage);
@@ -600,8 +518,6 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 			try {
 				const current = await getTask(task.id);
 				if (!current || current.status !== 'running') return;
-				// 有暂停请求就别再催交卷了：这一次停顿是主脑要的，不是 worker 忘了收尾。
-				if (current.pauseRequestedAt) return;
 				if (!current.nudgedAt) {
 					await markReportNudged(task.id);
 					await chat
@@ -612,12 +528,16 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 						.catch(() => undefined);
 					return;
 				}
-				// 提醒过还是没收尾：停在 blocked，让人在 Hub 里决定续跑还是取消。
-				const blocked = await transition(task.id, 'blocked', { error: 'worker 未调用 hub_report' }).catch(
-					() => undefined,
-				);
-				if (blocked) {
-					emitTask(blocked, 'blocked');
+				// 提醒过还是没收尾：转 waiting（等主脑决定续跑还是取消），别再烧 token。
+				const waiting = await transition(
+					task.id,
+					'waiting',
+					{ waitingFor: { by: 'main', action: 'decide', reason: 'worker 未调用 hub_report' } },
+					Date.now(),
+					{ reason: 'worker 未调用 hub_report：转等待，让人决定续跑还是取消' },
+				).catch(() => undefined);
+				if (waiting) {
+					emitTask(waiting, 'waiting');
 					await pumpQueuedSerial().catch(() => undefined);
 				}
 			} finally {
@@ -792,15 +712,6 @@ export async function spawnTask(
 					'要做另一件事就把它合并回去（最后一个任务收尾会自动合），再从父卡 fork 一张新的',
 			);
 		}
-		// 存活临时卡上限：`maxAgents=50` 太宽，没合的临时卡会默默堆成一堆。
-		const liveEphemeral = (await listCards()).filter((item) => item.ephemeral === true && item.retired !== true).length;
-		if (liveEphemeral >= HUB_LIMITS.maxEphemeral) {
-			throw hubError(
-				'E_AGENT_FORK_LIMIT',
-				`存活临时卡已达上限（${HUB_LIMITS.maxEphemeral}）：先把手头的临时卡合并回去（最后一个任务收尾会自动合并），` +
-					'或者继续用已有的卡；fork 不是并行的唯一办法',
-			);
-		}
 		if ((await countAgents()) >= HUB_LIMITS.maxAgents) {
 			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先合并或退役再 fork`);
 		}
@@ -944,25 +855,20 @@ export async function spawnTask(
 		const holder = mode === 'shared' && wantsWrite && !input.allowShared ? await serialHolder(workspace?.id ?? null) : undefined;
 		const blockedBy = holder ? holder.id : null;
 		const tasks = await listTasks({ limit: 1000 });
-		// 卡忙（同一张卡已有 occupiesSlot 的任务）和「工作区写锁忙」是两件事：
-		//  - 卡忙 → 当场报 E_LIMIT_AGENT-BUSY（报文给三条出路），除非调用方显式 queue:true；
-		//  - 写锁忙 → 排队（物理约束，fork 也绕不过去，报文走 queued 分支）。
-		const cardBusy = tasks.find((task) => occupiesSlot(task) && task.agent === card.id);
-		const queueOnCard = Boolean(cardBusy) && input.queue === true;
 		// 排队任务只占「每会话子数」，不占全局并发额度——它还没起会话。
+		// P1：卡忙闸门（PER_CARD_CAP / E_LIMIT_AGENT-BUSY）已删——并发额度只由 maxLive + workspace 串行锁管。
 		const limit = checkSpawnLimits({
 			tasks,
 			parentSessionId: caller.sessionId,
 			agent: card.id,
 			agentMaxActive: card.maxActive,
 			depth,
-			queueing: Boolean(blockedBy) || queueOnCard,
-			cardQueue: input.queue === true,
+			queueing: Boolean(blockedBy),
 		});
 		if (!limit.ok) throw hubError(`E_LIMIT_${limit.code.toUpperCase()}`, limit.message);
 
-		// 排队等谁：优先工作区写者（真的会挡住写盘），其次卡上那个班次（queue:true 才排队）。
-		const waitFor = blockedBy ?? (queueOnCard ? cardBusy!.id : null);
+		// 排队等谁：工作区写者（真的会挡住写盘）。
+		const waitFor = blockedBy;
 
 		const task = await createTask({
 			goal: input.goal,
@@ -987,7 +893,6 @@ export async function spawnTask(
 				write: wantsWrite,
 				blockedBy: waitFor,
 			},
-			budget: input.budget,
 		});
 
 		// 临时卡落 `forkTaskId`：这个 id 建卡时还不知道（任务还没建），建完才能回写。
@@ -1002,7 +907,7 @@ export async function spawnTask(
 
 		if (waitFor) {
 			await patchTask(task.id, {
-				waitingOn: { kind: 'queue', ref: waitFor, owner: 'worker', since: Date.now() },
+				waitingFor: { by: 'worker', action: 'send', ref: waitFor },
 			}).catch(() => undefined);
 			emit('hub_task', { type: 'queued', task: taskView((await getTask(task.id)) ?? task) });
 			return {
@@ -1043,12 +948,6 @@ export async function sendToTask(
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
 	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己派出的班次发话');
 	if (isTerminal(task)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再发话`);
-	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
-		throw hubError(
-			'E_BUDGET',
-			`任务 ${task.id} 已超出 token 预算（${renderUsage(usageSnapshot({ task }), { detail: true })}，上限 ${task.budget.maxTokens}），不能再发话：先用 hub_budget 加额度（或 wrap:true 只给收尾余量），然后再发话。`,
-		);
-	}
 	const text = String(input.text ?? '').trim();
 	if (!text) throw hubError('E_TEXT', '要发的内容不能为空');
 	let chat = task.sessionId ? registry.find(task.sessionId) : undefined;
@@ -1062,18 +961,21 @@ export async function sendToTask(
 		wire(chat);
 	}
 	if (!chat) throw hubError('E_NO_SESSION', '任务还没有班次会话');
-	// 重开 / 复用的会话都挂回同一套轮次钩子：`hub_send` 续跑（interrupted / blocked）与
-	// 暂停恢复的那一轮同样要记 activeMs；漏挂的会话会变成「在跑但没人记账」（activeMs 永远 0，
-	// 而 `budget.ts` 又拿它判时间预算）。`prompt` 之前挂：`turn` 是同步 emit 的。
+	// 重开 / 复用的会话都挂回同一套轮次钩子：`hub_send` 续跑的那一轮同样要记 activeMs；
+	// 漏挂的会话会变成「在跑但没人记账」（activeMs 永远 0）。`prompt` 之前挂：`turn` 是同步 emit 的。
 	attachSessionHooks(task, chat);
 
 	const mode = input.mode ?? (chat.busy ? 'followUp' : 'prompt');
 	let body = text;
-	if (isFrozen(task)) {
-		// 恢复：累加冻结时长，回到 running（会话不重开，模型上下文还在）。
+	if (task.status === 'waiting') {
+		// 等答案的任务不归 hub_send 管：答案走 hub_answer / hub_forward（spec §B#3）。
+		if (task.waitingFor?.action === 'answer') {
+			throw hubError('E_STATE', `任务 ${task.id} 在等决策答案（${task.waitingFor.ref ?? '无 ref'}）：请用 hub_answer / hub_forward 回答，不能用 hub_send 续跑。`);
+		}
+		// 恢复：回到 running（会话不重开，模型上下文还在）。
 		// 断点摘要由系统注入——主脑会漏、会写错，恢复后的第一句必须自己带上现场。
-		// K7 的代价：paused 不占串行写槽，冻结期间同一工作区可能已经有别的写任务在跑。
-		// 恢复前现查一次：真有人写着就报冲突、任务继续冻着（不改状态、不抢写），
+		// K7 的代价：waiting 不占串行写槽，等待期间同一工作区可能已经有别的写任务在跑。
+		// 恢复前现查一次：真有人写着就报冲突、任务继续等着（不改状态、不抢写），
 		// 否则两个写任务会在同一个共享目录里同时改文件。
 		if (task.isolation.write && task.isolation.mode === 'shared') {
 			const holder = await serialWriter(task.workspaceId ?? null, task.id);
@@ -1085,34 +987,22 @@ export async function sendToTask(
 			}
 		}
 		const now = Date.now();
-		const reason = task.pauseReason?.trim() || '未说明';
 		body = `${resumeBrief(task, now)}${text}`;
-		// 冻结累计由 fold 从 `froze` / `thawed` 两行现算（不再由调用方传 pausedMs）：
-		// 前端 `elapsed()` 读的是同一个值，两边不会各算一遍。
+		// 续跑时清掉上一次的结论：它是「停在这里」的记录，不是这次的结果；
+		// 同时重置收尾提醒，给 worker 一次重新收尾的机会。
 		await transition(
 			task.id,
 			'running',
-			{
-				pauseRequestedAt: null,
-				pauseReason: null,
-				waitingOn: null,
-				error: null,
-				result: null,
-				nudgedAt: null,
-			},
+			{ error: null, result: null, nudgedAt: null },
 			now,
-			{ ref: 'resume', reason: `恢复（暂停原因：${reason}）` },
+			{ ref: 'resume', reason: `恢复（等待：${task.waitingFor ? `${task.waitingFor.by} 的 ${task.waitingFor.action}` : '未知'}）` },
 		);
-	} else if (owes(task, 'resume') || owes(task, 'decide', 'fix')) {
-		// 续跑时清掉上一次的结论：它是「停在这里」的记录，不是这次的结果；
-		// 同时重置收尾提醒，给 worker 一次重新收尾的机会。
-		await transition(task.id, 'running', { error: null, result: null, nudgedAt: null });
 	}
 	chat.prompt(body, mode).catch(() => undefined);
 	return { taskId: task.id, status: 'running', mode };
 }
 
-/* ------------------------------ 暂停（安全点冻结，P2d1） ------------------------------ */
+/* ------------------------------ 暂停（P1：立即转 waiting） ------------------------------ */
 
 export interface PauseInput {
 	task: string;
@@ -1120,48 +1010,14 @@ export interface PauseInput {
 }
 
 /**
- * 回执状态（三态，**不是**状态机上的 `TaskStatus`）：只描述这一次 hub_pause 调用做了什么。
- *  - `pause-requested`：当场在跑 → 只写了请求，等这一轮结束（或超时）再冻结；
- *  - `paused`：当场没在跑 → 直接冻结（`ref=pause-request`）；
- *  - `already`：之前已经暂停 / 已经请求过 → 幂等返回，不重复注入、不改时间戳。
- */
-export type PauseStatus = 'pause-requested' | 'paused' | 'already';
-
-/**
- * `hub_pause` 的回执（K5）：调用方按字段判断「请求了没 / 冻了没 / 注入了没」，不用解析中文。
- * 两个时间戳一律取自任务 JSON 原值（`task-store.ts` 的 `pauseRequestedAt` / `pausedAt`），
- * 没有就是 `null` —— 别用 0 冒充（0 会被读成「1970 年冻过」）。
+ * `hub_pause` 的回执（P1 新语义，spec §A.4 / §B#5）：暂停 = 立即 abort 当前轮并转
+ * `waiting{by:'main', action:'send'}`。旧的三态回执（`PauseStatus` / `PauseResult` /
+ * `settlePause` / 120s 超时 / turn-boundary）已随暂停计时模型一起删除。
  */
 export interface PauseResult {
 	taskId: string;
-	/** 回执三态：这一次调用做成了哪一件事（见 `PauseStatus`）。 */
-	status: PauseStatus;
-	/** 状态机上的任务状态（running / paused）：回执状态不能替代它。 */
-	taskStatus: TaskStatus;
-	/** true = 之前已经暂停 / 已经请求过（幂等：没重复注入、没重置超时）。 */
-	already: boolean;
-	/** 是否真的注入了「停止」指令（会话没在跑时直接冻结，不注入）。 */
-	injected: boolean;
-	/** 待消化的暂停请求时间戳；null = 没有未消化的请求。 */
-	pauseRequestedAt: number | null;
-	/** 真正冻结的时间戳；null = 当前不在冻结。 */
-	pausedAt: number | null;
-	/** 主脑给的暂停原因（任务 JSON 里的 `pauseReason`）；没写就省略。 */
-	reason?: string;
-}
-
-/** 请求发出后这么久还没停稳 → abort（每次现读，测试能改）。 */
-function pauseTimeoutMs(): number {
-	return positiveInt(process.env.PI_HUB_PAUSE_TIMEOUT_MS, 120_000);
-}
-
-/** 一任务一个一次性定时器，不是新的常驻循环（ticker 已经够多了）。 */
-const pauseTimers = new Map<string, NodeJS.Timeout>();
-
-function clearPauseTimer(taskId: string): void {
-	const timer = pauseTimers.get(taskId);
-	if (timer) clearTimeout(timer);
-	pauseTimers.delete(taskId);
+	status: 'waiting';
+	waitingFor: TaskWaitingFor;
 }
 
 function humanTime(ms: number): string {
@@ -1175,8 +1031,10 @@ function humanTime(ms: number): string {
  * 由系统注入（不让主脑手写）：它看不到 worker 的 history，手写必漏。
  */
 export function resumeBrief(task: Task, now = Date.now()): string {
-	const at = task.pausedAt ?? now;
-	const reason = task.pauseReason?.trim() || '未说明';
+	// 等待起点 = 最近一条进入 waiting 的 history（没有就用 updatedAt）。
+	const waited = [...(task.history ?? [])].reverse().find((entry) => entry.s === 'waiting');
+	const at = waited?.t ?? task.updatedAt ?? now;
+	const reason = task.waitingFor?.reason?.trim() || '未说明';
 	const history = (task.history ?? []).slice(-3).map((entry) => {
 		const ref = entry.ref ? `(${entry.ref})` : '';
 		return `${humanTime(entry.t)} ${entry.s}${ref}`;
@@ -1195,159 +1053,44 @@ export function resumeBrief(task: Task, now = Date.now()): string {
 }
 
 /**
- * 系统消化暂停请求：running → paused。
+ * 暂停（P1 新语义）：running → `waiting{by:'main', action:'send'}`，**立即 abort 当前轮**
+ * （保留会话与上下文，本轮 usage / 计时由轮次钩子结算）。
  *
- * `ref` 说明停在哪一步：`turn-boundary`（这一轮正常结束，安全点）/ `pause-request`
- * （请求时本来就没在跑，直接冻结）/ `pause-timeout-abort`（等太久没停稳，abort 后冻结）。
- * 导出给「轮次结束」回调与测试用；状态只由这里写，主脑只写 `pauseRequestedAt`。
- */
-export async function settlePause(taskId: string, meta: { ref: string; now?: number }): Promise<Task | null> {
-	const now = meta.now ?? Date.now();
-	clearPauseTimer(taskId);
-	const task = await getTask(taskId);
-	if (!task) return null;
-	if (task.exec !== 'running' || !task.pauseRequestedAt) {
-		// 5.1：请求还没消化任务就走了（worker 收到「停止」先 hub_report）。那一轮的边界不会再来，
-		// 顺手清干净；不然 `done` 任务上永久挂着一个消化不掉的暂停请求。
-		if (task.pauseRequestedAt) {
-			await patchTask(taskId, { pauseRequestedAt: null, pauseReason: null }).catch(() => undefined);
-		}
-		return null;
-	}
-	const paused = await transition(
-		taskId,
-		'paused',
-		{
-			pauseRequestedAt: null,
-			// 冻结后就不在等审批 / 等决策了：这些等待点属于「在跑」的那一轮，恢复后会重新对账。
-			waitingOn: null,
-		},
-		now,
-		{ ref: meta.ref },
-	);
-	emitTask(paused, 'paused');
-	// 冻结必须腾出并发额度：paused 仍是 live，但不再占 maxLive；顺带推一下串行队列。
-	// 全量扫（不只是自己的工作区）：`queue:true` 排下的任务可能在别的卡 / 别的目录等这张卡。
-	void pumpQueuedSerial().catch(() => undefined);
-	return paused;
-}
-
-/** 超时升级：到点还没停稳（`chat.busy` 仍为 true）就 abort，再落成 paused。 */
-function schedulePauseTimeout(taskId: string): void {
-	clearPauseTimer(taskId);
-	const timer = setTimeout(() => {
-		pauseTimers.delete(taskId);
-		void (async () => {
-			const task = await getTask(taskId).catch(() => undefined);
-			if (!task || task.exec !== 'running' || !task.pauseRequestedAt) return;
-			const chat = task.sessionId ? deps().registry.find(task.sessionId) : undefined;
-			await chat?.abort().catch(() => undefined);
-			await settlePause(taskId, { ref: 'pause-timeout-abort' }).catch((error) => {
-				process.stderr.write(
-					`[hub] 暂停超时升级失败 ${taskId}：${error instanceof Error ? error.message : String(error)}\n`,
-				);
-			});
-		})();
-	}, pauseTimeoutMs());
-	timer.unref?.();
-	pauseTimers.set(taskId, timer);
-}
-
-/**
- * 暂停 = 安全点冻结。语义定死的，别改：
- *  - 停在「当前工具调用返回后、下一次模型调用前」：**不 abort 正在进行的调用**（会留下半截产物）；
- *  - 会话不销毁：恢复用同一个 session，模型上下文还在；
- *  - 状态迁移仍由系统写：这里只写 `pauseRequestedAt` / `pauseReason`，`status` 还是 running。
- *
- * 只接受 running；paused 幂等返回「已经暂停」；queued 还没起会话（没东西可冻结）→ E_PAUSE_STATE，
- * 让主脑改用 hub_cancel。其它状态同样是 E_PAUSE_STATE。
+ * 只接受 running；已经是「等主脑 send」的 waiting 幂等返回；queued 还没起会话
+ * （没东西可停）→ E_PAUSE_STATE，让主脑改用 hub_cancel。其它状态同样是 E_PAUSE_STATE。
+ * 暂停级联（后代一起转 waiting）是 P2 的工具层职责，这里只做单任务。
  */
 export async function pauseTask(input: PauseInput, caller: { sessionId: string }): Promise<PauseResult> {
 	const { registry } = deps();
 	const task = await getTask(input.task);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
 	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能暂停自己派出的班次');
-	if (isFrozen(task)) {
-		// 已经冻着：幂等回执（status=already），时间戳原样带出，不重置、不重复注入。
-		return pauseIdempotent(task);
+	if (task.status === 'waiting' && task.waitingFor?.by === 'main' && task.waitingFor?.action === 'send') {
+		// 已经在等主脑恢复：幂等返回，不重复写事件。
+		return { taskId: task.id, status: 'waiting', waitingFor: task.waitingFor };
 	}
-	if (isQueued(task)) {
+	if (task.status !== 'running') {
 		throw hubError(
 			'E_PAUSE_STATE',
-			`任务 ${task.id} 还没起会话（queued），没有可冻结的一轮；要放弃请用 hub_cancel。`,
+			`任务 ${task.id} 当前是 ${task.status}${task.status === 'queued' ? '（还没起会话，要放弃请用 hub_cancel）' : ''}，只有 running 能暂停（恢复用 hub_send）。`,
 		);
 	}
-	if (task.exec !== 'running') {
-		throw hubError(
-			'E_PAUSE_STATE',
-			`任务 ${task.id} 当前是 ${task.status}，只有 running 能在安全点暂停（冻结后恢复用 hub_send）。`,
-		);
-	}
-	if (task.pauseRequestedAt) {
-		// 已经请求过、还在等这一轮停稳：幂等，不重复注入（重复 steer 会污染当前轮）。
-		return pauseIdempotent(task);
-	}
-	const now = Date.now();
-	const reason = clip(String(input.reason ?? '').trim(), 200) || null;
-	// 只写请求，不改状态：改状态是系统消化的那一步。
-	await patchTask(task.id, { pauseRequestedAt: now, pauseReason: reason });
+	const reason = clip(String(input.reason ?? '').trim(), 200);
+	// 立即 abort 当前轮（spec §A.4：不等安全点）；会话保留，模型上下文还在。
 	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
-	if (!chat?.busy) {
-		// 当前没在跑（两轮之间 / 会话不在内存）：不用等轮次边界，直接冻结。
-		const frozen = await settlePause(task.id, { ref: 'pause-request', now });
-		return {
-			taskId: task.id,
-			status: 'paused',
-			taskStatus: frozen?.status ?? 'paused',
-			already: false,
-			injected: false,
-			// 冻结后的原值：settlePause 清掉了请求标记、写上了 pausedAt。
-			pauseRequestedAt: frozen?.pauseRequestedAt ?? null,
-			pausedAt: frozen?.pausedAt ?? now,
-			...(frozen?.pauseReason ? { reason: frozen.pauseReason } : {}),
-		};
-	}
-	const stop =
-		`主脑要求暂停（原因：${reason ?? '未说明'}）。立刻停止：不要再发起新的工具调用，` +
-		'把已做完的部分和停在哪一步写清楚，结束本轮。';
-	let injected = false;
-	try {
-		// steer = 插进当前轮，不 abort；中断正在进行的调用会留下半截产物。
-		await sendToTask({ task: task.id, text: stop, mode: 'steer' }, caller);
-		injected = true;
-	} catch (error) {
-		// 预算 / 文本等闸门不该把暂停卡死：仍然按超时升级处理（到点 abort）。
-		process.stderr.write(
-			`[hub] 暂停指令注入失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
-		);
-	}
-	schedulePauseTimeout(task.id);
-	// 时间戳读回写入后的任务 JSON：回执里的是原值，不是这里的内存变量。
-	const requested = await getTask(task.id);
-	return {
-		taskId: task.id,
-		status: 'pause-requested',
-		taskStatus: requested?.status ?? task.status,
-		already: false,
-		injected,
-		pauseRequestedAt: requested?.pauseRequestedAt ?? now,
-		pausedAt: requested?.pausedAt ?? null,
-		...(requested?.pauseReason ? { reason: requested.pauseReason } : {}),
-	};
-}
-
-/** 幂等回执（status=already）：时间戳全部取任务 JSON 原值，注入标记恒为 false（没有重复下发）。 */
-function pauseIdempotent(task: Task): PauseResult {
-	return {
-		taskId: task.id,
-		status: 'already',
-		taskStatus: task.status,
-		already: true,
-		injected: false,
-		pauseRequestedAt: task.pauseRequestedAt,
-		pausedAt: task.pausedAt,
-		...(task.pauseReason ? { reason: task.pauseReason } : {}),
-	};
+	await chat?.abort?.().catch(() => undefined);
+	const waitingFor: TaskWaitingFor = { by: 'main', action: 'send', ...(reason ? { reason } : {}) };
+	const paused = await transition(
+		task.id,
+		'waiting',
+		{ waitingFor },
+		Date.now(),
+		{ reason: reason || '主脑暂停' },
+	);
+	emitTask(paused, 'waiting');
+	// 暂停必须腾出并发额度：waiting(send) 不再占 maxLive；顺带推一下串行队列。
+	void pumpQueuedSerial().catch(() => undefined);
+	return { taskId: task.id, status: 'waiting', waitingFor };
 }
 
 /** `cancelTask` 的返回：任务本身 + 级联统计（P2d2，可选字段，UI / 工具层用来显示「顺带停了几个」）。 */
@@ -1479,8 +1222,6 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 		);
 	}
 	if (isTerminal(task)) return task;
-	// 取消会吞掉未结算的暂停：先把定时器收掉，别让超时升级再对一个已取消的任务动手。
-	clearPauseTimer(task.id);
 	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
@@ -1495,7 +1236,6 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 			if (abort && target.busy) await target.abort().catch(() => undefined);
 			target.setHubLocked?.(false);
 		},
-		clearPauseTimer,
 	}).catch((error) => {
 		process.stderr.write(
 			`[hub] 任务 ${cancelled.id} 的取消级联失败：${error instanceof Error ? error.message : String(error)}\n`,
@@ -1507,15 +1247,11 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 }
 
 /**
- * 预算扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
- * **默认只记账**（`PI_HUB_BUDGET_ENFORCE=1` 才硬停）：越界写 `budgetFlags` + 首次越界发一条 inbox，
- * 不改状态、不 abort、不建卡。硬停模式维持旧行为：超时 / 超 token → `exhausted`
- * 并给用户建「加时 / 收尾 / 放弃」的决策卡；只 abort 不删会话，人还能打开看它跑到哪了。
- *
- * 顺带做两件「盘上有、状态里没有」的对账（每轮 60 秒）：
+ * 心跳扫除（P1：预算扫除已删——预算模型随最小核心移除，spec §A.4）。
+ * 现在每跳只做两件「盘上有、状态里没有」的对账：
  *   1. 用量：模型只在一轮结束时才写 usage，跑的时候主脑在 `hub_status` 里看不到在烧多少；
- *      这里直接问 `chat.stats()`，让 token 预算变成真能生效的东西（而不是只拦下一次 hub_send）。
- *   2. 等审批：`cred_use` 挂着时任务仍是 `running`，主脑说不出「在等谁」——补 `waitingOn`。
+ *      这里直接问 `chat.stats()`，让用量变成真能看见的东西。
+ *   2. 等审批：`cred_use` 挂着时任务仍是 `running`，主脑说不出「在等谁」——补 `waitingFor`。
  */
 export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 	const { registry, isApprovalPending } = deps();
@@ -1526,91 +1262,24 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 			if (task.sessionId) registry.find(task.sessionId)?.setHubLocked?.(false);
 			continue;
 		}
-		// 已经在等用户决定：只补建卡（建卡那次失败能自愈），不再重复停任务。
-		if (owes(task, 'budget')) {
-			await ensureExhaustedDecision(task).catch(() => undefined);
-			continue;
-		}
 		const approvalPending = task.sessionId ? isApprovalPending(task.sessionId) : false;
-		let current = await syncApprovalWait(task, approvalPending);
-		current = await syncUsage(current, current.sessionId ? registry.find(current.sessionId) : undefined);
-		const overTime = isTaskTimedOut(current, now, { approvalPending });
-		// token 预算：软预算以前只能拦住「下一次 hub_send」，单轮长任务永远碰不到它。
-		const overTokens = isTaskOverBudget(current);
-		if (!overTime && !overTokens) continue;
-		// 默认只记账（`PI_HUB_BUDGET_ENFORCE=1` 才硬停）：超预算不等于活该停下，
-		// abort 掉正在产出的一轮代价比多烧几个 token 大得多。这里只把越界写进任务，
-		// 首次越界给派活者一条 inbox —— 人想看的时候收件箱里有一句话，不用去翻日志。
-		if (!budgetEnforceEnabled()) {
-			await noteBudgetOverrun(current, { overTokens, overTime }, now).catch(() => undefined);
-			continue;
-		}
-		if (overTokens && !overTime) {
-			process.stderr.write(
-				`[hub] 任务 ${current.id} 超出 token 预算（${renderUsage(usageSnapshot({ task: current }, now), { detail: true })} / 上限 ${current.budget.maxTokens}），停成 exhausted\n`,
-			);
-		}
-		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
-		const exhausted = await exhaustTask(current, now).catch(() => null);
-		if (!exhausted) continue;
-		void pumpQueuedSerial().catch(() => undefined);
-		timedOut.push(current.id);
+		const current = await syncApprovalWait(task, approvalPending);
+		await syncUsage(current, current.sessionId ? registry.find(current.sessionId) : undefined);
 	}
 	return timedOut;
 }
 
 /**
- * 只记账：预算越界时不动状态机、不 abort、不建卡，只写 `budgetFlags`。
- * 提示只发一次（`firstSeenAt` 已经存在就不再发）：sweep 每 60 秒一跳，重复提示就是刷屏。
- */
-async function noteBudgetOverrun(
-	task: Task,
-	over: { overTokens: boolean; overTime: boolean },
-	now = Date.now(),
-): Promise<void> {
-	const firstSeenAt = task.budgetFlags?.firstSeenAt ?? now;
-	const alreadyNoticed = Boolean(task.budgetFlags?.firstSeenAt);
-	await patchTask(task.id, {
-		budgetFlags: {
-			...(task.budgetFlags?.overTokens || over.overTokens ? { overTokens: true } : {}),
-			...(task.budgetFlags?.overTimes || over.overTime ? { overTimes: true } : {}),
-			firstSeenAt,
-		},
-	});
-	if (alreadyNoticed) return;
-	// 用量走统一入口（K20）：数字、四项明细、读取时刻一起给。
-	// 这条报文只发一次（`firstSeenAt` 守卫，重复提示就是刷屏），所以它**天生是快照**：
-	// 明写「首次越界那一刻」+ 指向 hub_status 看当前值，而不是让读的人把旧数字当现值。
-	const snapshot = usageSnapshot({ task }, now);
-	const used = snapshot.total == null ? '?' : String(Math.round(snapshot.total));
-	const details = [
-		over.overTokens ? `${used}/${task.budget.maxTokens} tokens` : '',
-		over.overTime ? `${Math.round(activeMsOf(task, now) / 60_000)}/${Math.round(task.budget.maxMs / 60_000)} 分钟` : '',
-	]
-		.filter(Boolean)
-		.join('、');
-	await appendInbox(task.parent.sessionId, {
-		v: 2,
-		id: `msg-budget-flag-${task.id}`,
-		kind: 'system',
-		seq: 0,
-		at: now,
-		taskId: task.id,
-		text: `任务「${clip(task.title || task.goal || task.id, 60)}」预算越界（${details}）：默认只记账、没停任务（PI_HUB_BUDGET_ENFORCE=1 才硬停）。要加额度用 hub_budget，要收尾用 hub_accept / hub_cancel。\n用量快照（首次越界那一刻，at=${snapshot.at}）：${renderUsage(snapshot, { detail: true })}。之后 token 还会涨，当前值以 hub_status 为准（同一个计量入口，带读取时刻）。`,
-	}).catch(() => undefined);
-}
-
-/**
- * 等审批要能写进状态：`running` 但 `waitingOn=approval`，主脑的 hub_status / Hub 页
- * 才答得出「停在哪、为什么停、该谁动」。审批结束（点了 / 超时）把 waitingOn 清掉。
- * 只管 `running`：别把收尾等决策、等子任务的 waitingOn 误清。
+ * 等审批要能写进状态：`running` 但 `waitingFor{action:'decide', reason:'approval'}`，
+ * 主脑的 hub_status / Hub 页才答得出「停在哪、为什么停、该谁动」。
+ * 审批结束（点了 / 超时）把 waitingFor 清掉。只管 `running`：别把等待中的任务误清。
  */
 async function syncApprovalWait(task: Task, pending: boolean): Promise<Task> {
-	if (task.exec !== 'running') return task;
-	const waiting = task.waitingOn?.kind === 'approval';
+	if (task.status !== 'running') return task;
+	const waiting = task.waitingFor?.reason === 'approval';
 	if (pending === waiting) return task;
 	const patched = await patchTask(task.id, {
-		waitingOn: pending ? { kind: 'approval', owner: 'user', since: task.waitingOn?.since ?? Date.now() } : null,
+		waitingFor: pending ? { by: 'user', action: 'decide', reason: 'approval' } : null,
 	}).catch(() => undefined);
 	return patched ?? task;
 }
@@ -1635,7 +1304,7 @@ async function recordSessionUsage(
  * 写盘由 `recordUsage` 去重：数字没变就不落盘。
  */
 async function syncUsage(task: Task, chat?: HubChat): Promise<Task> {
-	if (task.exec !== 'running' || !chat) return task;
+	if (task.status !== 'running' || !chat) return task;
 	const snapshot = await recordSessionUsage(task.id, chat.stats?.()).catch(() => null);
 	if (!snapshot || snapshot.total == null) return task;
 	return (await getTask(task.id)) ?? task;
@@ -1656,7 +1325,7 @@ const agedTasks = new Set<string>();
 /**
  * 任务 aging：决策有 aging，任务以前没有。
  *
- * `reported`（等验收）、`blocked` / `interrupted`（等续跑）都是「停着但没人在看」的状态：
+ * `reported`（等验收）、`waiting`（等决定 / 等续跑）都是「停着但没人在看」的状态：
  * 主脑可能已经关了页面、也可能忘了这一单。这里在派活者收件箱里留一条 system 消息
  * （不叫醒），让它下一次发话时能看见。只提醒一次（内存去重；重启后再提醒一次可接受）。
  */
@@ -1676,7 +1345,7 @@ export async function ageTasks(now = Date.now()): Promise<string[]> {
 			? '已经交卷，等你验收'
 			: owes(task, 'resume')
 				? '被重启打断，等续跑'
-				: `停在 blocked（${task.error ?? '没写原因'}）`;
+				: `停在等待（${task.error ?? '没写原因'}）`;
 		await appendInbox(task.parent.sessionId, {
 			v: 2,
 			id: `msg-task-aging-${task.id}`,
@@ -1795,6 +1464,13 @@ export interface SayResult {
 	notify: 'later' | 'now';
 }
 
+/**
+ * `hub_say` 的限频与 `now` 配额：P1 已从 `HUB_LIMITS` 删除（spec §A.4），
+ * 但 `hub_say` 工具本身到 P2 才删——先用模块常量顶住原默认值，P2 删工具时一并清。
+ */
+const SAY_MIN_INTERVAL_MS = 2 * 60_000;
+const SAY_NOW_QUOTA = 5;
+
 /** 每任务 1 条 / 窗口；窗口内的新内容合并进同一条（保留最新 + 计数）。 */
 const sayWindows = new Map<string, { id: string; at: number; count: number }>();
 /** `now` 配额：每任务最多叫醒父会话 N 次，用完自动降级成 later。 */
@@ -1822,7 +1498,7 @@ export async function sayToTask(
 
 	let entry: InboxEntry;
 	let merged = false;
-	if (window && now - window.at < HUB_LIMITS.sayMinInterval) {
+	if (window && now - window.at < SAY_MIN_INTERVAL_MS) {
 		merged = true;
 		window.count += 1;
 		entry = {
@@ -1857,7 +1533,7 @@ export async function sayToTask(
 	let notify: 'later' | 'now' = input.notify === 'now' ? 'now' : 'later';
 	if (notify === 'now') {
 		const used = nowUsed.get(task.id) ?? 0;
-		if (used >= HUB_LIMITS.nowQuota) notify = 'later';
+		if (used >= SAY_NOW_QUOTA) notify = 'later';
 		else nowUsed.set(task.id, used + 1);
 	}
 	if (notify === 'now') {
@@ -1950,9 +1626,9 @@ export async function reportTask(
 	}
 
 	// 交卷 ≠ 验收（P4-1）：done/partial 交给 `hub_accept` 决定是否收尾；
-	// blocked/failed 是 worker 自己认输，仍然是终态。
-	const status: TaskStatus =
-		result.outcome === 'blocked' ? 'blocked' : result.outcome === 'failed' ? 'failed' : 'reported';
+	// failed 是 worker 自己认输（终态）；blocked 转 `waiting{by:'main', action:'decide'}`
+	// （P1：等主脑决定续跑 / 收尾 / 取消，不再是公开状态）。
+	const status: TaskStatus = result.outcome === 'failed' ? 'failed' : result.outcome === 'blocked' ? 'waiting' : 'reported';
 	const now = Date.now();
 
 	const chat = registry.find(caller.sessionId);
@@ -2027,6 +1703,9 @@ export async function reportTask(
 					error: result.outcome === 'failed' ? 'worker reported failure' : null,
 					inboxedAt: now,
 					usage,
+					...(status === 'waiting'
+						? { waitingFor: { by: 'main' as const, action: 'decide', reason: clip(result.did, 200) } }
+						: {}),
 				},
 				now,
 				// 交卷是干活那班的动作：事实层记 by=worker（系统自己迁移才是 system）。

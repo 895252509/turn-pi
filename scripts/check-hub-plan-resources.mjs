@@ -215,6 +215,8 @@ async function bindTask(planId, stepId, extra = {}) {
 		...extra,
 	});
 	await taskStore.transition(task.id, 'running', { by: 'system', reason: '夹具起跑' });
+	// P1：done 只能从收尾标记置位后落地（先 closing 再 done）。
+	await taskStore.transition(task.id, 'closing', {});
 	await taskStore.transition(task.id, 'done', { by: 'system', reason: '夹具收口' });
 	return task;
 }

@@ -520,7 +520,8 @@ await ok('⑳ 多任务临时卡：T1 blocked（有 result）+ T3 done → 父�
 	await taskStore.transition(third.id, 'running', { sessionId: 's-multi-3' });
 	// T1 被阻塞：`spawn.ts` 的结算是在提交状态**之前**写 journal 条目，这里照那个顺序来。
 	await seedEntry(card.id, first.id, 'blocked', '卡在需要人决定的地方');
-	await taskStore.transition(first.id, 'blocked', { waitingOn: { kind: 'user', owner: 'user', since: Date.now() } });
+	// P1：blocked 折叠成 waiting{by:'user',action:'decide'}（等的是人，不再占额度）。
+	await taskStore.transition(first.id, 'waiting', { waitingFor: { by: 'user', action: 'decide', reason: '卡在需要人决定的地方' } });
 	// 搬家由「谁收尾谁搬」驱动：T3 走 done，它那一轮的对账要顺带把 T1 的条目也搬走。
 	const done = await closeDone(third, '第三单干完了');
 	assert.equal(done.status, 'done');

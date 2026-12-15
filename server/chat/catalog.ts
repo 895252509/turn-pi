@@ -304,10 +304,10 @@ export async function listSessions() {
 				worktreeState: worktree?.state ?? null,
 				archived: archived.has(snapshot.id),
 				taskId: claim?.taskId ?? null,
-				// 投影标签只用于展示；归档保护 / 置灰读下面两个 fold 投影（`taskExec` / `taskDebt`）。
+				// 公开状态只用于展示；归档保护 / 置灰读 `taskWaitingFor` 与 `taskLocked`。
 				taskStatus: claim?.status ?? null,
-				taskExec: claim?.exec ?? null,
-				taskDebt: claim?.debt ?? null,
+				taskWaitingFor: claim?.waitingFor ?? null,
+				taskInterrupted: claim?.interrupted ?? null,
 				taskLocked: Boolean(claim?.live),
 			};
 		});

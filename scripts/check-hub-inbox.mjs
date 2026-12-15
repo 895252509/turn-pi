@@ -204,17 +204,19 @@ await ok('hub_say：2 分钟窗口内合并成一条（保留最新 + 计数）'
 	await hubInbox.drainInbox('s-parent');
 });
 
+// P1：`hub_say` 的 now 配额从 HUB_LIMITS 删除（工具本身 P2 才删），spawn 用模块常量顶住原默认值。
+const SAY_NOW_QUOTA = 5;
 await ok('hub_say：notify=now 立刻叫醒，配额用完降级成 later', async () => {
 	initSayHub();
 	const task = await hubStore.createTask({ goal: '写点东西', agent: 'agent-ci', parent: { sessionId: 's-parent', agent: 'main' } });
 	await hubStore.transition(task.id, 'running', { sessionId: 's-worker' });
 	const before = wakes;
 	const results = [];
-	for (let index = 0; index < hubStore.HUB_LIMITS.nowQuota + 2; index += 1) {
+	for (let index = 0; index < SAY_NOW_QUOTA + 2; index += 1) {
 		results.push(await hubSpawn.sayToTask({ text: `第 ${index} 条`, notify: 'now' }, { sessionId: 's-worker', taskId: task.id }));
 	}
 	await new Promise((resolve) => setTimeout(resolve, 30));
-	assert.equal(wakes, before + hubStore.HUB_LIMITS.nowQuota, '只有配额内的会叫醒');
+	assert.equal(wakes, before + SAY_NOW_QUOTA, '只有配额内的会叫醒');
 	assert.equal(results.at(-1).notify, 'later', '配额用完自动降级');
 	await hubInbox.drainInbox('s-parent');
 });

@@ -121,7 +121,18 @@ await ok('A3 任务事实：running/queued → running，reported → awaiting_a
 	assert.equal(statusFor('done', 'accepted'), 'done');
 	assert.equal(statusFor('failed'), 'blocked');
 	assert.equal(statusFor('cancelled'), 'blocked');
-	assert.equal(statusFor('blocked'), 'blocked');
+	// P1：waiting 按 waitingFor 细分——等答案算在跑，等决定 / 没写 waitingFor 都算停住。
+	const waitingFor = (wf) =>
+		fold
+			.foldPlan({
+				structure: structureOf(),
+				judgments: [],
+				tasks: [{ ...tasksOf(['t-1', 'waiting', 'develop'])[0], waitingFor: wf }],
+			})
+			.steps.find((step) => step.id === 'develop').status;
+	assert.equal(waitingFor({ by: 'main', action: 'answer' }), 'running', '等答案 = 随时会被叫起来跑');
+	assert.equal(waitingFor({ by: 'user', action: 'decide' }), 'blocked', '等决定 = 停住');
+	assert.equal(waitingFor(null), 'blocked', '没有 waitingFor 的 waiting 兜底算停住');
 	// 事实比判断强：任务还在跑，判 accepted 也不能变 done。
 	assert.equal(statusFor('running', 'accepted'), 'running');
 	// waived + 活任务：等它收口，不能把没干完的活写成 skipped。
@@ -452,11 +463,13 @@ async function writeE2EFixture() {
 		`${JSON.stringify({ kind: 'acceptance', step: 'dispatch', value: 'accepted', by: 'main', at: Date.now() - 30_000, rev: 2 })}\n`,
 		'utf8',
 	);
-	// 任务夹具写成**事件日志**（新布局）：`waiting`（交棒中）在计划派生里算「在跑」。
-	// 开机归一会把 running / queued 判成 interrupted（进程重启的现场），所以夹具不能用它们。
+	// 任务夹具写成**事件日志**（新布局）：`waiting` + `waitingFor{action:'answer'}`（等答案）
+	// 在计划派生里算「在跑」。开机归一会把 running / queued 判成 interrupted（进程重启的现场），
+	// 所以夹具不能用它们；等决定（decide）会派生成停住，也不符合这个用例要锁的「在跑」。
 	await writeTaskFixture(join(e2eHub, 'tasks'), {
 		id: 't-e2e-0001',
 		status: 'waiting',
+		waitingFor: { by: 'main', action: 'answer', ref: 'batch-e2e' },
 		goal: '端到端任务',
 		agent: 'agent-dev',
 		parent: { sessionId: 'web-e2e' },

@@ -172,19 +172,20 @@ await ok('accept：closing → done，写一份记忆，重复验收幂等', asy
 	assert.equal(await memoryCount(task.id), 1, '重复验收不写第二份');
 });
 
-await ok('accept：exhausted 也能直接验收并跑完收尾', async () => {
-	// 预算烧完但稿子已经在手上：不该逼人先去点一张预算卡。
+await ok('accept：legacy-exhausted（迁移别名）也能直接验收并跑完收尾', async () => {
+	// P1：exhausted 情形已删；预算账的迁移别名 `waitingFor.reason='legacy-exhausted'` 仍可直接验收
+	//（fold.owes(task,'budget') 的同义判定），不该逼人先去处理一张已经不存在的预算卡。
 	const task = await runningTask('烧完后验收', 's-accept-exhausted');
 	await hubStore.patchTask(task.id, {
 		result: { outcome: 'done', did: '稿子已经在这', how: 'h', pitfalls: [], tools: [], evidence: [] },
 	});
-	await hubStore.transition(task.id, 'exhausted', { error: 'budget' });
+	await hubStore.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } });
 	const accepted = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' });
 	assert.equal(accepted.status, 'done');
 	assert.equal(await memoryCount(task.id), 1, '验收照样写记忆');
 	// 还是不让别的人验收。
 	const other = await runningTask('别人的任务', 's-accept-exhausted-2');
-	await hubStore.transition(other.id, 'exhausted', { error: 'budget' });
+	await hubStore.transition(other.id, 'waiting', { waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } });
 	await assert.rejects(() => hubAccept.acceptTask(other.id, { sessionId: 'web-someone-else' }), /只有派活者/);
 });
 
@@ -295,10 +296,10 @@ await ok('子任务交卷被验收后，父任务从「等执行者」里放出�
 		parent: { sessionId: 'web-accept-parent', taskId: parentTask.id },
 	});
 	await hubStore.transition(child.id, 'running', { sessionId: 's-child-flow' });
-	await hubStore.transition(parentTask.id, 'closing', {
-		waitingOn: { kind: 'worker', ref: child.id, owner: 'worker', since: Date.now() },
-		closing: { step: 'memory', retries: 0 },
-	});
+	// P1：等子任务 = `closing` 标记 + `waitingFor{by:'worker',action:'decide',ref:子任务}`
+	//（旧 waitingOn / closing 游标补丁面已删）。
+	await hubStore.transition(parentTask.id, 'closing', {});
+	await hubStore.patchTask(parentTask.id, { waitingFor: { by: 'worker', action: 'decide', ref: child.id } });
 
 	await hubSpawn.reportTask({ outcome: 'done', did: '冲突解决了' }, { sessionId: 's-child-flow', taskId: child.id });
 	await hubAccept.acceptTask(child.id, { sessionId: 'web-accept-parent' });
@@ -306,7 +307,7 @@ await ok('子任务交卷被验收后，父任务从「等执行者」里放出�
 	const parentAfter = await hubStore.getTask(parentTask.id);
 	assert.equal(child.id, child.id);
 	assert.equal(parentAfter.status, 'done', '父任务应该接着跑完收尾');
-	assert.equal(parentAfter.waitingOn, null);
+	assert.equal(parentAfter.waitingFor, null);
 });
 
 await ok('非派活者不能验收', async () => {
@@ -366,7 +367,7 @@ await ok('证据机检：对得上 → done；对不上 → done + warning（不
 	assert.equal(warned.error ?? null, null, '不该再拿证据失败当 error 写');
 	assert.match(warned.result?.warning ?? '', /证据核对失败（1\/1）/, '警告要落到 task.result.warning 上');
 	assert.match(warned.result?.warning ?? '', /那一行没有/, '警告要写清哪一条不过、为什么');
-	assert.match(String(warned.closing?.data?.warning ?? ''), /证据核对失败/, '收尾交接数据里也要留下这条警告');
+	// P1：`closing.data` 不再挂在任务上（收尾游标是内存态）；警告唯一的落点是 result.warning。
 });
 
 await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async () => {
@@ -389,8 +390,11 @@ await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async ()
 	await hubStore.patchTask(second.id, { planId: failing.id, stepId: 'develop', delivery: 'shared' });
 	await hubSpawn.reportTask({ outcome: 'done', did: '完成' }, { sessionId: 's-accept-12', taskId: second.id });
 	const waiting = await hubAccept.acceptTask(second.id, { sessionId: 'web-accept-parent' });
-	assert.equal(waiting.status, 'closing');
-	assert.equal(waiting.waitingOn?.kind, 'decision', '验证失败要挂决策卡，不是静默通过');
+	// P1：验证失败挂决策卡后任务转 waiting（等主脑答），不再是 closing 情形 + waitingOn。
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.waitingFor?.action, 'answer', '验证失败要挂决策卡，不是静默通过');
+	assert.equal(waiting.waitingFor?.by, 'main');
+	assert.ok(waiting.waitingFor?.ref, 'ref 要指向那一批决策');
 });
 
 rmSync(dir, { recursive: true, force: true });

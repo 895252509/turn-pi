@@ -6,7 +6,7 @@
  *
  * 真实现场（t-mx5hvah2-5558）：`usage` 记了 456160 tokens / 32 calls，`activeMs` 却是 0；
  * 17 个自动续跑过的任务里 16 个都是 0（唯一非 0 的那个后来又被打回重跑过一轮）。后果不是显示：
- * `budget.ts:72` 用 `activeMsOf` 判时间预算越界，续跑过的任务永远越不了界。
+ * （P1 注：预算模型已删，`activeMs` 现在的消费者是展示与 metrics；轮次计量的性质不变。）
  *
  * 根因（插桩实测，不是读代码猜的）：`startTurn` 的「读任务 → 写 turnStartedAt」与
  * `transition` 的「读任务 → 写整份快照」并发时互相覆盖。启动自动续跑的顺序恰好是
@@ -21,7 +21,7 @@
  *  3. 启动自动续跑（K12）：重开的会话挂上钩子，`turn`/`settled` 累加 `activeMs`，不是 0；
  *  4. `hub_send` 续跑（K7 的 interrupted / blocked 恢复分支）：重开会话也要挂钩子，
  *     `turn`/`settled` 累加 `activeMs`；
- *  5. 暂停恢复（paused → running）：同上，恢复后那一轮也要记；
+ *  5. 暂停恢复（waiting(send) → running）：同上，恢复后那一轮也要记；
  *  6. 反向 A：`HubDeps.attachTaskSession` 没注入 → 任务被标成「计时未挂上」
  *     （`timerAttached === false`），不是安静地 `activeMs: 0`；
  *  7. 反向 B：会话没有 `on()`（钩子挂不上）→ 同一条标记；`hub_status` 文字视图显式区分
@@ -48,7 +48,6 @@ process.env.PI_SESSION_DIR = join(dir, 'sessions');
 process.env.PI_MCP = '0';
 delete process.env.PI_HUB_AUTO_RESUME;
 delete process.env.PI_HUB_STARTUP_RECOVER;
-delete process.env.PI_HUB_BUDGET_ENFORCE;
 mkdirSync(process.env.PI_RUNTIME_DIR, { recursive: true });
 mkdirSync(process.env.PI_SESSION_DIR, { recursive: true });
 
@@ -216,9 +215,9 @@ await ok('① 正常一轮：turn 记起跑 → settled 后 activeMs > 0、turnS
 
 await ok('② 机制：startTurn 之后同 tick 的 transition 不能把 turnStartedAt 覆盖回 null', async () => {
 	const { task } = await runningTask(`机制 ${(seq += 1)}`, 's-mech');
-	await hubStore.transition(task.id, 'interrupted', { error: 'process-restart' });
+	await hubStore.transition(task.id, 'session_lost', { error: 'process-restart' });
 	const at = Date.now() - 1000;
-	// 真实现场就是这个形状：prompt 同步 emit turn（startTurn 还没写完）→ 立刻 interrupted → running。
+	// 真实现场就是这个形状：prompt 同步 emit turn（startTurn 还没写完）→ 立刻 session_lost → running。
 	const pStart = hubStore.startTurn(task.id, at);
 	const pTransition = hubStore.transition(task.id, 'running', { error: null }, at + 1, {
 		by: 'system',
@@ -235,7 +234,7 @@ await ok('③ 启动自动续跑：重开的会话挂钩子，turn/settled 累�
 	const turnAt = Date.now() - 5000;
 	const task = await hubStore.createTask({ goal: `自动续跑 ${(seq += 1)}`, agent: 'agent-ms', parent });
 	await hubStore.transition(task.id, 'running', { sessionId: `s-auto-${task.id}` }, Date.now() - 60_000);
-	await hubStore.transition(task.id, 'interrupted', { error: 'process-restart' }, Date.now() - 1_000);
+	await hubStore.transition(task.id, 'session_lost', { error: 'process-restart' }, Date.now() - 1_000);
 	reopenable.set(`s-auto-${task.id}`, fakeChat(`s-auto-${task.id}`, { turnAt }));
 
 	const out = await hubStore.autoResumeInterrupted();
@@ -265,7 +264,7 @@ await ok('④ hub_send 续跑（K7 的 interrupted 分支）：重开的会话�
 	const turnAt = Date.now() - 4000;
 	const task = await hubStore.createTask({ goal: `hub_send 续跑 ${(seq += 1)}`, agent: 'agent-ms', parent });
 	await hubStore.transition(task.id, 'running', { sessionId: 's-send' }, Date.now() - 60_000);
-	await hubStore.transition(task.id, 'interrupted', { error: null }, Date.now() - 1_000);
+	await hubStore.transition(task.id, 'session_lost', { error: null }, Date.now() - 1_000);
 	// 会话被空闲回收：内存里 find 不到，只能按 sessionId 重开。
 	reopenable.set('s-send', fakeChat('s-send', { turnAt }));
 
@@ -294,8 +293,8 @@ await ok('⑤ 暂停恢复（paused → running）：恢复后那一轮也记账
 	await hubStore.transition(task.id, 'running', { sessionId: 's-resume' }, Date.now() - 60_000);
 	await hubStore.transition(
 		task.id,
-		'paused',
-		{ pausedAt: Date.now() - 30_000, pauseReason: '等人决定' },
+		'waiting',
+		{ waitingFor: { by: 'main', action: 'send', reason: '等人决定' } },
 		Date.now() - 30_000,
 		{ ref: 'pause-request' },
 	);
@@ -316,8 +315,9 @@ await ok('⑤ 暂停恢复（paused → running）：恢复后那一轮也记账
 	});
 	assert.ok(after.activeMs >= 2000, `恢复后那一轮至少 2s，实际 ${after.activeMs}ms`);
 	assert.equal(after.timerAttached, true);
-	// 冻结段并进 pausedMs，不算进 activeMs（K7 语义没被这次修改带歪）。
-	assert.ok(after.pausedMs >= 30_000, `冻结段该并进 pausedMs，实际 ${after.pausedMs}`);
+	// P1：没有暂停计时了——等待段就是墙钟的一部分，但**不进 activeMs**（activeMs 只累计轮次）。
+	assert.equal(after.waitingFor, null, '恢复后等待语义清空');
+	assert.ok(after.activeMs >= 2000 && after.activeMs < 60_000, `activeMs 只算轮次（不含 30s 等待段），实际 ${after.activeMs}`);
 });
 
 await ok('⑥ 反向 A：attachTaskSession 没注入 → 标「计时未挂上」，不是安静地 activeMs: 0', async () => {
@@ -326,7 +326,7 @@ await ok('⑥ 反向 A：attachTaskSession 没注入 → 标「计时未挂上�
 	try {
 		const task = await hubStore.createTask({ goal: `没注入钩子 ${(seq += 1)}`, agent: 'agent-ms', parent });
 		await hubStore.transition(task.id, 'running', { sessionId: `s-bare-${task.id}` }, Date.now() - 60_000);
-		await hubStore.transition(task.id, 'interrupted', { error: 'process-restart' }, Date.now() - 1_000);
+		await hubStore.transition(task.id, 'session_lost', { error: 'process-restart' }, Date.now() - 1_000);
 		reopenable.set(`s-bare-${task.id}`, fakeChat(`s-bare-${task.id}`));
 		const out = await hubStore.autoResumeInterrupted();
 		assert.deepEqual(out.resumed, [task.id], '续跑本身照旧');
@@ -388,25 +388,27 @@ await ok('⑦b 钩子在、但 turn 没送到 → settled 时同样标「计时�
 	assert.equal(after.timerAttached, false, 'settled 到了但这一轮没记到 → 必须标出来');
 });
 
-await ok('⑦c 轮次边界冻结（pause 在 transition 里先结算）不能误标成「计时未挂上」', async () => {
+await ok('⑦c 暂停（P1：立即 abort + 转 waiting，transition 里先结算）不能误标成「计时未挂上」', async () => {
+	// 旧断言锁的是 settlePause 的安全点冻结；P1 的 pauseTask 立即 abort 并转 waiting，
+	// 「进入等待先在 transition 里结算这一轮」的口径没变（fold 的 waiting 分支 settleOpenTurn）。
 	await settleLeftovers();
-	const { task, chat } = await runningTask(`冻结不误标 ${(seq += 1)}`, 's-freeze', { turnAt: Date.now() - 3000 });
+	const { task, chat } = await runningTask(`暂停不误标 ${(seq += 1)}`, 's-freeze', { turnAt: Date.now() - 3000 });
 	hubSpawn.attachTaskLifecycle(task, chat);
 	await chat.prompt('干活');
 	await waitFor(async () => (await hubStore.getTask(task.id)).turnStartedAt !== null);
-	await hubStore.patchTask(task.id, { pauseRequestedAt: Date.now(), pauseReason: '检查点' });
-	const paused = await hubSpawn.settlePause(task.id, { ref: 'turn-boundary' });
-	assert.equal(paused.status, 'paused', '轮次边界该冻结成 paused');
-	// 冻结之后这一轮才真正 settle（abort / idle 先到）：turn 见过面 → 不能算「没测到」。
+	const paused = await hubSpawn.pauseTask({ task: task.id, reason: '检查点' }, { sessionId: 'web-parent' });
+	assert.equal(paused.status, 'waiting', '暂停转 waiting');
+	assert.equal(paused.waitingFor?.action, 'send', '等主脑发话恢复');
+	// 暂停之后这一轮才真正 settle（abort 先到）：turn 见过面 → 不能算「没测到」。
 	// 用「用量落盘」当 settled 处理器跑完的信号（同一条回调链上，不靠 sleep 猜）。
 	settle(chat);
 	const after = await waitFor(async () => {
 		const current = await hubStore.getTask(task.id);
 		return current.usage.tokens === 4321 ? current : null;
 	});
-	assert.equal(after.status, 'paused');
+	assert.equal(after.status, 'waiting');
 	assert.notEqual(after.timerAttached, false, 'turn 见过了这一轮，不能被误标成没测到');
-	assert.ok(after.activeMs >= 3000, `冻结前那一段要算进 activeMs，实际 ${after.activeMs}`);
+	assert.ok(after.activeMs >= 3000, `暂停前那一段要算进 activeMs，实际 ${after.activeMs}`);
 });
 
 await ok('⑧ 同一个 chat 只挂一次：重复 attachSessionHooks 不会把一轮结算两遍', async () => {
@@ -426,7 +428,6 @@ await ok('⑨ 所有「重开会话」的路径都走 attachSessionHooks（源�
 	assert.match(read('server/hub/spawn.ts'), /attachSessionHooks\(task, chat\)/, 'hub_send / 暂停恢复要挂钩子');
 	assert.match(read('server/hub/task-store.ts'), /attachSessionHooks\(task, chat\)/, '启动自动续跑要挂钩子');
 	assert.match(read('server/hub/accept.ts'), /attachSessionHooks\(task, chat\)/, '验收重开的班次会话要挂钩子');
-	assert.match(read('server/hub/budget.ts'), /attachSessionHooks\(task, chat\)/, '加额度重开的班次会话要挂钩子');
 	assert.match(read('server/hub/decisions-flow.ts'), /attachSessionHooks\(task, chat\)/, '决策投递重开的班次会话要挂钩子');
 });
 

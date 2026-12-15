@@ -53,32 +53,27 @@ interface HubTask {
 	usage: { tokens: number | null; calls: number };
 	/** 活干得怎么样（worker 自述）；判「结束没结束」用下面的 `final`。 */
 	outcome: string | null;
-	/** fold 的投影（服务端现算，不落盘）：执行态 / 欠账 / 落地结果。 */
-	exec?: 'none' | 'running' | 'frozen';
-	debt?: { owedBy: string; actions: string[]; since: number } | null;
+	/** fold 的落地结果（服务端现算，不落盘）；null = 还没落地。 */
 	final?: 'done' | 'failed' | 'cancelled' | null;
 	error: string | null;
 	busy: boolean;
 	approvalPending: boolean;
 	/**
-	 * 停在哪、为什么停、该谁动（0.3.0 清单 #10）：服务端 `TaskView.waitingOn` 早就下发了，
-	 * 前端以前从不消费。旧后端没有这个字段 → 缺省 `undefined`（不渲染，而不是渲染成「没在等」）。
+	 * 在等谁做什么（0.3.0 清单 #10）：服务端 `TaskView.waitingFor` 下发（P1 的 7 状态模型）。
+	 * 旧后端没有这个字段 → 缺省 `undefined`（不渲染，而不是渲染成「没在等」）。
 	 */
-	waitingOn?: { kind: string; ref?: string | null; owner?: string | null; since?: number | null } | null;
+	waitingFor?: { by: string; action: string; reason?: string; ref?: string; since?: number } | null;
 	/**
-	 * 真正在跑的累计时长（P3-1）：服务端 `activeMsOf` 的口径（已结算 + 当前在飞这一轮），
-	 * 与预算判定同源；0/缺省 = 还没跑过。
+	 * 真正在跑的累计时长（P3-1）：服务端 `activeMsOf` 的口径（已结算 + 当前在飞这一轮）；
+	 * 0/缺省 = 还没跑过。
 	 */
 	activeMs?: number;
-	/** 累计冻结毫秒（P2d1）；旧后端没有这个字段，按 0 读。 */
-	pausedMs?: number;
-	/** 正在冻结的墙钟（K5）：null = 没在冻结；elapsed() 要把这一段一起扣掉（清单 #12）。 */
-	pausedAt?: number | null;
-	budget?: { maxMs: number; maxTokens: number };
 	/** 被打回重做的次数（P4-2）。 */
 	rejects?: number;
-	/** 收尾进度（P4-3）：停在哪一步、重试几次。 */
-	closing?: { step: string; retries: number } | null;
+	/** 内部标记：收尾流水线中（公开状态仍是 running）。 */
+	closing?: boolean | null;
+	/** 内部标记：被重启打断、等系统续跑（公开状态仍是 waiting）。 */
+	interrupted?: boolean | null;
 	delivery?: 'git' | 'shared';
 	stage?: 'develop' | 'merge' | 'cleanup';
 	planId?: string | null;
@@ -407,10 +402,10 @@ function when(at: number): string {
 }
 
 /**
- * 任务行上的「在等谁、等了多久」（清单 #10）：`waitingOn` 由服务端下发，以前前端从不消费。
+ * 任务行上的「在等谁、等了多久」（清单 #10）：`waitingFor` 由服务端下发。
  * 旧后端没有这个字段（`undefined`）或没在等（`null`）→ 返回 null，整行不渲染。
  */
-function waitingLine(waiting: HubTask['waitingOn'], now = Date.now()): string | null {
+function waitingLine(waiting: HubTask['waitingFor'], now = Date.now()): string | null {
 	const label = waitingLabel(waiting);
 	if (!label) return null;
 	const since = waiting?.since ?? null;
@@ -1200,9 +1195,10 @@ export function HubView() {
 																		const linkedDebt = linked
 																			? debtLabel({
 																				status: linked.status,
-																				debt: linked.debt,
-																				exec: linked.exec,
-																				outcome: linked.final,
+																				waitingFor: linked.waitingFor,
+																				closing: linked.closing,
+																				interrupted: linked.interrupted,
+																				final: linked.final,
 																			})
 																			: null;
 																		return (
@@ -1300,13 +1296,14 @@ export function HubView() {
 					</div>
 					{tasks.length ? (
 						tasks.map((task) => {
-							const waiting = waitingLine(task.waitingOn);
-							// 「等谁」来自 fold 的 debt.owedBy（不是状态词）：缺字段时 label 就是未知，不猜。
+							const waiting = waitingLine(task.waitingFor);
+							// 「等谁」来自 fold 的 waitingFor.by（不是状态词）：缺字段时 label 就是未知，不猜。
 							const label = debtLabel({
 								status: task.status,
-								debt: task.debt,
-								exec: task.exec,
-								outcome: task.final,
+								waitingFor: task.waitingFor,
+								closing: task.closing,
+								interrupted: task.interrupted,
+								final: task.final,
 							});
 							// 列表行空间紧：徽标只写 word · who；title 里带全（含下一步）。
 							const labelTitle = [debtTooltip(label), statusHint(task.status)].filter(Boolean).join('；');
@@ -1322,7 +1319,7 @@ export function HubView() {
 											) : null}
 										</strong>
 										<span className="hub-muted">
-											<span className={withTone('hub-status', taskTone({ exec: task.exec, debt: task.debt, outcome: task.final }))} title={labelTitle}>
+											<span className={withTone('hub-status', taskTone(task))} title={labelTitle}>
 												{label.word}
 											</span>
 											{label.who ? (
@@ -1341,11 +1338,8 @@ export function HubView() {
 										</span>
 										{/* 清单 #10：服务端下发的「在等谁、为什么停」得真的出现在这一行上。 */}
 										{waiting ? <span className="hub-muted">{waiting}</span> : null}
-										{task.status === 'closing' && task.closing ? (
-											<span className="hub-muted">
-												收尾：{task.closing.step}
-												{task.closing.retries ? `（重试 ${task.closing.retries} 次）` : ''}
-											</span>
+										{task.closing ? (
+											<span className="hub-muted">收尾中（合并与清理自动跑）</span>
 										) : null}
 										{task.status === 'queued' && task.isolation?.blockedBy ? (
 											<span className="hub-muted">排队：等 {task.isolation.blockedBy} 收尾</span>

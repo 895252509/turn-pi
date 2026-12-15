@@ -437,7 +437,16 @@ export const mergeStep: ClosingStep = {
 		const choice = answer?.optionIds?.[0];
 		if (choice === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
 		if (choice === 'delegate') {
-			const files = Array.isArray(data.conflictFiles) ? (data.conflictFiles as string[]) : [];
+			// P1：handoff 只在一次收尾调用内传递——回答「起解冲突任务」时多半是新的一次调用，
+			// conflictFiles 已经丢了。重跑一次 mergeWorktree 把冲突文件捞回来（冲突时它自己会
+			// `merge --abort`，主工作区不落痕；万一这期间已经被人工合掉，就按已合并收尾）。
+			const rerun = await mergeWorktree(task.worktreeId);
+			if (rerun.status === 'merged') return { kind: 'done', data: { mergeCommit: rerun.commit, alreadyMerged: rerun.alreadyMerged } };
+			const files = Array.isArray(data.conflictFiles) && data.conflictFiles.length
+				? (data.conflictFiles as string[])
+				: rerun.status === 'conflict'
+					? rerun.files
+					: [];
 			return {
 				kind: 'needs-worker',
 				goal: `合并 ${task.worktreeId} 有冲突（${files.join('、') || '未知文件'}）：先把主工作区的当前分支合进这棵 worktree（git merge 主分支）再解冲突——只在树上改文件不够，回到主工作区还会再冲一次。不要 force、不要改主工作区；改完运行测试并调用 hub_report，写清楚保留了哪边的实现和为什么。`,
@@ -526,45 +535,53 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	// 只在生产默认步骤表上生效；检查/测试显式注入的步骤表就是它自己的流程，
 	// 不能因为任务字段被悄悄裁掉。
 	const usingDefaultSteps = !options.steps && steps === DEFAULT_CLOSING_STEPS;
-	// 如果游标已经停在 merge（显式问过 merge 的恢复路径），不能把这一步裁掉再从头跑；
-	// 正常 develop 任务的游标不会是 merge。
-	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && task.closing?.step !== 'merge') {
+	// P1：收尾游标不再落盘（`closing` 只是布尔标记），游标是**本次调用内的局部量**：
+	// 重启 / 等答案后的恢复都从头重跑——步骤按约定必须幂等（下面重试注释同一条理由）。
+	// 两种「带着 merge 的欠账回来」的情形都不能把 merge 过滤掉：
+	//  ① 带 `answer` 恢复：问题很可能就是 mergeStep 问的（冲突卡），过滤掉答案就没有落点；
+	//  ② 等执行者（`waitingFor.reason = 'closing:merge'`）：委托解冲突的子任务交卷后，
+	//     父任务要重跑的正是 mergeStep（旧模型靠落盘的 closing.step='merge' 表达这件事）。
+	const mergeDebt = String(task.waitingFor?.reason ?? '') === 'closing:merge';
+	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && !options.answer && !mergeDebt) {
 		steps = steps.filter((step) => step.name !== 'merge');
 	}
 	if (task.status === 'done') return task;
-	// reported 是正常入口；exhausted 也能直接验收：预算烧完但稿子已经在手上的任务，
-	// 不该逼人先去点一张预算卡（那张卡此时已经没人会去答了，见 hub_budget）。
+	// reported 是正常入口；迁移期的 legacy-exhausted（预算烧完但稿子在手上）也能直接验收。
 	const history = { by: options.historyBy ?? ('system' as const), reason: options.historyReason };
-	// 等验收的欠账（`reported` = 主脑验收、`exhausted` = 预算烧完但稿子已在手上）都能直接进收尾：
-	// 问 fold 的 `accept`，不再列状态字面量。
-	if (awaitsAcceptance(task)) {
-		task = await transition(
-			task.id,
-			'closing',
-			{
-				waitingOn: null,
-				closing: { step: steps[0].name, retries: 0 },
-			},
-			undefined,
-			history,
-		);
+	// 等答案 / 等子任务 / legacy-exhausted 的收尾恢复路径：先回 running（resumed），再进流水线。
+	// legacy-exhausted 的欠账记在 waitingFor 里，resume 会把它清掉：先记下「能不能直接验收」，
+	// 否则迁移期的预算任务 resume 后就再也进不了收尾（旧模型里 exhausted 能直接 accept）。
+	const acceptableAfterResume = awaitsAcceptance(task);
+	if (task.status === 'waiting') {
+		task = await transition(task.id, 'running', {}, Date.now(), { by: 'system', ref: 'closing-resume' });
+		emitTask(task, 'resumed');
+	}
+	// 等验收的欠账（`reported` = 主脑验收）能直接进收尾：问 fold 的 `accept`，不列状态字面量。
+	if (awaitsAcceptance(task) || acceptableAfterResume) {
+		task = await transition(task.id, 'closing', {}, undefined, history);
 		emitTask(task, 'closing');
 	}
 	if (!inClosing(task)) throw hubError('E_STATE', `任务在 ${task.status}，不能在收尾`);
 
+	/** 本次调用的游标（不落盘；见上）。 */
+	const cursor: { step: string; retries: number } = { step: steps[0].name, retries: 0 };
+	/** 本次调用内的交接数据：跨步骤累积，重启即丢（步骤按幂等约定可重跑）。 */
+	const handoff: Record<string, unknown> = {};
 	for (;;) {
-		const cursor = task.closing ?? { step: steps[0].name, retries: 0 };
 		const index = steps.findIndex((step) => step.name === cursor.step);
 
 		// `done` 是游标的终点（不是步骤名）；步骤名不认识（旧版本步骤表）→ 从头重跑，步骤按约定必须幂等。
 		if (cursor.step === 'done') break;
 		if (index === -1) {
-			task = await patchTask(task.id, { closing: { step: steps[0].name, retries: 0, ...(cursor.data ? { data: cursor.data } : {}) } });
+			cursor.step = steps[0].name;
+			cursor.retries = 0;
 			continue;
 		}
 
 		const step = steps[index];
-		const data: Record<string, unknown> = { ...(cursor.data ?? {}) };
+		// P1：交接数据是**本次调用内**的内存量（不落盘），但要跨步骤累积：
+		// setData 写进去的字段下一步能读到（旧模型靠 task.closing.data 落盘实现同一件事）。
+		const data = handoff;
 		const ctx: ClosingContext = {
 			task,
 			step: step.name,
@@ -572,7 +589,6 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			...(pendingAnswer ? { answer: pendingAnswer } : {}),
 			async setData(patch) {
 				Object.assign(data, patch);
-				task = await patchTask(task.id, { closing: { ...cursor, data: { ...data } } });
 			},
 		};
 
@@ -586,23 +602,23 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			process.stderr.write(`[hub] 收尾步骤 ${step.name} 抛错（${task.id}）：${message}\n`);
 			outcome = { kind: 'failed', error: clip(message, 300), retryable: true };
 		}
-		// 答案只对「刚问过的那一步」有效，别带给后面的步骤。
-		pendingAnswer = undefined;
+		// P1：游标从头重跑，答案要**跟着问题走**——重放时回 `done` 的步骤没问过问题，
+		// 答案留给后面的步骤；只有真正消费了答案的步骤（返回 needs-worker / needs-decision /
+		// blocked / failed）才清掉它，别带给再后面的步骤。
+		if (outcome.kind !== 'done') pendingAnswer = undefined;
 		if (outcome.kind === 'done') {
-			task = await patchTask(task.id, {
-				closing: {
-					step: nextStepName(steps, step.name),
-					retries: 0,
-					...(Object.keys(data).length || outcome.data ? { data: { ...data, ...(outcome.data ?? {}) } } : {}),
-				},
-			});
+			// 步骤自己交回来的 data（如 mergeStep 的 mergeCommit）也要进 handoff：
+			// 下一步（remove）靠它判断「合过才删」——旧模型靠 closing.data 落盘实现同一件事。
+			if (outcome.data && typeof outcome.data === 'object') Object.assign(handoff, outcome.data);
+			cursor.step = nextStepName(steps, step.name);
+			cursor.retries = 0;
 			continue;
 		}
 
 		if (outcome.kind === 'failed') {
 			const retries = cursor.retries + 1;
 			if (outcome.retryable !== false && retries <= MAX_STEP_RETRIES) {
-				task = await patchTask(task.id, { closing: { ...cursor, retries } });
+				cursor.retries = retries;
 				continue;
 			}
 			const failed = await transition(task.id, 'failed', { error: clip(outcome.error, 500) });
@@ -613,11 +629,14 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		}
 
 		if (outcome.kind === 'blocked') {
-			const blocked = await transition(task.id, 'blocked', {
-				waitingOn: { kind: 'user', owner: 'user', since: Date.now() },
-				error: clip(outcome.reason, 300),
-			});
-			emitTask(blocked, 'blocked');
+			const blocked = await transition(
+				task.id,
+				'waiting',
+				{ waitingFor: { by: 'user', action: 'decide', reason: clip(outcome.reason, 200) }, error: clip(outcome.reason, 300) },
+				Date.now(),
+				{ reason: clip(outcome.reason, 300) },
+			);
+			emitTask(blocked, 'waiting');
 			return blocked;
 		}
 
@@ -642,8 +661,8 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 					parentSessionId: task.parent.sessionId,
 				},
 			);
-			const waiting = await patchTask(task.id, {
-				waitingOn: { kind: 'decision', ref: asked.batchId, owner: 'main', since: Date.now() },
+			const waiting = await transition(task.id, 'waiting', {
+				waitingFor: { by: 'main', action: 'answer', ref: asked.batchId },
 			});
 			emitTask(waiting, 'waiting');
 			return waiting;
@@ -658,14 +677,15 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		}
 		const delegate = options.delegate ?? delegateProvider;
 		const child = await delegate({ task, step: step.name, goal: outcome.goal, agent: outcome.agent });
-		const waiting = await patchTask(task.id, {
-			waitingOn: { kind: 'worker', ref: child.taskId, owner: 'worker', since: Date.now() },
+		const waiting = await transition(task.id, 'waiting', {
+			// reason 记「欠哪一步」：子任务交卷后父任务恢复收尾，得知道要重跑的是哪一步。
+			waitingFor: { by: 'worker', action: 'decide', ref: child.taskId, reason: `closing:${step.name}` },
 		});
 		emitTask(waiting, 'waiting');
 		return waiting;
 	}
 
-	const done = await transition(task.id, 'done', { waitingOn: null }, undefined, history);
+	const done = await transition(task.id, 'done', {}, undefined, history);
 	emitTask(done, 'done');
 	// 任务已经是终态了，才对这张卡做对账：先搬记忆，再（没有活任务时）finalize。
 	// 搬家可重放、不 gate；删除的前置条件是「记忆已搬完」，所以只能晚于搬家（D6）。

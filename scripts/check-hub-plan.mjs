@@ -238,6 +238,7 @@ await ok('计划更新：主脑只写 note / criteria / 判断，归属在任务
 	assert.deepEqual(develop.criteria, ['测试跑过']);
 	// 计划侧不再接受 taskId（归属只有任务侧一份）。
 	await rejectionCode(() => updatePlan(plan.id, { step: 'develop', taskId: task.id }), 'E_PLAN_TASK');
+	await hubStore.transition(task.id, 'closing', {});
 	await hubStore.transition(task.id, 'done');
 	for (const step of running.steps) {
 		// develop / merge 判 accepted 要带可核对的东西（E_PLAN_EVIDENCE）。

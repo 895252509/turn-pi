@@ -126,6 +126,7 @@ await ok('① 步骤已 done 再派活 → 报文说清要接着干怎么办（�
 		stepId: 'develop',
 	});
 	await taskStore.transition(task.id, 'running', {});
+	await taskStore.transition(task.id, 'closing', {});
 	await taskStore.transition(task.id, 'done', {});
 	// 判断 accepted + 事实全 done → 派生 done，`syncProjection` 把记录值也写成 done（闸门读的是记录值）。
 	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', reason: '这一步已经收口', note: '收口' });
@@ -208,6 +209,7 @@ await ok('⑤ 四条报文里出现的 hub_* 都是真实注册的工具名', as
 		stepId: 'develop',
 	});
 	await taskStore.transition(task.id, 'running', {});
+	await taskStore.transition(task.id, 'closing', {});
 	await taskStore.transition(task.id, 'done', {});
 	await updatePlan(plan.id, { step: 'develop', acceptance: 'accepted', reason: '收口', note: '收口' });
 	await collect(

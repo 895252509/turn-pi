@@ -12,7 +12,7 @@
  *      （含当前在飞这一轮），不是盘上已结算的那一段；前端也不许自己再乘除一遍；
  *   ③ #5 重启对账清 `turnStartedAt` 时同一次写里标 `timerAttached=false`，并在事实层
  *      留一条「丢掉一段」的原因 —— 不再「少一段却仍写已量到」；
- *   ④ #12 冻结期间耗时不再涨：前端 `elapsedMs` 与服务端 `pausedMsOf` 是同一套口径
+ *   ④ #12（P1 改口径）没有暂停计时了：`elapsedMs` = 墙钟，等待时长只不进 `activeMs`
  *      （`pausedMs + (now - pausedAt)`），冻结越久数字不变；
  *   ⑤ #20 版本号单一真相：MCP 客户端版本从 package.json 派生，源码里不再有第二处字面量。
  *
@@ -169,10 +169,15 @@ await ok('③ #5 重启丢掉在飞那一轮：标 timerAttached=false + 事实�
 	await hubStore.startTurn(task.id, T - 10 * MIN);
 	await hubStore.endTurn(task.id, T - 8 * MIN); // 已结算 2m，timerAttached=true
 	await hubStore.startTurn(task.id, T - 5 * MIN); // 在飞 5m，重启后这段算不清
-	const settledActiveMs = (await hubStore.getTask(task.id)).activeMs;
+	// 已结算 = 那 2 分钟（T-10m → T-8m）；注意 activeMsOf 把「在飞这一轮」也算进去，
+	// 所以对账**前**读到的 activeMs 是 2m + 5m（在飞段），不能用它当「已结算」的期望值。
+	const settledActiveMs = 2 * MIN;
 	await hubStore.reconcileTasks(T);
 	const after = await hubStore.getTask(task.id);
-	assert.equal(after.status, 'interrupted');
+	// P1：interrupted 不再是公开状态——公开是 waiting + 内部标记 interrupted。
+	assert.equal(after.status, 'waiting');
+	assert.equal(after.interrupted, true, 'interrupted 变成内部标记');
+	assert.equal(after.waitingFor?.action, 'resume', '等系统续跑');
 	assert.equal(after.turnStartedAt, null, '在飞那一轮要清掉（停机时间不能算成在干活）');
 	assert.equal(after.activeMs, settledActiveMs, '已结算的那段保留');
 	assert.equal(after.timerAttached, false, '丢掉一段之后不许再写「已量到」');
@@ -184,37 +189,37 @@ await ok('③ #5 重启丢掉在飞那一轮：标 timerAttached=false + 事实�
 	assert.doesNotMatch(line, /计时=已量到/);
 });
 
-/* ------------------------------ ④ #12 冻结耗时 ------------------------------ */
+/* ------------------------------ ④ #12 耗时口径（P1） ------------------------------ */
 
-await ok('④ #12 冻结期间耗时不再涨：前端 elapsedMs 与后端 pausedMsOf 同式', async () => {
-	// 先看旧口径是否还在（这两处各自算一套暂停，就是「同一概念两套算法」）。
-	const view = readFileSync(join(root, 'web/src/components/HubView.tsx'), 'utf8');
-	assert.doesNotMatch(view, /- \(task\.pausedMs \?\? 0\)/, '前端旧口径（只扣 pausedMs、不扣正在冻结的 pausedAt）必须删掉');
+await ok('④ #12（P1 改口径）没有暂停计时：elapsedMs = 墙钟，等待时长只不进 activeMs', async () => {
+	// 旧断言（冻结段不涨 / pausedMsOf 同式）随暂停计时一起删：P1 的 elapsedMs 就是墙钟，
+	// 「等待不算在跑」由 activeMs 只累计轮次接住（check-hub-active-ms 锁轮次结算）。
 	const spawnSrc = readFileSync(join(root, 'server/hub/spawn.ts'), 'utf8');
-	assert.doesNotMatch(spawnSrc, /\(task\.pausedMs \?\? 0\) \+ \(task\.pausedAt/, 'spawn 里也不许再内联一套公式');
-	assert.match(view, /from '@\/lib\/hub-time'/, '前端 elapsed 要来自共享模块');
-	// 冻结累计去 2026-12 起由 fold 从 `froze` / `thawed` / 落地三类事件现算（`task-fold.ts`），
-	// spawn 只翻译意图、不再自己累加（旧断言锁的是「spawn 调 pausedMsOf」，那条口径已经搬走）。
+	assert.doesNotMatch(spawnSrc, /pausedMs/, 'spawn 里不许再有暂停计时');
 	const foldSrc = readFileSync(join(root, 'server/hub/task-fold.ts'), 'utf8');
-	assert.match(foldSrc, /draft\.pausedMs = Math\.max/, '冻结累计要由 fold 现算（froze / thawed / 落地）');
-	assert.doesNotMatch(spawnSrc, /pausedMsOf\(/, 'spawn 里不该再自己累加冻结时长');
+	assert.doesNotMatch(foldSrc, /draft\.pausedMs/, 'fold 里不许再有冻结累计');
+	const timerSrc = readFileSync(join(root, 'server/hub/timer.ts'), 'utf8');
+	assert.doesNotMatch(timerSrc, /pausedMsOf/, 'timer 里的 pausedMsOf 已删');
+	const view = readFileSync(join(root, 'web/src/components/HubView.tsx'), 'utf8');
+	assert.doesNotMatch(view, /pausedMs/, '前端不许再有暂停计时');
+	assert.match(view, /from '@\/lib\/hub-time'/, '前端 elapsed 要来自共享模块');
 	assert.ok(webTime, '缺少 web/src/lib/hub-time.ts（前端耗时口径唯一入口）');
-	assert.ok(hubTimer?.pausedMsOf, '缺少 server/hub/timer.ts 的 pausedMsOf（暂停累计唯一入口）');
-	const frozen = {
-		createdAt: T - 3 * 60 * MIN,
-		startedAt: T - 3 * 60 * MIN,
-		endedAt: null,
-		pausedMs: 30 * MIN, // 之前冻结过 30m
-		pausedAt: T - 2 * 60 * MIN, // 这次已经冻了 2h，还没恢复
-	};
-	const nowElapsed = webTime.elapsedMs(frozen, T);
-	assert.equal(nowElapsed, 30 * MIN, '3h 墙钟 −（30m 已累计 + 2h 正在冻结）= 30m');
-	assert.equal(webTime.elapsedMs(frozen, T + 10 * MIN), nowElapsed, '继续冻结 10 分钟，耗时不许涨');
-	assert.equal(webTime.elapsedMs(frozen, T + 2 * 60 * MIN), nowElapsed, '冻结再久也不涨');
-	// 前后端同一套：服务端恢复摘要的 pausedMs 就是这个数。
-	assert.equal(webTime.pausedTotalMs(frozen, T), hubTimer.pausedMsOf(frozen, T));
-	// 恢复后 pausedAt 清空，只剩已累计的 pausedMs（与旧行为一致）。
-	assert.equal(webTime.elapsedMs({ ...frozen, pausedAt: null }, T), 3 * 60 * MIN - 30 * MIN);
+
+	// 前端 elapsedMs = 墙钟：起跑 → 现在（没结束）。
+	const wall = { createdAt: T - 3 * 60 * MIN, startedAt: T - 3 * 60 * MIN, endedAt: null };
+	assert.equal(webTime.elapsedMs(wall, T), 3 * 60 * MIN);
+	assert.equal(webTime.elapsedMs(wall, T + 10 * MIN), 3 * 60 * MIN + 10 * MIN, '等待 / 冻结都是普通墙钟的一部分');
+	assert.equal(webTime.elapsedMs({ ...wall, endedAt: T - MIN }, T), 3 * 60 * MIN - MIN, '落地后不再涨');
+
+	// 等待中的任务：elapsedMs 照涨，activeMs 只算跑过的轮次（两个口径都同源到服务端）。
+	const task = await make('等着的任务', 'running', T - 3 * 60 * MIN);
+	await hubStore.startTurn(task.id, T - 90_000);
+	await hubStore.endTurn(task.id, T - 60_000); // 结算 30s
+	await hubStore.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'send', reason: '夹具暂停' } }, T - 30_000);
+	const cur = await hubStore.getTask(task.id);
+	assert.equal(hubStore.activeMsOf(cur, T), 30_000, 'activeMs 只累计轮次，不含等待段');
+	assert.equal(hubMetrics.rowFromTask(cur, T).activeMs, 30_000, 'metrics 行同源');
+	assert.equal(webTime.elapsedMs({ createdAt: cur.createdAt, startedAt: cur.startedAt, endedAt: cur.endedAt }, T), T - (cur.startedAt ?? cur.createdAt), '前端墙钟同式');
 });
 
 /* ------------------------------ ⑤ #20 版本单一真相 ------------------------------ */

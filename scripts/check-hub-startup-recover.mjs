@@ -131,7 +131,7 @@ async function ok(name, fn) {
 	}
 }
 
-/** 造一个「被重启打断」的任务：running → 可选写 result → interrupted（旧数据 / 对账已落盘的形状）。 */
+/** 造一个「被重启打断」的任务：running → 可选写 result → session_lost（P1：落盘形状 = waiting + interrupted 标记）。 */
 async function interruptedTask(goal, { result = null, startedAgo = 60_000, parent = { sessionId: 's-parent' } } = {}) {
 	const started = Date.now() - startedAgo;
 	const task = await hubStore.createTask({
@@ -142,7 +142,7 @@ async function interruptedTask(goal, { result = null, startedAgo = 60_000, paren
 	});
 	await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` }, started);
 	if (result) await hubStore.patchTask(task.id, { result });
-	await hubStore.transition(task.id, 'interrupted', { error: 'process-restart' }, Date.now());
+	await hubStore.transition(task.id, 'session_lost', { error: 'process-restart' }, Date.now());
 	return task.id;
 }
 
@@ -164,7 +164,8 @@ async function restartLeftover(goal, { sessionId = null, result = null, startedA
  */
 async function settleLeftovers() {
 	for (const task of await hubStore.listTasks({ limit: 1000 })) {
-		if (task.status === 'interrupted' || task.status === 'running' || task.status === 'waiting') {
+		// P1：被打断 = waiting + interrupted 内部标记；一律取消清场。
+		if (task.status === 'running' || task.status === 'waiting') {
 			await hubStore.transition(task.id, 'cancelled', { error: null });
 		}
 	}
@@ -194,7 +195,8 @@ await ok('interrupted + 有 result + 新鲜 → reported（只记账）', async 
 	// 没有 report 正文的：状态不动，只列进 skipped。
 	assert.ok(out.skipped.includes(missing), '没有 result 的该列进 skipped');
 	const untouched = await hubStore.getTask(missing);
-	assert.equal(untouched.status, 'interrupted', '没交卷的任务一律不动');
+	assert.equal(untouched.status, 'waiting', '没交卷的任务一律不动');
+	assert.equal(untouched.interrupted, true, '被打断的内部标记要在');
 	assert.equal(untouched.error, 'process-restart');
 	assert.equal(untouched.staleAt ?? null, null, '没交卷的也不该被打 stale');
 	assertNoSessionFiles();
@@ -210,7 +212,8 @@ await ok('interrupted + 有 result + 超时效 → 状态不动，只打 staleAt
 		const out = await hubStore.recoverInterruptedTasks();
 		assert.ok(out.stale.includes(old), `超时效的该标 stale，实际：${JSON.stringify(out)}`);
 		const after = await hubStore.getTask(old);
-		assert.equal(after.status, 'interrupted', '超时效的连状态都不改');
+		assert.equal(after.status, 'waiting', '超时效的连情形都不改');
+		assert.equal(after.interrupted, true);
 		assert.equal(typeof after.staleAt, 'number', '要留下 staleAt 标记');
 		assert.equal(after.result.did, '旧结论', '不改报的内容');
 		assertNoSessionFiles();
@@ -221,7 +224,7 @@ await ok('interrupted + 有 result + 超时效 → 状态不动，只打 staleAt
 
 await ok('超过单次上限 → 只处理前 N 条，其余保持 interrupted', async () => {
 	// 先把前面用例留下的 interrupted 清掉（取消是终态，归一不会再碰），免得上限被它们吃掉。
-	for (const leftover of await hubStore.listTasks({ status: 'interrupted', limit: 100 })) {
+	for (const leftover of await hubStore.listTasks({ status: 'waiting', limit: 100 })) {
 		await hubStore.transition(leftover.id, 'cancelled', { error: null });
 	}
 	process.env.PI_HUB_STARTUP_RECOVER_MAX = '1';
@@ -231,7 +234,8 @@ await ok('超过单次上限 → 只处理前 N 条，其余保持 interrupted',
 		const out = await hubStore.recoverInterruptedTasks();
 		assert.deepEqual(out.reported, [first], `上限 1 时只该处理最早的一条，实际：${JSON.stringify(out)}`);
 		assert.deepEqual(out.deferred, [second], '超出上限的列进 deferred');
-		assert.equal((await hubStore.getTask(second)).status, 'interrupted', '超出上限的不处理');
+		assert.equal((await hubStore.getTask(second)).status, 'waiting', '超出上限的不处理');
+		assert.equal((await hubStore.getTask(second)).interrupted, true);
 		assertNoSessionFiles();
 	} finally {
 		delete process.env.PI_HUB_STARTUP_RECOVER_MAX;
@@ -245,7 +249,7 @@ await ok('PI_HUB_STARTUP_RECOVER=off → 什么都不做', async () => {
 		const out = await hubStore.recoverInterruptedTasks();
 		assert.equal(out.disabled, true);
 		assert.deepEqual(out.reported, [], '关掉时不该补记账');
-		assert.equal((await hubStore.getTask(task)).status, 'interrupted');
+		assert.equal((await hubStore.getTask(task)).status, 'waiting');
 		assertNoSessionFiles();
 	} finally {
 		delete process.env.PI_HUB_STARTUP_RECOVER;
@@ -303,10 +307,11 @@ await ok('① 无正文 interrupted → 重开会话 + 只注入一句 + 回 run
 	resetCalls();
 	const manual = await hubStore.createTask({ goal: '不是重启打断的', agent: 'agent-recover', parent: { sessionId: 's-parent' } });
 	await hubStore.transition(manual.id, 'running', { sessionId: `s-${manual.id}` });
-	await hubStore.transition(manual.id, 'interrupted', { error: null });
+	await hubStore.transition(manual.id, 'session_lost', { error: null });
 	const manualOut = await hubStore.autoResumeInterrupted();
 	assert.deepEqual(manualOut.interrupted, [], `末条 ref 不是 process-restart 的不该被续跑，实际：${JSON.stringify(manualOut)}`);
-	assert.equal((await hubStore.getTask(manual.id)).status, 'interrupted');
+	assert.equal((await hubStore.getTask(manual.id)).status, 'waiting');
+	assert.equal((await hubStore.getTask(manual.id)).interrupted, true);
 	assert.equal(opened.length, 0);
 });
 
@@ -335,7 +340,7 @@ await ok('② 有正文 → 仍走 reported（不回归旧行为，也不续跑�
 		const autoOut = await hubStore.autoResumeInterrupted();
 		assert.deepEqual(autoOut.interrupted, [], '有正文的（哪怕停在 interrupted）不归自动续跑管');
 		assert.deepEqual(autoOut.resumed, []);
-		assert.equal((await hubStore.getTask(stale)).status, 'interrupted', '有正文的不拉起');
+		assert.equal((await hubStore.getTask(stale)).status, 'waiting', '有正文的不拉起');
 		assert.equal(opened.length, 0);
 	} finally {
 		delete process.env.PI_HUB_STARTUP_RECOVER_STALE_MS;
@@ -353,7 +358,7 @@ await ok('③ PI_HUB_AUTO_RESUME=off → 零动作（状态保持 interrupted）
 		assert.deepEqual(out.resumed, [], '关掉时不该拉起任何任务');
 		assert.deepEqual(out.deferred, []);
 		const after = await hubStore.getTask(id);
-		assert.equal(after.status, 'interrupted', '关掉时状态完全不动');
+		assert.equal(after.status, 'waiting', '关掉时状态完全不动');
 		assert.equal(after.history.at(-1).ref, 'process-restart', '末条仍是重启打断，没被续跑改写');
 		assert.equal(opened.length, 0, '关掉时连会话都不该打开');
 		assert.equal(prompted.length, 0);
@@ -372,8 +377,9 @@ await ok('④ 槽满 → 留 interrupted + deferred，腾槽后由 pump 路径�
 	for (let index = 0; index < hubStore.HUB_LIMITS.maxLive; index += 1) {
 		const filler = await hubStore.createTask({ goal: `占槽 ${index}`, agent: 'agent-fill', parent: { sessionId: 's-fill' } });
 		await hubStore.transition(filler.id, 'running', { sessionId: `s-fill-${index}` });
+		// P1：占并发额度的是 running 与 waiting{action:'answer'}（等答案随时会被叫起来跑）。
 		await hubStore.transition(filler.id, 'waiting', {
-			waitingOn: { kind: 'decision', ref: `batch-${index}`, owner: 'main', since: Date.now() },
+			waitingFor: { by: 'main', action: 'answer', ref: `batch-${index}` },
 		});
 		fillers.push(filler.id);
 	}
@@ -382,7 +388,8 @@ await ok('④ 槽满 → 留 interrupted + deferred，腾槽后由 pump 路径�
 	assert.deepEqual(out.interrupted, [id]);
 	assert.deepEqual(out.resumed, [], '槽满时不该拉起');
 	assert.deepEqual(out.deferred, [id], `槽满的该记进 deferred，实际：${JSON.stringify(out)}`);
-	assert.equal((await hubStore.getTask(id)).status, 'interrupted', '槽满留 interrupted');
+	assert.equal((await hubStore.getTask(id)).status, 'waiting', '槽满留 waiting（等补拉）');
+	assert.equal((await hubStore.getTask(id)).interrupted, true);
 	assert.equal(opened.filter((call) => call.sessionId === `s-${id}`).length, 0, '槽满时不碰会话');
 
 	// 腾槽：pump 路径（任务收尾 / 取消腾出额度）里的补拉要真的把它拉起来。
@@ -521,10 +528,11 @@ await ok('⑩ 重启残留 running + 会话能重开 → 只记 resumed，不写
 	assert.equal(resumed[0].reason, 'process-restart', 'reason 要说清是进程重启');
 	assert.equal(resumed[0].ref, 'auto-resume');
 
-	// `debt.since` = 第一次起跑的时刻：续跑不重开账。
+	// P1：debt 账本已删——续跑成功后不挂任何等待语义（旧 debt.since「不重开账」的性质由
+	// 「waitingFor 清空」接住：没有账本就没有重开一说）。
 	const after = await hubStore.getTask(id);
 	assert.equal(after.status, 'running');
-	assert.equal(after.debt.since, after.startedAt, 'since 仍是第一次起跑时刻，不是重启时刻');
+	assert.equal(after.waitingFor, null, '续跑成功就不该还挂着等待');
 	assert.ok(Math.abs(after.startedAt - started) < 5_000, '确实是用旧现场造的');
 
 	// 第三步对账：本轮已续跑的不能又被判成丢了。
@@ -576,10 +584,12 @@ await ok('⑪ 重启残留 running + 会话打不开 → session_lost + 明确�
 	assert.match(String(lost[0].reason), /自动续跑失败|会话/, `事件要写清为什么接不回来，实际：${lost[0].reason}`);
 
 	const after = await hubStore.getTask(id);
-	assert.equal(after.status, 'interrupted', '接不回来就要落到明确欠账，不能继续假装在跑');
-	assert.equal(after.debt.owedBy, 'system', '归系统（续跑 / 补记账）');
-	assert.deepEqual(after.debt.actions, ['resume'], '动作要写清：resume');
-	assert.equal(after.debt.since, lost[0].at, 'since 就是这条 session_lost 的开账时刻');
+	assert.equal(after.status, 'waiting', '接不回来就要落到明确欠账，不能继续假装在跑');
+	assert.equal(after.interrupted, true);
+	// P1：欠账不再是 debt 账本，而是 waitingFor{by:'system',action:'resume'}。
+	assert.equal(after.waitingFor.by, 'system', '归系统（续跑 / 补记账）');
+	assert.equal(after.waitingFor.action, 'resume', '动作要写清：resume');
+	assert.equal(after.waitingFor.since, lost[0].at, 'since 就是这条 session_lost 的开账时刻');
 
 	// 第三步对账幂等：已经记过丢失的不再写第二条。
 	const reconciled = await hubStore.reconcileTasks(undefined, { except: autoOut.resumed });
@@ -595,8 +605,9 @@ await ok('⑫ 槽满的残留 → 先落 session_lost，腾槽后补拉成 resum
 		const filler = await hubStore.createTask({ goal: `占槽 ${index}`, agent: 'agent-fill', parent: { sessionId: 's-fill' } });
 		await hubStore.transition(filler.id, 'running', { sessionId: `s-fill-${index}` });
 		// 同上：用 waiting 占槽，别把「本进程里真在跑的」当成重启残留。
+		// P1：占并发额度的是 running 与 waiting{action:'answer'}（等答案随时会被叫起来跑）。
 		await hubStore.transition(filler.id, 'waiting', {
-			waitingOn: { kind: 'decision', ref: `batch-${index}`, owner: 'main', since: Date.now() },
+			waitingFor: { by: 'main', action: 'answer', ref: `batch-${index}` },
 		});
 		fillers.push(filler.id);
 	}
@@ -610,9 +621,10 @@ await ok('⑫ 槽满的残留 → 先落 session_lost，腾槽后补拉成 resum
 	const reconciled = await hubStore.reconcileTasks(undefined, { except: autoOut.resumed });
 	assert.ok(reconciled.interrupted.includes(id), `槽满的该被对账记丢失，实际 ${JSON.stringify(reconciled)}`);
 	const waiting = await hubStore.getTask(id);
-	assert.equal(waiting.status, 'interrupted');
-	assert.equal(waiting.debt.owedBy, 'system');
-	assert.deepEqual(waiting.debt.actions, ['resume']);
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.interrupted, true);
+	assert.equal(waiting.waitingFor.by, 'system');
+	assert.equal(waiting.waitingFor.action, 'resume');
 
 	for (const filler of fillers) await hubStore.transition(filler, 'cancelled', { error: null });
 	const pumped = await hubStore.retryDeferredResumes();
@@ -633,8 +645,8 @@ await ok('⑬ 残留 running + 已交卷 + 超时效 → 不续跑，记 session
 		assert.equal(events.filter((event) => event.kind === 'resumed').length, 0, '过期的不能再拉起来');
 		assert.equal(events.filter((event) => event.kind === 'session_lost').length, 1, '过期不补记账，但也不能假装还在跑');
 		const after = await hubStore.getTask(id);
-		assert.equal(after.status, 'interrupted');
-		assert.equal(after.debt.owedBy, 'system');
+		assert.equal(after.status, 'waiting');
+		assert.equal(after.waitingFor.by, 'system');
 		assert.equal(typeof after.staleAt, 'number');
 		assert.equal(opened.length, 0, '归一绝不唤醒会话');
 	} finally {

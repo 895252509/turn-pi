@@ -26,7 +26,7 @@
  *  11. `hub_cancel` 的回执文案带上「级联取消 N 个任务（M 个计划）」；
  *  12. K11 ①：A 派 B、A 进 `done`（会话结束）→ 主脑能取消孤儿 B，且 B 的子计划仍按既有级联语义取消；
  *  13. K11 ②：对照组 —— 父任务还在 `running` / `reported` 时，主脑取消 B 仍是 `E_FORBIDDEN`（不顺带放宽）；
- *  14. K11 ③：真实形态 —— B 是 `paused`、父已终态 → 能 cancel，`pausedMs` 按 K9 口径结算；
+ *  14. K11 ③：真实形态 —— B 是等待中（旧 paused）、父已终态 → 能 cancel 收尸（P1 已无 pausedMs）；
  *  15. K11 ④：`parent.taskId === null`（顶层会话直派）不算孤儿；
  *  16. K11 ⑤：父任务已不存在也算孤儿；`hub_status` 单任务多渲染一行孤儿提示（只展示，不改状态）。
  *  17. K11 ⑥：父任务 `interrupted`（进程重启打断）也算孤儿、能收尸；`exhausted` 有意不算（能加时回 running）。
@@ -197,11 +197,18 @@ async function makeTask({
 	await hubStore.transition(created.id, 'running', sessionId ? { sessionId } : {});
 	if (status === 'running') return hubStore.getTask(created.id);
 	if (status === 'paused') {
-		await hubStore.transition(created.id, 'paused', { pausedAt: Date.now() });
+		// P1：paused 折叠成 waiting{by:'main',action:'send'}（暂停即转等待，没有冻结时间戳）。
+		await hubStore.transition(created.id, 'waiting', { waitingFor: { by: 'main', action: 'send', reason: '暂停' } });
 		return hubStore.getTask(created.id);
 	}
 	if (status === 'done') {
+		await hubStore.transition(created.id, 'closing', {});
 		await hubStore.transition(created.id, 'done');
+		return hubStore.getTask(created.id);
+	}
+	if (status === 'interrupted') {
+		// P1：interrupted 是内部标记：事件层写 session_lost → waiting + interrupted=true。
+		await hubStore.transition(created.id, 'session_lost', { error: 'process-restart' });
 		return hubStore.getTask(created.id);
 	}
 	if (status === 'reported') {
@@ -315,9 +322,11 @@ await ok('根任务 + 子计划：只取消非终态任务，done / reported 不
 	assert.equal(cancelled.cascade.tasks, 3, `级联取消任务数，实际 ${JSON.stringify(cancelled.cascade)}`);
 	assert.ok(cancelled.cascade.skipped >= 2, `skipped 至少含 done + reported，实际 ${cancelled.cascade.skipped}`);
 	// 有会话的任务被 abort（取消不是暂停），并解锁空闲回收。
+	// P1：旧 paused 现在是 waiting——级联只对 running abort，waiting 只解锁（没在跑的轮）。
 	assert.equal(chats.get('s-c1').aborts, 1);
-	assert.equal(chats.get('s-c3').aborts, 1);
+	assert.equal(chats.get('s-c3').aborts, 0, 'waiting 没有在跑的轮：abort 是空动作');
 	assert.equal(chats.get('s-c1').locked, false);
+	assert.equal(chats.get('s-c3').locked, false, 'waiting 的会话也要解锁');
 });
 
 await ok('被级联任务的历史：by=system、ref=cascade:<根任务>、状态 cancelled', async () => {
@@ -555,6 +564,7 @@ await ok('K11 ①A 派 B、A 进 done（会话也结束）→ 主脑能取消 B�
 	writePlan({ id: PB, parentPlanId: 'p-cascade-root', createdByTaskId: childB.id, taskIds: [grandChildB.id] });
 	await reloadPlans();
 	// A 收尾：父任务进终态，它的会话也跟着结束 —— B 从这一刻起是孤儿。
+	await hubStore.transition(parentA.id, 'closing', {});
 	await hubStore.transition(parentA.id, 'done');
 
 	// 只放开 cancel，**不放开发话**：sendToTask 的守卫一个字不动。
@@ -599,7 +609,7 @@ await ok('K11 ②对照组：父任务还没结束（running / reported）→ �
 	assert.equal((await hubStore.getTask(childB2.id)).status, 'running');
 });
 
-await ok('K11 ③真实形态：B 是 paused、父已终态 → 能取消，pausedMs 按 K9 口径结算', async () => {
+await ok('K11 ③真实形态：B 是等待中（旧 paused）、父已终态 → 能收尸', async () => {
 	const parentA3 = await makeTask({ goal: 'A3（冻结期间已 done）', workspaceId: 'ws-1', sessionId: 's-parent-a3' });
 	const childB3 = await makeTask({
 		goal: 'B3（冻结中的孙任务）',
@@ -609,28 +619,22 @@ await ok('K11 ③真实形态：B 是 paused、父已终态 → 能取消，paus
 		status: 'paused',
 		sessionId: 's-child-b3',
 	});
-	// 冻结段从 3 秒前开始；startedAt 更早，K9 的口径才验得出来（否则 elapsedMs 会被扣穿）。
-	const pausedAt = Date.now() - 3_000;
-	await hubStore.patchTask(childB3.id, { startedAt: pausedAt - 60_000, activeMs: 60_000 });
-	// 冻结段从 3 秒前开始：解冻再在 3 秒前重新冻结（冻结起点 = `froze` 事件时间，不是可 patch 的字段）。
-	await hubStore.transition(childB3.id, 'running', {}, pausedAt - 1);
-	await hubStore.transition(childB3.id, 'paused', {}, pausedAt);
+	await hubStore.patchTask(childB3.id, { startedAt: Date.now() - 60_000, activeMs: 60_000 });
+	await hubStore.transition(parentA3.id, 'closing', {});
 	await hubStore.transition(parentA3.id, 'done');
 
 	const cancelled = await hubSpawn.cancelTask(childB3.id, caller);
-	assert.equal(cancelled.status, 'cancelled', '现场形态（t-mwyt6gmc-3c2a 这类冻结孤儿）要能收尸');
-	assert.equal(cancelled.pausedAt, null, '离开 paused 要清 pausedAt');
-	assert.ok(Math.abs(cancelled.pausedMs - (cancelled.endedAt - pausedAt)) <= 5, `pausedMs 要正好是冻结段，实际 ${cancelled.pausedMs}`);
-	assert.ok(cancelled.pausedMs >= 2_900, `冻结段要补上，实际 ${cancelled.pausedMs}`);
-	// metrics 同一口径：elapsedMs = endedAt − startedAt − pausedMs，两段相加等于墙钟。
+	assert.equal(cancelled.status, 'cancelled', '现场形态（t-mwyt6gmc-3c2a 这类等待孤儿）要能收尸');
+	// P1：pausedMs / pausedAt 已随暂停计时模型删除——收尸只看终态与 activeMs 的既有口径。
+	assert.equal('pausedMs' in cancelled, false, '取消结算不再有 pausedMs');
 	const rows = readFileSync(join(process.env.PI_HUB_DIR, 'metrics.jsonl'), 'utf8')
 		.split('\n')
 		.filter((line) => line.trim())
 		.map((line) => JSON.parse(line));
 	const row = rows.filter((entry) => entry.taskId === childB3.id).at(-1);
 	assert.ok(row, `metrics 里要有 ${childB3.id} 的行`);
-	assert.equal(row.pausedMs, cancelled.pausedMs);
-	assert.equal(row.elapsedMs + row.pausedMs, cancelled.endedAt - cancelled.startedAt);
+	assert.equal(row.status, 'cancelled');
+	assert.equal('pausedMs' in row, false, 'metrics 行不再带 pausedMs');
 });
 
 await ok('K11 ④parent.taskId === null（顶层会话直派）不算孤儿，守卫行为不变', async () => {
@@ -697,27 +701,30 @@ await ok('K11 ⑥父任务被进程重启打断（interrupted）→ 仍算孤儿
 		workspaceId: 'ws-1',
 		sessionId: 's-child-crashed',
 	});
-	await hubStore.transition(crashed.id, 'interrupted');
-	assert.equal((await hubStore.getTask(crashed.id)).status, 'interrupted');
-	assert.equal(hubStore.isTerminal('interrupted'), false, 'interrupted 不在 isTerminal 里，判据不能只认它');
-	assert.equal((await hubSpawn.orphanOf(childOfCrashed, caller))?.parentStatus, 'interrupted', 'interrupted 的父任务「不会再被推进」= 孤儿');
+	await hubStore.transition(crashed.id, 'session_lost', { error: 'process-restart' });
+	const crashedView = await hubStore.getTask(crashed.id);
+	assert.equal(crashedView.status, 'waiting');
+	assert.equal(crashedView.interrupted, true, 'interrupted 是内部标记，不再是公开情形');
+	assert.equal(hubStore.isTerminal('waiting'), false, 'waiting 不在 isTerminal 里，判据不能只认终态');
+	assert.equal((await hubSpawn.orphanOf(childOfCrashed, caller))?.parentStatus, 'waiting', '被打断（waiting+interrupted）的父任务「不会再被推进」= 孤儿');
 	assert.equal((await hubSpawn.cancelTask(childOfCrashed.id, caller)).status, 'cancelled');
 
-	// exhausted 有意**不算**孤儿：hub_budget 还能把它加时推回 running，责任链没断。
-	const budget = await makeTask({ goal: 'A（等用户定预算）', workspaceId: 'ws-1', sessionId: 's-parent-budget' });
+	// 等人决定的父任务**不算**孤儿：责任链没断（旧模型里 exhausted 靠 hub_budget 加时，P1 已删；
+	// 同款语义现在是 waiting{action:'decide'}——人在看着，主脑不该替人收尸）。
+	const budget = await makeTask({ goal: 'A（等人决定）', workspaceId: 'ws-1', sessionId: 's-parent-budget' });
 	const childOfBudget = await makeTask({
-		goal: 'B（父任务只是等预算）',
+		goal: 'B（父任务只是等人决定）',
 		parentSessionId: 's-parent-budget',
 		parentTaskId: budget.id,
 		workspaceId: 'ws-1',
 		sessionId: 's-child-budget',
 	});
-	await hubStore.transition(budget.id, 'exhausted');
-	assert.equal(await hubSpawn.orphanOf(childOfBudget, caller), null, 'exhausted 不算孤儿（能加时回 running）');
+	await hubStore.transition(budget.id, 'waiting', { waitingFor: { by: 'user', action: 'decide', reason: '等加时决定' } });
+	assert.equal(await hubSpawn.orphanOf(childOfBudget, caller), null, 'waiting(decide) 不算孤儿（责任链没断）');
 	await assert.rejects(
 		() => hubSpawn.cancelTask(childOfBudget.id, caller),
 		(error) => error?.code === 'E_FORBIDDEN',
-		'父任务只是等预算，不归主脑取消',
+		'父任务只是等人决定，不归主脑取消',
 	);
 	assert.equal((await hubStore.getTask(childOfBudget.id)).status, 'running');
 });
@@ -751,7 +758,7 @@ await ok('K11 ⑦第三种形态：parent.taskId === null + agent=main + 别的�
 	assert.ok(rendered.includes('孤儿：派活会话 01a21c5e'), `要提示派活会话：${rendered}`);
 	assert.ok(!rendered.includes('父任务'), `这个形态没有父任务，文案不能写成父任务：${rendered}`);
 	assert.match(rendered, /hub_cancel/);
-	assert.equal((await hubStore.getTask(orphan.id)).status, 'paused', '提示只是展示，不改状态');
+	assert.equal((await hubStore.getTask(orphan.id)).status, 'waiting', '提示只是展示，不改状态');
 
 	// 只放开 cancel：sendToTask 仍只认派活会话。
 	await assert.rejects(
@@ -804,11 +811,14 @@ await ok('K11 ⑨PARENT_STOPPED 四种状态逐一锁定：done / failed / cance
 			workspaceId: 'ws-1',
 			sessionId: `s-c-${status}`,
 		});
-		await hubStore.transition(parent.id, status);
-		assert.equal((await hubStore.getTask(parent.id)).status, status);
+		// P1：done 先 closing；interrupted 走 session_lost（公开落点是 waiting）。
+		if (status === 'done') await hubStore.transition(parent.id, 'closing', {});
+		await hubStore.transition(parent.id, status === 'interrupted' ? 'session_lost' : status, { error: 'process-restart' });
+		const expected = status === 'interrupted' ? 'waiting' : status;
+		assert.equal((await hubStore.getTask(parent.id)).status, expected);
 		assert.equal(
 			(await hubSpawn.orphanOf(child, caller))?.parentStatus,
-			status,
+			expected,
 			`父任务 ${status} 属于 PARENT_STOPPED`,
 		);
 	}

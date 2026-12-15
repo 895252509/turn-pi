@@ -1,9 +1,9 @@
 /**
  * 计时口径的唯一入口：`activeMs`、冻结累计、四态。
  *
- * 为什么单独一个文件：同一件事今天有四个消费面——展示（`decisions-flow.ts` 的
+ * 为什么单独一个文件：同一件事今天有多个消费面——展示（`decisions-flow.ts` 的
  * `hub_status` 文字、`task-view.ts` 的 `/api/hub` 视图、`plan-tree.ts` 的计划进度）、
- * 预算判定（`budget.ts` / `spawn.ts`）、效率统计（`metrics.ts`）、前端（`HubView`）。
+ * 效率统计（`metrics.ts`）、前端（`HubView`）。
  * 每处各写一遍公式，就会出现「同一单两个数字」（清单 #3）和「冻结期间耗时继续涨」（#12）。
  * 放这里还有一个硬约束：`task-store.ts` 与 `metrics.ts` 在运行期互相引用，
  * 只有不 import 任何运行期模块的纯函数才能被两边同时使用。
@@ -14,26 +14,11 @@ import type { Task } from './task-store.ts';
 /** `activeMsOf` 需要的最小事实；`decisions-flow` / `task-view` 直接传整条 Task 也行。 */
 export type ActiveMsFacts = Pick<Task, 'activeMs' | 'turnStartedAt'>;
 
-/** `pausedMsOf` 需要的最小事实。 */
-export type PausedMsFacts = Pick<Task, 'pausedMs' | 'pausedAt'>;
-
 /** 当前累计 active 时间：已结算 + 这一轮正在跑的部分（预算判定与展示**同一口径**）。 */
 export function activeMsOf(task: ActiveMsFacts, now = Date.now()): number {
 	const base = Math.max(0, Number(task.activeMs) || 0);
 	const inFlight = task.turnStartedAt ? Math.max(0, now - task.turnStartedAt) : 0;
 	return base + inFlight;
-}
-
-/**
- * 累计冻结毫秒：已恢复的 `pausedMs` + 正在冻结的那一段（`now - pausedAt`）。
- *
- * 服务端恢复摘要（`spawn.ts`）与前端 `elapsed()` 都用它：`pausedAt` 只在恢复时并进
- * `pausedMs`，只扣 `pausedMs` 会让冻结期间「耗时」继续涨（清单 #12）。
- */
-export function pausedMsOf(task: PausedMsFacts, now = Date.now()): number {
-	const settled = Math.max(0, Number(task.pausedMs) || 0);
-	const frozen = task.pausedAt != null ? Math.max(0, now - task.pausedAt) : 0;
-	return settled + frozen;
 }
 
 /**

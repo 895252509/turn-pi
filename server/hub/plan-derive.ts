@@ -14,19 +14,35 @@
  */
 import type { PlanStepAcceptanceState, PlanStepStatus } from './plan-fold.ts';
 
-/** 任务 id → 任务状态。找不到的 id 记 `missing`（调用方自己决定怎么展示）。 */
+/** 任务 id → 派生状态 token（公开 7 状态 + `stopped` / `missing`）。找不到的 id 记 `missing`。 */
 export type TaskStatusLookup = Map<string, string>;
 
-/** in-flight：还在跑 / 在排队 / 在收尾。 */
-const RUNNING = new Set(['queued', 'running', 'waiting', 'closing']);
-/** 停住了：等决策 / 等加时 / 被重启打断 / 被暂停冻结。都算 blocked，不是 done。 */
-const STOPPED = new Set(['blocked', 'exhausted', 'interrupted', 'paused']);
+/**
+ * 任务 → 派生 token（P1 的 7 状态模型）：`waiting` 按 `waitingFor` 细分——
+ * 等答案（answer）算 in-flight（`waiting`），其余等待（send/decide/fix/resume…）算 `stopped`。
+ * 公开状态里没有 paused/blocked/exhausted/interrupted，旧 token 不再产生。
+ */
+export function deriveTaskState(task: {
+	status: string;
+	waitingFor?: { action?: string } | null;
+}): string {
+	if (task.status === 'waiting') return task.waitingFor?.action === 'answer' ? 'waiting' : 'stopped';
+	return task.status;
+}
+
+/** in-flight：还在跑 / 在排队 / 在等答案（收尾中的任务公开状态也是 running）。 */
+const RUNNING = new Set(['queued', 'running', 'waiting']);
+/**
+ * 停住了：`taskStatusMap` 把「等待但不是等答案」的任务映射成 `stopped`
+ * （旧 paused/blocked/exhausted/interrupted 在新模型里都是 waiting + waitingFor 的细分）。
+ */
+const STOPPED = new Set(['stopped']);
 /**
  * 「停住」的唯一口径（派生 `blocked` 的来源）。
  *
  * 导出的理由：读侧提示（`hub-tools.ts` 的 `hub_plan read`）要在**派生不是 blocked** 的步里
- * 也认出停住的任务（清单 #6：同一步里既有 running 又有 exhausted / interrupted 时，
- * `deriveStepStatus` 先判 running，提示就一条都出不来）。两处各写一份 Set 迟早对不上。
+ * 也认出停住的任务（清单 #6：同一步里既有 running 又有等待停住的任务时，
+ * `deriveStepStatus` 先判 running，提示就一条都出不来）。两处各写一份判定迟早对不上。
  */
 export function isStoppedStatus(status: string): boolean {
 	return STOPPED.has(status);
@@ -34,9 +50,9 @@ export function isStoppedStatus(status: string): boolean {
 /** 终态且没做成。 */
 const FAILED = new Set(['cancelled', 'failed']);
 
-export function taskStatusMap(tasks: Iterable<{ id: string; status: string }>): TaskStatusLookup {
+export function taskStatusMap(tasks: Iterable<{ id: string; status: string; waitingFor?: { action?: string } | null }>): TaskStatusLookup {
 	const map = new Map<string, string>();
-	for (const task of tasks) map.set(task.id, task.status);
+	for (const task of tasks) map.set(task.id, deriveTaskState(task));
 	return map;
 }
 

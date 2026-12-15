@@ -17,7 +17,7 @@
  *
  * 判定规则写死在这里，`hub_plan read`、`/api/hub`、tree、对账共用同一套，别在别处再写一份。
  */
-import { derivePlanStatus, deriveStepStatus, planNeedsClose, stepTaskIds, taskSideIndex } from './plan-derive.ts';
+import { derivePlanStatus, deriveStepStatus, planNeedsClose, stepTaskIds, taskSideIndex, taskStatusMap } from './plan-derive.ts';
 import type { TaskStatusLookup } from './plan-derive.ts';
 import { stepProgress } from './plan-progress.ts';
 import type { StepPhase, StepProgress } from './plan-progress.ts';
@@ -546,8 +546,9 @@ export function foldPlan(input: FoldInput): PlanView {
 	const { structure, judgments, tasks } = input;
 	const byId = new Map<string, PlanTaskFact>();
 	for (const task of tasks) byId.set(task.id, task);
-	const statuses: TaskStatusLookup = new Map();
-	for (const task of tasks) statuses.set(task.id, task.status);
+	// P1：派生 token 必须过 `deriveTaskState`——waiting 按 waitingFor 细分（answer=in-flight、
+	// 其余=stopped），直接把公开 status 塞进去会让「等人决定的任务」被 RUNNING 集当成在跑。
+	const statuses: TaskStatusLookup = taskStatusMap(tasks);
 	// 任务侧扫描：只收任务自己记着归属的（planId + 本计划里存在的 stepId）。
 	const index = taskSideIndex(structure, tasks);
 

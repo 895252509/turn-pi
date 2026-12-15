@@ -220,8 +220,10 @@ await ok('④ 委派继承父任务的 planId / stepId（不新建计划，也�
 			},
 		],
 	});
-	assert.equal(driver.waitingOn?.kind, 'worker', JSON.stringify(driver.waitingOn));
-	const child = await taskStore.getTask(driver.waitingOn.ref);
+	// P1：等子任务 = waitingFor{by:'worker',action:'decide',ref:子任务}（旧 waitingOn 已删）。
+	assert.equal(driver.waitingFor?.by, 'worker', JSON.stringify(driver.waitingFor));
+	assert.equal(driver.waitingFor?.action, 'decide');
+	const child = await taskStore.getTask(driver.waitingFor.ref);
 	assert.ok(child, '要真派出子任务');
 	assert.equal(child.planId, plan.id, '子任务继承父任务的 planId');
 	assert.equal(child.stepId, 'develop', '子任务继承父任务的 stepId');
@@ -296,7 +298,9 @@ await ok('⑥ server/** 里不再有 adhoc：退役写法彻底删除（旧计�
 	}
 });
 
-await ok('⑦ 同卡已有 running 再派同卡 → E_LIMIT_AGENT-BUSY，报文给三条出路', async () => {
+await ok('⑦ 同卡已有 running 再派同卡：P1 删了卡忙路径（E_LIMIT_AGENT-BUSY 不存在了）', async () => {
+	// 规格（§B#1）：删 PER_CARD_CAP / E_LIMIT_AGENT-BUSY——同卡第二单不再被拦，
+	// 只剩全局 maxLive / 每会话 maxChildren 两道闸。各自开一棵树，互不干扰。
 	state.git = true;
 	state.kind = 'git';
 	const first = await hubSpawn.spawnTask(
@@ -305,22 +309,15 @@ await ok('⑦ 同卡已有 running 再派同卡 → E_LIMIT_AGENT-BUSY，报文�
 		caller,
 	);
 	assert.equal(first.status, 'running');
-	const error = await rejectionCode(
-		() =>
-			hubSpawn.spawnTask(
-				{ direct: true },
-				{ goal: '同卡再来一个', agent: 'agent-dev', delivery: 'git', stage: 'develop' },
-				caller,
-			),
-		'E_LIMIT_AGENT-BUSY',
+	const second = await hubSpawn.spawnTask(
+		{ direct: true },
+		{ goal: '同卡再来一个', agent: 'agent-dev', delivery: 'git', stage: 'develop' },
+		caller,
 	);
-	for (const keyword of ['fork', 'queue:true', 'hub_roster']) {
-		assert.ok(error.message.includes(keyword), `报文缺「${keyword}」：${error.message}`);
-	}
-	assert.match(error.message, /单卡恒 1/, error.message);
-	// 卡的 maxActive=2 也不放宽：上限在代码里，不在 CARD.md 里。
-	assert.equal(cards['agent-dev'].maxActive, 2, '夹具故意把 maxActive 写成 2');
+	assert.equal(second.status, 'running', '卡忙不再是拦截理由');
+	assert.notEqual(second.taskId, first.taskId);
 	await cleanup(first.taskId);
+	await cleanup(second.taskId);
 	state.git = false;
 	state.kind = 'dir';
 });
@@ -342,30 +339,31 @@ await ok('⑧ 不同卡并行仍然允许（闸门不是「全局 1」）', asyn
 	await cleanup(b.taskId);
 });
 
-await ok('⑨ queue:true 是卡忙的显式出路：排队 → 卡空后自动起', async () => {
-	const first = await hubSpawn.spawnTask(
+await ok('⑨ queue 参数已删（P1）：hub_spawn 参数表里不再声明，卡忙排队路径没有了', async () => {
+	// 规格（§B#1）：删 queue（卡忙路径删除；workspace 串行自动排队）。
+	// 排队这件事只剩一条路：同工作区共享写任务的串行队列（⑩ 锁住），不再有显式开关。
+	const spawnTool = (await import(join(root, 'server/hub-tools.ts'))).createHubTools({
+		sessionId: 'web-main',
+		cardKind: 'orchestrator',
+		agentId: 'main',
+	}).find((tool) => tool.name === 'hub_spawn');
+	assert.ok(spawnTool, '找不到 hub_spawn');
+	assert.equal(spawnTool.parameters.properties.queue, undefined, 'queue 参数应已删除');
+	assert.equal(spawnTool.parameters.properties.budget, undefined, 'budget 参数应已删除');
+	// 传了也不报错（SDK 按 schema 丢字段），行为上就是普通派活。
+	const plain = await hubSpawn.spawnTask(
 		{ direct: true },
-		{ goal: '先占住卡', agent: 'agent-dev', delivery: 'shared' },
+		{ goal: '普通派活', agent: 'agent-dev', delivery: 'shared' },
 		{ sessionId: 'web-main', taskId: null, workspaceId: 'ws-q' },
 	);
-	const queued = await hubSpawn.spawnTask(
-		{ direct: true },
-		{ goal: '卡忙就排队', agent: 'agent-dev', delivery: 'shared', queue: true },
-		{ sessionId: 'web-main', taskId: null, workspaceId: 'ws-q2' },
-	);
-	assert.equal(queued.queued, true, 'queue:true 要排队而不是报错');
-	assert.equal((await taskStore.getTask(queued.taskId)).status, 'queued');
-	assert.equal((await taskStore.getTask(queued.taskId)).isolation.blockedBy, first.taskId, '排队要说清在等谁');
-	await cleanup(first.taskId);
-	await new Promise((resolve) => setTimeout(resolve, 30));
-	const promoted = await taskStore.getTask(queued.taskId);
-	assert.equal(promoted.status, 'running', '卡空出来后排队任务要自动起');
-	await cleanup(queued.taskId);
+	assert.equal(plain.queued ?? false, false, '普通派活不排队');
+	await cleanup(plain.taskId);
 });
 
-await ok('⑩ 串行 pump 不把「卡忙的排队任务」提上来（单卡恒 1 不被队列绕过）', async () => {
+await ok('⑩ 工作区串行队列：写锁排队 → 前一个收尾后自动提上来（卡忙那半已删）', async () => {
+	// P1：「C 占住 B 的卡 → B 留在队列」那半随 PER_CARD_CAP 一起删了；
+	// 剩下的口径：同一工作区的共享写任务串行，前一个结束（终态）→ pump 把队首提上来。
 	const workspace = 'ws-serial-card';
-	// A 占着这张卡的写槽（同卡），B 排在工作区锁后面：B 的卡那时是空的 → 进队列。
 	const a = await hubSpawn.spawnTask(
 		{ direct: true },
 		{ goal: 'A 占写槽', agent: 'agent-dev', delivery: 'shared' },
@@ -377,25 +375,15 @@ await ok('⑩ 串行 pump 不把「卡忙的排队任务」提上来（单卡恒
 		{ sessionId: 'web-main', taskId: null, workspaceId: workspace },
 	);
 	assert.equal(b.queued, true, 'B 该因为工作区写锁排队');
-	// C 把 B 那张卡占住（另一个工作区）→ 现在 B 「卡忙 + 排队」同时成立。
-	const c = await hubSpawn.spawnTask(
-		{ direct: true },
-		{ goal: 'C 占住 B 的卡', agent: 'agent-dev2', delivery: 'shared' },
-		{ sessionId: 'web-main', taskId: null, workspaceId: 'ws-other' },
-	);
-	assert.equal(c.status, 'running');
-	// A 收尾 → 工作区写槽空出来 → pump 想提 B，但 B 的卡被 C 占着：必须留在队列、不能报错、不能起。
+	assert.equal((await taskStore.getTask(b.taskId)).isolation.blockedBy, a.taskId, '排队要说清在等谁');
+	// A 交卷（不再在跑）→ 工作区写槽空出来（holdsSerialSlot 只认 running）→ pump 提 B。
 	await hubSpawn.reportTask(
 		{ outcome: 'done', did: 'A 完', how: 'x', pitfalls: [], tools: [] },
 		{ sessionId: a.sessionId, taskId: a.taskId },
 	);
-	await new Promise((resolve) => setTimeout(resolve, 30));
-	assert.equal((await taskStore.getTask(b.taskId)).status, 'queued', '卡忙的排队任务不能提上来');
-	// C 结束（卡空出来）→ 再 pump（生产里由心跳兜）→ B 才起。
-	await cleanup(c.taskId);
 	await hubSpawn.pumpSerialWorkspace(workspace);
 	await new Promise((resolve) => setTimeout(resolve, 30));
-	assert.equal((await taskStore.getTask(b.taskId)).status, 'running', '卡空出来后队列要接上');
+	assert.equal((await taskStore.getTask(b.taskId)).status, 'running', '写槽空出来后队列要接上');
 	await cleanup(b.taskId);
 });
 

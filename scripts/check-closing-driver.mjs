@@ -9,10 +9,10 @@
  *
  *   done            → 继续下一步，交接数据能传给下一步
  *   failed          → 可重试就重试，超过次数落 failed；不可重试立刻失败
- *   needs-decision  → 挂 waitingOn + 建卡；答案回来重跑**同一步**
- *   needs-worker    → 委托出去并挂 waitingOn: worker
+ *   needs-decision  → 转 waiting（waitingFor{action:'answer'}）+ 建卡；答案回来重跑**同一步**
+ *   needs-worker    → 委托出去并挂 waitingFor{by:'worker'}
  *
- * 另外锁重启：游标停在中间时从那里续跑，不重复执行已完成的步骤。
+ * 另外锁重启：P1 起收尾游标不落盘（closing 是布尔标记），重启后从头重跑（步骤必须幂等）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -96,7 +96,8 @@ await ok('按顺序跑，setData 能传给下一步', async () => {
 	const done = await hubClosing.runClosing(task.id, { steps });
 	assert.equal(done.status, 'done');
 	assert.deepEqual(order, ['a', 'b:from-a']);
-	assert.deepEqual(done.closing.data, { note: 'from-a', done: true });
+	// P1：收尾游标（步骤 / 交接数据 / 重试计数）不再落盘——`closing` 只是布尔标记，
+	// data 是单次调用内的内存量。传参能力靠 order 锁住，不再从任务上读 closing.data。
 });
 
 await ok('可重试的失败：重试后成功，游标回到 0', async () => {
@@ -112,7 +113,7 @@ await ok('可重试的失败：重试后成功，游标回到 0', async () => {
 	const done = await hubClosing.runClosing(task.id, { steps });
 	assert.equal(calls, 3);
 	assert.equal(done.status, 'done');
-	assert.equal(done.closing.retries, 0, '推进下一步时重试计数清零');
+	// P1：重试计数是 runClosing 内的局部游标（不落盘）：清零语义由「最终 done」体现。
 });
 
 await ok('不可重试的失败：立刻落 failed', async () => {
@@ -164,16 +165,18 @@ await ok('needs-decision：挂 waitingOn + 建卡，答完重跑同一步', asyn
 	hubClosing.setClosingSteps(() => steps);
 	try {
 		const waiting = await hubClosing.runClosing(task.id);
-	assert.equal(waiting.status, 'closing');
-	assert.equal(waiting.waitingOn?.kind, 'decision');
-	const requests = await hubDecisions.batchRequests(waiting.waitingOn.ref);
+	// P1：等决策 = 公开 waiting + waitingFor{by:'main',action:'answer',ref:批次}（不再是 closing 情形 + waitingOn）。
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.waitingFor?.action, 'answer');
+	assert.equal(waiting.waitingFor?.by, 'main');
+	const requests = await hubDecisions.batchRequests(waiting.waitingFor.ref);
 	assert.equal(requests.length, 1);
 	assert.equal(requests[0].to, 'parent');
 
 		await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['ours'] }, { sessionId: 'web-parent', kind: 'agent' });
 		assert.equal(calls, 2, '答案回来要重跑同一步');
 		assert.equal((await hubStore.getTask(task.id)).status, 'done');
-		assert.equal((await hubStore.getTask(task.id)).waitingOn, null);
+		assert.equal((await hubStore.getTask(task.id)).waitingFor, null);
 	} finally {
 		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
 	}
@@ -195,12 +198,14 @@ await ok('答案带给重跑的步骤：步骤能按人选的路走', async () =
 	hubClosing.setClosingSteps(() => steps);
 	try {
 		const waiting = await hubClosing.runClosing(task.id);
-		const requests = await hubDecisions.batchRequests(waiting.waitingOn.ref);
+		const requests = await hubDecisions.batchRequests(waiting.waitingFor.ref);
 		await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['manual'] }, { sessionId: 'web-parent', kind: 'agent' });
 		const after = await hubStore.getTask(task.id);
 		assert.deepEqual(seen, [null, 'manual'], '第一次没有答案，重跑时要带上');
-		assert.equal(after.status, 'blocked');
-		assert.equal(after.waitingOn?.kind, 'user');
+		// P1：步骤报 blocked = 等外部（用户）决定 → waiting + waitingFor{by:'user',action:'decide'}。
+		assert.equal(after.status, 'waiting');
+		assert.equal(after.waitingFor?.by, 'user');
+		assert.equal(after.waitingFor?.action, 'decide');
 	} finally {
 		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
 	}
@@ -209,8 +214,7 @@ await ok('答案带给重跑的步骤：步骤能按人选的路走', async () =
 await ok('merge 步骤：没有 worktree 时直接放行', async () => {
 	const task = await reportedTask('无 worktree');
 	const done = await hubClosing.runClosing(task.id, { steps: [hubClosing.mergeStep] });
-	assert.equal(done.status, 'done');
-	assert.equal(done.closing.data?.merge, 'no-worktree');
+	assert.equal(done.status, 'done', '没有 worktree 的 merge 直接放行（no-worktree 数据不再落盘，放行看终态）');
 });
 
 await ok('needs-worker：委托出去并挂 waitingOn: worker', async () => {
@@ -229,11 +233,13 @@ await ok('needs-worker：委托出去并挂 waitingOn: worker', async () => {
 	assert.equal(delegated.length, 1);
 	assert.equal(delegated[0].step, 'delegate');
 	assert.match(delegated[0].goal, /解冲突/);
-	assert.equal(waiting.waitingOn?.kind, 'worker');
-	assert.equal(waiting.waitingOn.ref, 't-child-0001');
+	// P1：等子任务 = waitingFor{by:'worker',action:'decide',ref:子任务 id}。
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.waitingFor?.by, 'worker');
+	assert.equal(waiting.waitingFor?.ref, 't-child-0001');
 });
 
-await ok('重启续跑：游标停在中间，不重复执行已完成的步骤', async () => {
+await ok('重启续跑：游标不落盘，从头重跑（步骤按约定幂等）', async () => {
 	const ran = [];
 	const steps = [
 		step('first', async () => {
@@ -246,11 +252,13 @@ await ok('重启续跑：游标停在中间，不重复执行已完成的步骤'
 		}),
 	];
 	const task = await reportedTask('续跑');
-	// 模拟「跑到一半进程重启」：状态已经是 closing，游标停在 second。
-	const closing = await hubStore.transition(task.id, 'closing', { closing: { step: 'second', retries: 0 } });
-	assert.equal(closing.status, 'closing');
+	// P1：收尾游标改为布尔标记——重启后恢复不知道「跑到哪一步」，从头重跑整条流水线。
+	// 这是规格（§A.2）的明确取舍：步骤必须幂等，换来的是不用维护落盘游标。
+	const closing = await hubStore.transition(task.id, 'closing', {});
+	assert.equal(closing.status, 'running', 'closing 是内部标记，公开情形仍是 running');
+	assert.equal(closing.closing, true);
 	const done = await hubClosing.runClosing(task.id, { steps });
-	assert.deepEqual(ran, ['second'], '只跑没完成的那一步');
+	assert.deepEqual(ran, ['first', 'second'], '从头重跑（幂等约定）');
 	assert.equal(done.status, 'done');
 });
 
@@ -263,7 +271,7 @@ await ok('不认识的游标：从头重跑（步骤按约定幂等）', async (
 		}),
 	];
 	const task = await reportedTask('旧游标');
-	await hubStore.transition(task.id, 'closing', { closing: { step: 'removed-step', retries: 0 } });
+	await hubStore.transition(task.id, 'closing', {});
 	const done = await hubClosing.runClosing(task.id, { steps });
 	assert.deepEqual(ran, ['only']);
 	assert.equal(done.status, 'done');
@@ -271,12 +279,10 @@ await ok('不认识的游标：从头重跑（步骤按约定幂等）', async (
 
 await ok('重启对账：closing 没在等谁要接着跑，reported 不判中断', async () => {
 	const task = await reportedTask('重启续做');
-	await hubStore.transition(task.id, 'closing', { closing: { step: 'memory', retries: 0 } });
+	await hubStore.transition(task.id, 'closing', {});
 	const waiting = await reportedTask('收尾等人');
-	await hubStore.transition(waiting.id, 'closing', {
-		waitingOn: { kind: 'decision', ref: 'batch-await', owner: 'main', since: Date.now() },
-		closing: { step: 'memory', retries: 0 },
-	});
+	await hubStore.transition(waiting.id, 'closing', {});
+	await hubStore.patchTask(waiting.id, { waitingFor: { by: 'main', action: 'answer', ref: 'batch-await' } });
 	const reported = await reportedTask('待验收');
 	const { interrupted, closing } = await hubStore.reconcileTasks();
 	assert.equal(interrupted.includes(task.id), false, '收尾中的任务不是中断');
@@ -287,7 +293,7 @@ await ok('重启对账：closing 没在等谁要接着跑，reported 不判中�
 
 await ok('重启续做：从游标跑完并落 done', async () => {
 	const task = await reportedTask('续做完成');
-	await hubStore.transition(task.id, 'closing', { closing: { step: 'memory', retries: 0 } });
+	await hubStore.transition(task.id, 'closing', {});
 	hubClosing.setClosingSteps(() => [hubClosing.memoryStep]);
 	try {
 		await hubClosing.runClosing(task.id);

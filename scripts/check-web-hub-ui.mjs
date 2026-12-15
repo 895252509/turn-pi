@@ -12,9 +12,9 @@
  *   ① #7  `api()`：200 + 非 JSON / 空 body → 抛错（不是 `{}`）；204 → undefined；
  *        非 2xx 仍优先服务端人话；`web/src` 里不再有 `.json().catch(() => ({}))` 这种写法；
  *   ② #8  首屏三态：没快照 = loading，不是「没有任务」；请求真的挂了超时；
- *   ③ #10 `waitingOn` 有一句中文（含未知 kind 兜底），组件确实渲染了它；
- *   ④ #11 状态标签覆盖服务端 `TaskStatus` **全部**值（含 paused）；未知状态有中文兜底；
- *   ⑤ #13 收件箱徽标 = 列表行数（审批 + 有结果的任务），不是未读消息数；
+ *   ③ #10 `waitingFor` 有一句中文（含未知 action 兜底），组件确实渲染了它；
+ *   ④ #11 状态标签覆盖服务端**全部 7 个公开状态**；未知状态有中文兜底；
+ *   ⑤ #13 收件箱徽标 = 列表行数（审批 + 有落地结果的任务），不是未读消息数；
  *   ⑥ #14 决策批次不写「已答 x/N」；只有响应里真有已答的题时才说「待答 M」。
  *
  * 退出码：断言失败 → 1。
@@ -199,38 +199,40 @@ await ok('② #8 没快照 = loading（不是「没有数据」）；请求真�
 
 /* ------------------------------ ③ #10 waitingOn ------------------------------ */
 
-await ok('③ #10 waitingOn 有一句中文，未知 kind 也有兜底', async () => {
-	const since = Date.now();
+await ok('③ #10 waitingFor 有一句中文，未知 action 也有兜底', async () => {
 	assert.equal(hub.waitingLabel(null), null, '没在等就不渲染');
-	assert.equal(hub.waitingLabel({ kind: 'approval', owner: 'user', since }), '审批（要在前台点）');
-	assert.equal(hub.waitingLabel({ kind: 'decision', owner: 'user', since }), '用户决策');
-	assert.equal(hub.waitingLabel({ kind: 'decision', owner: 'main', since }), '派活者决策');
-	assert.equal(hub.waitingLabel({ kind: 'budget', owner: 'user', since }), '用户定预算');
-	assert.equal(hub.waitingLabel({ kind: 'queue', ref: 't-1', owner: 'worker', since }), 't-1 收尾');
-	assert.equal(hub.waitingLabel({ kind: 'worker', ref: 't-2', owner: 'worker', since }), '执行者 t-2');
-	const unknown = hub.waitingLabel({ kind: 'brand_new_kind', owner: 'nobody', since });
-	assert.match(unknown, /未知等待原因/, `未知 kind 要有中文兜底，实际：${unknown}`);
+	// P1：kind 没了，细分语义在 `waitingFor{by, action}` 里（send / answer / decide / fix / resume）。
+	assert.equal(hub.waitingLabel({ action: 'send', by: 'main' }), '等恢复（hub_send 一句就能续）');
+	assert.equal(hub.waitingLabel({ action: 'answer', by: 'user' }), '等你答题');
+	assert.equal(hub.waitingLabel({ action: 'answer', by: 'main' }), '等派活者答题');
+	assert.equal(hub.waitingLabel({ action: 'decide', by: 'user' }), '等你决定');
+	assert.equal(hub.waitingLabel({ action: 'fix', by: 'user' }), '等补齐材料');
+	assert.equal(hub.waitingLabel({ action: 'resume', by: 'system' }), '等系统续跑');
+	const unknown = hub.waitingLabel({ action: 'brand_new_action', by: 'nobody' });
+	assert.match(unknown, /未知等待原因/, `未知 action 要有中文兜底，实际：${unknown}`);
 	const view = read('web/src/components/HubView.tsx');
-	assert.match(view, /waitingOn\?:/, 'HubTask 类型必须有 waitingOn（清单 #10）');
-	assert.match(view, /waitingLine\(task\.waitingOn\)/, '任务行必须真的把它渲染出来');
+	assert.match(view, /waitingFor\?:/, 'HubTask 类型必须有 waitingFor（清单 #10）');
+	assert.match(view, /waitingLine\(task\.waitingFor\)/, '任务行必须真的把它渲染出来');
 });
 
 /* ------------------------------ ④ #11 状态标签 ------------------------------ */
 
-await ok('④ #11 状态标签覆盖服务端情形表全部值（含 paused），未知状态有中文兜底', async () => {
-	// 真相在服务端：情形（= 投影标签，旧 `TaskStatus`）的**值域**在 `task-fold.ts` 的 `TASK_SITUATIONS`
-	// 里，前端漏一个就红（加新情形也会被抓到）。**不落盘**：这里读的是源码里的那一个数组。
+await ok('④ #11 状态标签覆盖服务端 7 个公开状态，未知状态有中文兜底', async () => {
+	// 真相在服务端：公开状态的**值域**在 `task-fold.ts` 的 `TASK_SITUATIONS`
+	// 里（P1 起就是 7 个），前端漏一个就红（加新状态也会被抓到）。**不落盘**：这里读的是源码里的那一个数组。
 	const fold = read('server/hub/task-fold.ts');
 	const list = fold.match(/export const TASK_SITUATIONS[^=]*=\s*\[([\s\S]*?)\]/);
 	assert.ok(list, '找不到 server/hub/task-fold.ts 的 TASK_SITUATIONS 值域');
 	const statuses = [...list[1].matchAll(/'([a-zA-Z_]+)'/g)].map((match) => match[1]);
-	assert.ok(statuses.includes('paused'), `服务端情形里应该还有 paused，实际：${statuses.join(',')}`);
-	assert.ok(statuses.length >= 12, `服务端情形至少 12 个，实际 ${statuses.length}`);
+	assert.deepEqual(statuses, ['queued', 'running', 'waiting', 'reported', 'done', 'failed', 'cancelled'], '公开状态就是这 7 个');
 	for (const status of statuses) {
 		assert.ok(hub.TASK_STATUS_LABELS[status], `前端 TASK_STATUS_LABELS 缺 ${status}（清单 #11）`);
 		assert.match(hub.statusLabel(status), /[\u4e00-\u9fa5]/, `${status} 的标签必须是中文`);
 	}
-	assert.equal(hub.statusLabel('paused'), '已暂停');
+	// 旧 12 状态词退场：paused / blocked / exhausted 等不再是合法状态。
+	for (const legacy of ['paused', 'blocked', 'exhausted', 'closing', 'interrupted']) {
+		assert.ok(!statuses.includes(legacy), `旧状态词 ${legacy} 不该还在公开状态值域里`);
+	}
 	assert.equal(hub.statusLabel('brand_new_status'), hub.UNKNOWN_STATUS_LABEL, '新状态不许直接显示生英文');
 	assert.doesNotMatch(hub.statusLabel('brand_new_status'), /brand_new_status/, '兜底文案里不许出现机器 token');
 	assert.match(hub.statusHint('brand_new_status'), /brand_new_status/, '原文放进 title 给排查的人看');
@@ -246,17 +248,19 @@ await ok('④ #11 状态标签覆盖服务端情形表全部值（含 paused）�
 	assert.equal(hub.canResumeTask({ final: null, sessionId: 's-1' }), true);
 	assert.equal(hub.canResumeTask({ final: null, sessionId: null }), false, '没有会话就没法续跑');
 	assert.equal(hub.canResumeTask({ final: 'done', sessionId: 's-1' }), false, '落地了不能再续跑');
-	const frozen = { status: 'paused', exec: 'frozen', debt: { owedBy: 'main', actions: ['send'] } };
-	assert.equal(hub.canCancelTask(frozen), true, '冻结的班次要能取消（与 server/hub/task-fold.ts 的 canCancel 同一口径）');
-	assert.equal(hub.canCancelTask({ final: 'done', debt: null }), false, '落地了不能再取消');
-	assert.equal(hub.canCancelTask({ final: null, debt: { owedBy: 'main', actions: ['accept'] } }), false, '等验收的不走取消');
+	// P1：canCancel 只看 final + 内部标记（收尾中 / 等系统续跑时取消会和服务端打架）。
+	assert.equal(hub.canCancelTask({ final: null }), true, '还没落地的班次要能取消（与 server/hub/task-fold.ts 的 canCancel 同一口径）');
+	assert.equal(hub.canCancelTask({ final: 'done' }), false, '落地了不能再取消');
+	assert.equal(hub.canCancelTask({ final: null, closing: true }), false, '收尾流水线在跑时置灰');
+	assert.equal(hub.canCancelTask({ final: null, interrupted: true }), false, '等系统续跑时置灰');
 });
 
 /* ------------------------------ ⑤ #13 收件箱口径 ------------------------------ */
 
 await ok('⑤ #13 收件箱徽标 = 列表行数（审批 + 有结果的任务），不是未读消息数', async () => {
-	const tasks = [{ outcome: 'done' }, { outcome: null }, { outcome: 'failed' }, {}];
-	assert.equal(hub.inboxEntryCount({ approvals: [{}], tasks }), 3, '1 条审批 + 2 条有结果的任务');
+	// P1：「有结果」= fold 的 final 落地（done / failed / cancelled），outcome 三元组已删。
+	const tasks = [{ final: 'done' }, { final: null }, { final: 'failed' }, {}];
+	assert.equal(hub.inboxEntryCount({ approvals: [{}], tasks }), 3, '1 条审批 + 2 条有落地结果的任务');
 	assert.equal(hub.inboxEntryCount({ approvals: [], tasks: [] }), 0);
 	const view = read('web/src/components/HubView.tsx');
 	assert.match(view, /inboxEntryCount\(\{ approvals, tasks: reported \}\)/, '徽标要数列表里的行');

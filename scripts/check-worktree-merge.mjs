@@ -34,6 +34,10 @@ git(repo, ['add', '-A']);
 git(repo, ['commit', '-q', '-m', 'init']);
 
 process.env.PI_RUNTIME_DIR = join(root, 'runtime');
+// 本脚本串行跑十几个用例，前面的任务（waiting 中的父任务等）会占并发槽；
+// P1 后「同时在跑」的上限只剩 maxLive（PER_CARD_CAP / maxEphemeral 已删），这里把它抬高，
+// 免得用例互相撞 E_LIMIT_LIVE（限流本身由 check-hub 钉，不在这里重复验）。
+process.env.PI_HUB_MAX_LIVE = '16';
 process.env.PI_WORKSPACES_FILE = join(root, 'workspaces.json');
 process.env.PI_WORKSPACE = repo;
 process.env.PI_WORKSPACE_DISCOVER = 'none';
@@ -155,8 +159,10 @@ await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲�
 	});
 	try {
 		const waiting = await hubClosing.runClosing(task.id, { steps: [hubClosing.mergeStep] });
-		assert.equal(waiting.waitingOn?.kind, 'decision');
-		const requests = await (await import(join(serverDir, 'hub/decisions.ts'))).batchRequests(waiting.waitingOn.ref);
+		// P1：waitingOn 没了——「等决策」= 公开 waiting + waitingFor{by:main, action:answer, ref:批次}。
+		assert.equal(waiting.status, 'waiting');
+		assert.equal(waiting.waitingFor?.action, 'answer');
+		const requests = await (await import(join(serverDir, 'hub/decisions.ts'))).batchRequests(waiting.waitingFor.ref);
 		assert.ok(requests[0].options.some((option) => option.id === 'delegate'), '卡片要给出解冲突任务选项');
 		assert.match(requests[0].question, /README\.md/, '冲突文件要写进问题');
 
@@ -167,9 +173,11 @@ await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲�
 		assert.equal(delegated.length, 1, '要真的委托出去');
 		assert.match(delegated[0].goal, /有冲突/);
 		assert.match(delegated[0].goal, /README\.md/);
-		assert.equal(after.waitingOn?.kind, 'worker');
-		assert.equal(after.waitingOn.ref, 't-conflict-child');
-		assert.equal(after.status, 'closing');
+		// 委托出去后：等子任务交卷（waitingFor{by:worker, ref:子任务}），收尾流水线还挂着（closing 标记）。
+		assert.equal(after.waitingFor?.by, 'worker');
+		assert.equal(after.waitingFor?.ref, 't-conflict-child');
+		assert.equal(after.status, 'waiting');
+		assert.equal(after.closing, true, '收尾还在跑：closing 是内部标记，公开状态是 waiting');
 	} finally {
 		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
 		hubClosing.setClosingDelegate(undefined);
@@ -208,8 +216,7 @@ await ok('清理：合过才删树；合并被放弃就保留现场', async () =
 		steps: [hubClosing.removeStep],
 		answer: undefined,
 	});
-	// 没走 merge 步骤 → data.mergeCommit 为空 → 应保留
-	assert.equal((await hubStore.getTask(task.id)).closing.data?.remove, 'kept（未合并）');
+	// 没走 merge 步骤 → 本次调用的 handoff 里没有 mergeCommit → 保留（P1：游标数据不落盘，断行为）。
 	assert.ok(existsSync(merged.path), '没证据表明合过，就不能删树');
 
 	const kept = await worktrees.createWorktree({ workspaceId: 'workspace' });
@@ -224,11 +231,10 @@ await ok('清理：合过才删树；合并被放弃就保留现场', async () =
 	await hubStore.transition(task2.id, 'reported', {
 		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
 	});
-	// 先写一个 mergeCommit 再跑 remove：模拟真合过。
-	await hubStore.patchTask(task2.id, { closing: { step: 'remove', retries: 0, data: { mergeCommit: 'deadbeef' } } });
-	await hubStore.transition(task2.id, 'closing');
-	await hubClosing.runClosing(task2.id, { steps: [hubClosing.removeStep] });
-	assert.equal((await hubStore.getTask(task2.id)).closing.data?.remove, 'removed');
+	// 真合过：mergeStep + removeStep 在**同一次**收尾里跑（handoff 数据只在一次调用内传递，
+	// P1 起游标不落盘）——merge 把「合过」的证据交给 remove，行为上就是「合过才删」。
+	const done2 = await hubClosing.runClosing(task2.id, { steps: [hubClosing.mergeStep, hubClosing.removeStep] });
+	assert.equal(done2.status, 'done');
 	assert.equal(existsSync(kept.path), false, '合过才删');
 });
 
@@ -251,7 +257,8 @@ await ok('合入熔断：PI_HUB_CLOSING_MERGE=off 时只冻结记账，不合并
 		// 显式给步骤表：这个用例验证的是 mergeStep 的熔断，不是 develop 的默认收尾过滤。
 		const done = await hubClosing.runClosing(task.id, { steps: hubClosing.DEFAULT_CLOSING_STEPS });
 		assert.equal(done.status, 'done');
-		assert.match(String(done.closing.data?.merge), /skipped/);
+		// P1：mergeStep 的 `skipped` 只活在一次调用的 handoff 里（游标不落盘）——断行为：
+		// 没合（主工作区没动）、没删（现场在）、冻结提交在分支上。
 		assert.match(git(worktree.path, ['log', '--oneline', '-1']), /hub: freeze/, '冻结提交在分支上');
 		assert.equal(git(repo, ['status', '--porcelain']).trim(), '', '主工作区没被合并');
 		assert.ok(existsSync(worktree.path), '熔断时保留现场');
@@ -280,8 +287,8 @@ await ok('develop 的默认收尾不自动 merge：worktree 保留，主工作�
 	assert.equal(done.status, 'done');
 	assert.equal(existsSync(join(repo, 'develop-only.txt')), false, 'develop 收尾不能合进 base');
 	assert.ok(existsSync(worktree.path), '未合并的 worktree 必须保留');
-	assert.match(String(done.closing.data?.remove), /kept/);
-	assert.equal(done.closing.data?.merge, undefined, '默认步骤里不该跑 merge');
+	// merge 没跑（P1：handoff 不落盘，断行为）：base 的日志里不该出现 worktree 那笔提交。
+	assert.doesNotMatch(git(repo, ['log', '--oneline', '-20']), /develop change/, '默认步骤里不该跑 merge');
 });
 
 await ok('共享 worktree：子任务收尾不删父任务还要用的树', async () => {
@@ -300,7 +307,7 @@ await ok('共享 worktree：子任务收尾不删父任务还要用的树', asyn
 	await hubStore.transition(parent.id, 'reported', {
 		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
 	});
-	await hubStore.transition(parent.id, 'closing', { closing: { step: 'merge', retries: 0 } });
+	await hubStore.transition(parent.id, 'closing');
 
 	const child = await hubStore.createTask({
 		goal: '子任务（解冲突）',
@@ -316,15 +323,16 @@ await ok('共享 worktree：子任务收尾不删父任务还要用的树', asyn
 
 	const merged = await worktrees.mergeWorktree(worktree.id);
 	assert.equal(merged.status, 'merged');
-	await hubStore.patchTask(child.id, { closing: { step: 'remove', retries: 0, data: { mergeCommit: merged.commit } } });
-	await hubStore.transition(child.id, 'closing');
-	const afterChild = await hubClosing.runClosing(child.id, { steps: [hubClosing.removeStep] });
-	assert.match(String(afterChild.closing.data?.remove), /共享给/, '父任务还活着，不能删树');
-	assert.ok(existsSync(worktree.path));
+	// P1：handoff 只在一次收尾调用内传递——用包装步骤把「合过」的证据（mergeCommit）
+	// 交给**真的** removeStep（判「共享给谁 / 删不删」的还是生产代码）。
+	const removeWithProof = (data) => [{ name: 'remove', async run(ctx) { return hubClosing.removeStep.run({ ...ctx, data }); } }];
+	const afterChild = await hubClosing.runClosing(child.id, { steps: removeWithProof({ mergeCommit: merged.commit }) });
+	assert.equal(afterChild.status, 'done');
+	assert.ok(existsSync(worktree.path), '父任务还活着，不能删树（共享给父任务）');
 
 	// 父任务收尾完之后，树才该被回收（收尾是对终态任务的最后一步，子任务已经 done，
 	// 所以另起一个还在 closing 的任务来跑同一个 remove 步骤）。
-	await hubStore.transition(parent.id, 'done');
+	await hubStore.transition(parent.id, 'done'); // closing 标记已置位（上面 transition('closing')），直接落 done
 	const reclaimer = await hubStore.createTask({
 		goal: '回收者',
 		agent: 'agent-wt',
@@ -336,9 +344,7 @@ await ok('共享 worktree：子任务收尾不删父任务还要用的树', asyn
 	await hubStore.transition(reclaimer.id, 'reported', {
 		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
 	});
-	await hubStore.patchTask(reclaimer.id, { closing: { step: 'remove', retries: 0, data: { mergeCommit: merged.commit } } });
-	await hubStore.transition(reclaimer.id, 'closing');
-	await hubClosing.runClosing(reclaimer.id, { steps: [hubClosing.removeStep] });
+	await hubClosing.runClosing(reclaimer.id, { steps: removeWithProof({ mergeCommit: merged.commit }) });
 	assert.equal(existsSync(worktree.path), false, '没人再用了才删');
 });
 
@@ -354,8 +360,9 @@ await ok('验证：默认跳过；配了命令就真跑，失败挂决策', asyn
 		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
 	});
 	delete process.env.PI_HUB_VERIFY_CMD;
+	// 没配命令 → 直接跳过收尾（P1：verify 的 `skipped` 不落盘，断行为：走完流水线到 done）。
 	const skipped = await hubClosing.runClosing(task.id, { steps: [hubClosing.verifyStep] });
-	assert.equal(skipped.closing.data?.verify, 'skipped');
+	assert.equal(skipped.status, 'done');
 
 	const task2 = await hubStore.createTask({
 		goal: '验证失败',
@@ -370,7 +377,9 @@ await ok('验证：默认跳过；配了命令就真跑，失败挂决策', asyn
 	process.env.PI_HUB_VERIFY_CMD = 'exit 3';
 	try {
 		const waiting = await hubClosing.runClosing(task2.id, { steps: [hubClosing.verifyStep] });
-		assert.equal(waiting.waitingOn?.kind, 'decision');
+		// 验证失败 → 挂决策等回答（公开 waiting + waitingFor{action:answer}）。
+		assert.equal(waiting.status, 'waiting');
+		assert.equal(waiting.waitingFor?.action, 'answer');
 	} finally {
 		delete process.env.PI_HUB_VERIFY_CMD;
 	}
@@ -496,15 +505,16 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 	});
 	try {
 		const waiting = await hubClosing.runClosing(parent.id, { steps: [hubClosing.mergeStep] });
-		assert.equal(waiting.waitingOn?.kind, 'decision');
+		assert.equal(waiting.status, 'waiting');
+		assert.equal(waiting.waitingFor?.action, 'answer');
 		const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
-		const [request] = await hubDecisions.batchRequests(waiting.waitingOn.ref);
+		const [request] = await hubDecisions.batchRequests(waiting.waitingFor.ref);
 		const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
 		await flow.answerDecisions({ ids: [request.id], optionIds: ['delegate'] }, { sessionId: 'web-parent', kind: 'agent' });
 
 		const afterAnswer = await hubStore.getTask(parent.id);
-		assert.equal(afterAnswer.waitingOn?.kind, 'worker');
-		const childId = afterAnswer.waitingOn.ref;
+		assert.equal(afterAnswer.waitingFor?.by, 'worker');
+		const childId = afterAnswer.waitingFor?.ref;
 		assert.ok(childId, '要派出去子任务');
 		const child = await hubStore.getTask(childId);
 		assert.equal(child.worktreeId, worktree.id, '子任务落在同一棵树');
@@ -527,7 +537,7 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 
 		const parentAfter = await hubStore.getTask(parent.id);
 		assert.equal(parentAfter.status, 'done', '父任务被放出来并跑完收尾');
-		assert.equal(parentAfter.waitingOn, null);
+		assert.equal(parentAfter.waitingFor, null);
 		assert.match(readFileSync(join(repo, 'README.md'), 'utf8'), /两边都要/, '冲突解决结果进了主工作区');
 		assert.equal(existsSync(worktree.path), false, '最后一步才回收 worktree');
 		assert.ok(archived.includes(child.sessionId), '子任务会话要归档');

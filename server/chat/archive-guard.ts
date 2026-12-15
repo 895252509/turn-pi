@@ -20,30 +20,25 @@
  * 被拦时按钮置灰、文案就是这里的 `error`（说清原因与责任，不带可执行动作）。
  * 归档入口永远**不**替用户或主脑改任务状态（只读任务状态）。
  *
- * 放在 `chat/` 而不是 `hub/`：判定只吃「忙不忙 / 队列几条 / 任务的两个投影（exec / debt）」这三个事实，
- * 不 import hub 的 fold（那会绕出 chat ⇄ hub 的环）；投影由调用方从 `taskClaim` 原样传进来，
+ * 放在 `chat/` 而不是 `hub/`：判定只吃「忙不忙 / 队列几条 / 任务的公开状态与 waitingFor」这三个事实，
+ * 不 import hub 的 fold（那会绕出 chat ⇄ hub 的环）；形状由调用方从 `taskClaim` 原样传进来，
  * 任务情形的唯一真相仍是 `server/hub/task-fold.ts` 的 fold。
  */
 
 /**
- * 会自行续跑 / 还没落地的任务：**问 fold 的投影**（`exec` / `debt`），**不列状态字面量**。
+ * 会自行续跑 / 还没落地的任务：**按 fold 的公开状态 + `waitingFor`** 判（P1 的 7 状态模型）。
  *
- * 判据只有两条，都是 `task-fold.ts` 现算的事实：
- *   - 执行态不是 `none`（`running` 在跑 / `frozen` 冻结着，一句 `hub_send` 就能恢复）；
- *   - 欠着一笔「答了就续跑」（`answer`）或「还没落地」（`accept`）的账。
- *
- * 由此推出的四类命中（旧清单 `running / waiting / paused / reported` 逐一对上，见
- * `docs/known-issues.md「门禁对齐表 · 任务情形」`的映射表）：
- *   - `running`：模型正在跑；归档不会停它；
- *   - `paused`：安全点冻结（`frozen`），**不是终态**；
- *   - `waiting`：交棒中，答案一到就回 `running`；
+ * 由此推出的四类命中（与旧投影口径逐一对上）：
+ *   - `running`：模型正在跑（收尾中的任务公开状态也是 running）；归档不会停它；
+ *   - `waiting + send`：暂停着，**一句 hub_send 就能恢复**，不是终态；
+ *   - `waiting + answer`：交棒中，答案一到就回 `running`；
  *   - `reported`：已交卷待验收，归档会把它藏进「已归档」——用户说的「完成」就是这一档。
  *
- * 不拦的（也由同一份投影推出，不需要再列一份清单）：
- *   - `queued`：`exec=none` 且没有欠账（等系统起会话，自己动不了）；
- *   - `blocked` / `exhausted`：停下来等的是人（欠 `decide` / `fix` / `budget`），不答就一直不动；
- *   - `closing`：验收已经发生，推进它的是服务端收尾流水线（欠 `merge` / `cleanup`），马上会落地；
- *   - 终态（`outcome` 非 null）。
+ * 不拦的（同一份判据推出，不需要再列清单）：
+ *   - `queued`：等系统起会话，自己动不了；
+ *   - `waiting + decide/fix`：停下来等的是人，不答就一直不动；
+ *   - `waiting + interrupted`：会话已经没了，等系统续跑（不会自己动）；
+ *   - 终态（done / failed / cancelled）。
  */
 export type ArchiveTaskBlock = 'running' | 'frozen' | 'answer' | 'accept';
 
@@ -55,36 +50,17 @@ const TASK_BLOCK_HINTS: Record<ArchiveTaskBlock, string> = {
 	accept: '已交卷待验收',
 };
 
-/** 归档保护的任务形状：只要 fold 的两个投影，`status` 标签不参与判定。 */
+/** 归档保护的任务形状：fold 的公开状态 + 等待语义（`taskClaim` 原样下发的字段）。 */
 export interface ArchiveTaskSnapshot {
 	id: string;
-	/** `none` / `running` / `frozen`。 */
-	exec: string;
-	/** 欠谁什么；null = 不欠。 */
-	debt: { owedBy: string; actions: readonly string[] } | null;
-}
-
-/** 命中的是哪一类（null = 这个任务不影响归档）。顺序即理由的优先级。 */
-export function archiveBlockingTask(task: ArchiveTaskSnapshot): ArchiveTaskBlock | null {
-	if (task.exec === 'running') return 'running';
-	const actions = task.debt?.actions ?? [];
-	// 交棒中（欠 `answer`）：答案一到就续跑 —— 比「冻结」更具体，先说它。
-	if (actions.includes('answer')) return 'answer';
-	// 冻结但**能一句话恢复**（欠 `send`）：`exhausted` 也是 frozen，但它欠的是 `budget`——
-	// 不加时它自己不会动，所以不在这一档（旧清单里 exhausted 同样不拦）。
-	if (actions.includes('send')) return 'frozen';
-	if (actions.includes('accept')) return 'accept';
-	return null;
+	status: string;
+	waitingFor?: { by?: string; action?: string } | null;
+	interrupted?: boolean | null;
 }
 
 export interface ArchiveQueueSnapshot {
 	steering: string[];
 	followUp: string[];
-}
-
-export interface ArchiveTaskSnapshot {
-	id: string;
-	status: string;
 }
 
 export type ArchiveBlockReason = 'busy' | 'queued' | 'task';
@@ -94,7 +70,21 @@ export interface ArchiveBlock {
 	error: string;
 	reason: ArchiveBlockReason;
 	queue?: { steering: number; followUp: number };
-	task?: { id: string; exec: string; debt: { owedBy: string; actions: string[] } | null };
+	task?: { id: string; status: string; waitingFor: { by?: string; action?: string } | null };
+}
+
+/** 命中的是哪一类（null = 这个任务不影响归档）。顺序即理由的优先级。 */
+export function archiveBlockingTask(task: ArchiveTaskSnapshot): ArchiveTaskBlock | null {
+	if (task.status === 'running') return 'running';
+	if (task.status === 'reported') return 'accept';
+	if (task.status !== 'waiting') return null;
+	const action = task.waitingFor?.action;
+	// 交棒中（等 `answer`）：答案一到就续跑 —— 比「暂停」更具体，先说它。
+	if (action === 'answer') return 'answer';
+	// 暂停但**能一句话恢复**（等 `send`）。等 decide/fix 或等系统续跑的不在这一档：
+	// 不答 / 不续它就自己不动（旧清单里 blocked / exhausted / interrupted 同样不拦）。
+	if (action === 'send' && task.interrupted !== true) return 'frozen';
+	return null;
 }
 
 /**
@@ -129,7 +119,7 @@ export function archiveBlock(input: {
 		return {
 			error: `这是班次会话（任务 ${task.id}，${TASK_BLOCK_HINTS[block]}），会话状态由中枢的任务状态决定；要让主脑先结束或取消该任务再归档`,
 			reason: 'task',
-			task: { id: task.id, exec: task.exec, debt: task.debt ? { owedBy: task.debt.owedBy, actions: [...task.debt.actions] } : null },
+			task: { id: task.id, status: task.status, waitingFor: task.waitingFor ? { ...task.waitingFor } : null },
 		};
 	}
 	return null;

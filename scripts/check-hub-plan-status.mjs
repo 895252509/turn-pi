@@ -127,10 +127,11 @@ await ok('事实层：建任务是首条 queued，迁移动追加一条（by 默
 	assert.equal(running.history.at(-1).s, 'running');
 	assert.equal(running.history.at(-1).by, 'system', '默认 by = system');
 	assert.equal(running.status, running.history.at(-1).s, 'status 是末条的投影');
-	// ref 从 error 里认得出来：process-restart
-	const interrupted = await taskStore.transition(task.id, 'interrupted', { error: 'process-restart' });
-	assert.equal(interrupted.history.at(-1).ref, 'process-restart');
-	assert.equal(interrupted.status, 'interrupted');
+	// P1：interrupted 是内部标记——事件层走 session_lost，公开落点是 waiting。
+	const lost = await taskStore.transition(task.id, 'session_lost', { error: 'process-restart' });
+	assert.equal(lost.history.at(-1).ref, 'process-restart');
+	assert.equal(lost.status, 'waiting');
+	assert.equal(lost.interrupted, true);
 	// 主脑/人的显式动作必须写 reason。
 	await rejectionCode(() => taskStore.transition(task.id, 'running', {}, Date.now(), { by: 'main' }), 'E_HISTORY_REASON');
 	const resumed = await taskStore.transition(task.id, 'running', {}, Date.now(), {
@@ -196,22 +197,20 @@ await ok('事实层：旧任务（无 history）→ 翻译成事件行，status 
 		createdAt: 1700000000000,
 		completedAt: 1700000009000,
 		endedAt: 1700000009000,
-		budget: { maxMs: 1, maxTokens: 1 },
-		usage: { tokens: null, calls: 0 },
 	});
 	await taskStore.loadTasks();
 	const legacy = await taskStore.getTask('t-legacy0001');
 	// 旧记录没有 history：翻译成一条**能走通的**最短事件序列（created → started → reported → closing → closed），
 	// 合成出来的行记 `by:'migrated'`（底下没有人在那一刻按手印）。
 	const lines = readTaskEvents(tasksDir, 't-legacy0001');
-	assert.deepEqual(lines.map((event) => event.kind), ['created', 'started', 'reported', 'closing', 'closed', 'patched']);
-	// 合成出来的（`patched`：补事实）标 `by:'migrated'`；从 history 翻出来的保留原 `by`。
-	assert.equal(lines.find((event) => event.kind === 'patched').by, 'migrated', '合成出来的字段补丁要标 by:migrated');
+	// P1：夹具不再合成 `patched` 行——旧字段（budget / usage 等）不在白名单里，翻译只写
+	// 能走通的最短序列；真数据由 scripts/migrate-hub-minimal-tasks.mjs 负责（有独立回归）。
+	assert.deepEqual(lines.map((event) => event.kind), ['created', 'started', 'reported', 'closing', 'closed']);
 	assert.equal(legacy.history[0].s, 'queued', '首条是 created 的投影（从哪来）');
 	assert.equal(legacy.history.at(-1).s, 'done', 'status = 末条');
 	assert.equal(legacy.history.at(-1).t, 1700000009000, '落地时间用盘上的 endedAt');
 	assert.equal(legacy.status, legacy.history.at(-1).s, '两个字段不打架');
-	assert.equal(legacy.outcome, 'done');
+	// P1：`outcome` 三元组已删——终态就是末条 closed 的投影（status=done），不再另存一份判断。
 });
 
 await ok('进度层：四类 outcomeClass + phase 投影（永不返回 ready）', () => {
@@ -316,7 +315,8 @@ await ok('判断 + 事实 → 生效状态：每一步只有一条派生值（�
 	assert.equal(judgedWhileRunning.steps.find((step) => step.id === 'develop').status, 'running', '事实比判断强');
 	assert.equal(judgedWhileRunning.steps.find((step) => step.id === 'develop').acceptance.state, 'accepted');
 
-	// 任务干完 → 判断已 accepted → done。
+	// 任务干完 → 判断已 accepted → done（P1：done 前先写 closing 标记）。
+	await taskStore.transition(task.id, 'closing', {});
 	await taskStore.transition(task.id, 'done');
 	assert.equal(await statusOf('develop'), 'done', '任务 done + 判断 accepted → done');
 
@@ -340,6 +340,7 @@ await ok('PlanView 契约：同一份（结构 + 判断 + 任务事实）在 rea
 	const finished = await newTask('干完');
 	await taskStore.patchTask(finished.id, { planId: plan.id, stepId: 'develop' });
 	await taskStore.transition(finished.id, 'running');
+	await taskStore.transition(finished.id, 'closing', {});
 	await taskStore.transition(finished.id, 'done');
 	// 交卷后被取消（取消之前有 reported）→ cancelledAfterReport 1
 	const reported = await newTask('被打断');
@@ -460,10 +461,9 @@ await ok('close 前置：还有 running / reported 任务 → E_PLAN_OPEN_TASKS'
 		'E_PLAN_OPEN_TASKS',
 	);
 	assert.match(reportedError.message, /reported/, reportedError.message);
-	// 任务收口 + 判断补上，就能关。
-	await taskStore.transition(task.id, 'closing').catch(() => undefined);
-	const current = await taskStore.getTask(task.id);
-	if (current.status === 'closing') await taskStore.transition(task.id, 'done');
+	// 任务收口 + 判断补上，就能关（P1：closing 是内部标记，公开状态仍是 running——直接补 done）。
+	await taskStore.transition(task.id, 'closing', {});
+	await taskStore.transition(task.id, 'done');
 	const closed = await closePlan(plan.id, { outcome: 'done', reason: '任务收口了', by: 'main', actorSessionId: 'web-main' });
 	assert.equal(closed.close.outcome, 'done');
 	assert.equal(closed.steps.find((step) => step.id === 'develop').progress.counts.done, 1, '读时能数到那个 done');

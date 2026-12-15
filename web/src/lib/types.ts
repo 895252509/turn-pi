@@ -844,9 +844,9 @@ export interface SessionSummary {
 	/** 班次会话：属于哪个任务、任务状态（投影标签，只用于展示）；未终结时输入框只读 */
 	taskId?: string | null;
 	taskStatus?: string | null;
-	/** fold 的两个投影（`exec` / `debt`）：归档保护与按钮置灰读它们，不读状态清单。 */
-	taskExec?: string | null;
-	taskDebt?: { owedBy?: string | null; actions?: string[] | null } | null;
+	/** fold 的等待语义与内部标记（P1 的 7 状态模型）：归档保护与按钮置灰读它们。 */
+	taskWaitingFor?: { by?: string; action?: string; reason?: string | null; ref?: string | null } | null;
+	taskInterrupted?: boolean | null;
 	taskLocked?: boolean;
 	/** 归档保护命中时的原因（服务端 `archiveBlock` 原样下发；null = 可归档） */
 	archiveBlock?: ArchiveBlockInfo | null;
@@ -860,8 +860,8 @@ export interface ArchiveBlockInfo {
 	error: string;
 	reason: 'busy' | 'queued' | 'task';
 	queue?: { steering: number; followUp: number };
-	/** 命中的任务：只带 fold 的投影（`exec` / `debt`），不带状态字面量。 */
-	task?: { id: string; exec: string; debt: { owedBy: string; actions: string[] } | null };
+	/** 命中的任务：公开状态 + 等待语义（服务端 `archive-guard.ts` 原样下发）。 */
+	task?: { id: string; status: string; waitingFor: { by?: string; action?: string } | null };
 }
 
 export interface AgentSummary {

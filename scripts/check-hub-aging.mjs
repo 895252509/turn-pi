@@ -119,7 +119,7 @@ await ok('任务 aging：reported / blocked 卡久了在派活者收件箱留一
 	await hubStore.transition(reported.id, 'reported', { endedAt: t0 }, t0);
 	const blocked = await hubStore.createTask({ goal: '等续跑', agent: 'agent-aging', parent: { sessionId: 'web-task-aging' } });
 	await hubStore.transition(blocked.id, 'running', { sessionId: 's-aging-2' }, t0);
-	await hubStore.transition(blocked.id, 'blocked', { error: 'worker 未调用 hub_report', endedAt: t0 }, t0);
+	await hubStore.transition(blocked.id, 'waiting', { waitingFor: { by: 'user', action: 'decide', reason: 'worker 未调用 hub_report' } }, t0);
 
 	assert.deepEqual(await hubSpawn.ageTasks(t0 + 1000), [], '没到时间不提醒');
 	const nudged = await hubSpawn.ageTasks(t0 + hubSpawn.TASK_AGING_MS + 1000);

@@ -15,10 +15,9 @@ import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
 import { cancelTask, orphanNote, orphanOf, pauseTask, reportTask, resolveSpawnBinding, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
 import type { PauseResult, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
-import { budgetTask } from './hub/budget.ts';
 import { deps } from './hub/contracts.ts';
 import { MEMORY_INTEGRATION_CALLER_SESSION } from './hub/memory-integration.ts';
-import { isStoppedStatus } from './hub/plan-derive.ts';
+import { deriveTaskState, isStoppedStatus } from './hub/plan-derive.ts';
 import { blockedStepHints, hintFactOf } from './hub/plan-hints.ts';
 import { closePlan, createPlan, getPlan, listPlans, planTaskFacts, updatePlan } from './hub/plan-store.ts';
 import type { HubPlan, PlanClosedBy, PlanView } from './hub/plan-store.ts';
@@ -51,7 +50,7 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
 	'hub_spawn 必须带 planId + stepId：不带 planId 报 E_PLAN_REQUIRED（报文列最近 3 个 active 计划），带了 planId 缺 stepId 报 E_PLAN_STEP_REQUIRED（列该计划所有未终态步骤）。运行期不再自动建计划、也不默认绑第一个步骤——缺什么就按报文补齐，别猜。',
-	'hub_spawn 的卡忙（同一张卡已有活班次，单卡恒 1）一律报 E_LIMIT_AGENT-BUSY，报文给三条出路：fork 一张临时卡（`fork:{from:<那张卡>}`，最后一个任务收尾时记忆自动合并回父卡并 retired）/ queue:true 显式排队 / hub_roster 换一张已有卡。工作区写锁忙是另一回事：那种排队仍然自动发生，不报错。',
+	'hub_spawn 不再有「单卡恒 1」闸门：同一张卡可以并行多个班次；只有工作区写锁忙时自动排队（共享写任务 FIFO），不报错。并发额度由全局 maxLive 管。',
 	'hub_spawn 的 fork.from 可以是任意已有卡：非 base 的 fork 出**临时卡**（ephemeral，fork 深度限 1，最后一个任务收尾——done 或 cancelled 都算——自动把记忆 append 回父卡并 retired）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_roster，退役卡（retired）不能派活，去它的父卡。',
 ];
 
@@ -91,14 +90,14 @@ const SEND_GUIDELINES = [
 const CANCEL_GUIDELINES = [
 	'hub_cancel 取消是不可逆的：任务落 cancelled，班次会话保留可看，但不能再 hub_report。',
 	'hub_cancel 用于派错了（岗位不对、目标写错）：先取消再重派，不要用 hub_send 硬掰。',
-	'hub_cancel 会级联取消它派生出来的子计划里的活（queued/running/waiting/blocked/exhausted/paused）；reported 不动，子计划也不自动 close。',
+	'hub_cancel 会级联取消它派生出来的子计划里的活（未落地的活任务）；reported 不动，子计划也不自动 close。',
 ];
 
 const PAUSE_GUIDELINES = [
-	'hub_pause 是安全点冻结：不 abort 正在进行的调用，等这一轮自然结束再停（中断会留下半截产物）。',
-	'hub_pause 只接受 running；queued 还没起会话，要放弃用 hub_cancel；paused 上再调是幂等（不报错）。',
-	'hub_pause 冻结后会话与模型上下文都还在，恢复用 hub_send，断点摘要由系统自动带上，不用手写前情。',
-	'hub_pause 冻结会腾出并发额度（可以派别的活），但班次仍是 live：同一个活不要再派一次。',
+	'hub_pause 立即停掉当前轮并把任务转成 waiting（等主脑发话恢复）：会话与模型上下文都保留。',
+	'hub_pause 只接受 running；queued 还没起会话，要放弃用 hub_cancel；hub_pause 在已在等待（action=send）的任务上再调是幂等（不报错）。',
+	'hub_pause 暂停后用 hub_send 恢复，断点摘要由系统自动带上，不用手写前情。',
+	'hub_pause 会腾出并发额度（可以派别的活），但班次仍是 live：同一个活不要再派一次。',
 ];
 
 const hubSpawnMeta = {
@@ -168,22 +167,10 @@ const hubSpawnMeta = {
 					'Plan step id. Required together with planId: with planId but no stepId the spawn fails with E_PLAN_STEP_REQUIRED listing every non-terminal step. Nothing is auto-bound.',
 			}),
 		),
-		queue: Type.Optional(
-			Type.Boolean({
-				description:
-					'Queue instead of failing when the card is busy (single card = 1 running task). Default false: E_LIMIT_AGENT-BUSY with the three ways out (fork / queue:true / another card).',
-			}),
-		),
 		allowShared: Type.Optional(
 			Type.Boolean({
 				description:
 					'Allow a write task to run without isolation while another writer runs in the same directory. Off by default; only with explicit user consent.',
-			}),
-		),
-		budget: Type.Optional(
-			Type.Object({
-				maxMs: Type.Optional(Type.Number({ description: 'Wall-clock budget in milliseconds.' })),
-				maxTokens: Type.Optional(Type.Number({ description: 'Soft token budget; checked between turns.' })),
 			}),
 		),
 	}),
@@ -542,10 +529,10 @@ const hubCancelMeta = {
 
 const hubPauseMeta = {
 	name: 'hub_pause',
-	label: 'Freeze a worker task at a safe point',
+	label: 'Pause a worker task (abort the current turn, keep the session)',
 	description:
-		'Pause a running task at a safe point: the current turn finishes (no abort), the session is kept, and hub_send resumes it with the same context plus an automatic progress summary.',
-	promptSnippet: 'freeze a worker task at a safe point',
+		'Pause a running task immediately: the current turn is aborted, the task becomes waiting (waitingFor action=send), the session and model context are kept, and hub_send resumes it with the same context plus an automatic progress summary.',
+	promptSnippet: 'pause a worker task',
 	promptGuidelines: PAUSE_GUIDELINES,
 	parameters: Type.Object({
 		task: Type.String({ description: 'Task id returned by hub_spawn (t-...).' }),
@@ -673,47 +660,6 @@ const hubAcceptMeta = {
 	defaultOn: false,
 } satisfies ToolMeta;
 
-const BUDGET_GUIDELINES = [
-	'hub_budget 是主脑自己给额度，不用等人点决策卡：只对自己派出的任务生效，状态只能 running / exhausted。',
-	'hub_budget 的 addTokens / addMs 从 max(当前上限, 已用) 起算：worker 已经超支时，只给常量等于空操作。',
-	'hub_budget 的 wrap:true 只给「够跑完 hub_report」的余量；想让它接着干就用 addTokens / addMs。',
-	'hub_budget 的 message 会直接投给 worker（带上下文说「接着干什么」）；这条路径不受 token 预算拦截。',
-	'hub_budget 把 exhausted 拉回 running 时，会关掉那张 pending 的预算卡（标 deferred），不会两笔额度一起加。',
-];
-
-const hubBudgetMeta = {
-	name: 'hub_budget',
-	label: 'Raise or set the budget of a task you spawned',
-	description:
-		'Main orchestrator only: add or set tokens / minutes on a task you spawned, optionally wrap up (grace only) and deliver a message. Pulls an exhausted task back to running and closes its pending budget card.',
-	promptSnippet: 'raise the budget of a task I spawned',
-	promptGuidelines: BUDGET_GUIDELINES,
-	parameters: Type.Object({
-		task: Type.String({ description: 'Task id (must be one you spawned).' }),
-		addTokens: Type.Optional(
-			Type.Number({ description: 'Tokens to add on top of max(current maxTokens, tokens used).' }),
-		),
-		addMs: Type.Optional(
-			Type.Number({ description: 'Milliseconds of active time to add on top of max(current maxMs, activeMs).' }),
-		),
-		setTokens: Type.Optional(
-			Type.Number({ description: 'Set the token cap outright (raised to tokens used if lower).' }),
-		),
-		setMs: Type.Optional(
-			Type.Number({ description: 'Set the active-time cap outright (raised to activeMs if lower).' }),
-		),
-		wrap: Type.Optional(
-			Type.Boolean({ description: 'Only grant the closing grace (enough to run hub_report), not more work.' }),
-		),
-		message: Type.Optional(
-			Type.String({ description: 'Thrown to the worker verbatim: what to do next. Bypasses the token gate.' }),
-		),
-		reason: Type.Optional(Type.String({ description: 'Why the budget changed; recorded in the inbox note.' })),
-	}),
-	kind: 'sdk',
-	tags: ['meta'],
-	defaultOn: false,
-} satisfies ToolMeta;
 
 const MEMORY_GUIDELINES = [
 	'hub_memory 写的 MEMORY.md 是给下一个班次看的：写可复用的做法、坑、工具组合和偏好，不写这次任务的流水账。',
@@ -756,7 +702,6 @@ export const HUB_TOOL_META: ToolMeta[] = [
 	hubPauseMeta,
 	hubReportMeta,
 	hubAcceptMeta,
-	hubBudgetMeta,
 	hubSayMeta,
 	hubAskMeta,
 	hubAnswerMeta,
@@ -777,20 +722,14 @@ function text(value: string) {
 }
 
 /**
- * `hub_pause` 的结构化回执（K5）：调用方按字段判断「请求了没 / 真的冻了没 / 注入了没」，
- * 不用解析中文也不用手翻会话 jsonl。中文句子照旧放在前面给人读，这一行单独成行、以 `{` 开头，
- * 取值全部来自 `pauseTask` 带出的任务 JSON 原值。
+ * `hub_pause` 的结构化回执（P1 新语义）：任务转成 `waiting{by:'main', action:'send'}`。
+ * 中文句子照旧放在前面给人读，这一行单独成行、以 `{` 开头。
  */
 function renderPauseReceipt(result: PauseResult): string {
 	return JSON.stringify({
 		taskId: result.taskId,
 		status: result.status,
-		taskStatus: result.taskStatus,
-		already: result.already,
-		injected: result.injected,
-		pauseRequestedAt: result.pauseRequestedAt,
-		pausedAt: result.pausedAt,
-		...(result.reason ? { reason: result.reason } : {}),
+		waitingFor: result.waitingFor,
 	});
 }
 
@@ -924,9 +863,10 @@ function renderPlan(
 				lines.push(`  ${line}`);
 			}
 		} else {
-			// 清单 #6：同一步里既有 running 又有 exhausted / interrupted 时，`deriveStepStatus` 先判 running，
+			// 清单 #6：同一步里既有 running 又有等待停住的任务时，`deriveStepStatus` 先判 running，
 			// 于是派生值不是 blocked、上面那一支不会走——停住的那个任务一条出路都没有。
-			const stopped = hintFacts.filter((fact) => isStoppedStatus(fact.status));
+			// P1：「停住」= 派生 token 是 stopped（waiting 按 waitingFor 细分；公开 status 直接比会漏）。
+			const stopped = hintFacts.filter((fact) => isStoppedStatus(deriveTaskState(fact)));
 			if (stopped.length) {
 				lines.push(`  停住的任务（这一步派生 ${status}，不是 blocked）：`);
 				for (const line of blockedStepHints({ ...hintInput, tasks: stopped })) {
@@ -997,11 +937,6 @@ export function createHubTools(host: HubToolHost) {
 							? params.stage
 							: undefined,
 					allowShared: params?.allowShared === true,
-					queue: params?.queue === true,
-					budget:
-						params?.budget && typeof params.budget === 'object'
-							? { maxMs: Number(params.budget.maxMs) || undefined, maxTokens: Number(params.budget.maxTokens) || undefined }
-							: undefined,
 				},
 				caller,
 			);
@@ -1262,33 +1197,6 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	const budget = {
-		...hubBudgetMeta,
-		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
-			const result = await budgetTask(
-				{
-					task: String(params?.task ?? '').trim(),
-					addTokens: params?.addTokens,
-					addMs: params?.addMs,
-					setTokens: params?.setTokens,
-					setMs: params?.setMs,
-					wrap: params?.wrap === true,
-					message: typeof params?.message === 'string' ? params.message : undefined,
-					reason: typeof params?.reason === 'string' ? params.reason : undefined,
-				},
-				{ sessionId: host.sessionId },
-			);
-			return text(
-				[
-					`${result.taskId}：${result.status}；额度 ${result.note}`,
-					`token 上限 ${result.budget.maxTokens || '不限'}（已用 ${result.usage.tokens ?? '未知'}），时间上限 ${Math.round(result.budget.maxMs / 60_000)} 分钟（已跑 ${Math.round(result.usage.activeMs / 60_000)} 分钟）`,
-					...(result.status === 'running' ? ['worker 已解锁，接着干；进度用 hub_status 查。'] : []),
-				].join('\n'),
-			);
-		},
-	};
-
 	const cancel = {
 		...hubCancelMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -1316,21 +1224,9 @@ export function createHubTools(host: HubToolHost) {
 				},
 				{ sessionId: host.sessionId },
 			);
-			if (result.already) {
-				return text(
-					[
-						result.taskStatus === 'paused'
-							? `任务 ${result.taskId} 已经暂停（幂等：没有重复注入）。`
-							: `任务 ${result.taskId} 已经请求过暂停，正在等这一轮停稳；到点没停会自动 abort。`,
-						renderPauseReceipt(result),
-					].join('\n'),
-				);
-			}
 			return text(
 				[
-					result.injected
-						? `已请求暂停 ${result.taskId}：这一轮结束（下一次模型调用前）会冻结；会话保留，恢复用 hub_send。到点没停会自动 abort。`
-						: `任务 ${result.taskId} 当时没有在跑，已直接冻结；会话保留，恢复用 hub_send。`,
+					`已暂停 ${result.taskId}：当前轮已停、会话保留；任务转 waiting（等主脑发话），恢复用 hub_send。已在等待时幂等（不重复写事件）。`,
 					renderPauseReceipt(result),
 				].join('\n'),
 			);
@@ -1444,5 +1340,5 @@ export function createHubTools(host: HubToolHost) {
 
 	// 返回顺序必须与 HUB_TOOL_META 一致：注册表顺序就是模型看到的声明顺序，
 	// 两边错位时 CUSTOM_TOOL_META 按下标配到的 description / parameters 会张冠李戴。
-	return [spawn, plan, send, status, listRoster, cancel, pause, report, accept, budget, say, ask, answer, forward, memory];
+	return [spawn, plan, send, status, listRoster, cancel, pause, report, accept, say, ask, answer, forward, memory];
 }

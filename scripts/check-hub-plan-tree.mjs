@@ -88,7 +88,8 @@ await ok('派生步骤状态：事实 + 判断（accepted 才 done），规则�
 	assert.equal(derive.deriveStepStatus({}, 'pending', ['t1'], mapOf([['t1', 'running']])), 'running');
 	assert.equal(derive.deriveStepStatus({}, 'pending', ['t1'], mapOf([['t1', 'queued']])), 'running');
 	assert.equal(at('pending', [['t1', 'cancelled'], ['t2', 'failed']]), 'blocked', '全是失败/取消 → blocked');
-	assert.equal(derive.deriveStepStatus({}, 'pending', ['t1'], mapOf([['t1', 'blocked']])), 'blocked');
+	// P1：'blocked' 不再是公开状态 token——「等决定」的派生 token 是 stopped（waiting 按 waitingFor 细分）。
+	assert.equal(derive.deriveStepStatus({}, 'pending', ['t1'], mapOf([['t1', 'stopped']])), 'blocked');
 	assert.equal(derive.deriveStepStatus({}, 'pending', [], mapOf([])), 'pending');
 	// 没任务时不伪造 ready（ready 是主脑对依赖的判断，任务状态推不出来）。
 	assert.notEqual(derive.deriveStepStatus({}, 'pending', [], mapOf([])), 'ready');

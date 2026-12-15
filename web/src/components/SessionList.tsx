@@ -131,7 +131,7 @@ export function SessionList({
 				? null
 				: archiveBlockedHint({
 						busy: item.busy,
-						task: item.taskId ? { exec: item.taskExec ?? null, debt: item.taskDebt ?? null } : null,
+						task: item.taskId ? { status: item.taskStatus ?? null, waitingFor: item.taskWaitingFor ?? null, interrupted: item.taskInterrupted ?? null } : null,
 					}));
 		const actionLabel = archived
 			? pending === item.id

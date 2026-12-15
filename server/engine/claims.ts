@@ -4,18 +4,25 @@
  * 单独一个模块：会话本体（执行时要知道「我是不是班次」）和会话目录（列表要知道锁没锁）
  * 都要用它；放在任一文件里都会让另一边反向依赖。
  */
-/** fold 的两个投影（`task-fold.ts` 的 TaskView）：会话列表的归档保护 / 置灰读它们。 */
+import type { TaskWaitingFor } from '../hub/task-fold.ts';
+
+/**
+ * fold 的公开投影：会话列表的归档保护 / 置灰读它们。
+ * P1：exec / debt 投影已删——公开状态 + `waitingFor` + 内部布尔标记就是全部依据。
+ */
 export interface SessionClaimProjection {
-	/** `none` / `running` / `frozen`。 */
-	exec: string;
-	/** 欠谁什么；null = 不欠。 */
-	debt: { owedBy: string; actions: string[] } | null;
+	/** 公开状态（只用于展示，不 parse；7 状态之一）。 */
+	status: string;
+	/** 等待语义；null = 没在等。 */
+	waitingFor: TaskWaitingFor | null;
+	/** 内部标记：收尾流水线在跑。 */
+	closing: boolean;
+	/** 内部标记：被重启打断（等系统续跑）。 */
+	interrupted: boolean;
 }
 
 export interface SessionClaim extends SessionClaimProjection {
 	taskId: string;
-	/** 只用于展示，不 parse。 */
-	status: string;
 	live: boolean;
 }
 

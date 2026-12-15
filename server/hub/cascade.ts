@@ -19,18 +19,19 @@ import type { HubPlan } from './plan-store.ts';
 import { listTasks, transition } from './task-store.ts';
 import { CANCELLED_DID } from './memory.ts';
 import { recordUnreportedAndMove } from './fork-merge.ts';
-import { canCancel, owes } from './task-store.ts';
+import { inClosing, isTerminal, owes } from './task-store.ts';
 import type { Task, TaskStatus } from './task-store.ts';
 import { clip } from './util.ts';
 
-/** 级联可以取消的状态：还在推进 / 还能被推进的活。终态与 `reported` 都不在里面。 */
 /**
- * 能级联取消吗：还没落地，且欠的不是「收尾 / 验收 / 重启续跑」这三件取消会打架的事。
- * 旧 `CANCELLABLE`（queued/running/waiting/blocked/exhausted/paused）的直接改写——
- * 那六个情形的欠账分别是没有 / execute / answer / decide / budget / send，都不在这个排除表里。
+ * 能级联取消吗：还没落地，且不在「取消会打架」的三件事上——
+ * 等验收（`reported`，成果在手）、收尾流水线中（`closing` 标记）、被重启打断等续跑（`resume`）。
+ * 与旧 `CANCELLABLE`（queued/running/waiting/blocked/exhausted/paused）同一口径。
  */
 function cancellable(task: Task): boolean {
-	return canCancel(task);
+	if (isTerminal(task)) return false;
+	if (inClosing(task)) return false;
+	return !owes(task, 'accept', 'resume');
 }
 
 /** 级联要碰的会话 / 定时器；由 `spawn.ts` 注入（这个模块不依赖会话注册表）。 */
@@ -40,8 +41,6 @@ export interface CascadeHooks {
 	 * 然后解锁空闲回收。会话找不到就什么都不做。
 	 */
 	stopSession(sessionId: string, abort: boolean): Promise<void>;
-	/** 收掉「暂停到点升级」的定时器：别让定时器再对一个已取消的任务动手。 */
-	clearPauseTimer(taskId: string): void;
 }
 
 /** 级联统计：给 `cancelTask` 的返回值与 `hub_cancel` 的回执文案用。 */
@@ -164,11 +163,10 @@ export async function cascadeCancel(root: Task, reason: string, hooks: CascadeHo
 				continue;
 			}
 			try {
-				hooks.clearPauseTimer(task.id);
 				if (task.sessionId) {
-					// running / paused 先把这一轮停掉；其它状态只解锁（没在跑的会话 abort 是空动作）。
+					// running 先把这一轮停掉；其它状态只解锁（没在跑的会话 abort 是空动作）。
 					await hooks
-						.stopSession(task.sessionId, task.exec !== 'none')
+						.stopSession(task.sessionId, task.status === 'running')
 						.catch(() => undefined);
 				}
 				const cancelledTask = await transition(task.id, 'cancelled', { error: null }, Date.now(), {

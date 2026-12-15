@@ -1645,8 +1645,10 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 						// 队列那条这里看不到（未打开的会话没有 chat 对象），仍由 POST archive 的 409 兜底。
 						archiveBlock: archiveBlock({
 							busy,
-							// 归档保护只读 fold 的两个投影（`exec` / `debt`）：不再传状态字面量。
-							task: s.taskId ? { id: s.taskId, exec: s.taskExec ?? 'none', debt: s.taskDebt ?? null } : null,
+							// P1：传 fold 出来的公开状态 + waitingFor（exec / debt 投影已删）。
+							task: s.taskId
+								? { id: s.taskId, status: s.taskStatus, waitingFor: s.taskWaitingFor ?? null, interrupted: s.taskInterrupted === true }
+								: null,
 						}),
 					};
 				}),
@@ -1832,8 +1834,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				archived: body.archived !== false,
 				busy: Boolean(chat?.busy),
 				queue: chat?.queue(),
-				// 只传 fold 的投影：判定在 `archive-guard.ts`，它不认识任务的状态字面量。
-				task: claimed ? { id: claimed.id, exec: claimed.exec, debt: claimed.debt } : null,
+				// 只传 fold 的公开状态与等待语义：判定在 `archive-guard.ts`。
+				task: claimed ? { id: claimed.id, status: claimed.status, waitingFor: claimed.waitingFor, interrupted: claimed.interrupted } : null,
 				save: setSessionArchived,
 			});
 			return json(res, out.status, out.body);

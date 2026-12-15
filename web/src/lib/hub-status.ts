@@ -4,46 +4,34 @@
  * 为什么单独一个文件：这些判断要能被 `scripts/check-web-hub-ui.mjs` 直接 import 对数，
  * 而不是只能靠读 JSX 文本猜。**零依赖**：不 import 任何模块（node 22 剥类型后直接可跑）。
  *
- * 真相在服务端：这 12 个名字是 fold 的**投影标签**（`server/hub/task-fold.ts` 的
- * `TaskSituation`，`task-store.ts` 仍以旧名 `TaskStatus` 再导出一份），**不落盘**。
- * 同一个词背后的语义可能在两个字段里不同：`debt`（欠谁什么）/ `exec`（执行态）/ `outcome`（落地）。
- * 所以：
- *  - **状态词只说「停在哪」，不说「该谁动手」**；「等谁」由 `debt.owedBy` 算
+ * 真相在服务端：这 7 个名字是 fold 的**公开状态**（`server/hub/task-fold.ts` 的
+ * `TASK_SITUATIONS`），**不落盘**。`closing` / `interrupted` 是内部布尔标记（不是状态词）：
+ *  - **状态词只说「停在哪」，不说「该谁动手」**；「等谁」由 `waitingFor.by` 算
  *    （`web/src/lib/hub-debt.ts` 的 `debtLabel`，任务徽标读它）；
  *  - 页面不许按这里的词猜归属，也不许拿词当分支键（`scripts/check-web-hub-debt.mjs` 有反向断言）。
  *
- * 这里少一个值，页面上就会出现生英文的状态 —— 回归脚本会拿服务端的情形值域逐值比对。
+ * 这里少一个值，页面上就会出现生英文的状态 —— 回归脚本会拿服务端的状态值域逐值比对。
  */
 
 /**
- * 情形（= 投影标签）→ 中文状态词：必须覆盖服务端 `TASK_SITUATIONS` 的**全部**值。
+ * 公开状态 → 中文状态词：必须覆盖服务端 `TASK_SITUATIONS` 的**全部** 7 个值。
  *
- * 每个词**上面那一行**是它在 fold 里的形状（`server/hub/task-fold.ts` 的 `TASK_SITUATION_SHAPE`）；
- * 那才是判断「谁该动手 / 下一步」的依据，状态词本身不是。
+ * 旧模型的 paused / blocked / exhausted / closing / interrupted 都收敛进了 `waiting` +
+ * `waitingFor`（或内部标记）；细分文案由 `hub-debt.ts` 的 `debtLabel` 按 `waitingFor` 给。
  */
 export const TASK_STATUS_LABELS: Record<string, string> = {
-	// 等系统起会话：没有欠账（debt=null），也没人在跑（exec=none）。
+	// 等系统起会话：没有会话可动。
 	queued: '排队',
-	// 干活的那班该动手：exec=running，debt.owedBy='executor'。
+	// 干活的那班该动手（收尾中的任务公开状态也是 running，徽标由 closing 标记细分）。
 	running: '在跑',
-	// 安全点冻结（P2d1）：会话与上下文都还在，debt.owedBy='main' / actions=['send']，等 `hub_send`。
-	paused: '已暂停',
-	// 交棒中：debt.actions=['answer']；欠谁由事件定（计划/主脑 → main，用户决策 → user）。
-	waiting: '等决策',
-	// 挂住等外部：debt.owedBy 默认 'user'（actions 含 decide / fix），主脑侧问题时是 'main'。
-	blocked: '等决定',
-	// 预算烧完：exec=frozen，debt.owedBy='budget'，等人选「加时 / 收尾 / 放弃」，不是失败。
-	exhausted: '预算用尽',
-	// 已交卷待验收：debt.owedBy='main' / actions=['accept']（也不许归档，见 archiveBlockingTask）。
+	// 等某方发话：细分为 等恢复(send) / 等答案(answer) / 等决定(decide) / 等补齐(fix) / 等系统续跑(interrupted)。
+	waiting: '等待中',
+	// 已交卷待验收：等主脑验收（也不许归档，见 archiveBlockingTask）。
 	reported: '待验收',
-	// 验收通过、收尾流水线在跑：debt.owedBy='system' / actions=['merge'|'cleanup']。
-	closing: '收尾中',
-	// 落地：outcome 有值，debt=null（不欠任何人）。
+	// 落地：不欠任何人。
 	done: '完成',
 	failed: '失败',
 	cancelled: '已取消',
-	// 会话丢了：debt.owedBy='system' / actions=['resume']，等系统自动续跑或补记账。
-	interrupted: '已中断',
 };
 
 /**
@@ -63,46 +51,46 @@ export function statusHint(status: string | null | undefined): string | undefine
 	return `服务端返回的状态：${status}（前端还没有标签）`;
 }
 
-/** `waitingOn` 的形状（服务端 `server/hub/task-store.ts` 的 `TaskWaitingOn`）。 */
-export interface HubWaitingOn {
-	kind: string;
+/** `waitingFor` 的形状（服务端 `server/hub/task-fold.ts` 的 `TaskWaitingFor`；字段全可缺省以防旧快照）。 */
+export interface HubWaitingFor {
+	by?: string;
+	action?: string;
+	reason?: string | null;
 	ref?: string | null;
-	owner?: string | null;
+	/** 进入等待的时刻（服务端 fold 现算）；UI 拿它算「已等多久」。 */
 	since?: number | null;
 }
 
 /**
- * `waitingOn` 的一句中文（清单 #10）：口径照 `server/hub/decisions-flow.ts` 的 `waitingWho`，
- * 但未知 kind 有兜底 —— 不能让「在等谁」这一格变成空白或生英文。
+ * `waitingFor` 的一句中文（清单 #10）：口径照 `server/hub/decisions-flow.ts` 的 `waitingWho`，
+ * 但未知 action 有兜底 —— 不能让「在等谁」这一格变成空白或生英文。
  *
- * 与 `hub-debt.ts` 的分工：`waitingOn` 是「为什么停」的细节（审批 / 队列 / 预算…），
- * `debt.owedBy` 是「该谁动手」的归属（主脑 / 你 / 系统…）。两者都由服务端下发，不互相推导。
+ * 与 `hub-debt.ts` 的分工：`waitingLabel` 说「在等什么」（细节），
+ * `debtLabel` 说「该谁动手」（归属 + 下一步）。两者都由服务端下发，不互相推导。
  */
-export function waitingLabel(waiting: HubWaitingOn | null | undefined): string | null {
+export function waitingLabel(waiting: HubWaitingFor | null | undefined): string | null {
 	if (!waiting) return null;
-	const ref = waiting.ref ?? null;
-	const owner = String(waiting.owner ?? '');
-	switch (waiting.kind) {
-		case 'approval':
-			return '审批（要在前台点）';
-		case 'queue':
-			return ref ? `${ref} 收尾` : '前一个写任务';
-		case 'decision':
-			return owner === 'user' ? '用户决策' : '派活者决策';
-		case 'budget':
-			return '用户定预算';
-		case 'worker':
-			return ref ? `执行者 ${ref}` : '执行者';
-		case 'user':
-			return '用户';
+	const action = String(waiting.action ?? '');
+	const by = String(waiting.by ?? '');
+	switch (action) {
+		case 'send':
+			return '等恢复（hub_send 一句就能续）';
+		case 'answer':
+			return by === 'user' ? '等你答题' : '等派活者答题';
+		case 'decide':
+			return by === 'user' ? '等你决定' : '等派活者决定';
+		case 'fix':
+			return '等补齐材料';
+		case 'resume':
+			return '等系统续跑';
 		default:
 			break;
 	}
-	if (owner === 'user') return '用户';
-	if (owner === 'main') return '派活者';
-	if (owner === 'hub') return '中枢';
-	if (owner === 'worker') return '执行者';
-	return waiting.kind ? `未知等待原因（${waiting.kind}）` : '未知等待原因';
+	if (by === 'user') return '等你';
+	if (by === 'main') return '等派活者';
+	if (by === 'system') return '等系统';
+	if (by === 'executor') return '等执行者';
+	return action ? `未知等待原因（${action}）` : '未知等待原因';
 }
 
 /** 首屏三态（清单 #8）：`snapshot` 还没到 ≠ 没有数据。 */
@@ -127,9 +115,9 @@ export const HUB_LOADING_TEXT = '正在读取中枢状态…';
  */
 export function inboxEntryCount(input: {
 	approvals: readonly unknown[];
-	tasks: readonly { outcome?: string | null }[];
+	tasks: readonly { final?: string | null }[];
 }): number {
-	return input.approvals.length + input.tasks.filter((task) => Boolean(task.outcome)).length;
+	return input.approvals.length + input.tasks.filter((task) => Boolean(task.final)).length;
 }
 
 /** 决策批次里能算出来的事实：总数 / 待答 / 已答。**只来自这次响应**，不跨请求猜。 */
@@ -163,8 +151,8 @@ export function decisionBatchPartialNote(counts: DecisionBatchCounts): string | 
 }
 
 /**
- * 有「续跑」入口吗：还没落地（`outcome` 为空）并且有会话可以唤醒。
- * 问服务端 fold 的投影，不再列状态字面量（`interrupted` / `blocked` / `paused` 都天然满足）。
+ * 有「续跑」入口吗：还没落地（`final` 为空）并且有会话可以唤醒。
+ * 问服务端 fold 的投影，不再列状态字面量（等待中的任务都天然满足）。
  */
 export function canResumeTask(task: {
 	/** 服务端 fold 的落地结果（`TaskView.final`）；null = 还没落地。 */
@@ -175,45 +163,50 @@ export function canResumeTask(task: {
 }
 
 /**
- * 能取消吗：还没落地，且欠的不是「收尾 / 验收 / 重启续跑」这三件取消会打架的事。
- * 与 `server/hub/task-fold.ts` 的 `canCancel` 同一口径（服务端是唯一真相，这里只是按钮的置灰）。
+ * 能取消吗：还没落地即可；收尾流水线在跑（closing）或等系统续跑（interrupted）时取消会和
+ * 服务端动作打架，置灰。与 `server/hub/task-fold.ts` 的 `canCancel` 同一口径（服务端是唯一真相）。
  */
 export function canCancelTask(task: {
 	/** 服务端 fold 的落地结果（`TaskView.final`）；null = 还没落地。 */
 	final?: string | null;
-	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
+	closing?: boolean | null;
+	interrupted?: boolean | null;
 }): boolean {
 	if (task.final) return false;
-	const actions = task.debt?.actions ?? [];
-	return !actions.some((action) => ['accept', 'merge', 'cleanup', 'resume'].includes(action));
+	if (task.closing === true || task.interrupted === true) return false;
+	return true;
 }
 
-/** fold 的任务投影（服务端 `taskClaim` / `TaskView` 原样下发的那三个字段）。 */
+/** fold 的任务公开形状（服务端 `taskClaim` / `TaskView` 原样下发的字段）。 */
 export interface HubTaskProjection {
-	exec?: string | null;
-	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
+	status?: string | null;
+	waitingFor?: HubWaitingFor | null;
+	closing?: boolean | null;
+	interrupted?: boolean | null;
 }
 
 /**
  * 归档保护的**本地半边**（真相在 `server/chat/archive-guard.ts`）。
  *
  * 为什么前端也要判一次：归档按钮不该让人点了才发现不行 —— 已知「会自行续跑 / 还没落地」的
- * 事实直接置灰并给说明。判定读的是**服务端 fold 的投影**（`exec` / `debt`），不是状态清单：
- *   - `exec` 不是 `none`：在跑 / 冻结着；
- *   - 欠着 `answer`（答了就续跑）或 `accept`（已交卷待验收）。
+ * 事实直接置灰并给说明。判定读的是**服务端 fold 的公开状态 + waitingFor**：
+ *   - `running`：在跑（收尾中也算）；
+ *   - `waiting + answer`（答了就续跑）或 `waiting + send`（可恢复的暂停）；
+ *   - `reported`：已交卷待验收。
  * 队列里有没有插话**只有服务端知道**（列表快照不带队列），那一条点了会拿到 409。
  *
  * **只拦，不给一键出路**（用户决定）：本地也不渲染「取消任务 / 验收后归档」按钮。
  */
 export function archiveBlockingTask(task: HubTaskProjection | null | undefined): string | null {
 	if (!task) return null;
-	if (task.exec === 'running') return '运行中';
-	const actions = task.debt?.actions ?? [];
-	// 与服务端 `chat/archive-guard.ts` 同序：交棒中 → 可恢复的冻结 → 等验收。
-	// `exhausted` 也是冻结，但它欠的是 `budget`（不加时自己不会动），所以不在「可恢复」这一档。
-	if (actions.includes('answer')) return '等决策（答了就续跑）';
-	if (actions.includes('send')) return '已暂停（可恢复）';
-	if (actions.includes('accept')) return '已交卷待验收';
+	if (task.status === 'running') return '运行中';
+	if (task.status === 'reported') return '已交卷待验收';
+	if (task.status !== 'waiting') return null;
+	const action = task.waitingFor?.action;
+	// 与服务端 `chat/archive-guard.ts` 同序：交棒中 → 可恢复的暂停 → 等验收。
+	// 等 decide/fix 或等系统续跑的不在这一档：不答 / 不续它就自己不动。
+	if (action === 'answer') return '等决策（答了就续跑）';
+	if (action === 'send' && task.interrupted !== true) return '已暂停（可恢复）';
 	return null;
 }
 
@@ -224,7 +217,7 @@ export function archiveBlockingTask(task: HubTaskProjection | null | undefined):
  */
 export function archiveBlockedHint(input: {
 	busy?: boolean | null;
-	/** 服务端给的 fold 投影；没有任务就不传。 */
+	/** 服务端给的公开状态与等待语义；没有任务就不传。 */
 	task?: HubTaskProjection | null;
 }): string | null {
 	if (input.busy) return '这一轮还在运行，结束或取消任务后再归档';

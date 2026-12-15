@@ -9,8 +9,7 @@
  *  1. **原因必须是事实**：任务状态 + 任务里原文记着的 `error` / 最后一次迁移的 `reason` / `ref`，
  *     一个字都不编。任务里没留原因就写「没留」，不要猜。
  *  2. **给出的动作必须在这个状态下真能用**：终态（`cancelled` / `failed` / `done`）唤不醒，
- *     提示 `hub_send` 就是撒谎（`sendToTask` 会报 `E_TERMINAL`）；`exhausted` 得先 `hub_budget`
- *     加预算，否则 `hub_send` 撞 `E_BUDGET`；`interrupted` 里**已经交过卷**的（`result.did` 有正文）
+ *     提示 `hub_send` 就是撒谎（`sendToTask` 会报 `E_TERMINAL`）；`interrupted` 里**已经交过卷**的（`result.did` 有正文）
  *     发话会把报告清掉（续跑迁移写 `result: null`），而 `hub_accept` 又只认 `reported` / `exhausted`
  *     （`E_STATE`）——这种只能等启动归一再验收。文案里出现的每个 `hub_*` 都必须是真实注册的
  *     工具名（`scripts/check-hub-blocked-hints.mjs` 对着 `hub-tools.ts` 的工具清单核）。
@@ -20,10 +19,12 @@
 import { clip } from './util.ts';
 
 /**
- * 提示层认的「情形」：**由 fold 的投影推出来**（`exec` / `debt` / `outcome`），不是状态字面量清单。
+ * 提示层认的「情形」：**由 fold 的投影推出来**（`status` / `waitingFor` / `closing` / `interrupted`）。
  *
- * 为什么按这个分：出路是由「欠谁一个动作」决定的——欠 `resume` 的只能续跑，欠 `budget` 的必须先加额度，
+ * 为什么按这个分：出路是由「在等谁做什么」决定的——等续跑的只能续跑，等决定的必须先有人决定，
  * 终态唤不醒。`missing` 是「记录查不到」，不是任务事实，单独一类。
+ * （情形标签沿用旧词：`paused` = 等主脑发话恢复，`blocked` = 等决定，`exhausted` = 迁移期的
+ * legacy-exhausted——它们只是提示层的分组键，不是任务状态。）
  */
 export type HintSituation =
 	| 'interrupted'
@@ -38,35 +39,39 @@ export type HintSituation =
 	| 'missing'
 	| 'other';
 
-/** 从 fold 的三个投影推情形。**不读 `status` 字面量**：那是展示标签，判逻辑的真相在这里。 */
+/** 从 fold 的投影推情形。**不读状态字面量清单**：判逻辑的真相在 `waitingFor` / 内部标记。 */
 export function hintSituationOf(task: {
-	exec?: string | null;
-	outcome?: string | null;
-	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
 	status?: string | null;
+	waitingFor?: { action?: string; reason?: string } | null;
+	closing?: boolean | null;
+	interrupted?: boolean | null;
 }): HintSituation {
-	if (task.outcome === 'done') return 'done';
-	if (task.outcome === 'failed') return 'failed';
-	if (task.outcome === 'cancelled') return 'cancelled';
-	const actions = task.debt?.actions ?? [];
-	if (actions.includes('resume')) return 'interrupted';
-	if (actions.includes('send')) return 'paused';
-	if (actions.includes('budget')) return 'exhausted';
-	if (actions.includes('decide') || actions.includes('fix')) return 'blocked';
-	if (actions.includes('accept')) return 'accept';
-	if (task.exec === 'running') return 'running';
+	if (task.status === 'done') return 'done';
+	if (task.status === 'failed') return 'failed';
+	if (task.status === 'cancelled') return 'cancelled';
+	if (task.interrupted === true) return 'interrupted';
+	if (task.status === 'waiting') {
+		const action = task.waitingFor?.action;
+		if (task.waitingFor?.reason === 'legacy-exhausted') return 'exhausted';
+		if (action === 'send') return 'paused';
+		if (action === 'decide' || action === 'fix') return 'blocked';
+		return 'other';
+	}
+	if (task.status === 'reported') return 'accept';
+	if (task.status === 'running') return 'running';
 	return 'other';
 }
 
 /** 任务里跟「为什么卡住」有关的最小形状：只读事实，不引入 `task-store` 的整包依赖。 */
 export interface HintTaskLike {
 	id: string;
-	/** 投影标签（只用于文案里的「任务处于 …」）；判定读下面三个 fold 投影。 */
+	/** 公开状态（只用于文案里的「任务处于 …」）；判定读 `waitingFor` / 内部标记。 */
 	status: string;
-	/** fold 的公共投影：执行态 / 欠账 / 落地结果。 */
-	exec?: string | null;
-	outcome?: string | null;
-	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
+	/** fold 的等待语义。 */
+	waitingFor?: { action?: string; reason?: string } | null;
+	/** 内部标记：收尾流水线中 / 被重启打断。 */
+	closing?: boolean | null;
+	interrupted?: boolean | null;
 	/** 卡住时系统 / 主脑 / 人写下的原因（`transition` 的 `error` 字段）。 */
 	error?: string | null;
 	/** 事实层：每条 = 一次状态迁移；原因只在主脑 / 人的显式动作里必填。 */
@@ -170,8 +175,7 @@ function describeFacts(situation: HintSituation, facts: readonly HintTaskFact[])
  * 「现在能做」那一行。**每个分支都要能真跑通**：
  *  - `interrupted` → 没交卷的 `hub_send` 续跑（末条 `ref=process-restart` 的还会被启动自动续跑拉起）；
  *    已经交过卷的（`result.did` 有正文）续跑会把报告清掉，只能等启动归一回 `reported` 再验收；
- *  - `paused` / `blocked` → `hub_send` 真的会把它拉回 running（`sendToTask`）；
- *  - `exhausted` → 先 `hub_budget`（它自己也带 message 续跑），裸 `hub_send` 会撞 `E_BUDGET`；
+ *  - `paused` / `blocked` / `exhausted` → `hub_send` 真的会把它拉回 running（`sendToTask`）；
  *  - `cancelled` / `failed` / `done` → 终态，`hub_send` 报 `E_TERMINAL`，只能走判断 + 新步 / 软删。
  */
 function actionFor(situation: HintSituation, facts: readonly HintTaskFact[], input: BlockedHintInput): string {
@@ -201,18 +205,17 @@ function actionFor(situation: HintSituation, facts: readonly HintTaskFact[], inp
 		case 'paused':
 			return `hub_send task=${ids} text=… 恢复（断点摘要自动带上，不用手写前情）`;
 		case 'exhausted': {
-			// 烧完预算的那一轮里可能已经交过卷（`exhausted → reported` 这条边就是为它留的）：
-			// 这种不用加预算，`hub_accept` 直接认 `exhausted`（`accept.ts`），打回则不认（只收 reported）。
+			// P1：hub_budget / exhausted 情形已删；这个分组只剩迁移期的 legacy-exhausted 别名
+			//（waitingFor.reason='legacy-exhausted'）。出路：hub_accept 直接认它；hub_send 也能续跑。
 			if (facts.some((fact) => fact.reported)) {
 				return (
-					`任务已经交过卷（原始记录 result.did 有正文）但停在 exhausted（预算用尽）：不用再加预算——` +
-					`hub_accept task=${ids} decision=accept 直接验收（acceptTask 认 exhausted）；` +
-					`想让它接着改：hub_budget task=${ids} addTokens=… message=…（附言不受 token 预算拦截；打回 hub_accept decision=reject 只收 reported）`
+					`任务已经交过卷（原始记录 result.did 有正文）但停在等待（预算用尽的迁移别名）：` +
+					`hub_accept task=${ids} decision=accept 直接验收（acceptTask 认这个别名）；想打回重做就 hub_accept decision=reject`
 				);
 			}
 			return (
-				`先用 hub_budget task=${ids} addTokens=…（或 addMs=…）加预算，再 hub_send task=${ids} 续跑——` +
-				'裸 hub_send 会撞 E_BUDGET（超预算时 sendToTask 直接拒）；只想让它收尾就 hub_budget wrap:true'
+				`任务停在等待（预算用尽的迁移别名）：hub_send task=${ids} text=… 直接续跑；` +
+				'只想让它收尾就 hub_accept task=… 直接验收'
 			);
 		}
 		case 'blocked':
@@ -234,7 +237,7 @@ function actionFor(situation: HintSituation, facts: readonly HintTaskFact[], inp
 				`再决定 hub_spawn planId=${input.planId} stepId=${input.stepId} 重派或 acceptance=waived`
 			);
 		default:
-			return `先 hub_status task=${ids} 看现场，再按它的真实状态决定（续跑 / 加预算 / 承接）`;
+			return `先 hub_status task=${ids} 看现场，再按它的真实状态决定（续跑 / 承接）`;
 	}
 }
 

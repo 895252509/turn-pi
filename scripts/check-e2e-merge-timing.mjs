@@ -136,7 +136,8 @@ await ok('① develop 步验收：base 没有改动、worktree 保留（kept（�
 	const task = await reportedTask({ goal: '开发', worktreeId: worktree.id, stage: 'develop', sessionId: 's-develop-1' });
 	const done = await hubAccept.acceptTask(task.id, { sessionId: parent.sessionId });
 	assert.equal(done.status, 'done');
-	assert.equal(done.closing?.data?.remove, 'kept（未合并）', `worktree 不该被删：${JSON.stringify(done.closing?.data)}`);
+	// P1：remove 的结果只活在一次收尾调用的 handoff 里（游标不落盘）——断行为：树还在。
+	assert.ok(existsSync(worktree.path), 'worktree 不该被删（未合并）');
 	const observed = facts('develop', worktree, 'develop.txt');
 	assert.equal(observed.baseHas, false, 'develop 验收后 base 里不该有产物');
 	assert.equal(observed.worktreeRemoved, false, 'develop 验收后 worktree 不该是 removed');
@@ -150,7 +151,8 @@ await ok('② merge 步验收：base 出现改动、worktree 回收', async () =
 	const task = await reportedTask({ goal: '合并', worktreeId: worktree.id, stage: 'merge', sessionId: 's-merge-1' });
 	const done = await hubAccept.acceptTask(task.id, { sessionId: parent.sessionId });
 	assert.equal(done.status, 'done');
-	assert.equal(done.closing?.data?.remove, 'removed', `合过之后 worktree 要回收：${JSON.stringify(done.closing?.data)}`);
+	// P1：remove 的结果不落盘——断行为：合过之后树被回收。
+	assert.equal(existsSync(worktree.path), false, '合过之后 worktree 要回收');
 	const observed = facts('merge', worktree, 'merge.txt');
 	assert.equal(observed.baseHas, true, 'merge 步验收后 base 里必须有产物');
 	assert.equal(observed.worktreeRemoved, true, 'merge 步验收后 worktree 应该 removed');

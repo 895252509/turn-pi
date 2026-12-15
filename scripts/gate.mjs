@@ -52,9 +52,6 @@ export const REGISTRY = {
 	'check-hub-adhoc': {},
 	'check-hub-aging': {},
 	'check-hub-auto-sync': {},
-	'check-hub-budget': {},
-	'check-hub-budget-account': {},
-	'check-hub-budget-negotiate': {},
 	'check-hub-blocked-hints': { note: 'blocked 计划能否派活（A）+ 读侧出路提示是否真可用（C）' },
 	'check-hub-cancel-cascade': {},
 	'check-hub-card-lifecycle': {
@@ -73,7 +70,6 @@ export const REGISTRY = {
 		note: '临时卡生命周期（①–⑭⑱）：fork.from 任意已有卡 / description 必填 / 深度限 1 / 卡级搬家到父卡（done+cancelled+partial，重放是 no-op 且搬家不碰卡字段）/ 没交卷也留条目 / retired 拦截 / roster 标注 / 存活临时卡上限 5。收尾之后去哪见 check-hub-card-lifecycle',
 	},
 	'check-hub-evidence-roots': {},
-	'check-hub-exhausted': {},
 	'check-hub-gate-messages': { note: '闸门类错误要给下一步（步骤终态 / 计划已关闭 / 未知岗位 / maxActive=0），动作名必须是真实工具' },
 	'check-hub-inbox': {},
 	'check-hub-list-totals': { note: '列表被截断要带总数与截断标记（#9）：计数是全体、分页仍是最近 N 条' },

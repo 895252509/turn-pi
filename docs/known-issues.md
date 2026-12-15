@@ -231,26 +231,21 @@ unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --str
 | `cleanup` | `cleanup` | 删 worktree / 分支，同样在 base 跑 |
 | `dispatch` / `accept` | —（不承载任务） | 主脑自己的步骤，不开班次 |
 
-### 任务情形 ↔ (debt, exec, outcome)
+### 任务公开状态 ↔ (waitingFor, closing, interrupted, final)
 
-任务存储契约（已并入本文）：任务只存 `runtime/hub/tasks/<taskId>.jsonl` 事件日志，**只追加**（open a → write → fsync → close），不落盘 status/debt/exec/outcome 快照；`foldTask` **按追加行序**处理，不认 `at` 单调；追加前丢给折叠校验，非法顺序抛 `E_EVENT_ORDER`（store 翻成 `E_TRANSITION`）。旧格式迁移脚本默认 **dry-run**，合成事件标 `by:'migrated'`；历史行只读兼容，不回填/重写。`debt.since` 是开账时刻（`usage` / `patched` / `turn` 不推情形，`resumed` 与 `closing → closing` 不新开账）。
+任务存储契约（已并入本文）：任务只存 `runtime/hub/tasks/<taskId>.jsonl` 事件日志，**只追加**（open a → write → fsync → close），不落盘 status/waitingFor/closing/interrupted 快照；`foldTask` **按追加行序**处理，不认 `at` 单调；追加前丢给折叠校验，非法顺序抛 `E_EVENT_ORDER`（store 翻成 `E_TRANSITION`）。P1 最小核心（`docs/plan_hub-minimal.md`）：公开状态收敛为 **7 个**，事件收敛为 **11 种**（`created` / `started` / `waiting` / `resumed` / `reported` / `closing` / `closed` / `session_lost` / `usage` / `turn` / `patched`）。旧事件日志用 `scripts/migrate-hub-minimal-tasks.mjs` 迁移（默认 **dry-run**，`--yes` 才写，写前整批备份到 `runtime/.migration-backup-<ts>/`），合成事件标 `by:'migrated'`；历史行只读兼容，不回填/重写。`waitingFor.since` 是开账时刻（产生这次等待的事件时间戳；`usage` / `patched` / `turn` 不推情形，`resumed` 不重开账）。
 
-| 情形（旧状态） | exec | owedBy | outcome | 为什么 |
-| --- | --- | --- | --- | --- |
-| `queued` | `none` | — | — | 等系统起会话：没有欠账，也没人在跑 |
-| `running` | `running` | `executor` | — | 干活的那班该动手 |
-| `paused` | `frozen` | `main` | — | 安全点冻结，等主脑 `hub_send`（欠 `send`） |
-| `waiting` | `frozen` | `main` | — | 交棒中，答案一到就续跑（欠 `answer`；用户决策时 owedBy=`user`） |
-| `blocked` | `none` | `user` | — | 挂住等外部（欠 `decide` / `fix`；主脑侧问题时 owedBy=`main`） |
-| `exhausted` | `frozen` | `budget` | — | 预算烧完，等用户决定加时 / 收尾 / 放弃（欠 `budget`） |
-| `reported` | `none` | `main` | — | 已交卷待验收（欠 `accept`） |
-| `closing` | `none` | `system` | — | 收尾流水线在跑（欠 `merge` / `cleanup`） |
-| `interrupted` | `none` | `system` | — | 会话丢了，等系统续跑 / 补记账（欠 `resume`） |
-| `done` | `none` | — | `done` | 落地 |
-| `failed` | `none` | — | `failed` | 落地 |
-| `cancelled` | `none` | — | `cancelled` | 落地 |
+| 公开状态 | waitingFor | closing | interrupted | final | 为什么 |
+| --- | --- | --- | --- | --- | --- |
+| `queued` | — | — | — | — | 等系统起会话：没有欠账，也没人在跑 |
+| `running` | — | — | — | — | 干活的那班该动手；`closing=true` 时是「收尾中」（公开仍是 running） |
+| `waiting` | `{by, action}` | — | 可置位 | — | 等某方发话；细分见下面的旧状态映射 |
+| `reported` | — | — | — | — | 已交卷待验收（欠主脑 `accept`） |
+| `done` / `failed` / `cancelled` | — | — | — | 同名 | 落地（`done` 只能从收尾标记置位后来） |
 
-`debt.actions`：`execute` / `answer` / `send` / `budget` / `accept` / `merge` / `cleanup` / `resume` / `decide` / `fix`。
+`waitingFor.action`：`send`（等主脑 `hub_send` 恢复）/ `answer`（等答案，`ref`=决策批次）/ `decide`（等决定）/ `fix`（等补齐）/ `resume`（等系统续跑）；`by`：`main` / `user` / `system` / `executor` / `worker`。
+
+旧 12 情形的迁移映射（§G.1，`migrate-hub-minimal-tasks.mjs` 逐条实现）：`paused`→`waiting(send)`、`blocked`→`waiting(decide)`、`exhausted`→`waiting(decide, reason:'legacy-exhausted')`、`waiting`→`waiting(answer, ref)`、`closing`→`running`+`closing` 标记、`interrupted`→`waiting`+`interrupted`+`session_lost`、终态原样；旧事件 `froze/thawed/asked/answered/blocked/unblocked/budget_exhausted/budget_granted` 分别翻译为 `waiting/resumed`。
 
 ### `resumed.lostMs`：这次重启丢掉多少没结算的计时
 
@@ -273,10 +268,10 @@ unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --str
   回归：`scripts/check-hub-task-fold.mjs` 的 A10（带 / 不带 `lostMs` 投影完全相同）、
   `scripts/check-hub-active-ms.mjs` 的 ⑩（已知 → 数字；计时不可信 → `null`，不是 0）。
 
-**合法的下一个事件**由「当前情形」决定（`ALLOWED` 表）；`closed` 还要看落成什么（`CLOSED_ALLOWED`：
+**合法的下一个事件**由「当前公开状态」决定（`ALLOWED` 表）；`closed` 还要看落成什么（`CLOSED_ALLOWED`：
 
-- `done` 只能从 `running` / `closing` 来（没人跑过就写 done 是假话）；
-- `failed` 从任何活着的形情都能来；`cancelled` 比它更宽（被打断的也能放弃）。
+- `done` 只能从「收尾标记置位」的 `running` 来（没人验收过就写 done 是假话）；
+- `failed` 从任何活着的状态都能来；`cancelled` 比它更宽（被打断的也能放弃）。
 
 `usage` / `turn` / `patched` 是**事实**事件：不推情形，任何时候都能追加。
 
@@ -286,71 +281,66 @@ unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --str
 
 - **能改什么**：白名单里的非语义事实（`TASK_PATCH_FIELDS`，`server/hub/task-format.ts`）——`title` /
   `parent` / `planId` / `stepId` / `delivery` / `stage` / `error` / `rejects` / `nudgedAt` / `inboxedAt` /
-  `staleAt` / `timerAttached` / `timerTracked` / `pauseRequestedAt` / `pauseReason` / `budget` /
-  `budgetFlags` / `isolation` / `worktreeId` / `waitingOn` / `closing` / `result` / `activeMs` /
-  `pausedMs` / `startedAt`。白名单外的键在读侧丢掉（兼容历史行），写侧不许进。
+  `staleAt` / `timerAttached` / `timerTracked` / `isolation` / `worktreeId` / `waitingFor` / `result` /
+  `activeMs` / `startedAt`。白名单外的键在读侧丢掉（兼容历史行），写侧不许进。旧的
+  `pauseRequestedAt` / `pauseReason` / `budget` / `budgetFlags` / `waitingOn` / `pausedMs` / `closing`
+  随 P1 模型删除，写侧见到直接拒收。
 - **谁写**：只有三处代码——`transition()` 里「事件没表达完」的剩余字段、`patchTask()`、
   `markReportNudged()`（`by` 跟调用方：`system` / `worker` / `main` / `user`）；迁移脚本写 `by:'migrated'`。
   读 / 重建索引（`loadTasks` / `reloadTasks`）不写任何事件。
-- **被禁的字段**：`status` / `outcome` / `debt` / `exec` / `closed` / `closedAt` / `sessionId`。
+- **被禁的字段**：`status` / `outcome` / `debt` / `exec` / `closed` / `closedAt` / `sessionId` /
+  `closing` / `interrupted`（后两个是内部标记，只能由 `closing` / `session_lost` 事件表达）。
   追加时直接抛 `E_PATCH_FIELD`，**一行都不落盘**（`TASK_PATCH_FORBIDDEN`）：不是写完再忽略——
   那样日志里会留下一堆假事实，下一个人照样读到「这条 `patched` 写了 status」。
 - **为什么它当不了第二真相**：`fold` 的 `applyPatch` 里没有「`fields.status` 改情形」这种分支，
-  `debt` / `exec` / `outcome` 只由状态事件（`started` / `froze` / `reported` / `closing` / `closed`…）推；
-  会话归属只由 `started` / `created` 写。`result`（交卷正文）是唯一可补的正文：它只补内容、不改情形，
+  `status` / `waitingFor` / `closing` / `interrupted` / 落地只由状态事件（`started` / `waiting` /
+  `resumed` / `reported` / `closing` / `closed` / `session_lost`）推；会话归属只由 `started` / `created` 写。`result`（交卷正文）是唯一可补的正文：它只补内容、不改情形，
   首次交卷仍然走 `reported`（带 `by` 与 `ref`，`why` 能引用）。
 - **为什么是写侧拒收而不是读侧丢弃**：读侧丢弃等于先把假事实写进唯一真相、再假装没看见，日志里会留下
   自己都说不通的字段；写侧在 `appendTaskEvents` 落盘前就抛 `E_PATCH_FIELD`，文件一个字节都不动。
 - **`result` 为什么不在禁列**：它只补正文、不推情形，而且 `exhausted` / `interrupted` 两种情形历史上只能靠它
   补记（预算烧完但稿子在手上 / 交过卷又被打断）；回归用反向断言钉住「它改不动情形」。
 
-### UI 状态口径（状态词 = 投影，等谁 = debt.owedBy）
+### UI 状态口径（状态词 = 公开状态，等谁 = waitingFor.by）
 
 > 适用范围：任务列表的任务徽标、计划步骤上的任务链接（`web/src/components/HubView.tsx`）。
-> 真相：`server/hub/task-fold.ts`（事件日志 fold 出的三个字段）；展示口径：`web/src/lib/hub-debt.ts`。
+> 真相：`server/hub/task-fold.ts`（事件日志 fold 出的 `status` / `waitingFor` / `closing` / `interrupted`）；
+> 展示口径：`web/src/lib/hub-debt.ts`。P1 起公开状态只有 7 个，细分文案由 `waitingFor` 推。
 
 #### 1. 两件事，别混成一个词
 
-- **状态词 = 投影**：`word` 是 `TaskView.status`（旧 `TaskStatus` 的 12 个名字）的中文名，
-  由 `(debt, exec, outcome)` 现算、**不落盘**。它只回答「停在哪」。
-- **等谁 = `debt.owedBy`**：`main` / `user` / `budget` / `system` / `executor`，配 `debt.actions`
-  （`send` / `answer` / `budget` / `accept` / `merge` / `cleanup` / `resume` / `decide` / `fix` / `execute`）
-  才回答「该谁动手、下一步怎么做」。
-- 同一个状态词可能欠不同的人：同样是「等决策」，主脑欠的是「派活者决策」，人欠的是「用户决策」。
-  **页面不许按状态词猜 owedBy**（`scripts/check-web-hub-debt.mjs` 有反向断言，会真红）。
+- **状态词 = 公开状态**：`word` 由 `TaskView.status`（7 个）+ 内部标记现算、**不落盘**。它只回答「停在哪」。
+- **等谁 = `waitingFor.by`**：`main` / `user` / `system` / `executor` / `worker`，配 `waitingFor.action`
+  （`send` / `answer` / `decide` / `fix` / `resume`）才回答「该谁动手、下一步怎么做」。
+- 同一个状态词可能等不同的人：同样是 `waiting`，等主脑恢复和等你答题是两件事。
+  **页面不许按状态词猜归属**（`scripts/check-web-hub-debt.mjs` 有反向断言，会真红）。
 - **零依赖纯函数**：`hub-debt.ts` 不 import 任何模块（不引状态词表、不引颜色、不碰 React），
-  输入只有 `debt` / `exec` / `final`，输出 `{word, who, next}`。所以它能不能在 node 里被
-  `scripts/check-web-hub-debt.mjs` 直接跑、投影表改了会不会跟着漂，都只看这一个文件。
+  输入只有 `status` / `waitingFor` / `closing` / `interrupted` / `final`，输出 `{word, who, next}`。
 
-#### 2. 映射（12 个情形 → 徽标文案）
+#### 2. 映射（7 个公开状态 + waitingFor 细分 → 徽标文案）
 
-| 情形（投影） | word · who | next（只放 tooltip） |
+| 公开状态 | word · who | next（只放 tooltip） |
 | --- | --- | --- |
 | `queued` | 排队 · 等系统起会话 | 系统会自动起会话，不用催 |
 | `running` | 在跑 · 执行中 | 等这一轮跑完 |
-| `paused` | 已暂停 · 等主脑恢复 | hub_send 一句就能续 |
-| `waiting` | 等决策 · 等主脑答 / 等你答 | 答完自动续跑 |
-| `blocked` | 等决定 · 等你决定 / 等主脑决定 | 给出决定后解挂 |
-| `exhausted` | 预算用尽 · 等你决定 | 加时 / 收尾 / 放弃 |
+| `running` + `closing` | 收尾中 · 系统在收尾 | 合并与清理自动跑，不用催 |
+| `waiting` + `send` | 已暂停 · 等主脑恢复 | hub_send 一句就能续 |
+| `waiting` + `answer` | 等决策 · 等主脑答 / 等你答 | 答完自动续跑 |
+| `waiting` + `decide` | 等决定 · 等你决定 / 等主脑决定 | 给出决定后解挂 |
+| `waiting` + `fix` | 等补齐 · 等你补齐 | 补齐材料后解挂 |
+| `waiting` + `interrupted` | 已中断 · 等系统续跑 | 重启后自动续跑或补记账 |
 | `reported` | 待验收 · 等主脑验收 | 主脑验收通过后进收尾 |
-| `closing` | 收尾中 · 系统在收尾 | 合并与清理自动跑，不用催 |
-| `interrupted` | 已中断 · 等系统续跑 | 重启后自动续跑或补记账 |
-| `done` | 完成 | —（不欠任何人） |
-| `failed` | 失败 | — |
-| `cancelled` | 已取消 | — |
-
-`waiting` / `blocked` 的 owedBy 由事件细化（`asked.owedBy`、`blocked.owedBy`），表里是两种常见归属。
+| `done` / `failed` / `cancelled` | 完成 / 失败 / 已取消 | —（不欠任何人） |
 
 #### 3. 未知就显示未知
 
-- `debt` / `exec` / `outcome` 缺一个（旧服务、字段缺失）→ 徽标显示 **「未知（无状态依据）」**，`who` 不编。
-- **不许**回落到状态词（旧服务给的 `paused` **不等于**「已暂停 · 等主脑恢复」），**不许**省略这一格。
-- `debt: null` 是「明确不欠账」，`debt: undefined` 是「服务端没说」——两者不是一回事。
+- `status` 缺失或认不出（旧服务、字段缺失）→ 徽标显示 **「未知（无状态依据）」**，`who` 不编。
+- **不许**回落到状态词，**不许**省略这一格。
 
 #### 4. 颜色与位置
 
-- 颜色只来自 `web/src/lib/hub-tone.ts` 的 `taskTone(exec / debt / outcome)`：在跑=强调、完成=绿、
-  失败=红、冻结 / 要人决定=橙、停着等系统=灰、未知不上色。**颜色不是唯一信号**，文字自己就能读。
+- 颜色只来自 `web/src/lib/hub-tone.ts` 的 `taskTone(status / waitingFor / interrupted)`：在跑 / 待验收=强调、
+  完成=绿、失败=红、暂停 / 等决定=橙、排队=灰、等系统续跑=红（故障）、未知不上色。**颜色不是唯一信号**。
 - 列表行显示 `word · who`；空间紧时至少保留 `word`，但 `title` 必须是 `word · who · 下一步`
   （`debtTooltip`）。回归：`node scripts/check-web-hub-debt.mjs`（`npm run check:web-hub-debt`）。
 

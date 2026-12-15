@@ -9,7 +9,7 @@
  *  ② `description` 必填（空串/空白 → `E_FORK`，报文说清它是「为什么 fork、只做哪一件事」）；
  *  ③ fork 深度限 1：临时卡再 fork → `E_AGENT_FORK_DEPTH`（HTTP 直调 `forkAgent` 也挡住）；
  *  ④ base → domain 仍是**新岗位**（不是临时卡）：`ephemeral:false` / `forkOf:null`，永不合并回 base；
- *  ⑤ 存活临时卡上限 5 → 第 6 张 `E_AGENT_FORK_LIMIT`（`maxAgents=50` 之外再加一道）；
+ *  ⑤ 临时卡上限已删（P1）：fork 不再限第 6 张（并发由 `maxLive` / `maxAgents` 接住）；
  *  ⑥ done 收尾合并：最后一张任务收尾 → 父卡 journal 多一条带头的记忆，卡上写
  *     `mergedInto` / `mergedAt` / `mergedFrom` / `retired`，**父卡 `CARD.md` 字节不变**；
  *  ⑦ 幂等：同一条收尾再跑一遍，父卡 journal 还是 1 条、`mergedAt` 不变（级联取消会重复走到）；
@@ -22,7 +22,7 @@
  * 以下三条是 `docs/plan_hub-card-teardown.md` §5 的占号
  * （本单只实施 ⑬⑭⑱；⑮⑯⑰⑲⑳㉑ 归 finalize / 回收站那一单）：
  *  ⑬ 没交卷也留条目（D10 / 泄漏 ①）：两种形状都要 ——
- *     `reported`（有 `result` 对象、`did` 为空）**与** `exhausted`（压根没有 `result`）；
+ *     `reported`（有 `result` 对象、`did` 为空）**与** 从没交卷就进收尾（压根没有 `result`）；
  *  ⑭ 同卡两个任务先后 / 并发收尾（泄漏 ②）：父卡 journal **同时含 T1 和 T2 两条**，谁都不吞；
  *  ⑱ 单条写不进父卡（命中 `SECRET_RE`）→ 其它条照搬、整卡标「没搬完」、卡不丢（D6 前半）；
  *     **并钉住 D6 的闸**：没搬完时 `reconcileForkCards` 不许带 `finalize` 键、回收站零调用。
@@ -70,7 +70,9 @@ const agentCards = await import(join(root, 'server/agent/cards.ts'));
 // 新能力一个都不能缺：缺了就当场报断言失败，而不是跑出一个「看起来红了」的 TypeError。
 assert.equal(typeof agentCards.patchCardMeta, 'function', '缺少只改元数据的写入口 agent-cards.patchCardMeta');
 assert.equal(typeof hubForkMerge.moveCardMemory, 'function', '缺少卡级搬家 hub/fork-merge.moveCardMemory');
-assert.equal(typeof taskStore.HUB_LIMITS.maxEphemeral, 'number', '缺少存活临时卡上限 HUB_LIMITS.maxEphemeral');
+// P1：HUB_LIMITS 删了 maxEphemeral（临时卡不再单独限流）；「同时在跑」的上限由 maxLive / maxAgents 接住。
+assert.equal(typeof taskStore.HUB_LIMITS.maxLive, 'number', '缺少同时在跑上限 HUB_LIMITS.maxLive');
+assert.equal(typeof taskStore.HUB_LIMITS.maxAgents, 'number', '缺少代理数上限 HUB_LIMITS.maxAgents');
 assert.equal(typeof hubSpawn.retiredMessage, 'function', '缺少退役卡报文 retiredMessage');
 
 /* ------------------------------ 夹具 ------------------------------ */
@@ -297,26 +299,20 @@ await ok('④ base → domain 仍是新岗位（不是临时卡）：ephemeral:f
 
 /* ------------------------------ ⑤ 存活临时卡上限 5 ------------------------------ */
 
-await ok('⑤ 存活临时卡上限 5：第 6 张 → E_AGENT_FORK_LIMIT，报文让先合并', async () => {
-	// ① 已经有 1 张（agent-docs-fix），再直接建 4 张凑满 5 张存活临时卡。
+await ok('⑤ 临时卡上限已删（P1）：第 6 张照样建得出来，源码里不再有 E_AGENT_FORK_LIMIT 拒绝路径', async () => {
+	// ① 已经有 1 张（agent-docs-fix），再直接建 4 张 —— 旧模型到第 6 张报 E_AGENT_FORK_LIMIT，
+	// P1 起临时卡语义从 spawn 里删了，卡片数量不再单独限流（清理靠合并 / 退役）。
 	const extra = [];
 	for (let index = 1; index <= 4; index += 1) {
 		extra.push(await agentCards.forkAgent('agent-parent', { name: `filler-${index}` }));
 	}
 	const live = (await agentCards.listAgents()).filter((card) => card.ephemeral && !card.retired);
 	assert.equal(live.length, 5, `夹具：应有 5 张存活临时卡，实际 ${live.map((card) => card.id).join(',')}`);
-	const error = await rejectionCode(
-		() =>
-			hubSpawn.spawnTask(
-				{ direct: true },
-				{ goal: 'x', fork: { from: 'agent-parent', name: 'overflow', domain: 'docs', description: '第六张临时卡', prompt: 'p' } },
-				{ ...caller, workspaceId: 'ws-fork-limit' },
-			),
-		'E_AGENT_FORK_LIMIT',
-	);
-	assert.match(error.message, /5/, error.message);
-	assert.match(error.message, /合并回去/, error.message);
-	// 腾出位置：退役 4 张凑数的（真实路径由合并写，这里只清夹具）。
+	// 「同时在跑」的限制没丢：由 maxLive / maxAgents 接住（红线自证里已断言过类型，这里断语义）。
+	assert.equal(taskStore.HUB_LIMITS.maxEphemeral, undefined, 'HUB_LIMITS 不该再有 maxEphemeral');
+	const spawnSource = readFileSync(join(root, 'server/hub/spawn.ts'), 'utf8');
+	assert.doesNotMatch(spawnSource, /E_AGENT_FORK_LIMIT/, 'spawn 不该再有临时卡上限的拒绝路径');
+	// 清夹具：退役 4 张凑数的（真实路径由合并写，这里只清夹具）。
 	for (const card of extra) await agentCards.patchCardMeta(card.id, { retired: true });
 });
 
@@ -579,29 +575,34 @@ await ok('⑬ 没交卷的任务收尾（D10 / 泄漏 ①）：卡 journal 有�
 
 	// 上面那一段走 `reported`，而 `reported` **一定会**造一个 `result`（`task-fold.ts` 的
 	// `reported` 分支用 `event.did ?? ''`）—— 所以它抓不住「恢复 `if (!task.result) return` 早退」这个变异。
-	// 泄漏 ① **真实可达的形状**是 `exhausted` 进收尾（额度烧光、从没交卷过）：那时 `task.result` 是 `undefined`。
-	// 这一段就是钉住那个形状的：变异回去 → 这里 `0 条`。
+	// 泄漏 ① **真实可达的形状**是从没交卷就进收尾（P1：`exhausted` 没了——旧「额度烧光」
+	// 折叠成 `waiting{reason:'legacy-exhausted'}`，被取消 / 级联收尾时压根没有 `result`）：
+	// 那时 `task.result` 是 `undefined`。这一段就是钉住那个形状的：变异回去 → 这里 `0 条`。
 	const forked2 = await hubSpawn.spawnTask(
 		{ direct: true },
 		{
-			goal: '额度烧光的那一单',
-			fork: { from: 'agent-parent', name: 'docs-exhausted', domain: 'docs', description: '临时卡：预算耗尽从没交卷', prompt: 'p' },
+			goal: '没交卷就进收尾的那一单',
+			fork: { from: 'agent-parent', name: 'docs-unreported', domain: 'docs', description: '临时卡：从没交卷就进收尾', prompt: 'p' },
 		},
 		{ ...caller, workspaceId: 'ws-fork-exhausted' },
 	);
 	const burnt = await taskStore.getTask(forked2.taskId);
-	await taskStore.transition(burnt.id, 'exhausted', {});
-	assert.equal((await taskStore.getTask(burnt.id)).result ?? null, null, '夹具：`exhausted` 之后确实没有 result');
+	await taskStore.transition(burnt.id, 'running', {});
+	// 旧「额度烧光」在新模型里 = `waiting{reason:'legacy-exhausted'}`（迁移期翻译出来的等待）。
+	await taskStore.transition(burnt.id, 'waiting', {
+		waitingFor: { by: 'main', action: 'answer', reason: 'legacy-exhausted', ref: 'burnt-budget' },
+	});
+	assert.equal((await taskStore.getTask(burnt.id)).result ?? null, null, '夹具：从没交卷的任务确实没有 result');
 	await hubClosing.runClosing(burnt.id, { steps: [hubClosing.memoryStep] });
 	const burntOwn = await entriesOf(forked2.agent, burnt.id);
-	assert.equal(burntOwn.length, 1, `额度耗尽的收尾也要留条目（泄漏 ① 的真实形状），实际 ${burntOwn.length} 条`);
+	assert.equal(burntOwn.length, 1, `没交卷就收尾也要留条目（泄漏 ① 的真实形状），实际 ${burntOwn.length} 条`);
 	assert.match(burntOwn[0].did, /没有交卷就收尾了/, '占位文案要说清「没交卷」');
 	assert.equal(burntOwn[0].outcome, 'partial', '没有 result 时 outcome 记 partial（`TaskOutcome` 里没有「没交卷」这一档）');
 	// 收尾流水线自己已经搬过一轮（`closing.ts` 的调用点）：这里再对一次账就是**重放**。
 	const moved = await hubForkMerge.reconcileForkCards(forked2.agent);
 	assert.equal((await entriesOf('agent-parent', burnt.id)).length, 1, '这条也要搬到父卡');
 	assert.equal(moved.moved, false, `重放不该再搬一次（\`(taskId,outcome)\` 去重），实际 ${JSON.stringify(moved)}`);
-	console.log(`     两种形状都留了条目：reported（有 result 对象）+ exhausted（没有）`);
+	console.log(`     两种形状都留了条目：reported（有 result 对象）+ 没交卷就收尾（没有）`);
 });
 
 /* ------------------------------ ⑭ 同卡两个任务并发收尾（泄漏 ②） ------------------------------ */

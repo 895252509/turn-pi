@@ -29,7 +29,6 @@ import type { HubChat } from './contracts.ts';
 import { readMemoryEntries } from './memory.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask, taskView, wakeSession } from './spawn.ts';
-import { budgetChoice, grantedBudget } from './budget.ts';
 import { deliverInBackground } from './deliver.ts';
 import { runClosing } from './closing.ts';
 import {
@@ -320,69 +319,6 @@ function batchReadyToResume(requests: readonly DecisionRequest[]): boolean {
 	return requests.length > 0 && requests.every((request) => request.status === 'answered' || request.status === 'deferred');
 }
 
-/**
- * 预算决策回来了（任务在 exhausted）：三条路都能接着走。
- *
- * - 加时：把 budget 加上去，回 running，续跑；
- * - 收尾：回 running，但只让它 hub_report，不再做别的；
- * - 放弃：直接 cancelled，并给派活者一条系统消息。
- *
- * 不写成决策钩子：这里是**显式操作**的提交效果（docs/known-issues.md「中枢语义 / 工具 / 状态机」）。
- */
-async function resumeExhausted(task: Task, requests: readonly DecisionRequest[]): Promise<void> {
-	const choice = budgetChoice(requests[0].answer?.optionIds);
-	if (choice === 'abandon') {
-		const cancelled = await transition(task.id, 'cancelled', { error: 'budget', waitingOn: null }).catch(() => undefined);
-		if (!cancelled) return;
-		emitTask(cancelled, 'cancelled');
-		const chat = await openTaskChat(task);
-		chat?.setHubLocked?.(false);
-		await chat?.abort?.().catch(() => undefined);
-		await appendInbox(task.parent.sessionId, {
-			v: 2,
-			id: `msg-budget-abandon-${task.id}`,
-			kind: 'system',
-			seq: 0,
-			at: Date.now(),
-			taskId: task.id,
-			agent: task.agent,
-			text: `任务「${task.title || task.id}」预算用尽，用户选择放弃。`,
-		}).catch(() => undefined);
-		return;
-	}
-	// 加什么由 budget.ts 按「这次超的是哪个维度」决定，这里不再自己算 maxMs（token 超支加分钟是空操作）。
-	// wrap 也加一点余量：不加的话 worker 还没跑完 hub_report，下一跳 sweep 又把它停回 exhausted。
-	const grant = grantedBudget(task, choice === 'extend' ? 'extend' : 'wrap');
-	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null, budget: grant.budget }).catch(() => undefined);
-	if (!resumed) return;
-	emitTask(resumed, 'resumed');
-	const chat = await openTaskChat(task);
-	chat?.setAwaitingDecision?.(false);
-	// 话术说清实际加了什么：不能无条件再说「加时 30 分钟」。
-	const text =
-		choice === 'extend'
-			? `预算已${grant.summary}（token 上限 ${grant.budget.maxTokens}，时间上限 ${Math.round(grant.budget.maxMs / 60_000)} 分钟；只算真正在跑的 active time）。继续这个任务。`
-			: `预算已用尽：立刻调用 hub_report 收尾，写下结论、做法、踩过的坑和用到的工具组合；不要再做别的。` +
-				(grant.summary
-					? `（只${grant.summary}的收尾余量：token 上限 ${grant.budget.maxTokens}，时间上限 ${Math.round(grant.budget.maxMs / 60_000)} 分钟，刚好够跑完这一轮）`
-					: '');
-	if (!chat) {
-		await appendInbox(task.parent.sessionId, {
-			v: 2,
-			id: `msg-budget-resume-${task.id}`,
-			kind: 'system',
-			seq: 0,
-			at: Date.now(),
-			taskId: task.id,
-			agent: task.agent,
-			text: `预算决策已回，但班次会话打不开：任务回 running 等续跑。${text}`,
-		}).catch(() => undefined);
-		return;
-	}
-	// 投递不 await：await = 等 worker 跑完整轮，主脑的 tool call 会被挂住几分钟（server/hub/deliver.ts）。
-	deliverInBackground(chat, text, '预算决策', task.id);
-}
-
 /** 一批都能交回去了才投递；只 resume 一次（状态守卫在 waiting → running）。 */
 async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void> {
 	const taskId = requests[0]?.from.taskId;
@@ -406,7 +342,7 @@ async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void>
 		}
 	}
 	if (!owes(task, 'answer')) return;
-	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null });
+	const resumed = await transition(task.id, 'running', { error: null });
 	emitTask(resumed, 'resumed');
 	const chat = await openTaskChat(task);
 	chat?.setAwaitingDecision?.(false);
@@ -484,7 +420,7 @@ export async function askDecisions(
 	if (task && task.sessionId && task.sessionId !== caller.sessionId) {
 		throw hubError('E_FORBIDDEN', '只能替自己的班次提问');
 	}
-	if (task && task.exec !== 'running') {
+	if (task && task.status !== 'running') {
 		throw hubError('E_STATE', `任务在 ${task.status}，现在不能提问（只有 running 能交棒）`);
 	}
 	const to = task ? (input.to ?? 'parent') : 'user';
@@ -500,11 +436,10 @@ export async function askDecisions(
 	);
 	if (task) {
 		const waiting = await transition(task.id, 'waiting', {
-			waitingOn: {
-				kind: 'decision',
+			waitingFor: {
+				by: requests[0].toSessionId ? 'main' : 'user',
+				action: 'answer',
 				ref: batchId,
-				owner: requests[0].toSessionId ? 'main' : 'user',
-				since: Date.now(),
 			},
 		});
 		emitTask(waiting, 'waiting');
@@ -567,13 +502,9 @@ export async function answerDecisions(
 		const requests = await batchRequests(batchId);
 		if (!batchReadyToResume(requests)) continue;
 		if (requests[0].from.taskId) {
-			// 预算是「人替任务做的决定」：任务在 exhausted，不是等待交棒，走自己的恢复路径。
 			const task = await getTask(requests[0].from.taskId);
-			// 问 fold 的欠账：`exhausted` 欠 `budget`（人替它决定），`closing` 欠 `merge`/`cleanup`。
-			if (task && owes(task, 'budget')) await resumeExhausted(task, requests);
-			else if (task && inClosing(task)) {
-				// 收尾步骤问的问题：答案落定后清掉等待，重跑同一步（P4-3）。
-				await patchTask(task.id, { waitingOn: null });
+			if (task && inClosing(task)) {
+				// 收尾步骤问的问题：答案落定后回 running，重跑收尾流水线（P1：游标从头，步骤幂等）。
 				await runClosing(task.id, { answer: requests[0].answer });
 			} else await deliverBatch(requests);
 		} else {
@@ -723,16 +654,17 @@ export async function expireDecisions(now = Date.now()): Promise<string[]> {
 	return changed.map((request) => request.id);
 }
 
-/** waitingOn 的一句人话：谁在挡着、挡在什么上。 */
-function waitingWho(waiting: Task['waitingOn']): string {
+/** waitingFor 的一句人话：谁在等谁、等什么。 */
+function waitingWho(waiting: Task['waitingFor']): string {
 	if (!waiting) return '?';
-	const { kind, owner, ref } = waiting;
-	if (kind === 'approval') return '审批（要在前台点）';
-	if (kind === 'queue') return ref ? `${ref} 收尾` : '前一个写任务';
-	if (kind === 'decision') return owner === 'user' ? '用户决策' : '派活者决策';
-	if (kind === 'budget') return '用户定预算';
-	if (kind === 'worker') return ref ? `执行者 ${ref}` : '执行者';
-	return owner === 'user' ? '用户' : owner === 'main' ? '派活者' : 'hub';
+	const { by, action, ref } = waiting;
+	const who = by === 'main' ? '派活者' : by === 'user' ? '用户' : by === 'worker' ? (ref ? `执行者 ${ref}` : '执行者') : '系统';
+	if (waiting.reason === 'approval') return '审批（要在前台点）';
+	if (action === 'answer') return `${who}的答案`;
+	if (action === 'send') return `${who}发话恢复`;
+	if (action === 'resume') return '系统续跑';
+	if (action === 'decide') return `${who}决定`;
+	return `${who}的 ${action}`;
 }
 
 /**
@@ -771,9 +703,9 @@ export function renderStatus(
 			parts.push(`${task.delivery}/${task.stage}`);
 			if (task.worktreeId) parts.push(`worktree=${task.worktreeId}`);
 			if (task.planId && task.stepId) parts.push(`计划 ${task.planId}/${task.stepId}`);
-			// waitingOn 对**所有非终态**都要说：blocked（等人决定）、exhausted（等预算）、
-			// closing（等子任务/决策）、running+approval（等人点审批）都是「停着但没人知道在等谁」。
-			if (task.waitingOn) parts.push(`等${waitingWho(task.waitingOn)}`);
+			// waitingFor 对**所有非终态**都要说：等答案、等决定、等子任务、
+			// running+approval（等人点审批）都是「停着但没人知道在等谁」。
+			if (task.waitingFor) parts.push(`等${waitingWho(task.waitingFor)}`);
 			// activeMs 才是「真在跑」的时长；墙钟会把等人、等审批一起算进去（上次那个 108 分钟就是墙钟）。
 			// 口径和预算判定同源（`activeMsOf`：已结算 + 当前在飞这一轮），不是盘上已结算的那一段；
 			// 同一单在 `hub_status` / TaskView / 预算报文里必须是同一个数字（清单 #3）。
@@ -798,16 +730,8 @@ export function renderStatus(
 						: `计时=${label}`,
 				);
 			}
-			// 暂停的两个时间戳：detail 模式一律给（null 就是 null），列表模式只在真有值时提示。
-			if (detail || task.pauseRequestedAt || task.pausedAt) {
-				if (detail) {
-					parts.push(`pauseRequestedAt=${task.pauseRequestedAt ?? 'null'}`, `pausedAt=${task.pausedAt ?? 'null'}`);
-				} else {
-					if (task.pauseRequestedAt) parts.push(`暂停请求 ${task.pauseRequestedAt}`);
-					if (task.pausedAt) parts.push(`冻结自 ${task.pausedAt}`);
-				}
-			}
-			if (task.closing) parts.push(`收尾在 ${task.closing.step}`);
+			if (task.closing) parts.push('收尾中');
+			if (task.interrupted) parts.push('被重启打断（等续跑）');
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
 			const line = `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;
 			// 额外提示（目前只有孤儿，K11）：一行，跟在任务行后面，不参与状态判断。
