@@ -164,7 +164,7 @@ export class Session {
 	private memoryInjected = false;
 	/** 本轮要注入的子任务结果（inbox 排空后才有）；prompt 结束清空。 */
 	private pendingHubContext?: string;
-	/** hub_ask 之后本轮的工具闸门：true = 后续工具调用一律拒绝（见 docs/known-issues.md（原 docs/hub-decisions.md） §9）。 */
+	/** hub_ask 之后本轮的工具闸门：true = 后续工具调用一律拒绝（见 docs/known-issues.md「中枢语义 / 工具 / 状态机」）。 */
 	private awaitingDecision = false;
 	private disposed = false;
 	/** 叫醒节流与积压补醒；计时器状态跟着 bridge 走。 */

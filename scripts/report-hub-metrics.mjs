@@ -8,7 +8,7 @@
  *   node scripts/report-hub-metrics.mjs --json          # 给脚本 / 模型读
  *
  * 数据由 `server/hub/metrics.ts` 在任务进终态时追加；这里只读，不写盘。
- * 评估口径见 docs/known-issues.md（原 docs/hub.md）「效率统计」：每 CARD 的 tokens/分钟、单任务 calls 中位数、
+ * 评估口径见 docs/known-issues.md「中枢语义 / 工具 / 状态机」：每 CARD 的 tokens/分钟、单任务 calls 中位数、
  * 各 stage 的 token 占比、同一步的 rejects 次数（rejects 最能反映目标写得清不清楚）。
  */
 

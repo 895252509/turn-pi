@@ -1,5 +1,5 @@
 /**
- * Git 面板：当前工作区的仓库清单 + 只读状态（设计见 docs/known-issues.md（原 docs/git-panel.md））。
+ * Git 面板：当前工作区的仓库清单 + 只读状态（设计见 docs/known-issues.md「前端外壳 / Git 面板 / 输入触发器」）。
  *
  * 三条边界：
  *   1. 只跑只读 git 命令（rev-parse / symbolic-ref / status / log / rev-list），

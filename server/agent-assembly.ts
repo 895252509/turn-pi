@@ -81,7 +81,7 @@ export function resolveAssembly(input: AssemblyInput): ResolvedAssembly {
 /** 第二段：loader + 自定义工具 + 真会话。live / dry-run 只差 sessionManager 与 host。 */
 export async function createAssemblySession(resolved: ResolvedAssembly): Promise<AssemblyResult> {
 	const { input, spec, sectionTable, capability } = resolved;
-	// 段表在建会话时渲染一次，之后由 applier 原样写回（见 docs/known-issues.md（原 docs/agent-spec.md） §3.2）。
+	// 段表在建会话时渲染一次，之后由 applier 原样写回（见 docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」）。
 	const extraFactories = [...(input.extraFactories ?? []), createSpecSectionsApplier(sectionTable)];
 	const loader = createSessionLoader(
 		specLoaderOptions(

@@ -242,7 +242,7 @@ await ok('⑤b docs/known-issues.md「门禁对齐表 · UI 状态口径」：�
 	assert.ok(exists('docs/known-issues.md'), '缺少 docs/known-issues.md（门禁对齐表与 UI 状态口径）');
 	const doc = read('docs/known-issues.md');
 	const start = doc.indexOf('### UI 状态口径');
-	assert.ok(start >= 0, 'docs/known-issues.md 缺少「### UI 状态口径」小节（原 docs/hub-ui-status.md 已并入文档整理后的门禁对齐表）');
+	assert.ok(start >= 0, 'docs/known-issues.md 缺少「### UI 状态口径」小节');
 	const rest = doc.slice(start + 1);
 	const next = rest.search(/\n#{2,3} /);
 	const section = next >= 0 ? rest.slice(0, next + 1) : rest;

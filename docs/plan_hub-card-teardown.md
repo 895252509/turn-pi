@@ -410,7 +410,7 @@ else
 |---|---|
 | `docs/plan_hub-card-autofork.md` | **三处**：§3 的「修法」列（①「把 mergeForkCard 移到早退之前」、②「比较收尾时刻 / 加锁」都被本文推翻）；§8 的断言编号顺延到 ㉒ 起；§11 的两条非目标（`retired`/`mergedAt` 那条 + 「❌ 不做卡的自动删除」与 D4 冲突） |
 | `docs/plan_hub-card-fork-merge.md` | 补一节「合并是卡级的：搬 journal，不是现造条目」+「判定在终态之后」 |
-| `docs/known-issues.md（原 docs/agent-templates.md）`、`docs/known-issues.md（原 docs/agent-spec.md）` | 写清 ② 的定位：充分性工具、只对 variant 可达、Fork 1 无合并 |
+| `docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」` | 写清 ② 的定位：充分性工具、只对 variant 可达、Fork 1 无合并 |
 | `server/agent-cards.ts:532` | 修过期注释「岗位记忆还没有存储，别假装能合」（`hub/memory.ts` 就是存储） |
 | `server/agent-types.ts:52/56/59` | `mergedAt` 语义、`mergedFrom` → `mergedMoved`、`retired` 归 finalize |
 | `server/hub/spawn.ts:112` | `retiredMessage` 的措辞跟 `retired` 新语义对齐 |
@@ -470,7 +470,7 @@ else
 
 ---
 
-## 11. 第一步实施计划残留（原 docs/superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md，已并入）
+## 11. 第一步实施计划残留
 
 任务 0–4 已全部落地（2026-12-11；任务 0 在 PR #203，任务 1–4 在同一个 A+B 分支/PR）。当时计划的验收口径落在 `scripts/check-hub-fork-merge.mjs`（15 项）与 `scripts/check-hub-card-lifecycle.mjs`（12 项）；两处实施偏差：`hub/fork-merge.ts` 没有搬进 `server/agent/`（避免定义层反向依赖 hub 运行层），`②` 的定位落到充分性工具、只对 `variant` 可达。
 

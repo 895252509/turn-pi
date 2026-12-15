@@ -4,7 +4,7 @@
  *   node scripts/check-agent-spec.mjs            # 纯映射 + 逐字节对比
  *   node scripts/check-agent-spec.mjs --offline  # 只跑纯映射（没有模型/凭据的 CI）
  *
- * 为什么需要它：`docs/known-issues.md（原 docs/agent-spec.md）` 要做的第一件事不是"接进运行时"，而是证明新入口
+ * 为什么需要它：`docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」`要做的第一件事不是"接进运行时"，而是证明新入口
  * 和旧入口产出同一份东西。没有这一步，接入口那天出现"预览变了、会话没变"，
  * 谁也说不清是哪边改坏的 —— 这个仓库已经因为"拼两遍提示词"分叉过两次。
  *

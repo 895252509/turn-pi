@@ -6,7 +6,7 @@
  * `scripts/hub-task-fold-replay.mjs`（真实语料回放）必须用**同一份**翻译，
  * 否则「回放通过」和「迁移后读出来的」就是两件事。
  *
- * 纪律（`docs/known-issues.md（原 docs/hub-task-storage.md）` §4）：
+ * 纪律（`docs/known-issues.md「门禁对齐表 · 任务情形」`）：
  *  - **只翻译盘上已有的记录**，不凭空造事件：`status` → 等价事件，`history[]` 逐条翻，
  *    原 `t` / `by` / `ref` / `reason` 一律保留；
  *  - 合成出来的事件（从 `status` / `pausedAt` / `result` 翻出来的）记 `by: 'migrated'`，

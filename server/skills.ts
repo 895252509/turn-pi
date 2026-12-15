@@ -1,5 +1,5 @@
 /**
- * 技能库：内容寻址 store + 索引 + 组合（见 docs/known-issues.md（原 docs/skills-integration.md））。
+ * 技能库：内容寻址 store + 索引 + 组合（见 docs/known-issues.md「技能库 / 联网搜索 / 预约唤醒 / 健康检查 / 发布与重构」）。
  *
  * 四条规则：
  *   - 打包看内容寻址：runtime/skillstore/<kind>/<name>/<sha12>/
@@ -613,7 +613,7 @@ export async function readInstalledSkill(name: string): Promise<{ name: string; 
 /**
  * 会话的技能组合：**refs 只来自 CARD**（`CARD.skills`），别处没有任何来源。
  *
- * 为什么是参数而不是读库：库级 `selection.refs` 是 v1 的临时替身（见 `docs/known-issues.md（原 docs/skills-integration.md）`
+ * 为什么是参数而不是读库：库级 `selection.refs` 是 v1 的临时替身（见 `docs/known-issues.md「技能库 / 联网搜索 / 预约唤醒 / 健康检查 / 发布与重构」`
  * §10）。模板落地后，同一个库被不同岗位按自己的卡取用，"哪些 skill 生效"必须跟着卡走，
  * 否则页面上写着 `skills: []` 的岗位照样能看到全局那份 —— 选择与运行时分叉。
  *

@@ -7,7 +7,7 @@
  * 只影响那一张卡；多张卡要共用一份文案就写成共享段（`server/shared-sections.ts`
  * 启动时注册进同一张表），而不是把同一段文本复制到每张卡。
  *
- * 为什么每段都必须是**纯常量**（docs/known-issues.md（原 docs/agent-spec.md） §3.2）：pi 每轮都会把这个段和
+ * 为什么每段都必须是**纯常量**（docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」）：pi 每轮都会把这个段和
  * transcript 里的当前段对比，变了就重投影整份 leading system message
  * （`supportsMidConvoSystemMessages` 默认 false），前缀缓存从 token 0 起全失效。
  * 所以段里不许出现会话 id、时间、当前分支、worktree 状态 —— 那些要么属于 worktree 段

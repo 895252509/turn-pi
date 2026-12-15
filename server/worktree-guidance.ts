@@ -10,7 +10,7 @@
  *   那条路会让 SDK 直接置 `forceSystemPrompt`，把整份提示词换成强制文本；
  *   而且要每轮重新读 `event.systemPrompt`（触发整份渲染）、拼字符串、靠 marker 去重。
  *   段是「声明期望状态」，pi 负责 diff；建会话时渲染一次、之后每轮写回同一份常量，
- *   组装结果逐字节相同（见 docs/known-issues.md（原 docs/agent-spec.md） §3.2）。
+ *   组装结果逐字节相同（见 docs/known-issues.md「Agent 装配 / 模板 / 预览 / UI 协议」）。
  *
  * 注入条件仍是**会话事实**：cwd 落在已登记 worktree 里就注入，否则完全静默。
  * 判定只在建会话时做一次（`Session.init` 那时 cwd 已定稿）。worktree 状态后续变化

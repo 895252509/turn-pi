@@ -5,7 +5,7 @@
 > ✅ 记忆两层（`journal.jsonl` + `MEMORY.md`，见 `server/hub/memory.ts`）· ✅ `hub_roster` 带忙闲与最近记忆。
 > ❌ **目标 4「所有 agent 都能派活 / 平等」后来被反转**：`adhoc` 已退役（只剩 `plan-format.ts` 的 legacy 标记），
 > 派活与发话只认自己派出的任务（`server/hub/spawn.ts` 的 `E_FORBIDDEN`「只能给自己派出的班次发话」）；
-> worker 互相派活、并行 fan-out、定时记忆整理仍未做（口径见 `docs/known-issues.md（原 docs/hub.md）` 的「范围」）。
+> worker 互相派活、并行 fan-out、定时记忆整理仍未做（口径见 `docs/known-issues.md「中枢语义 / 工具 / 状态机」`）。
 > 前置：`docs/roadmap.md（已完成归档）`（第一步已合并，PR #84）
 > 范围：**派活 → 反馈 → 整理记忆** 这一圈跑通；同一岗位多班次/克隆并回不在本步。
 

@@ -33,7 +33,7 @@
  *   - 欠着一笔「答了就续跑」（`answer`）或「还没落地」（`accept`）的账。
  *
  * 由此推出的四类命中（旧清单 `running / waiting / paused / reported` 逐一对上，见
- * `docs/known-issues.md（原 docs/hub-task-storage.md）` §2 的映射表）：
+ * `docs/known-issues.md「门禁对齐表 · 任务情形」`的映射表）：
  *   - `running`：模型正在跑；归档不会停它；
  *   - `paused`：安全点冻结（`frozen`），**不是终态**；
  *   - `waiting`：交棒中，答案一到就回 `running`；

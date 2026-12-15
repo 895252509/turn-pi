@@ -3,7 +3,7 @@
 > 状态：**M0 + M1 已实现**（`server/mcp.ts`、`server/index.ts`、`server/session-config.ts`、`server/chat.ts`、`web/src/components/McpView.tsx`；验证 `scripts/check-mcp.mjs` + `web/scripts/smoke.mjs`）
 > 范围：配置读盘 + 校验、会话装载、工具可达、reload 重连、只读工作区禁用、`#/mcp` 管理界面（增删改 / 启停 / 测试连接 / 应用到会话）
 > 未做：`direct` exposure、OAuth 登录、MCP 日志尾巴（`mcp.log` 只能看文件）
-> 关联：`docs/known-issues.md（原 docs/app-shell.md）`（模块轴）、`docs/plan_credential-manager.md`（凭据）、`docs/known-issues.md（原 docs/skills-integration.md）`（同一套装载原则）
+> 关联：`docs/known-issues.md「前端外壳 / Git 面板 / 输入触发器」`（模块轴）、`docs/plan_credential-manager.md`（凭据）、`docs/known-issues.md「技能库 / 联网搜索 / 预约唤醒 / 健康检查 / 发布与重构」`（同一套装载原则）
 
 ---
 

@@ -2,7 +2,7 @@
 /**
  * 任务夹具：把「旧形状的任务对象」写成新的**事件日志**（`tasks/<id>.jsonl`）。
  *
- * 为什么需要它：2026-12 起任务只存事件（`docs/known-issues.md（原 docs/hub-task-storage.md）`），回归脚本里那些
+ * 为什么需要它：2026-12 起任务只存事件（`docs/known-issues.md「门禁对齐表 · 任务情形」`），回归脚本里那些
  * `{ id, status, history, usage … }` 的夹具不能直接 `writeFileSync(.json)` 了。
  * 翻译复用正式迁移的同一份代码（`scripts/lib/task-migrate-core.mjs`），夹具与真实迁移不会漂。
  *

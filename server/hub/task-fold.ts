@@ -1,7 +1,7 @@
 /**
  * 任务 fold：**事件日志 → 视图**。纯函数，零 IO、零 env。
  *
- * 存储只有一份（见 `docs/known-issues.md（原 docs/hub-task-storage.md）`）：
+ * 存储只有一份（见 `docs/known-issues.md「门禁对齐表 · 任务情形」`）：
  *  - `runtime/hub/tasks/<taskId>.jsonl` —— 事件（**谁在什么时候做了什么**），一行一条、只追加。
  *
  * 这里没有第二种东西：状态、冻结、预算欠账、收尾游标、用量**一律不落盘**，
@@ -91,7 +91,7 @@ export interface SituationShape {
 
 /**
  * **全域映射表**：每个情形 ↔ 它的 (debt, exec, outcome)。
- * `docs/known-issues.md（原 docs/hub-task-storage.md）` §2 是同一张表（改一处必须改另一处，回归脚本会对表）。
+ * `docs/known-issues.md「门禁对齐表 · 任务情形」`是同一张表（改一处必须改另一处，回归脚本会对表）。
  */
 export const TASK_SITUATION_SHAPE: Record<TaskSituation, SituationShape> = {
 	// 等系统起会话：没有欠账，也没人在跑。

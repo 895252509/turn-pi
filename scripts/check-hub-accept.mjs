@@ -204,7 +204,7 @@ await ok('reject：回 running、rejects++、反馈投递给 worker', async () =
 await ok('打回续跑：回 running，feedback 回原班次会话（会话不在内存就按原 sessionId 重开）', async () => {
 	// 这一条钉的是「打回 = 同一会话继续」，不是「主脑重派一单、新班次 checkout 回原分支」。
 	// 打回只对 reported 的任务有效：一旦 accept 就进收尾、会话解锁回收，需改就只能重派——
-	// 所以流程纪律是「开发单在审核通过前不要 accept」（docs/known-issues.md（原 docs/hub-workflow-playbook.md） §2.1）。
+	// 所以流程纪律是「开发单在审核通过前不要 accept」（docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」）。
 
 	// ① 会话还在内存（交卷后常态：班次会话是 hubLocked，sweeper 不动它）
 	const live = await runningTask('打回后续跑（会话还在）', 's-accept-resume-live');

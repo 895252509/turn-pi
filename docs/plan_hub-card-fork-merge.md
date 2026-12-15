@@ -31,8 +31,8 @@
 **每条守卫与每条新断言都有变异证据**：删掉它 → 脚本 exit 非 0 且报错指向那一条（`docs/` 的返修记录与 PR #212 描述里逐条列了变异）。
 **基线**：设计稿写于 `public/main` @ `9e714a0`；实现在 `65b9644` 之上落地，**§1 的现状已按当前代码重核**——
 失效的条目逐条列在 §1.0，别按旧稿的行号去读代码（任务侧已重写成「事件日志 + fold」）。
-**关联**：`docs/known-issues.md` 的 **K17 / K18**（这条设计要解决的问题）、`docs/known-issues.md（原 docs/hub.md）`（任务状态机）、
-`docs/known-issues.md（原 docs/hub-workflow-playbook.md）`（派活模板）。
+**关联**：`docs/known-issues.md` 的 **K17 / K18**（这条设计要解决的问题）、`docs/known-issues.md「中枢语义 / 工具 / 状态机」`（任务状态机）、
+`docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」`（派活模板）。
 
 一句话：**能靠 fork 解决的排队就拒绝；不能靠 fork 解决的排队才排队。**
 下面第 3 节把这句话拆成两类，那是这份稿子里最容易做错的地方。

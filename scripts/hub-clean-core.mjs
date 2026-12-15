@@ -7,7 +7,7 @@
  * CLI 专属的 `removeViaApi` 并 re-export，**不要在这里再写第二份**——
  * 两份实现不同步正是 K16 / P2c 反复踩的坑。
  *
- * 约定（见 docs/known-issues.md（原 docs/hub-clean.md））：
+ * 约定（见 docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」）：
  *   - worktree 只能走 `POST /api/worktrees/remove`，因为注册表要在当次更新；
  *     裸 `git worktree remove` 会留下幽灵条目；
  *   - 先在事实层面自证「已并入 base」才动手，同一件事不重复删（幂等）；

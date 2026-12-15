@@ -1,7 +1,7 @@
 /**
  * 计划 fold：结构 + 判断日志 + 任务事实 → 视图。**纯函数，零 IO、零 env**。
  *
- * 存储只有两份（见 `docs/known-issues.md（原 docs/hub-plan-storage.md）`）：
+ * 存储只有两份（见 `docs/known-issues.md「计划存储 / 状态模型 / 判断 / 计划树」`）：
  *  - `runtime/hub/plans/<planId>/plan.json` —— 结构（这一步**要干什么**：id/kind/title/owner/
  *    dependsOn/criteria/verify/note/removed + 计划的归属与上下文）；
  *  - `runtime/hub/plans/<planId>/judgments.jsonl` —— 判断（**谁在什么时候说了什么**，只追加）。

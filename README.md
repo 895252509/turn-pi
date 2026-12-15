@@ -91,8 +91,8 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 
 联网搜索（`web_search` / `web_fetch`）零配置可用（走 Exa 托管 MCP，query 会发给 Exa）；
 想自己掌控就配 `PI_SEARXNG_URL`、`TAVILY_API_KEY`、`BRAVE_API_KEY`、`EXA_API_KEY` 之一。
-完整清单见 [`.env.example`](.env.example) 与 [`docs/known-issues.md`](docs/known-issues.md)（原 docs/web-search.md 摘要）；
-`/api/health` 的 `code` 字段（启动时读到的是哪份代码）见 [`docs/known-issues.md`](docs/known-issues.md)（原 docs/health.md 摘要）。
+完整清单见 [`.env.example`](.env.example) 与 [`docs/known-issues.md`](docs/known-issues.md)；
+`/api/health` 的 `code` 字段（启动时读到的是哪份代码）见 [`docs/known-issues.md`](docs/known-issues.md)。
 
 ## 能力
 
@@ -110,7 +110,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | worktree | 新会话可开在隔离 worktree 里；共享依赖用符号链接，装依赖会写穿到主工作区时直接拦住 |
 | Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情、提交/工作区 diff |
 | 右栏 | 文件树（多 root，含只读 `/tmp`）+ Markdown / 代码 / 图片 / SVG / PDF 预览；检索面板按批次列出 `web_search` 来源 |
-| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`）；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（冻结 / 验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/known-issues.md`](docs/known-issues.md)（原 docs/hub.md 摘要） |
+| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`）；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（冻结 / 验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/known-issues.md`](docs/known-issues.md)「中枢语义 / 工具 / 状态机」 |
 | 定时任务 | 进程内调度器，状态落 `runtime/jobs/` |
 | codemode | `codemode` 工具让模型写一段 JS 在 QuickJS 沙箱里批量调工具，中间结果不进上下文；脚本内每次工具调用在工具行下实时展开 |
 
@@ -187,7 +187,7 @@ npm run check:server-undefined # server 里用了但没导入的标识符（tsc 
   今天的默认行为是「只提醒、不阻塞」，这是决定，不是漏修。
 
 阶段、判据与「明确不做」清单见 [`docs/roadmap.md`](docs/roadmap.md)。
-0.3.0 修了什么、还差什么、怎么自己复算，见 [`docs/known-issues.md`](docs/known-issues.md)（原 docs/release-0.3.0.md 与 checklist 已并入）。
+0.3.0 修了什么、还差什么、怎么自己复算，见 [`docs/known-issues.md`](docs/known-issues.md)「技能库 / 联网搜索 / 预约唤醒 / 健康检查 / 发布与重构」。
 
 ## 文档
 

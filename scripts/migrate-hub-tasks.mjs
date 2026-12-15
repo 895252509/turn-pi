@@ -8,7 +8,7 @@
  *   node scripts/migrate-hub-tasks.mjs --runtime /workspace/turn-pi/runtime
  *   node scripts/migrate-hub-tasks.mjs --task t-mx8w76v5-d289   # 只迁一个任务
  *
- * 旧 → 新对照（见 `docs/known-issues.md（原 docs/hub-task-storage.md）` §4；翻译本体在 `scripts/lib/task-migrate-core.mjs`）：
+ * 旧 → 新对照（见 `docs/known-issues.md「门禁对齐表 · 任务情形」`；翻译本体在 `scripts/lib/task-migrate-core.mjs`）：
  *
  *   status（顶层）           → 等价事件（`reported` → `reported`；`paused` → `froze`；
  *                              `interrupted` → `session_lost`；`done|failed|cancelled` → `closed`…），

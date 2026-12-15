@@ -4,7 +4,7 @@
  *   node scripts/check-git-panel.mjs
  *
  * 全部在临时目录里造 git 仓库，不碰真实工作区。
- * 背景见 docs/known-issues.md（原 docs/git-panel.md）。
+ * 背景见 docs/known-issues.md「前端外壳 / Git 面板 / 输入触发器」。
  */
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';

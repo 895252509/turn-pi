@@ -42,7 +42,7 @@ export function createSessionBridge(ctx: SessionBridgeContext) {
 	/**
 	 * 中枢叫醒：有未读消息就起一轮。
 	 *
-	 * 三条规则（见 docs/known-issues.md（原 docs/hub-decisions.md） §4.2）：
+	 * 三条规则（见 docs/known-issues.md「中枢语义 / 工具 / 状态机」）：
 	 * - 前导节流：首条立即醒，之后 minWakeInterval 内只累积，窗口末补醒一次；
 	 * - 窗口计数：每小时最多 maxWakesPerHour 次，超了只留 inbox + 角标，不再静默「永久失效」；
 	 * - 文案只做摘要（谁、几条），完整内容仍由下次 prompt 排空时注入。

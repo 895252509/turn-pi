@@ -7,7 +7,7 @@
 > 当前实现：注册表在 `PI_RUNTIME_DIR/workspaces.json`（默认 `runtime/workspaces.json`）；启动和手动刷新时登记 `PI_WORKSPACE`、`/work`，并合并 `/workspace` 下的一级 git 仓库；工作区菜单也可以登记任意已存在目录，不要求 git。新对话空视图可选 workspace 和「隔离工作树」，会话列表按 workspace 分组，文件 API 支持 `root=<workspaceId|worktreeId>`。目录不存在的 workspace 标记 `available=false`，不能新建会话；`readonly` workspace 禁用 `bash/edit/write`。打开 cwd 不在注册表的历史会话时自动把该目录登记为 workspace。
 > worktree 根目录是容器内 `PI_RUNTIME_DIR/worktrees`（默认 `/runtime/worktrees`），新会话 1 worktree : 1 session；宿主机 git/IDE 不参与 worktree 生命周期。
 > `git worktree add` 不复制被 ignore 的依赖，`node_modules` 默认符号链接到主工作区（可写共享，安装会被拦），见 [`plan_worktree-deps.md`](plan_worktree-deps.md)。
-> 仓库视角的只读总览（当前工作区 / 工作树 / 两层内子仓库 / 手动登记）在中间区：**每个仓库一个 Git tab**，内容是改动文件的目录树，见 [`docs/known-issues.md`](known-issues.md)（原 docs/git-panel.md 摘要）。
+> 仓库视角的只读总览（当前工作区 / 工作树 / 两层内子仓库 / 手动登记）在中间区：**每个仓库一个 Git tab**，内容是改动文件的目录树，见 [`docs/known-issues.md`](known-issues.md)。
 
 ---
 
@@ -377,7 +377,7 @@ worktree 里装依赖。worktree 状态不是 `ready` 时额外提示"目录可�
 | `web/src/components/Sidebar.tsx` | workspace 选择器、会话分组/badge |
 | `web/src/components/ChatPane.tsx` | 头部显示 workspace / cwd |
 | `web/src/components/files/FilesView.tsx` | root 下拉、按 root 加载 |
-| `README.md` / `原 docs/right-panel.md（已删，面板设计摘要见 docs/known-issues.md）` | 更新「v1 只有一个根」的旧描述 |
+| `README.md` / 右栏面板说明（见 `docs/known-issues.md`「前端外壳 / Git 面板 / 输入触发器」） | 更新「v1 只有一个根」的旧描述 |
 
 ### Worktree 阶段
 
@@ -555,8 +555,7 @@ Worktree：
 
 ## 3. 第二层 · 工具（模型的动作）
 
-工具的参数表、回执形状、判定矩阵与门禁验收都在本节（原 `2026-12-08-worktree-tools-design.md`
-已并入本文并删除，避免两份真相）。
+工具的参数表、回执形状、判定矩阵与门禁验收都在本节（worktree 工具设计已并入本节，避免两份真相）。
 
 ### 3.1 `worktree_status`（读，取证）
 
