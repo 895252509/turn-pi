@@ -33,6 +33,7 @@ export interface AgentCard {
 	forkOffset: number;
 	expiresAt: string | null;
 	external: boolean;
+	/** 阶段归属（P1 复审）：删这个字段归 P4（§D.1 卡片字段增删）；P1 不动卡层。 */
 	maxActive: number;
 	status: string;
 	/**

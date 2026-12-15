@@ -16,9 +16,16 @@
  *   answered         → resumed{ref:'answer:<requestId>'}
  *   blocked          → waiting{by:旧 owedBy||'user', action:'decide', reason:旧 reason}
  *   unblocked        → resumed{ref:'unblocked'}
- *   （补边）旧 waiting/blocked/exhausted/interrupted 后直接跟 closing 是旧合法边
- *            （旧 ALLOWED.blocked/exhausted 含 closing）；新 fold 的 waiting 不认 closing，
- *            翻译时在 closing 前补一条合成 resumed{ref:'migrated-resume-for-closing'}。
+ *   （补边）旧 closing 事件**不原样翻译**（新 fold 的 closing 是内部标记，置位后
+ *            reported 被拒——旧模型却没有这条约束）。旧 closing 的两种归宿分开处理：
+ *            ① 之后 closed(done)（或日志末尾还停在收尾里）→ 在 closed(done) 前 / 末尾
+ *               合成 closing 标记（若此前翻出了 waiting，先补合成
+ *               resumed{ref:'migrated-resume-for-closing'}）；
+ *            ② 之后 blocked / session_lost / reported（旧 ALLOWED.closing 含
+ *               blocked/session_lost = 离开收尾流水线）→ 标记直接丢弃，后面的
+ *               unblocked→resumed / reported / session_lost 按原样翻。
+ *            这样旧合法边 closing→blocked→unblocked→reported、
+ *            closing→session_lost→[resumed→]reported 都能翻成新 fold 认识的序列。
  *   budget_exhausted → waiting{by:'main', action:'decide', reason:'legacy-exhausted'}
  *   budget_granted   → resumed{ref:'budget-granted'}
  *   closing/interrupted(=session_lost) / 终态 → 原样（closing 事件保留为内部标记；
@@ -50,6 +57,7 @@ function parseArgs(argv) {
 		if (arg === '--yes' || arg === '--write') args.yes = true;
 		// dry-run 是默认行为；这两个 flag 只为把意图写明（spec §G.3 / 验收命令用显式 flag）。
 		else if (arg === '--dry-run') args.yes = false;
+		// --backup 是显式声明：备份本来就是 --yes 写盘的固定动作（不接受跳过），收下它只为把意图写明。
 		else if (arg === '--backup') args.backup = true;
 		else if (arg === '--runtime') args.runtime = argv[++i] ?? null;
 		else if (arg.startsWith('--runtime=')) args.runtime = arg.slice('--runtime='.length) || null;
@@ -67,7 +75,8 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
 	console.log(
-		'用法：node scripts/migrate-hub-minimal-tasks.mjs [--dry-run|--yes] [--backup] [--runtime <PI_RUNTIME_DIR>] [--task <taskId>]',
+		'用法：node scripts/migrate-hub-minimal-tasks.mjs [--dry-run|--yes] [--backup] [--runtime <PI_RUNTIME_DIR>] [--task <taskId>]' +
+			'\n  --backup 只是显式声明：写盘前整批备份是固定行为（没有「不备份就写」的选项）。',
 	);
 	process.exit(0);
 }
@@ -93,15 +102,39 @@ const REMOVED_PATCH_FIELDS = new Set([
 const REMOVED_CREATED_FIELDS = new Set(['budget', 'budgetFlags']);
 
 /**
+ * 旧模型才有的事件 kinds。**含任意一种 = 旧格式日志**：closing 的延迟翻译只对旧日志生效，
+ * 新格式日志里的 closing 是生产代码写的真事件，必须原样保留（否则二次迁移不幂等）。
+ */
+const LEGACY_ONLY_KINDS = new Set([
+	'froze',
+	'thawed',
+	'asked',
+	'answered',
+	'blocked',
+	'unblocked',
+	'budget_exhausted',
+	'budget_granted',
+]);
+
+/**
  * 旧事件序列 → 新事件序列。**纯函数**：同样的输入永远得到同样的输出（幂等判定的基础）。
+ *
+ * 两轮判定（都失败才算翻译失败）：
+ *   ① 先按**新格式**恒等翻译（只做必要的字段清理 + 缺标记防御性合成）；fold 能过就是新日志，
+ *      产物与原文逐行相等 → 上层按「已是新格式」skip（幂等的关键）；
+ *   ② 再按**旧格式**翻译（closing 延迟、补边合成）；fold 能过就用它。
+ * 为什么要两轮：旧日志的 kind 可能恰好全是新模型也认识的（closing/session_lost/resumed/reported），
+ * 光看 kind 分不清新旧；而「新 fold 读不动」正是旧日志的铁证。
  *
  * 返回 `{ events, notes }`；notes 是给人看的翻译说明（合成事件、删空 patch 等）。
  */
-export function translateEvents(source) {
+function translateOnce(source, legacy) {
 	const events = [];
 	const notes = [];
-	/** 已发事件里收尾标记是否已置位（决定 closed(done) 前要不要补 closing）。 */
+	/** 旧日志里见过 closing 事件（created/started 之后）；旧 closing 不原样翻，见头注释。 */
 	let closingSeen = false;
+	/** closingSeen 之后又 came blocked/session_lost/reported = 已离开收尾流水线（标记该丢）。 */
+	let leftClosing = false;
 	/**
 	 * 当前是不是「翻译出来的等待」（froze/asked/blocked/budget_exhausted/session_lost 之后）。
 	 * 旧模型里 waiting/blocked/exhausted 直接进 closing 是合法边；新 fold 的 waiting 不认
@@ -145,6 +178,9 @@ export function translateEvents(source) {
 				waitingOpen = false;
 				break;
 			case 'blocked': {
+				// 旧合法边：closing 状态里也能 blocked（旧 ALLOWED.closing 含 blocked）——
+				// 那是离开收尾流水线：新模型里没有要清的标记（closing 延迟到真正需要时才合成）。
+				if (legacy && closingSeen) leftClosing = true;
 				const by = event.owedBy === 'main' ? 'main' : 'user';
 				events.push({
 					kind: 'waiting',
@@ -188,6 +224,7 @@ export function translateEvents(source) {
 				if (stripped) notes.push('created：去掉 budget / budgetFlags');
 				events.push(next);
 				closingSeen = false;
+				leftClosing = false;
 				waitingOpen = false;
 				break;
 			}
@@ -204,28 +241,47 @@ export function translateEvents(source) {
 				break;
 			}
 			case 'closing':
-				// 旧合法边：waiting / blocked / exhausted / interrupted 直接进 closing。
-				// 新 fold 的 waiting 不认 closing——先补一条合成 resumed 再 closing。
-				if (waitingOpen) {
-					events.push({ kind: 'resumed', at: event.at, by: 'migrated', ref: 'migrated-resume-for-closing' });
-					notes.push('closing 前补合成 resumed（旧模型允许 waiting/blocked/exhausted 直接进收尾）');
-					waitingOpen = false;
-				}
+				// 旧日志的 closing 事件**不原样翻译**：新 fold 里它是内部标记（置位后 reported 被拒），
+				// 而旧模型没有这条约束。真正需要标记的只有两种归宿——closed(done)（下面合成）
+				// 和日志末尾还停在收尾里（循环结束后补发）；中途 blocked/session_lost/reported
+				// 说明离开了流水线，标记直接丢。
+				// **新格式日志的 closing 是真事件，原样保留**（幂等：二次迁移不重写）。
 				closingSeen = true;
+				leftClosing = false;
+				if (legacy) {
+					notes.push('closing 事件不原样翻译（新模型是内部标记；需要时在 closed(done) / 日志末尾合成）');
+					break;
+				}
 				events.push(event);
 				break;
 			case 'closed': {
-				// 新 fold 拒绝没有验收的 done：旧时代 running→closed(done) 直达的补一条合成 closing。
-				if (event.outcome === 'done' && !closingSeen) {
-					events.push({ kind: 'closing', at: Math.max(0, event.at - 1), by: 'migrated', stage: 'merge', ref: 'migrated-done' });
-					notes.push('closed(done) 前补合成 closing（旧日志无验收标记）');
-					closingSeen = true;
+				// 新 fold 拒绝没有验收的 done：done 前必须有一条 closing 标记。
+				// 旧格式：closing 事件被延迟丢弃，done 前**总是**合成（waiting 在前时先补 resumed）——
+				// 哪怕中途离开过流水线（blocked→closed(done) 这类旧合法边），done 也要有标记；
+				// 新格式：真 closing 事件已在场（closingSeen），缺了才合成（防御，正常不会出现）。
+				const markerMissing = legacy ? true : !closingSeen;
+				if (event.outcome === 'done' && markerMissing) {
+					if (waitingOpen) {
+						events.push({ kind: 'resumed', at: Math.max(0, event.at - 1), by: 'migrated', ref: 'migrated-resume-for-closing' });
+						notes.push('closed(done) 前补合成 resumed（旧模型允许 waiting/blocked/exhausted 直接进收尾）');
+						events.push({ kind: 'closing', at: event.at, by: 'migrated', stage: 'merge', ref: 'migrated-done' });
+					} else {
+						events.push({ kind: 'closing', at: Math.max(0, event.at - 1), by: 'migrated', stage: 'merge', ref: 'migrated-done' });
+					}
+					notes.push('closed(done) 前补合成 closing（缺验收标记）');
 				}
 				events.push(event);
+				closingSeen = false;
+				leftClosing = false;
+				waitingOpen = false;
 				break;
 			}
 			default:
-				// session_lost 翻成 waiting+interrupted（fold 内部）：后面的 closing 同样要补 resumed。
+				// 同 blocked：旧 closing 里 session_lost 合法（=离开收尾流水线），标记丢掉。
+				if (legacy && closingSeen && ['session_lost', 'reported', 'resumed', 'started'].includes(event.kind)) {
+					leftClosing = true;
+				}
+				// session_lost 翻成 waiting+interrupted（fold 内部）。
 				if (event.kind === 'session_lost') waitingOpen = true;
 				if (event.kind === 'started' || event.kind === 'resumed' || event.kind === 'reported' || event.kind === 'closed') {
 					waitingOpen = false;
@@ -233,7 +289,37 @@ export function translateEvents(source) {
 				events.push(event);
 		}
 	}
+	// 日志末尾还停在收尾流水线里（没落终态、也没离开）：补发 closing 标记，UI 才显示「收尾中」。
+	// 只针对旧格式——新日志的 closing 事件本来就在场。
+	if (legacy && closingSeen && !leftClosing) {
+		const lastAt = events.length ? Number(events[events.length - 1].at) || 0 : 0;
+		if (waitingOpen) {
+			events.push({ kind: 'resumed', at: lastAt + 1, by: 'migrated', ref: 'migrated-resume-for-closing' });
+			notes.push('日志末尾补合成 resumed（还停在收尾流水线里）');
+		}
+		events.push({ kind: 'closing', at: lastAt + (waitingOpen ? 2 : 1), by: 'migrated', stage: 'merge', ref: 'migrated-closing-still-open' });
+		notes.push('日志末尾补合成 closing（任务还停在收尾流水线里）');
+	}
 	return { events, notes };
+}
+
+/** 两轮判定的外壳：先按新格式恒等翻译（fold 能过就用），再按旧格式翻译。 */
+export function translateEvents(source) {
+	const hasLegacyKind = source.some((event) => LEGACY_ONLY_KINDS.has(event.kind));
+	const fresh = translateOnce(source, false);
+	try {
+		foldTask(fresh.events);
+		return fresh;
+	} catch (freshError) {
+		const legacyOut = translateOnce(source, true);
+		try {
+			foldTask(legacyOut.events);
+			return legacyOut;
+		} catch (legacyError) {
+			// 两轮都翻不动：有旧 kind 的日志报旧翻译的错，否则报恒等翻译的错（谁更接近真相报谁）。
+			throw hasLegacyKind ? legacyError : freshError;
+		}
+	}
 }
 
 /** 逐行相等 = 翻译是恒等映射 = 已是新格式（幂等 skip 的判定）。 */
@@ -323,7 +409,8 @@ if (!args.yes) {
 /* ---- 第二遍：0 error 才走到这里——先整批备份，再逐个落盘。IO 失败立刻停手。 ---- */
 let written = 0;
 try {
-	await mkdir(backupDir, { recursive: true });
+	// 没有要写的东西就不建备份目录（否则二次 --yes 会留一个空 .migration-backup-<ts>）。
+	if (plan.changed.length) await mkdir(backupDir, { recursive: true });
 	for (const item of plan.changed) {
 		await copyFile(item.path, join(backupDir, item.name));
 	}

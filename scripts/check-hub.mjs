@@ -188,7 +188,7 @@ await ok('派活上限：深度 / 全局并发 / 每会话子数 / 岗位 maxAct
 		agent: 'agent-b',
 	};
 	const tasks = [running, waiting];
-	const base = { tasks, parentSessionId: 'web-aaaa1111', agent: 'agent-c', agentMaxActive: 1, depth: 1 };
+	const base = { tasks, parentSessionId: 'web-aaaa1111', agent: 'agent-c', depth: 1 };
 	assert.equal(hubSpawn.checkSpawnLimits(base, { ...hubStore.HUB_LIMITS, maxLive: 2 }).code, 'live');
 	// 等人决定（waiting + decide）不占并发额度：任务停着、等的是人。
 	const decide = { status: 'waiting', waitingFor: { by: 'user', action: 'decide', since: 0 }, parent: { sessionId: 'web-bbbb2222', taskId: null }, agent: 'agent-b' };

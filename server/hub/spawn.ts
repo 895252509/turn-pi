@@ -70,12 +70,6 @@ export interface SpawnFacts {
 	tasks: readonly Task[];
 	parentSessionId: string;
 	agent: string;
-	/**
-	 * 目标卡自己的 maxActive：**只用于 `maxActive = 0 = 不可激活`**。
-	 * 阶段归属（P1 复审第 7 条）：删 CARD 的 `maxActive` 字段与这条旁路归 §D.1
-	 * （卡片字段增删那一单）——P1 不碰卡层，这里保留旧字段读取。
-	 */
-	agentMaxActive: number;
 	depth: number;
 	/** 这个任务只会排队、不起会话：不占全局并发额度。 */
 	queueing?: boolean;
@@ -746,6 +740,10 @@ export async function spawnTask(
 		throw hubError('E_CARD', `${card.id} 是 ${card.kind}，不接任务（只有 domain / variant 能开班）`);
 	}
 	if (!(card.maxActive > 0)) {
+		// 阶段归属（P1 复审）：删 CARD 的 `maxActive` 字段与这条「maxActive=0 不可激活」旁路
+		// 归 **P4（§D.1 卡片字段增删）**——卡启停只看 status（active/inactive）。P1 不碰卡层，
+		// 这里只保留对卡字段 `card.maxActive` 的读取（`SpawnFacts` 上曾有的死字段
+		// agentMaxActive 已删：checkSpawnLimits 从来不读它）。
 		// 这是卡的配置，不是调用方参数：说清改哪里、或者换卡（清单 #15）。
 		throw hubError(
 			'E_CARD',
@@ -865,7 +863,6 @@ export async function spawnTask(
 			tasks,
 			parentSessionId: caller.sessionId,
 			agent: card.id,
-			agentMaxActive: card.maxActive,
 			depth,
 			queueing: Boolean(blockedBy),
 		});

@@ -297,7 +297,7 @@ await ok('判定：waiting(send) 不占并发额度、仍是 live（不许重复
 	assert.equal(hubStore.isTerminal('waiting'), false);
 	assert.equal(hubStore.isLive(waitingSend), true);
 	// 等待中的班次不占 maxLive：暂停腾额度的语义要能被派活侧读到。
-	const facts = { tasks: [waitingSend, running], parentSessionId: 'web-other', agent: 'agent-c', agentMaxActive: 1, depth: 1 };
+	const facts = { tasks: [waitingSend, running], parentSessionId: 'web-other', agent: 'agent-c', depth: 1 };
 	assert.equal(hubSpawn.checkSpawnLimits(facts, { ...hubStore.HUB_LIMITS, maxLive: 2 }).ok, true);
 	// 但仍是 live：子任务上限照算，同一个活不许无限派。
 	assert.equal(
