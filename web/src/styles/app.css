@@ -2397,11 +2397,25 @@ body.settings-open { overflow: hidden; }
 	max-height: 260px; overflow-y: auto;
 	border: 1px solid var(--line); border-radius: 9px; background: var(--bg);
 }
-.provider-model-row { position: relative; display: flex; align-items: center; gap: 8px; padding: 7px 9px; }
+.provider-model-row { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 7px 9px; }
 .provider-model-row + .provider-model-row { border-top: 1px solid var(--line); }
 .provider-model-row:hover { background: rgba(122, 162, 247, 0.06); }
 .provider-model-row.selected { background: rgba(122, 162, 247, 0.08); }
 .provider-model-row input { position: absolute; opacity: 0; pointer-events: none; }
+/* 容量输入框要盖掉上面「行内 input 全部隐藏」的复选框样式；规则必须写在它之后。 */
+.provider-model-limits { flex: none; display: flex; align-items: center; gap: 8px; }
+.provider-model-limit { display: flex; align-items: center; gap: 4px; color: var(--muted); font: 10px var(--sans); }
+.provider-model-limit input {
+	position: static; opacity: 1; pointer-events: auto;
+	width: 88px; padding: 3px 6px;
+	border: 1px solid var(--line); border-radius: 5px; outline: none;
+	background: var(--panel-2); color: var(--text); font: 10px var(--mono);
+}
+.provider-model-limit input:focus { border-color: var(--accent); }
+.provider-model-limit input:disabled { opacity: 0.45; cursor: not-allowed; }
+.provider-model-limit input::placeholder { color: var(--muted); opacity: 0.8; }
+.provider-model-limit.invalid input { border-color: var(--danger, #e0645c); }
+.provider-model-limit-error { color: var(--danger, #e0645c); font-size: 9.5px; font-style: normal; white-space: nowrap; }
 .provider-model-select { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .provider-model-flags { flex: none; display: flex; align-items: center; gap: 4px; }
 .provider-model-flag {

@@ -109,6 +109,7 @@ export const REGISTRY = {
 	'check-markdown': {},
 	'check-mcp': {},
 	'check-network': { note: 'docker 不可用时声明 skipped' },
+	'check-provider-models': { note: '自定义供应商上下文窗口/最大输出：原样落盘读回、兜底常量 128k/16k、保存路径严格校验（非法不落盘、空串=未声明）' },
 	'check-refactor-golden': { note: '装配基线；没有跳过这条路（不需要凭据/模型调用）' },
 	'check-refactor-golden-tamper': { note: '反向：system prompt 改一字节 → 基线必须红；--record 拒绝 specHash 真变更' },
 	'check-reference': {},
