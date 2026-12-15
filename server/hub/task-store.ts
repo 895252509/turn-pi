@@ -557,6 +557,9 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 	if (index!.has(id)) throw hubError('E_DUP', `任务 id 冲突：${id}`);
 	const created: CreatedEvent = {
 		kind: 'created',
+		// 版本标记：新代码建的日志一律带 `v: 2`——迁移脚本只跳过带它的文件，
+		// 旧日志（无论 kind 名称）一律走旧格式翻译（复审四：不靠 kind 猜新旧）。
+		v: 2,
 		at: now,
 		by: 'system',
 		ref: 'created',

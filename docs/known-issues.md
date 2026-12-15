@@ -233,7 +233,7 @@ unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --str
 
 ### 任务公开状态 ↔ (waitingFor, closing, interrupted, final)
 
-任务存储契约（已并入本文）：任务只存 `runtime/hub/tasks/<taskId>.jsonl` 事件日志，**只追加**（open a → write → fsync → close），不落盘 status/waitingFor/closing/interrupted 快照；`foldTask` **按追加行序**处理，不认 `at` 单调；追加前丢给折叠校验，非法顺序抛 `E_EVENT_ORDER`（store 翻成 `E_TRANSITION`）。P1 最小核心（`docs/plan_hub-minimal.md`）：公开状态收敛为 **7 个**，事件收敛为 **11 种**（`created` / `started` / `waiting` / `resumed` / `reported` / `closing` / `closed` / `session_lost` / `usage` / `turn` / `patched`）。旧事件日志用 `scripts/migrate-hub-minimal-tasks.mjs` 迁移（默认 **dry-run**，`--yes` 才写，写前整批备份到 `runtime/.migration-backup-<ts>/`），合成事件标 `by:'migrated'`；历史行只读兼容，不回填/重写。`waitingFor.since` 是开账时刻（产生这次等待的事件时间戳；`usage` / `patched` / `turn` 不推情形，`resumed` 不重开账）。
+任务存储契约（已并入本文）：任务只存 `runtime/hub/tasks/<taskId>.jsonl` 事件日志，**只追加**（open a → write → fsync → close），不落盘 status/waitingFor/closing/interrupted 快照；`foldTask` **按追加行序**处理，不认 `at` 单调；追加前丢给折叠校验，非法顺序抛 `E_EVENT_ORDER`（store 翻成 `E_TRANSITION`）。P1 最小核心（`docs/plan_hub-minimal.md`）：公开状态收敛为 **7 个**，事件收敛为 **11 种**（`created` / `started` / `waiting` / `resumed` / `reported` / `closing` / `closed` / `session_lost` / `usage` / `turn` / `patched`）。旧事件日志用 `scripts/migrate-hub-minimal-tasks.mjs` 迁移（默认 **dry-run**，`--yes` 才写，写前整批备份到 `runtime/.migration-backup-<ts>/`），合成事件标 `by:'migrated'`；历史行只读兼容，不回填/重写。新旧格式靠 **版本标记**判：新代码建的 `created` 事件带 `v:2`（迁移 `--yes` 重写时补写），迁移只跳过带 `v:2` 的文件，其余无论 kind 名称是否与新模型重合一律走旧格式翻译（不拿「翻译后 fold 能过」猜新旧——kind 重合的旧日志会被那条路漏迁）。`waitingFor.since` 是开账时刻（产生这次等待的事件时间戳；`usage` / `patched` / `turn` 不推情形，`resumed` 不重开账）。
 
 | 公开状态 | waitingFor | closing | interrupted | final | 为什么 |
 | --- | --- | --- | --- | --- | --- |

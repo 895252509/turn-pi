@@ -138,6 +138,9 @@ export async function taskFixtureEvents(task) {
 	const events = [
 		{
 			kind: 'created',
+			// 版本标记：夹具写的就是新模型的日志，跟 task-store 的 createTask 同构
+			//（迁移脚本只跳过带 v:2 的文件，见 migrate-hub-minimal-tasks.mjs）。
+			v: 2,
 			at: fixture.createdAt,
 			by: 'system',
 			id: fixture.id,

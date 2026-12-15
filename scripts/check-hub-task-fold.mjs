@@ -15,6 +15,8 @@
  *  C. 迁移（`migrate-hub-minimal-tasks.mjs`）：默认 dry-run 与显式 `--dry-run`、`--yes` 才写、
  *     幂等、备份到 `runtime/.migration-backup-<ts>/`、合成行 `by:'migrated'`、旧事件逐条翻译（§G.1）、
  *     旧合法边 blocked/exhausted→closing 补合成 resumed、混合好坏任务失败停（不写半份、不建备份）；
+ *     新旧格式靠 `created.v:2` **版本标记**判（只跳带 `v:2` 的文件，kind 重合的旧日志一律走旧翻译）；
+ *     C6 用基线 9753478 的合法表 BFS 穷举回放（语义断言不只比 status，closing / interrupted 也对）；
  *  D. 消费方改窄：archive-guard / plan-hints / closing / accept / cascade / web 不再引用
  *     debt / exec / outcome 三元组与 waitingOn；
  *  E. 文档：`docs/known-issues.md` 的公开状态映射表与 fold 的值域一致；
@@ -425,6 +427,8 @@ await ok('B1 建任务 = 一行 created；磁盘上没有 status 字段', async 
 	const created = JSON.parse(lines[0]);
 	assert.equal(created.kind, 'created');
 	assert.equal(created.id, task.id);
+	// 版本标记：新代码建的日志一律带 `v: 2`——迁移只跳过带它的文件（复审四：不靠 kind 名称猜新旧）。
+	assert.equal(created.v, 2, '新代码写的 created 要带版本标记 v:2');
 	// 「磁盘上不再有 status 字段」：任何一行都不许出现 `status` / `history`。
 	for (const line of lines) {
 		const event = JSON.parse(line);
@@ -533,9 +537,10 @@ const runMigrate = (extraArgs = []) => {
 await ok('C1 迁移默认 dry-run：一行都不写、备份目录都不建', () => {
 	const result = runMigrate();
 	assert.equal(result.code, 0, result.out);
-	// t-legacy-0001 需要迁移；t-legacy-0002（created/started/session_lost）全是新事件，本来就是新格式。
-	assert.match(result.out, /需要迁移 1/, result.out);
-	assert.match(result.out, /已是新格式 1/, result.out);
+	// 两条夹具都没有 `v:2` 版本标记 → 一律算旧日志要迁移（t-legacy-0002 虽然 kind 全是新模型也认识的，
+	// 也不再按「identity 能过 fold = 新格式」跳过——复审四②：那会把 kind 重合的旧日志漏迁）。
+	assert.match(result.out, /需要迁移 2/, result.out);
+	assert.match(result.out, /已是新格式 0/, result.out);
 	assert.match(result.out, /dry-run/, result.out);
 	assert.equal(readdirSync(legacyTasks).filter((name) => name.endsWith('.jsonl')).length, 2, '不许多写文件');
 	assert.equal(
@@ -549,7 +554,7 @@ await ok('C1 迁移默认 dry-run：一行都不写、备份目录都不建', ()
 await ok('C1b 显式 --dry-run：与默认 dry-run 同义（不写、不建备份）', () => {
 	const result = runMigrate(['--dry-run']);
 	assert.equal(result.code, 0, result.out);
-	assert.match(result.out, /需要迁移 1/, result.out);
+	assert.match(result.out, /需要迁移 2/, result.out);
 	assert.match(result.out, /dry-run/, result.out);
 	assert.equal(
 		readFileSync(join(legacyTasks, 't-legacy-0001.jsonl'), 'utf8').trim(),
@@ -562,11 +567,11 @@ await ok('C1b 显式 --dry-run：与默认 dry-run 同义（不写、不建备�
 await ok('C2 --yes 才写：备份到 .migration-backup-<ts> + 逐条翻译（§G.1）+ 合成行 by:migrated', () => {
 	const result = runMigrate(['--yes']);
 	assert.equal(result.code, 0, result.out);
-	assert.match(result.out, /已写 1 个任务/, result.out);
+	assert.match(result.out, /已写 2 个任务/, result.out);
 	const backups = readdirSync(legacyDir).filter((name) => name.startsWith('.migration-backup-'));
 	assert.equal(backups.length, 1, `要留一份备份目录：${readdirSync(legacyDir).join(',')}`);
 	const backupFiles = readdirSync(join(legacyDir, backups[0]));
-	assert.equal(backupFiles.length, 1, '只备份真正写过的任务');
+	assert.equal(backupFiles.length, 2, '只备份真正写过的任务（两条夹具都没 v:2，都要重写补标记）');
 	// 备份的就是原文。
 	assert.equal(
 		readFileSync(join(legacyDir, backups[0], 't-legacy-0001.jsonl'), 'utf8').trim(),
@@ -580,6 +585,8 @@ await ok('C2 --yes 才写：备份到 .migration-backup-<ts> + 逐条翻译（§
 	const view = fold.foldTask(parsed.events, { lines: parsed.lines });
 	assert.equal(view.status, 'failed', '旧终态保留');
 	assert.equal('budget' in parsed.events[0], false, 'created 上的 budget 字段要删');
+	// 重写时补写版本标记（下次迁移只认它）。
+	assert.equal(parsed.events[0].v, 2, '迁移重写的 created 要补写 v:2');
 	// asked → waiting(answer, ref)；answered → resumed；froze → waiting(send)；thawed → resumed；
 	// budget_exhausted → waiting(decide, legacy-exhausted)。
 	const kinds = parsed.events.map((event) => event.kind);
@@ -601,12 +608,15 @@ await ok('C2 --yes 才写：备份到 .migration-backup-<ts> + 逐条翻译（§
 	// 旧 patched（只剩已删字段）整条删除：不在 kinds 里。
 	assert.equal(kinds.filter((kind) => kind === 'patched').length, 0, '删空的 patched 事件要丢掉');
 
-	// 任务 2：interrupted → waiting + interrupted 标记（session_lost 事件保留）。
+	// 任务 2：interrupted → waiting + interrupted 标记（session_lost 事件保留）；
+	// 翻译只补了 v:2（序列不变）——kind 全是新模型也认识的旧日志也走旧翻译，不再被 identity 跳过。
 	const parsed2 = format.parseTaskEvents(readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8'));
 	const view2 = fold.foldTask(parsed2.events, { lines: parsed2.lines });
 	assert.equal(view2.status, 'waiting');
 	assert.equal(view2.interrupted, true);
 	assert.equal(view2.waitingFor.action, 'resume');
+	assert.deepEqual(parsed2.events.map((event) => event.kind), ['created', 'started', 'session_lost'], 't-legacy-0002 的序列不变');
+	assert.equal(parsed2.events[0].v, 2, 't-legacy-0002 的 created 补写了 v:2');
 });
 
 await ok('C2b --backup=<dir>：自定义备份目录真的生效（不是只写不读的 flag）', () => {
@@ -649,60 +659,77 @@ await ok('C3 迁移幂等：再跑一次 0 改动', () => {
 	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8'), before2, '幂等：内容不变');
 });
 
-await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 判合法的序列才配当夹具', () => {
-	// 复审（review-rework2.md 结论 1）：夹具本身必须先经**基线 fold** 判合法，否则测试空转。
-	// 下面把基线（9753478 server/hub/task-fold.ts:462-479 ALLOWED + applyEvent 的落点）照抄成
-	// 一张小表，逐夹具自验旧合法性——夹具若不是旧合法序列，这条断言先红。
-	// 基线合法前缀的关键事实：running 不认 closing；**reported / blocked / exhausted 认 closing**；
-	// closing 认 closing / blocked / session_lost / closed（**不认 reported**，reported 在 unblocked
-	// 回到 running 之后）；interrupted 只认 resumed / reported / closed。
-	const BASELINE_ALLOWED = {
-		queued: ['started', 'session_lost', 'closed'],
-		running: ['froze', 'asked', 'reported', 'blocked', 'budget_exhausted', 'resumed', 'session_lost', 'closed'],
-		paused: ['thawed', 'session_lost', 'closed'],
-		waiting: ['answered', 'session_lost', 'closed'],
-		blocked: ['unblocked', 'closing', 'closed'],
-		exhausted: ['budget_granted', 'reported', 'closing', 'session_lost', 'closed'],
-		reported: ['reported', 'started', 'closing', 'session_lost', 'closed'],
-		interrupted: ['resumed', 'reported', 'closed'],
-		closing: ['closing', 'blocked', 'closed', 'session_lost'],
-		done: ['reported'],
-		failed: ['reported'],
-		cancelled: ['reported'],
-	};
-	const BASELINE_NEXT = {
-		started: 'running',
-		resumed: 'running',
-		answered: 'running',
-		unblocked: 'running',
-		budget_granted: 'running',
-		thawed: 'running',
-		froze: 'paused',
-		asked: 'waiting',
-		budget_exhausted: 'exhausted',
-		blocked: 'blocked',
-		session_lost: 'interrupted',
-		closing: 'closing',
-		reported: 'reported',
-	};
-	const assertBaselineLegal = (id, events) => {
-		let situation = 'queued';
-		for (const event of events) {
-			if (event.kind === 'created') {
-				situation = 'queued';
-				continue;
-			}
-			assert.ok(
-				BASELINE_ALLOWED[situation]?.includes(event.kind),
-				`夹具 ${id} 不是旧合法序列：基线 ${situation} 不认 ${event.kind}（这不是旧日志，别拿它测迁移）`,
-			);
-			if (event.kind === 'closed') situation = String(event.outcome);
-			else if (event.kind === 'reported' && ['done', 'failed', 'cancelled'].includes(situation)) {
-				// 终态之后的迟到交卷不改情形。
-			} else situation = BASELINE_NEXT[event.kind];
-		}
-	};
+/* -------- 基线 9753478 的合法表（C4 / C6 共用：旧合法序列才配当迁移夹具） -------- */
 
+// 复审（review-rework2.md 结论 1）：夹具本身必须先经**基线 fold** 判合法，否则测试空转。
+// 下面把基线（9753478 server/hub/task-fold.ts:462-479 ALLOWED + CLOSED_ALLOWED + applyEvent 的落点）
+// 照抄成一张小表，逐夹具自验旧合法性——夹具若不是旧合法序列，断言先红（红在夹具生成器，不是实现）。
+// 基线合法前缀的关键事实：running 不认 closing；**reported / blocked / exhausted 认 closing**；
+// closing 认 closing / blocked / session_lost / closed（**不认 reported**，reported 在 unblocked
+// 回到 running 之后）；interrupted 只认 resumed / reported / closed。
+const BASELINE_ALLOWED = {
+	queued: ['started', 'session_lost', 'closed'],
+	running: ['froze', 'asked', 'reported', 'blocked', 'budget_exhausted', 'resumed', 'session_lost', 'closed'],
+	paused: ['thawed', 'session_lost', 'closed'],
+	waiting: ['answered', 'session_lost', 'closed'],
+	blocked: ['unblocked', 'closing', 'closed'],
+	exhausted: ['budget_granted', 'reported', 'closing', 'session_lost', 'closed'],
+	reported: ['reported', 'started', 'closing', 'session_lost', 'closed'],
+	interrupted: ['resumed', 'reported', 'closed'],
+	closing: ['closing', 'blocked', 'closed', 'session_lost'],
+	done: ['reported'],
+	failed: ['reported'],
+	cancelled: ['reported'],
+};
+const BASELINE_NEXT = {
+	started: 'running',
+	resumed: 'running',
+	answered: 'running',
+	unblocked: 'running',
+	budget_granted: 'running',
+	thawed: 'running',
+	froze: 'paused',
+	asked: 'waiting',
+	budget_exhausted: 'exhausted',
+	blocked: 'blocked',
+	session_lost: 'interrupted',
+	closing: 'closing',
+	reported: 'reported',
+};
+/** 基线 CLOSED_ALLOWED（9753478 task-fold.ts）：同一个 closed 事件，能落成什么跟情形有关。 */
+const BASELINE_CLOSED_ALLOWED = {
+	queued: ['failed', 'cancelled'],
+	running: ['done', 'failed', 'cancelled'],
+	paused: ['failed', 'cancelled'],
+	waiting: ['failed', 'cancelled'],
+	blocked: ['failed', 'cancelled'],
+	exhausted: ['cancelled'],
+	reported: ['failed', 'cancelled'],
+	closing: ['done', 'failed', 'cancelled'],
+	interrupted: ['cancelled'],
+	done: [],
+	failed: [],
+	cancelled: [],
+};
+const assertBaselineLegal = (id, events) => {
+	let situation = 'queued';
+	for (const event of events) {
+		if (event.kind === 'created') {
+			situation = 'queued';
+			continue;
+		}
+		assert.ok(
+			BASELINE_ALLOWED[situation]?.includes(event.kind),
+			`夹具 ${id} 不是旧合法序列：基线 ${situation} 不认 ${event.kind}（这不是旧日志，别拿它测迁移）`,
+		);
+		if (event.kind === 'closed') situation = String(event.outcome);
+		else if (event.kind === 'reported' && ['done', 'failed', 'cancelled'].includes(situation)) {
+			// 终态之后的迟到交卷不改情形。
+		} else situation = BASELINE_NEXT[event.kind];
+	}
+};
+
+await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 判合法的序列才配当夹具', () => {
 	const at = 1_700_000_000_000;
 	const head = (id) => [
 		{ kind: 'created', at, by: 'system', id, goal: '旧合法边', agent: 'agent-dev', parentSessionId: 'web-main' },
@@ -768,23 +795,71 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 			{ kind: 'resumed', at: at + 5, by: 'system', ref: 'auto-resume' },
 			REPORT],
 			{ status: 'reported', kinds: ['created', 'started', 'reported', 'session_lost', 'resumed', 'reported'] }],
+		// 复审四①：末尾补 closing 前，waitingOpen 必须已被 reported 清零（基线合法的 7 事件序列）。
+		// 旧实现会给已离开 waiting 的日志多补一条 resumed，新 fold 的 reported 情形不认 → 整批 exit 1。
+		['t-legacy-0014', [...head('t-legacy-0014'),
+			{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'user', reason: '等决定' },
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'session_lost', at: at + 4, by: 'system', ref: 'process-restart' },
+			REPORT,
+			{ kind: 'closing', at: at + 10, by: 'system' }],
+			{ status: 'running', closing: true, kinds: ['created', 'started', 'waiting', 'session_lost', 'reported', 'closing'] }],
+		// 复审四②：只用新模型也认识的 kind 的旧日志——没有 v:2 标记，必须走旧翻译、不被 identity 跳过；
+		// 收尾里的 blocked/unblocked 整段丢（新 fold 的 reported 不认 waiting），两次 reported 合成重复交卷。
+		['t-legacy-0015', [...head('t-legacy-0015'),
+			REPORT,
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: '收尾卡住' },
+			{ kind: 'unblocked', at: at + 5, by: 'system' },
+			{ kind: 'reported', at: at + 6, by: 'worker', outcome: 'done', did: '再交' }],
+			{ status: 'reported', closing: false, kinds: ['created', 'started', 'reported', 'reported'] }],
+		// 复审四②的实锤夹具：identity 路径真漏网的那种旧日志——kind 全是新模型也认识的，
+		// 恒等翻译能过 fold（末尾不是 reported，躲得开 A12），旧实现（7ab3973）拿它跑
+		// 「已是新格式」exit 0 跳过 → closing 残留 true；而旧语义里 session_lost 离开过收尾流水线，
+		// 标记该丢。没有 v:2 版本标记时这类日志一律走旧翻译，closing=false。
+		['t-legacy-0017', [...head('t-legacy-0017'),
+			REPORT,
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'session_lost', at: at + 4, by: 'system', ref: 'process-restart' },
+			{ kind: 'resumed', at: at + 5, by: 'system', ref: 'auto-resume' }],
+			{ status: 'running', closing: false, kinds: ['created', 'started', 'reported', 'session_lost', 'resumed'] }],
+	];
+	// 带 v:2 标记的新格式文件（新代码建的 / 迁移重写过的）：一律 skip，一个字节不改。
+	const freshSource = [
+		{ kind: 'created', at, by: 'system', ref: 'created', id: 't-newfmt-0001', goal: '新格式日志（带 v:2）', agent: 'agent-dev', parentSessionId: 'web-main', v: 2 },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: 's-new' },
+		{ kind: 'reported', at: at + 2, by: 'worker', outcome: 'done', did: '交卷', how: 'h', pitfalls: [], tools: [], evidence: [] },
+		{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
 	];
 	for (const [id, events] of fixtures) {
 		assertBaselineLegal(id, events);
 		writeFileSync(join(legacyTasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
 	}
+	writeFileSync(join(legacyTasks, 't-newfmt-0001.jsonl'), `${freshSource.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
 
 	const dry = runMigrate(['--dry-run']);
 	assert.equal(dry.code, 0, `旧合法序列必须 0 error：${dry.out}`);
 	assert.match(dry.out, /错误 0/, dry.out);
+	// 11 条旧格式夹具都要迁移；C2 已迁的 2 条（带 v:2）+ 新格式夹具共 3 条 skip。
+	assert.match(dry.out, /需要迁移 11/, dry.out);
+	assert.match(dry.out, /已是新格式 3/, dry.out);
 
 	const wrote = runMigrate(['--yes']);
 	assert.equal(wrote.code, 0, wrote.out);
+	// v:2 文件被 skip：一个字节都不改（skip = 不重写，不是「重写后碰巧一样」）。
+	assert.equal(
+		readFileSync(join(legacyTasks, 't-newfmt-0001.jsonl'), 'utf8'),
+		`${freshSource.map((event) => JSON.stringify(event)).join('\n')}\n`,
+		'带 v:2 的文件被跳过，一个字节都不改',
+	);
 	for (const [id, , expect] of fixtures) {
 		const parsed = format.parseTaskEvents(readFileSync(join(legacyTasks, `${id}.jsonl`), 'utf8'));
 		assert.ok(parsed, `${id} 迁移产物要能被 format 解析`);
 		const view = fold.foldTask(parsed.events, { lines: parsed.lines });
 		assert.equal(view.status, expect.status, `${id}：迁移后情形`);
+		// 语义断言补强（复审四③）：不只比 status——旧情形不是收尾时 closing 必须是 false。
+		assert.equal(view.closing, expect.closing ?? false, `${id}：旧情形不是收尾时新视图 closing 必须为 false`);
+		assert.equal(parsed.events[0].v, 2, `${id}：迁移重写的 created 要补写版本标记 v:2`);
 		const kinds = parsed.events.map((event) => event.kind);
 		assert.deepEqual(kinds, expect.kinds, `${id} 的序列：${kinds.join(',')}`);
 		// 归宿①的两条：合成标记齐（resumed + closing 都标 migrated）。
@@ -793,9 +868,9 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 			assert.equal(resume.ref, 'migrated-resume-for-closing', `${id}：补的 resumed 要标明是合成的`);
 			assert.equal(resume.by, 'migrated', `${id}：合成事件标 by:migrated`);
 		}
-		// 归宿②的序列：离开过收尾流水线的任务不该带 closing 标记。
-		if (expect.kinds.includes('closing') === false) {
-			assert.equal(kinds.includes('closing'), false, `${id}：离开过收尾流水线的任务不该带 closing 标记`);
+		// 复审四②的夹具：kind 重合的旧日志确实走了旧翻译（blocked 翻成 waiting 而不是原样保留）。
+		if (id === 't-legacy-0015') {
+			assert.equal(kinds.includes('blocked'), false, 't-legacy-0015：旧 blocked 不该原样留在产物里');
 		}
 	}
 	// 日志末尾还停在收尾里的（reported→closing，基线合法）：补发标记（UI 要显示「收尾中」）。
@@ -807,7 +882,7 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 	const tailView = fold.foldTask(format.parseTaskEvents(readFileSync(join(legacyTasks, 't-legacy-0012.jsonl'), 'utf8')).events);
 	assert.equal(tailView.status, 'running', '还停在收尾里的任务公开状态是 running（closing 把情形推回 running）');
 	assert.equal(tailView.closing, true, '日志末尾要补发 closing 标记');
-	for (const id of ['t-legacy-0003', 't-legacy-0004', 't-legacy-0006', 't-legacy-0007', 't-legacy-0008', 't-legacy-0009', 't-legacy-0010', 't-legacy-0011', 't-legacy-0012']) {
+	for (const id of ['t-legacy-0003', 't-legacy-0004', 't-legacy-0006', 't-legacy-0007', 't-legacy-0008', 't-legacy-0009', 't-legacy-0010', 't-legacy-0011', 't-legacy-0012', 't-legacy-0014', 't-legacy-0015', 't-legacy-0017', 't-newfmt-0001']) {
 		rmSync(fileOf(id), { force: true });
 	}
 });
@@ -842,6 +917,121 @@ await ok('C5 混合好坏任务 --yes：失败停——好任务不写、备份�
 	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0000.jsonl'), 'utf8'), goodBefore, '失败时好任务也不许被写');
 	rmSync(fileOf('t-legacy-0005'), { force: true });
 	rmSync(fileOf('t-legacy-0000'), { force: true });
+});
+
+await ok('C6 BFS 穷举回放：基线全部旧合法情形路径（created 后 ≤6 步）都能迁，语义断言不只比 status', () => {
+	// 复审四③：拿基线 9753478 的合法表把情形路径穷举出来（按路径去重，每条路径取一个代表事件序列），
+	// 全部落成夹具跑一遍迁移：每个产物都要 fold 得过，且语义断言不只看 status——
+	// 旧情形不是收尾时 closing 必须为 false、末尾停在收尾时 closing 必须为 true、interrupted 同口径。
+	const bfsDir = join(sandbox, 'bfs');
+	const bfsHub = join(bfsDir, 'hub');
+	const bfsTasks = join(bfsHub, 'tasks');
+	mkdirSync(bfsTasks, { recursive: true });
+	const runBfs = (extra = []) => {
+		const out = spawnSync(process.execPath, [migrateScript, ...extra], {
+			env: { ...process.env, PI_RUNTIME_DIR: bfsDir, PI_HUB_DIR: bfsHub },
+			encoding: 'utf8',
+			maxBuffer: 64 * 1024 * 1024, // 几千条夹具的翻译说明很长，别被默认 maxBuffer 掉
+		});
+		return { code: out.status, out: `${out.stdout ?? ''}${out.stderr ?? ''}` };
+	};
+	// BFS：created 后最多 6 步（覆盖复审四的 7 事件序列）；终态不再展开（迟到 reported 不改情形）。
+	const paths = [];
+	const walk = (sit, trail) => {
+		paths.push({ sit, trail });
+		if (trail.length >= 7) return;
+		if (['done', 'failed', 'cancelled'].includes(sit)) return;
+		for (const kind of BASELINE_ALLOWED[sit] ?? []) {
+			if (kind === 'closed') {
+				for (const outcome of BASELINE_CLOSED_ALLOWED[sit]) walk(outcome, [...trail, { kind: 'closed', outcome }]);
+			} else {
+				walk(BASELINE_NEXT[kind], [...trail, { kind }]);
+			}
+		}
+	};
+	walk('queued', [{ kind: 'created' }]);
+	// 防空转：复审四①那条 7 事件序列必须真的在穷举集里（否则本用例盖不住那个 bug）。
+	assert.ok(
+		paths.some(({ trail }) => trail.map((step) => step.kind).join(',') === 'created,started,blocked,closing,session_lost,reported,closing'),
+		'BFS 必须覆盖复审四的 7 事件序列',
+	);
+	const at = 1_700_000_000_000;
+	const extras = {
+		froze: { pauseReason: '主脑暂停' },
+		asked: { requestId: 'b-bfs', owedBy: 'main' },
+		blocked: { owedBy: 'user', reason: '等决定' },
+		budget_exhausted: { tokens: 1, limit: 0 },
+		session_lost: { ref: 'process-restart' },
+		closing: { stage: 'merge' },
+	};
+	let count = 0;
+	for (const entry of paths) {
+		count += 1;
+		entry.id = `t-bfs-${String(count).padStart(4, '0')}`;
+		let t = at;
+		const events = entry.trail.map((step, index) => {
+			if (index === 0) {
+				return { kind: 'created', at: t, by: 'system', ref: 'created', id: entry.id, goal: 'BFS 夹具', agent: 'agent-dev', parentSessionId: 'web-main' };
+			}
+			t += 1;
+			const extra = step.kind === 'reported' ? { outcome: 'done', did: '交卷', how: 'h', pitfalls: [], tools: [], evidence: [] } : extras[step.kind] ?? {};
+			return { kind: step.kind, at: t, by: step.kind === 'reported' ? 'worker' : 'system', ...extra, ...(step.outcome ? { outcome: step.outcome } : {}) };
+		});
+		// 生成器自验：每条路径都必须是基线判合法的旧序列（先红的应该是生成器，不是实现）。
+		assertBaselineLegal(entry.id, events);
+		writeFileSync(join(bfsTasks, `${entry.id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	}
+	const dry = runBfs(['--dry-run']);
+	assert.equal(dry.code, 0, `BFS 夹具必须全部 0 error：${dry.out.slice(-1500)}`);
+	// 用 includes + 尾部空格钉住计数（正则的 \b 写在模板字符串里会变退格符，别踩）。
+	assert.ok(dry.out.includes(`需要迁移 ${count} `), `要迁的条数对不上：${dry.out.slice(-500)}`);
+	const wrote = runBfs(['--yes']);
+	assert.equal(wrote.code, 0, wrote.out.slice(-1500));
+	assert.ok(wrote.out.includes(`已写 ${count} 个任务`), `已写条数对不上：${wrote.out.slice(-500)}`);
+	// 旧情形 → 新视图的语义映射（不只比 status）。
+	const STATUS_OF = { queued: 'queued', running: 'running', paused: 'waiting', waiting: 'waiting', blocked: 'waiting', exhausted: 'waiting', interrupted: 'waiting', reported: 'reported', closing: 'running' };
+	for (const entry of paths) {
+		const { id, sit } = entry;
+		const parsed = format.parseTaskEvents(readFileSync(join(bfsTasks, `${id}.jsonl`), 'utf8'));
+		assert.ok(parsed, `${id} 迁移产物要能被 format 解析`);
+		assert.equal(parsed.events[0].v, 2, `${id}：迁移重写的 created 要带 v:2`);
+		const view = fold.foldTask(parsed.events, { lines: parsed.lines });
+		if (['done', 'failed', 'cancelled'].includes(sit)) {
+			assert.equal(view.status, sit, `${id}：旧终态保留`);
+			assert.equal(view.closing, false, `${id}：旧终态 → closing 必须 false`);
+			assert.equal(view.interrupted, false, `${id}：旧终态 → interrupted 必须 false`);
+		} else if (sit === 'closing') {
+			assert.equal(view.closing, true, `${id}：旧末尾停在收尾 → 新视图必须有 closing 标记`);
+			assert.equal(view.status, 'running', `${id}：收尾中公开状态是 running`);
+			assert.equal(view.interrupted, false, `${id}：末尾停在收尾 → interrupted 必须 false`);
+		} else {
+			// status 有一个**有边界的例外**（返修三的跳边）：reported→closing 之后旧模型允许的那段往返
+			// （blocked/unblocked/froze/thawed/asked/… 在新 fold 的 reported 情形下都不合法）整段丢，
+			// 保留的是 closing 之前的 reported——结尾无论旧模型落在哪种等待类情形，新视图都可能停在 reported。
+			// 「丢不丢」取决于翻译器的情形跟踪，在测试里复刻那套跟踪就成了实现的镜子——所以这里的断言是集合：
+			// {该旧情形应有的状态} ∪ {跳边时的 reported，要求路径真走过 reported+closing}。
+			// 不受例外影响的维度仍逐维严判：终态保留、收尾中 = running+closing、interrupted 只在旧 interrupted 结尾、
+			// 旧情形不是收尾时 closing=false——不只比 status。
+			const expected = STATUS_OF[sit];
+			const skipEdgeReported =
+				view.status === 'reported' &&
+				sit !== 'interrupted' &&
+				entry.trail.some((step) => step.kind === 'reported') &&
+				entry.trail.some((step) => step.kind === 'closing');
+			assert.ok(
+				view.status === expected || skipEdgeReported,
+				`${id}：旧情形 ${sit} 的新视图 status=${view.status}（期望 ${expected}，或跳边后的 reported）`,
+			);
+			assert.equal(view.closing, false, `${id}：旧情形不是收尾 → closing 必须 false（不只比 status）`);
+			assert.equal(view.interrupted, sit === 'interrupted', `${id}：interrupted 只在旧情形是 interrupted 时为 true`);
+		}
+	}
+	// 幂等：二次 --yes 全部 skip（都带上了 v:2）。
+	const again = runBfs(['--yes']);
+	assert.equal(again.code, 0, again.out.slice(-500));
+	assert.ok(again.out.includes('需要迁移 0 '), `二次 --yes 应全部 skip：${again.out.slice(-500)}`);
+	assert.ok(again.out.includes(`已是新格式 ${count} `), `二次 --yes 的 skip 计数对不上：${again.out.slice(-500)}`);
+	rmSync(bfsDir, { recursive: true, force: true });
 });
 
 /* ------------------------------ D. 消费方改窄 ------------------------------ */

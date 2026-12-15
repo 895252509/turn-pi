@@ -151,6 +151,12 @@ interface EventBase {
 /** 建任务：整份识别信息只在这里出现一次，后面的事件都只是「做了什么」。初始 `queued`。 */
 export interface CreatedEvent extends EventBase {
 	kind: 'created';
+	/**
+	 * 事件日志的**版本标记**：P1 起新代码建任务时写 `v: 2`（迁移脚本 `--yes` 重写时同样补写）。
+	 * 迁移只跳过带 `v:2` 的文件——旧日志无论 kind 名称是否与新模型重合，一律走旧格式翻译，
+	 * 不靠「翻译后 fold 能过」猜新旧（复审四的歧义修法）。与 `TaskView.v`（视图形状版本）无关。
+	 */
+	v?: number;
 	/** 任务 id（= 文件名；fold 从这一行读出 id，不从文件名猜）。 */
 	id: string;
 	goal: string;

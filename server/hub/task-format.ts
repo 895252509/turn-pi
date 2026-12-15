@@ -259,6 +259,8 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 			return {
 				kind,
 				...base,
+				// 版本标记原样读回（迁移脚本靠它区分新旧日志；读丢标记 = 下次迁移把新日志当旧的翻）。
+				...(Number.isInteger(got.v) ? { v: got.v } : {}),
 				id: got.id,
 				goal,
 				...(typeof got.title === 'string' && got.title.trim() ? { title: clip(got.title, 120) } : {}),

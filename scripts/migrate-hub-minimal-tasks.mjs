@@ -37,7 +37,7 @@
  *   budget_granted   → resumed{ref:'budget-granted'}
  *   interrupted(=session_lost) / 终态 → 原样（session_lost 由 fold 翻成 waiting+interrupted；
  *                        done/failed/cancelled 原样）。closing **不原样翻**，见上面的补边说明。
- *   created          → 去掉 budget / budgetFlags 字段，其余原样
+ *   created          → 去掉 budget / budgetFlags 字段，补写版本标记 `v:2`，其余原样
  *   patched          → fields 只保留新模型认识的纯字段；删空的 patched 事件直接丢掉
  *   closed(done)     → 若此前没有 closing 标记（旧时代 running→closed(done) 直达），
  *                      补一条合成 closing 事件（新 fold 拒绝无验收的 done）
@@ -48,7 +48,12 @@
  *    **有 error 就整批不写**（备份目录也不建）；第二遍才备份 + 落盘——「失败停、不写半份」
  *    指的是翻译/校验失败；第二遍的 IO 失败会立刻停手（已写的不回滚，备份在）。
  *  - 写前备份：整批原文复制到 `runtime/.migration-backup-<ts>/`，再逐个覆盖 `<id>.jsonl`；
- *  - **幂等**：翻译结果与原文逐行相等 = 已是新格式，skip（第二遍跑 = 0 改动）。
+ *  - **幂等靠版本标记，不靠 kind 名称猜新旧**：新代码建的 `created` 事件带 `v: 2`（迁移重写时补写）；
+ *    只跳过 `created` 带 `v:2` 的文件（跳过前照旧 fold 验一遍：带标记却读不动 = 真损坏，记 error）；
+ *    其余文件**无论 kind 名称是否与新模型重合**一律走旧格式翻译（第二遍跑 = 全部带 `v:2`，0 改动）。
+ *    为什么不能再用「identity 翻译能过 fold = 新格式」：旧日志的 kind 可能恰好全是新模型也认识的
+ *    （如 created,started,reported,closing,blocked,unblocked,reported），identity 路径会把它当新格式
+ *    跳过，closing 残留、blocked 语义丢失（复审四）。
  */
 import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -94,6 +99,15 @@ const hubDir = process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(r
 const tasksDir = join(hubDir, 'tasks');
 const TASK_ID_RE = /^t-[a-z0-9-]{4,40}$/;
 
+/**
+ * 新格式的版本标记：`created` 事件上的 `v: 2`。只有两个地方会写它：
+ *  - 新代码建任务（`server/hub/task-store.ts` 的 `createTask`）；
+ *  - 本脚本 `--yes` 重写（翻译时在 `created` 上补写）。
+ * 判定新旧只看它：带 `v:2` = 新格式（skip）；不带 = 旧日志，一律走旧格式翻译。
+ */
+const FORMAT_VERSION = 2;
+const hasVersionMark = (events) => events[0]?.kind === 'created' && events[0].v === FORMAT_VERSION;
+
 /* ------------------------------ 翻译本体 ------------------------------ */
 
 /** 旧模型删掉的 patch 字段：出现在 `patched.fields` 里就删（整个 patch 删空则丢事件）。 */
@@ -111,33 +125,12 @@ const REMOVED_PATCH_FIELDS = new Set([
 const REMOVED_CREATED_FIELDS = new Set(['budget', 'budgetFlags']);
 
 /**
- * 旧模型才有的事件 kinds。**含任意一种 = 旧格式日志**：closing 的延迟翻译只对旧日志生效，
- * 新格式日志里的 closing 是生产代码写的真事件，必须原样保留（否则二次迁移不幂等）。
- */
-const LEGACY_ONLY_KINDS = new Set([
-	'froze',
-	'thawed',
-	'asked',
-	'answered',
-	'blocked',
-	'unblocked',
-	'budget_exhausted',
-	'budget_granted',
-]);
-
-/**
- * 旧事件序列 → 新事件序列。**纯函数**：同样的输入永远得到同样的输出（幂等判定的基础）。
- *
- * 两轮判定（都失败才算翻译失败）：
- *   ① 先按**新格式**恒等翻译（只做必要的字段清理 + 缺标记防御性合成）；fold 能过就是新日志，
- *      产物与原文逐行相等 → 上层按「已是新格式」skip（幂等的关键）；
- *   ② 再按**旧格式**翻译（closing 延迟、补边合成）；fold 能过就用它。
- * 为什么要两轮：旧日志的 kind 可能恰好全是新模型也认识的（closing/session_lost/resumed/reported），
- * 光看 kind 分不清新旧；而「新 fold 读不动」正是旧日志的铁证。
+ * 旧事件序列 → 新事件序列。**纯函数**：同样的输入永远得到同样的输出。
+ * 只有旧格式日志会走到这里（新格式靠 `created.v === 2` 在上层 skip，见 `hasVersionMark`）。
  *
  * 返回 `{ events, notes }`；notes 是给人看的翻译说明（合成事件、删空 patch 等）。
  */
-function translateOnce(source, legacy) {
+function translateEvents(source) {
 	const events = [];
 	const notes = [];
 	/** 旧日志里见过 closing 事件（created/started 之后）；旧 closing 不原样翻，见头注释。 */
@@ -217,7 +210,7 @@ function translateOnce(source, legacy) {
 			case 'blocked': {
 				// 旧合法边：closing 状态里也能 blocked（旧 ALLOWED.closing 含 blocked）——
 				// 那是离开收尾流水线：新模型里没有要清的标记（closing 延迟到真正需要时才合成）。
-				if (legacy && closingSeen) leftClosing = true;
+				if (closingSeen) leftClosing = true;
 				if (situation !== 'running') {
 					// 跳边：旧 reported/exhausted→closing→blocked 里，这条 waiting 翻不出来
 					// （新 fold 的 reported/waiting 情形都不认 waiting）——整段丢，见头注释。
@@ -272,7 +265,7 @@ function translateOnce(source, legacy) {
 				waitingOpen = false;
 				break;
 			case 'created': {
-				const next = { ...event };
+				const next = { ...event, v: FORMAT_VERSION };
 				let stripped = false;
 				for (const field of REMOVED_CREATED_FIELDS) {
 					if (field in next) {
@@ -281,6 +274,7 @@ function translateOnce(source, legacy) {
 					}
 				}
 				if (stripped) notes.push('created：去掉 budget / budgetFlags');
+				if (event.v !== FORMAT_VERSION) notes.push(`created：补写版本标记 v:${FORMAT_VERSION}（下次迁移只认它，不再猜新旧）`);
 				events.push(next);
 				situation = 'queued';
 				closingSeen = false;
@@ -304,23 +298,16 @@ function translateOnce(source, legacy) {
 				// 旧日志的 closing 事件**不原样翻译**：新 fold 里它是内部标记（置位后 reported 被拒），
 				// 而旧模型没有这条约束。真正需要标记的只有两种归宿——closed(done)（下面合成）
 				// 和日志末尾还停在收尾里（循环结束后补发）；中途 blocked/session_lost/reported
-				// 说明离开了流水线，标记直接丢。
-				// **新格式日志的 closing 是真事件，原样保留**（幂等：二次迁移不重写）。
+				// 说明离开了流水线，标记直接丢。（新格式日志轮不到这里：带 `v:2` 的在上层就 skip 了。）
 				closingSeen = true;
 				leftClosing = false;
-				if (legacy) {
-					notes.push('closing 事件不原样翻译（新模型是内部标记；需要时在 closed(done) / 日志末尾合成）');
-					break;
-				}
-				events.push(event);
+				notes.push('closing 事件不原样翻译（新模型是内部标记；需要时在 closed(done) / 日志末尾合成）');
 				break;
 			case 'closed': {
 				// 新 fold 拒绝没有验收的 done：done 前必须有一条 closing 标记。
-				// 旧格式：closing 事件被延迟丢弃，done 前**总是**合成（waiting 在前时先补 resumed）——
-				// 哪怕中途离开过流水线（blocked→closed(done) 这类旧合法边），done 也要有标记；
-				// 新格式：真 closing 事件已在场（closingSeen），缺了才合成（防御，正常不会出现）。
-				const markerMissing = legacy ? true : !closingSeen;
-				if (event.outcome === 'done' && markerMissing) {
+				// closing 事件被延迟丢弃，done 前**总是**合成（waiting 在前时先补 resumed）——
+				// 哪怕中途离开过流水线（blocked→closed(done) 这类旧合法边），done 也要有标记。
+				if (event.outcome === 'done') {
 					if (waitingOpen) {
 						events.push({ kind: 'resumed', at: Math.max(0, event.at - 1), by: 'migrated', ref: 'migrated-resume-for-closing' });
 						notes.push('closed(done) 前补合成 resumed（旧模型允许 waiting/blocked/exhausted 直接进收尾）');
@@ -339,7 +326,7 @@ function translateOnce(source, legacy) {
 			}
 			default: {
 				// 同 blocked：旧 closing 里 session_lost 合法（=离开收尾流水线），标记丢掉。
-				if (legacy && closingSeen && ['session_lost', 'reported', 'resumed', 'started'].includes(event.kind)) {
+				if (closingSeen && ['session_lost', 'reported', 'resumed', 'started'].includes(event.kind)) {
 					leftClosing = true;
 				}
 				if (event.kind === 'started') {
@@ -372,18 +359,25 @@ function translateOnce(source, legacy) {
 				}
 				// reported / usage / turn / 其余：新 fold 任何情形都认（终态上是迟到交卷）。
 				events.push(event);
-				if (event.kind === 'reported' && !['done', 'failed', 'cancelled'].includes(situation)) situation = 'reported';
+				if (event.kind === 'reported' && !['done', 'failed', 'cancelled'].includes(situation)) {
+					situation = 'reported';
+					// reported 离开了 waiting 类情形：waitingOpen 立即清零——否则末尾补 closing 时
+					// 会给已不在 waiting 的日志多补一条 resumed，新 fold 的 reported 情形不认它
+					//（复审四：created,started,blocked,closing,session_lost,reported,closing 曾因此翻不动）。
+					waitingOpen = false;
+				}
 				break;
 			}
 		}
 	}
 	// 日志末尾还停在收尾流水线里（没落终态、也没离开）：补发 closing 标记，UI 才显示「收尾中」。
 	// 只针对旧格式——新日志的 closing 事件本来就在场。
-	if (legacy && closingSeen && !leftClosing) {
+	if (closingSeen && !leftClosing) {
 		const lastAt = events.length ? Number(events[events.length - 1].at) || 0 : 0;
-		// 新 fold 只有 running / reported 情形认 closing：waiting 里要先 resumed（下面），
+		// 新 fold 在 running / reported / waiting 情形下都能落到 closing：waiting 里要先补 resumed
+		// （旧 blocked/exhausted → closing 这条合法边翻出来后停在 waiting；与 closing.ts 的恢复路径同构）。
 		// 终态里不补（正常到不了这——closed 会清 closingSeen）。
-		if (!['running', 'reported'].includes(situation)) {
+		if (!['running', 'reported', 'waiting'].includes(situation)) {
 			notes.push(`日志末尾不补 closing（当前情形 ${situation} 不认收尾）`);
 		} else if (waitingOpen) {
 			events.push({ kind: 'resumed', at: lastAt + 1, by: 'migrated', ref: 'migrated-resume-for-closing' });
@@ -396,31 +390,6 @@ function translateOnce(source, legacy) {
 		}
 	}
 	return { events, notes };
-}
-
-/** 两轮判定的外壳：先按新格式恒等翻译（fold 能过就用），再按旧格式翻译。 */
-export function translateEvents(source) {
-	const hasLegacyKind = source.some((event) => LEGACY_ONLY_KINDS.has(event.kind));
-	const fresh = translateOnce(source, false);
-	try {
-		foldTask(fresh.events);
-		return fresh;
-	} catch (freshError) {
-		const legacyOut = translateOnce(source, true);
-		try {
-			foldTask(legacyOut.events);
-			return legacyOut;
-		} catch (legacyError) {
-			// 两轮都翻不动：有旧 kind 的日志报旧翻译的错，否则报恒等翻译的错（谁更接近真相报谁）。
-			throw hasLegacyKind ? legacyError : freshError;
-		}
-	}
-}
-
-/** 逐行相等 = 翻译是恒等映射 = 已是新格式（幂等 skip 的判定）。 */
-function sameLog(source, translated) {
-	if (source.length !== translated.length) return false;
-	return source.every((event, index) => JSON.stringify(event) === JSON.stringify(translated[index]));
 }
 
 /* ------------------------------ 主流程 ------------------------------ */
@@ -459,6 +428,20 @@ for (const name of files) {
 		plan.errors.push(`${id}：读不出来（${error.message}）`);
 		continue;
 	}
+	// 版本标记判定新旧：`created` 带 `v:2` = 新代码写的（或迁移过的）日志，原样 skip；
+	// 不带 = 旧日志，**无论 kind 名称是否与新模型重合**一律走旧格式翻译（不再用
+	// 「identity 翻译能过 fold」猜——那条路会把 kind 恰好重合的旧日志当新格式跳过）。
+	if (hasVersionMark(source)) {
+		try {
+			// skip 前照旧 fold 验一遍：带标记却读不动 = 真损坏（别静默放过坏日志）。
+			foldTask(source);
+		} catch (error) {
+			plan.errors.push(`${id}：带 v:${FORMAT_VERSION} 标记但 fold 读不动（${error.message}）`);
+			continue;
+		}
+		plan.unchanged += 1;
+		continue;
+	}
 	let translated;
 	try {
 		const result = translateEvents(source);
@@ -467,10 +450,6 @@ for (const name of files) {
 		translated = { ...result, status: view.status };
 	} catch (error) {
 		plan.errors.push(`${id}：翻译失败（${error.message}）`);
-		continue;
-	}
-	if (sameLog(source, translated.events)) {
-		plan.unchanged += 1;
 		continue;
 	}
 	const kinds = {};
