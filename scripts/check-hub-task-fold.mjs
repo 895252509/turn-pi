@@ -32,7 +32,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
 import { writeTaskFixture } from './lib/task-fixture.mjs';
 
@@ -659,14 +659,19 @@ await ok('C3 迁移幂等：再跑一次 0 改动', () => {
 	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0002.jsonl'), 'utf8'), before2, '幂等：内容不变');
 });
 
-/* -------- 基线 9753478 的合法表（C4 / C6 共用：旧合法序列才配当迁移夹具） -------- */
+/* -------- 基线 9753478：真身 fold（自验）+ 合法表（仅供 C6 的 BFS 枚举） -------- */
 
 // 复审（review-rework2.md 结论 1）：夹具本身必须先经**基线 fold** 判合法，否则测试空转。
-// 下面把基线（9753478 server/hub/task-fold.ts:462-479 ALLOWED + CLOSED_ALLOWED + applyEvent 的落点）
-// 照抄成一张小表，逐夹具自验旧合法性——夹具若不是旧合法序列，断言先红（红在夹具生成器，不是实现）。
-// 基线合法前缀的关键事实：running 不认 closing；**reported / blocked / exhausted 认 closing**；
-// closing 认 closing / blocked / session_lost / closed（**不认 reported**，reported 在 unblocked
-// 回到 running 之后）；interrupted 只认 resumed / reported / closed。
+// 第五轮复审：之前手抄的表只抄了 ALLOWED——assertBaselineLegal 的 closed 分支没查
+// CLOSED_ALLOWED，反例 created,closed(done) 能过自验（queued 的 ALLOWED 含 closed），
+// 而真实基线 fold 会拒（queued 的 CLOSED_ALLOWED 只有 failed/cancelled）。
+// 现在改为从 git 历史抽 9753478 的**真身**（server/hub/task-fold.ts + 它唯一的依赖 util.ts）
+// 落进沙箱再 import：合法性判定 = 真身，不存在第二份会漂移的抄表。下面的表
+// **只用于驱动 C6 的 BFS 路径枚举**（生成器侧）；枚举出的每条夹具仍经真身 fold 自验，
+// 表若与真身漂移，夹具会先红（红在生成器，不是实现）。
+// 基线合法前缀的关键事实（生成器枚举时照这个走）：running 不认 closing；
+// **reported / blocked / exhausted 认 closing**；closing 认 closing / blocked / session_lost / closed
+// （**不认 reported**，reported 在 unblocked 回到 running 之后）；interrupted 只认 resumed / reported / closed。
 const BASELINE_ALLOWED = {
 	queued: ['started', 'session_lost', 'closed'],
 	running: ['froze', 'asked', 'reported', 'blocked', 'budget_exhausted', 'resumed', 'session_lost', 'closed'],
@@ -696,7 +701,8 @@ const BASELINE_NEXT = {
 	closing: 'closing',
 	reported: 'reported',
 };
-/** 基线 CLOSED_ALLOWED（9753478 task-fold.ts）：同一个 closed 事件，能落成什么跟情形有关。 */
+/** 基线 CLOSED_ALLOWED（9753478 task-fold.ts）：同一个 closed 事件，能落成什么跟情形有关。
+ * 只供 C6 的 BFS 枚举 closed 的分叉；夹具自验走下面的真身 fold，不查这张表。 */
 const BASELINE_CLOSED_ALLOWED = {
 	queued: ['failed', 'cancelled'],
 	running: ['done', 'failed', 'cancelled'],
@@ -711,21 +717,44 @@ const BASELINE_CLOSED_ALLOWED = {
 	failed: [],
 	cancelled: [],
 };
+/**
+ * 基线 9753478 的**真身 fold**（ALLOWED + CLOSED_ALLOWED + applyEvent 的落点全在里面）：
+ * 从 git 历史抽 server/hub/task-fold.ts 与它唯一的依赖 util.ts 落进沙箱再 import。
+ * 抽不出来 = 环境不对（没 git / 历史不可达），直接判红退出，不静默降级回手抄表。
+ */
+const baselineDir = join(sandbox, 'baseline-fold');
+mkdirSync(baselineDir, { recursive: true });
+const baselineFoldErrors = [];
+let baselineFoldTask = null;
+try {
+	for (const file of ['task-fold.ts', 'util.ts']) {
+		const out = spawnSync('git', ['show', `9753478:server/hub/${file}`], { cwd: root, encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 });
+		if (out.status !== 0) throw new Error(`git show 9753478:server/hub/${file} 失败：${String(out.stderr).slice(0, 200)}`);
+		writeFileSync(join(baselineDir, file), out.stdout);
+	}
+	baselineFoldTask = (await import(pathToFileURL(join(baselineDir, 'task-fold.ts')).href)).foldTask;
+} catch (error) {
+	baselineFoldErrors.push(String(error?.message ?? error));
+}
+if (baselineFoldErrors.length) {
+	console.error(`FAIL: 基线 9753478 fold 抽不出来：${baselineFoldErrors.join('；')}`);
+	await reportGate({
+		name: 'check-hub-task-fold',
+		status: 'failed',
+		exitCode: 1,
+		reason: `基线 9753478 fold 抽不出来：${baselineFoldErrors.join('；')}`,
+		details: { baselineFoldErrors },
+	});
+	process.exit(1);
+}
+
+/** 夹具自验：真身 fold 拒收（E_EVENT_ORDER）= 不是旧合法序列，断言先红。 */
 const assertBaselineLegal = (id, events) => {
-	let situation = 'queued';
-	for (const event of events) {
-		if (event.kind === 'created') {
-			situation = 'queued';
-			continue;
-		}
-		assert.ok(
-			BASELINE_ALLOWED[situation]?.includes(event.kind),
-			`夹具 ${id} 不是旧合法序列：基线 ${situation} 不认 ${event.kind}（这不是旧日志，别拿它测迁移）`,
-		);
-		if (event.kind === 'closed') situation = String(event.outcome);
-		else if (event.kind === 'reported' && ['done', 'failed', 'cancelled'].includes(situation)) {
-			// 终态之后的迟到交卷不改情形。
-		} else situation = BASELINE_NEXT[event.kind];
+	try {
+		baselineFoldTask(events);
+	} catch (error) {
+		assert.equal(error?.code, 'E_EVENT_ORDER', `夹具 ${id} 的基线 fold 因别的原因报错：${error?.message ?? error}`);
+		assert.fail(`夹具 ${id} 不是旧合法序列：基线 fold 拒收（${error.message}）——这不是旧日志，别拿它测迁移`);
 	}
 };
 
@@ -831,6 +860,16 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 		{ kind: 'reported', at: at + 2, by: 'worker', outcome: 'done', did: '交卷', how: 'h', pitfalls: [], tools: [], evidence: [] },
 		{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
 	];
+	// 负例：自验要真能红（第五轮复审）——created,closed(done) 在基线非法（queued 的
+	// CLOSED_ALLOWED 只有 failed/cancelled，真身 fold 拒）；手抄表时代的实现在这里会漏过去。
+	const negativeHead = [{ kind: 'created', at, by: 'system', ref: 'created', id: 't-negative-0001', goal: '负例', agent: 'agent-dev', parentSessionId: 'web-main' }];
+	assert.throws(
+		() => assertBaselineLegal('t-negative-0001', [...negativeHead, { kind: 'closed', at: at + 1, by: 'system', outcome: 'done' }]),
+		(error) => error?.code === 'ERR_ASSERTION' && /不是旧合法序列/.test(String(error.message)),
+		'created,closed(done) 必须被自验判非法（基线 queued 落不了 done）',
+	);
+	// 对照：同形但 outcome=failed 合法（queued 的 CLOSED_ALLOWED 含 failed）——自验不是一刀切地拒。
+	assertBaselineLegal('t-negative-0002', [...negativeHead, { kind: 'closed', at: at + 1, by: 'system', outcome: 'failed' }]);
 	for (const [id, events] of fixtures) {
 		assertBaselineLegal(id, events);
 		writeFileSync(join(legacyTasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
