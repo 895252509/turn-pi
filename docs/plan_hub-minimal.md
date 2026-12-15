@@ -47,7 +47,7 @@
 | `started` | `started` | `queued→running` / 打回 `reported→running`；可带 `sessionId` |
 | `waiting` | `froze` / `asked` / `blocked` / `budget_exhausted` | `waitingFor{by,action,reason,ref?}` + 可选 `requestId`、`evidence` |
 | `resumed` | `thawed` / `answered` / `unblocked` / `budget_granted` / 旧 `resumed` | `waiting→running`；`ref` 记恢复来源；保留 `lostMs`（重启丢段） |
-| `reported` | `reported` | `outcome/did/how/pitfalls/tools/evidence/cost/lessons/late/warning` |
+| `reported` | `reported` | `outcome/did/how/pitfalls/tools/evidence/cost/lessons/late/warning`（`lessons` 只是候选，落账在 accept→done / failed，见 §D.2） |
 | `closing` | `closing` | 内部标记 `closing=true`（公开仍 `running`）；带 `stage/step` |
 | `closed` | `closed` | `outcome: done\|failed\|cancelled`；终态 |
 | `session_lost` | `session_lost` | 内部标记 `interrupted=true`；对外 `waiting`（`waitingFor.by=system, action=resume`） |
@@ -65,9 +65,9 @@
 - `hub_pause`：立即 `chat.abort()` 当前轮（保留会话与上下文，结算本轮 usage/计时），写 `waiting` 事件；**删** `pausedAt/pausedMs/pauseRequestedAt/pauseReason/` 三态回执 / `PauseStatus` / `PauseResult` / `settlePause` / 120s 超时（`PI_HUB_PAUSE_TIMEOUT_MS`）/ turn-boundary / paused 跨重启特例。
 - 暂停级联：暂停根任务时 abort 其 `running`/`queued` 后代并全部转 `waiting`（`ref` 记 `pausedBy=<根任务 id>`）；已是 `waiting` 的后代不动。恢复不自动级联（父任务自己 `hub_status` 后决定 `send/accept/cancel`）。
 - 串行写槽只由 `running` 持有：`spawn.ts` 的 `holdsSerialSlot` 改为 `status==='running'`（不再看 `debt/exec`）；`serialWriter` 删除旧 `paused/blocked` 特例。
-- 并发：**删 `spawn.ts` 的 `PER_CARD_CAP=1` 与卡忙 `E_LIMIT_AGENT-BUSY` 路径**；只保留全局 `HUB_LIMITS.maxLive`（`task-store.ts`）+ `withWorkspaceGate`/`pumpSerialWorkspace` 的 workspace 串行写锁。`CARD.maxActive` 仅余 `maxActive=0=不可激活` 语义（若删除见 §K）。
-- 预算/暂停清理：删 `server/hub/budget.ts`（`budgetEnforceEnabled`/`exhaustTask`/`ensureExhaustedDecision`/`budgetTask`/`budgetOverrun`/`BUDGET_OPTIONS`/`grantedBudget`）、`PI_HUB_BUDGET_ENFORCE`、`taskMaxMs`/`taskMaxTokens`、预算决策卡、`sweepHubTimeouts` 的预算分支。保留 `usage.ts`/`metrics.ts` 统计 + 一条软提醒：全局 `PI_HUB_WARN_TOKENS` 达到时向父会话收件箱写一条 `system` 提醒（每任务一次，去重键 `msg-warn-tokens-<taskId>`；不改状态、不建卡、不加时）。
-- 删 `HUB_LIMITS` 的 `maxDepth/maxChildren/maxEphemeral/taskMaxMs/taskMaxTokens/sayMinInterval/nowQuota`；保留 `maxLive`、`maxAgents`（岗位总数上限）、`maxRejects`（验收门）、叫醒限频（`minWakeInterval/wakeWindowMs/maxWakesPerHour`）。
+- 并发：**删 `spawn.ts` 的 `PER_CARD_CAP=1` 与卡忙 `E_LIMIT_AGENT-BUSY` 路径**；并发额度只保留全局 `HUB_LIMITS.maxLive`（`task-store.ts`）+ `withWorkspaceGate`/`pumpSerialWorkspace` 的 workspace 串行写锁（任务层 `maxDepth`/`maxChildren` 保留，见下）。**删 CARD 的 `maxActive` 字段**：卡启停只由现有 `status`（`active` / `inactive`）决定，不再有「`maxActive=0` 不可激活」这条旁路。
+- 预算/暂停清理：删 `server/hub/budget.ts`（`budgetEnforceEnabled`/`exhaustTask`/`ensureExhaustedDecision`/`budgetTask`/`budgetOverrun`/`BUDGET_OPTIONS`/`grantedBudget`）、`PI_HUB_BUDGET_ENFORCE`、`taskMaxMs`/`taskMaxTokens`、预算决策卡、`sweepHubTimeouts` 的预算分支。保留 `usage.ts`/`metrics.ts` 统计 + 一条软提醒：全局 `PI_HUB_WARN_TOKENS` 默认 **1,000,000 tokens**（按统一 `usage` 的累计值判定），达到时向父会话收件箱写一条 `system` 提醒（每任务一次，去重键 `msg-warn-tokens-<taskId>`；不改状态、不建卡、不加时）。
+- `HUB_LIMITS`：保留任务层 `maxDepth` / `maxChildren`（防无限派活）与 `maxLive`、`maxAgents`（岗位总数上限）、`maxRejects`（验收门）、叫醒限频（`minWakeInterval/wakeWindowMs/maxWakesPerHour`）；只删 `maxEphemeral`、`taskMaxMs`、`taskMaxTokens`、`sayMinInterval`、`nowQuota`。
 
 ## B. 工具表（15 → 11）
 
@@ -80,7 +80,7 @@
 | 3 | `hub_send` | `task,text,mode?:'prompt'\|'steer'\|'followUp'` | `{taskId,status,mode}` | `can(worker, send, task)` | 删 `waiting-for-answer` 续跑：该 `waiting` 直接拒绝 `E_STATE`，提示 `hub_answer`/`hub_forward`；仅 `waitingFor.action=send` 等暂停/外部依赖可恢复 |
 | 4 | `hub_cancel` | `task` | 任务 + `cascade:{tasks,plans,skipped}` | `can(worker, cancel, task)` | 删 `orphanOf` 判定；倾斜级联见 §C/§F |
 | 5 | `hub_pause` | `task,reason?` | `{taskId,status:'waiting',waitingFor,cascade?}` | `can(worker, pause, task)` | 删三态回执 `PauseStatus/PauseResult`；立即 abort 转 `waiting`，级联暂停后代（§A.4） |
-| 6 | `hub_report` | `outcome,did,how,pitfalls?,tools?,evidence?,lessons?` | `{taskId,status,late?}` | 仅任务自己的班次（`sessionId===task.sessionId`） | `outcome` 保留 4 值：`done/partial→reported`，`blocked→waiting(by=main,action=decide)`，`failed→failed`；新增 `lessons[]`（服务端单写者） |
+| 6 | `hub_report` | `outcome,did,how,pitfalls?,tools?,evidence?,lessons?` | `{taskId,status,late?}` | 仅任务自己的班次（`sessionId===task.sessionId`） | `outcome` 保留 4 值：`done/partial→reported`，`blocked→waiting(by=main,action=decide)`，`failed→failed`；`lessons[]` 由服务端单写者只在 accept→done 或 failed 终态落账（§D.2） |
 | 7 | `hub_accept` | `task,decision:'accept'\|'reject',note?` | 任务 | `can(worker, accept, task)` | 不变；accept 前置加：子计划已关、无未答子决策、无非终态子任务；verify 取 `plan.step.verify` |
 | 8 | `hub_plan` | `op:'create'\|'read'\|'update'\|'done'\|'reopen'\|'cancel'\|'close'`, `plan?,goal?,delivery?,steps?,step?,outcome?,reason?,note?,verify?,dependsOn?,owner?` | plan 视图/文本 | `can(worker, plan, plan)`：main 全允许；否则 `plan.ownerTaskId` 属自己会话的任务 | 删 `acceptance/waived/criteria/rev/dryRun/resourcesWaived/parentPlan/parentStep/status/planStatus/taskId/evidence/addStep/dropStep`；`op` 改为显式 `done/reopen/cancel/close` 语义 |
 | 9 | `hub_ask` | `to?,questions[],evidence?,defaultOptionId?` | `{batchId,ids,to}` | 任务班次或 main；worker `to` 只能 `parent`，main 可 `user` | 删 `expiresAt`（不自动答）；`defaultOptionId` 保留为推荐建议（校验 option id 存在，不自动生效） |
@@ -105,7 +105,7 @@
 - 步骤显式字段：`id/title/owner/verify/dependsOn/note/doneAt/cancelledAt`。**删** `kind`（`STEP_KINDS`/`STEP_STAGE_ALLOWED` 整表删）、`criteria`、`removed`、派生步骤状态（`plan-derive.ts`/`plan-progress.ts` 的 `deriveStepStatus`/`stepProgress`）；状态只看 `doneAt`/`cancelledAt` 是否为空。
 - **删** `judgments.jsonl`（`plan-store.ts` 的 `judgmentsPath`）、`rev` 乐观锁（服务端单写者串行队列 `enqueueWrite` 即可）、`waived`/`acceptance` 枚举、`close` 资源账（`plan-resources.ts` 的 `loadPlanResourceLedger`/`cleanupPlanResources`/`applyCleanup` 与 `dryRun`/`resourcesWaived`）、计划树存储与 `GET /api/hub/tree`（`plan-tree.ts` 的 `assemblePlanTree`/`readPlanTree`）、`plan-hints.ts` 旧 blocked 提示。
 - 与任务绑定：只由任务侧 `task.planId` + `task.stepId` 表达；`hub_spawn` 必须带 `planId+stepId`；缺失时自动建一个 `ownerTaskId=caller.taskId`（main 为 `null`）的最简计划并绑定（B）。内部委派（`delegateClosingWorker`）继承父任务同一对。
-- `verify` 取用：`acceptTask` 收尾时优先读 `plan.steps[find(stepId)].verify`（跑在 worktree/base；非 0 拒绝收尾并转 `waiting{by:'worker',action:'fix'}`），不再读 `PI_HUB_VERIFY_CMD` 兜底（待确认见 §K）。
+- `verify` 取用：`acceptTask` 收尾时只读 `plan.steps[find(stepId)].verify`（跑在 worktree/base；非 0 拒绝收尾并转 `waiting{by:'worker',action:'fix'}`）；**删掉 `PI_HUB_VERIFY_CMD` 兜底**，步骤没写 `verify` 就不验证。
 
 ### C.2 操作语义（`hub_plan`）
 
@@ -116,23 +116,23 @@
 | `reopen plan=… step=…` | 清 `doneAt`（与 `cancelledAt`）；用于打回/重做；不自动改任务；被拒/返工由 `hub_accept decision=reject` + `hub_send` 驱动 |
 | `cancel plan=… step=…` | 写 `cancelledAt`；取消该 step 上所有未终态任务（每个各自走 `cascadeCancel` 级联）；递归关闭子计划为 `cancelled`；step 保留 |
 | `hub_cancel(task)` | 取消该任务及其后代；递归关闭后代任务名下的活跃计划为 `cancelled`；step 保留不动 |
-| `close plan=… outcome=done\|blocked\|cancelled reason=…` | 写 `closed={outcome,reason,at,by}`。`done` 要求所有 step 已 `done`/skipped 且无活跃子计划；`cancelled` 级联取消未终态任务并关闭子计划；`blocked` 不自动取消但列出活跃子计划；已关闭只读 |
+| `close plan=… outcome=done\|blocked\|cancelled reason=…` | 写 `closed={outcome,reason,at,by}`。`done` 要求所有 step 已终结（`doneAt` 或 `cancelledAt` 有值；**不新增 skippedAt / skip 操作，`cancelledAt` 等同 skipped**）且无活跃子计划；`cancelled` 级联取消未终态任务并关闭子计划；`blocked` 不自动取消但列出活跃子计划；已关闭只读 |
 | 父子级联 | 父计划 step 被关闭/取消时子计划同步关闭；任务拥有计划（`ownerTaskId=task.id`）时 `accept` 前必须已 close，否则拒绝并列出 |
 
 ## D. 卡片与记忆
 
 ### D.1 CARD 字段增删（`server/agent/types.ts` 的 `AgentCard`、`server/agent/cards.ts` 的 `parseCard/serializeCard`）
 
-- **删**：`forkOf`、`ephemeral`、`forkTaskId`、`mergedInto`、`mergedAt`、`mergedFrom`、`mergedPartial`、`retired`、`pendingConfigMerge`、`memoryDocFrom`、`memoryDocHash`；`contracts.ts` 的 `HubCard` 同删。`CardMetaPatch` / `patchCardMeta` / `configChanges` / `trashCard` / `deliverIncomingMemory` / `reconcileForkCards` / `startupCardReconcile` / `STARTUP_RECONCILE_LIMIT` 全部删除。
-- **保留**：`id/kind/domain/parent/tools/skills/mcp/sections/sectionTexts/model/thinking/maxActive/status/prompt/description`。
-- **fork 语义**：`forkAgent` / `HubDeps.forkCard(from,name,domain,description,prompt)` 只做**一次性配置复制**并生成普通新卡（新 id；无临时生命周期、无自动合并/退役、无深度 1、无存活上限 5、无 `.trash`、无 `incoming/`、无启动对账、无配置差异合并 `mergeDiff/mergeApply`）。是否复制记忆见 §K。
+- **删**：`forkOf`、`ephemeral`、`forkTaskId`、`mergedInto`、`mergedAt`、`mergedFrom`、`mergedPartial`、`retired`、`pendingConfigMerge`、`memoryDocFrom`、`memoryDocHash`、`maxActive`；`contracts.ts` 的 `HubCard` 同删。`CardMetaPatch` / `patchCardMeta` / `configChanges` / `trashCard` / `deliverIncomingMemory` / `reconcileForkCards` / `startupCardReconcile` / `STARTUP_RECONCILE_LIMIT` 全部删除。
+- **保留**：`id/kind/domain/parent/tools/skills/mcp/sections/sectionTexts/model/thinking/status/prompt/description`；卡启停只看 `status`（`active` / `inactive`）。
+- **fork 语义**：`forkAgent` / `HubDeps.forkCard(from,name,domain,description,prompt)` 做**一次性配置复制** + **父卡 `MEMORY.md` 快照（若父卡有）**，生成普通新卡（新 id；无临时生命周期、无自动合并/退役、无深度 1、无存活上限 5、无 `.trash`、无 `incoming/`、无启动对账、无配置差异合并 `mergeDiff/mergeApply`）。**不复制 `experience.jsonl`**，不记 `memoryDocFrom`/`memoryDocHash` 等指纹/来源字段，不做同步/合并；子卡 experience 从空开始。
 
 ### D.2 记忆存储与注入（唯一真相 = `runtime/agents/<card>/memory/`，`paths.ts` 的 `AGENTS_DIR`）
 
 - `MEMORY.md`：策展工作记忆，每次会话开始**全文注入**；硬上限 `MEMORY_DOC_MAX=4096`、禁密钥（`SECRET_RE`，`readMemoryDoc`/`writeMemoryDoc` 校验）。
 - `experience.jsonl`：只追加完整账本。条目 `{v:1, taskId, agent, at, outcome, index, text}`（保留 `taskId/agent/at/outcome`；不加 `principal`，多用户上线再加）；幂等键 `(taskId,index)`；只由服务端单写者写。**删 `journal.jsonl`**（`memory.ts` 的 `memoryFile`/`appendMemoryEntry` 迁移后改名为 `experience.jsonl`；旧条目原样迁入）。
 - 运行期只读快照：worker 不写卡记忆；`engine/wire.ts` 的 `memoryDigest` 注入（`server/engine/session.ts` 的 `memoryDigestProvider`）改为「`MEMORY.md` 全文 + 水位线 `compactedThrough` 之后未压缩的 experience 尾部」；`readMemoryDigest`/`readMemoryBrief` 按此口径重写。
-- `hub_report.lessons[]`：只在终态由服务端单写者追加 `experience.jsonl`（校验密钥/长度、按 `(taskId,index)` 去重），worker 无写记忆工具（删 `hub_memory`、`writeMemoryDoc`/`clearMemoryDoc`/`rollbackMemoryDoc` 的模型入口）。
+- `hub_report.lessons[]`：只在 **accept 通过（任务 → `done`）** 或 **任务以 `failed` 终态结束** 时，由服务端单写者追加 `experience.jsonl`（校验密钥/长度、按 `(taskId,index)` 去重）；`reported` 被 `reject` 打回、`cancelled` 均不写。worker 无写记忆工具（删 `hub_memory`、`writeMemoryDoc`/`clearMemoryDoc`/`rollbackMemoryDoc` 的模型入口）。
 - **删**：`server/memory-history.ts`（`recordMemoryVersion`/`listMemoryVersions`/`latestMemoryVersionId` 版本树）、`memory-history` 相关 HTTP 路由（`/api/agents/<id>/memory/history`、`/rollback`、`clear`）、`.bak`、`memory/history/index.jsonl`、`server/hub/memory-integration.ts`（`runMemoryIntegrationScan`/`createMemoryIntegrationJob`/`INCOMING_DONE_DIR`）与整合会话。
 
 ### D.3 定时压缩（scheduler job，默认开启、阈值可调）
@@ -147,6 +147,7 @@
 - 决策文件：`runtime/hub/decisions/<req-id>.json`（`decisions.ts` 的 `DecisionRequest`）；保留 `id/batchId/from/to/toSessionId/question/details/options/multi/defaultOptionId/status/answer/answeredBy/path/evidence/createdAt/updatedAt/nudgedAt/cleared`；**删** `expiresAt`、`defer`、`optionIds` 收窄、`retract` 脚本语义；`DecisionTo` 只留 `'parent'|'user'`；`DecisionStatus` 只留 `'pending'|'answered'|'cleared'`（删 `deferred/expired/stale`）。
 - 流程：worker `hub_ask` 只能 `to=parent`（不能直接 `to=user`）；main 可 `to=user` 或 `hub_forward` 给用户；worker `hub_forward` 只能上浮给 parent。`defaultOptionId` 仅作推荐/默认建议（`askBatch` 校验选项 id 存在，不自动生效）；`note` 保留。
 - 父任务必须处理子决策：`hub_send` 遇到`waiting`且 `waitingFor.action=answer` 的任务直接拒绝 `E_STATE`（提示 `hub_answer`/`hub_forward`）；父任务有未答子决策时不能 `hub_report` / 被 `hub_accept`（报错列出待答项）；父任务取消/`close cancelled` 时级联取消子任务并清 pending 决策。
+- 记忆落账与决策解耦：`lessons` 只在 accept→done 或 failed 终态写；被 reject 打回的报告、cancelled 任务都不写（§D.2）。
 - 生命周期：仅当请求方任务仍在 `waiting` 等答案时算 pending；请求方任务终态/取消/会话丢失时由 ticker（`expireDecisions` 改名/收敛为 `clearDecisions`）与启动对账自动 clear（写 `cleared.cause/reason`）；`GET /api/hub` 与 `GET /api/hub/decisions` 决策 tab 只返回活着的 pending；旧三条 `req-mxid1vqu-d7e1`、`req-mxhejh6g-f021`、`req-mxiks5jl-ff16` 由迁移/首次对账自动 clear。
 - 保留 30 分钟 aging 提醒（`DECISION_AGING_MS` / `ageDecisions`）：每批一次、只落父收件箱 `system` 消息（`msg-aging-<batchId>`，`nudgedAt` 幂等），不叫醒。
 - 删 `hub_say` / `sayToTask` / `SAY_GUIDELINES` / `sayMinInterval` / `nowQuota` / `hub-retract-decisions.mjs` / `expireDue` 的默认自动答（无默认值不自动答，无 `expiresAt` 则永不过期，靠父处理或取消清）。
@@ -189,7 +190,7 @@
 
 ### G.3 卡片 fork 字段与记忆
 
-- 旧卡 CARD：删除 `ephemeral/forkOf/forkTaskId/mergedInto/mergedAt/mergedFrom/mergedPartial/retired/pendingConfigMerge/memoryDocFrom/memoryDocHash`；旧 `ephemeral` 卡删除后按普通新卡保留（不退役/不合并）；`incoming/<sub>/` 与 `.trash/` 内容迁入目标卡 `experience.jsonl`/人工归档后清理。
+- 旧卡 CARD：删除 `ephemeral/forkOf/forkTaskId/mergedInto/mergedAt/mergedFrom/mergedPartial/retired/pendingConfigMerge/memoryDocFrom/memoryDocHash/maxActive`；旧 `maxActive=0` 卡不再被拦截，启停只看 `status`（`active`/`inactive`）；旧 `ephemeral` 卡删除后按普通新卡保留（不退役/不合并）；`incoming/<sub>/` 与 `.trash/` 内容迁入目标卡 `experience.jsonl`/人工归档后清理。
 - `journal.jsonl` → `experience.jsonl`：逐行映射 `{v:1,taskId,agent,at:ts,outcome,index,text:<did+how+pitfalls 摘要>}`；原样保留无法识别的行到 `experience.unmigrated.jsonl`。
 - 记忆版本 `memory/history/` 与 `.bak`、`index.jsonl` 永久删除并备份；三条旧决策 clear（§E）。
 - 迁移脚本命名：`scripts/migrate-hub-minimal-tasks.mjs`（复用 `migrate-hub-tasks.mjs` 的 dry-run/备份/幂等约定与 `scripts/lib/task-migrate-core.mjs`）、`migrate-hub-minimal-plans.mjs`、`migrate-hub-minimal-memory.mjs`、`migrate-hub-minimal-cards.mjs`、`migrate-hub-minimal-decisions.mjs`；统一 `--dry-run`（默认）/`--yes`/`--runtime`/`--backup`，写前备份、可重跑、失败停。
@@ -199,10 +200,10 @@
 
 | 类别 | 删除 | 合并/改写 | 保留 |
 |---|---|---|---|
-| `server/hub/*.ts` | `budget.ts`、`fork-merge.ts`、`memory-integration.ts`、`plan-tree.ts`、`plan-resources.ts`、`plan-hints.ts`、`plan-derive.ts`、`plan-progress.ts`、`decision-clear.ts`（并入 decisions）、`server/memory-history.ts` | `task-fold.ts`（7 状态+11 事件）、`task-store.ts`（删 debt/exec/outcome 与预算）、`spawn.ts`（pause/cancel/send/report/权限收敛）、`closing.ts`（步骤表保留 freeze/verify/evidence/merge/remove/memory/archive，memory 写 experience.jsonl）、`accept.ts`、`cascade.ts`、`decisions.ts`+`decisions-flow.ts`、`inbox.ts`、`plan-store.ts`+`plan-format.ts`+`plan-fold.ts`（清单化）、`memory.ts`、`prompts.ts`、`contracts.ts` | `usage.ts`、`metrics.ts`、`timer.ts`（删 paused 部分）、`auto-sync.ts`、`accept.ts` 验收门、`closing.ts`、`cascade.ts`、`store-io.ts`、`util.ts`、`task-format.ts`、`task-view.ts`、`reconcile.ts`、`handoff.ts`、`deliver.ts` |
+| `server/hub/*.ts` | `budget.ts`、`fork-merge.ts`、`memory-integration.ts`、`plan-tree.ts`、`plan-resources.ts`、`plan-hints.ts`、`plan-derive.ts`、`plan-progress.ts`、`decision-clear.ts`（并入 decisions）、`server/memory-history.ts` | `task-fold.ts`（7 状态+11 事件）、`task-store.ts`（删 debt/exec/outcome 与预算）、`spawn.ts`（pause/cancel/send/report/权限收敛）、`closing.ts`（步骤表保留 freeze/verify/evidence/merge/remove/memory/archive，memory 写 experience.jsonl；删 `PI_HUB_VERIFY_CMD` 兜底）、`accept.ts`、`cascade.ts`、`decisions.ts`+`decisions-flow.ts`、`inbox.ts`、`plan-store.ts`+`plan-format.ts`+`plan-fold.ts`（清单化）、`memory.ts`、`prompts.ts`、`contracts.ts` | `usage.ts`、`metrics.ts`、`timer.ts`（删 paused 部分）、`auto-sync.ts`、`accept.ts` 验收门、`closing.ts`、`cascade.ts`、`store-io.ts`、`util.ts`、`task-format.ts`、`task-view.ts`、`reconcile.ts`、`handoff.ts`、`deliver.ts` |
 | 入口/路由 | `server/hub-tools.ts`：`hub_say/hub_roster/hub_budget/hub_memory` 元数据与 execute、`SAY/BUDGET/MEMORY/ROSTER_GUIDELINES`、`assertOrchestrator` 旧实现；`server/index.ts`：`GET /api/hub/tree`、`/memory/history`、`/memory/rollback`、`/api/agents/memory` 的写清空/版本部分、`startupCardReconcile`、`createMemoryIntegrationJob`、`expireDecisions` 自动答；`server/tools.ts`：`hub_memory`/`hub_say` facts | `hub-tools.ts` 11 工具与会话映射；`index.ts` 决策清理/压缩 job 注册、`/api/hub` decisions 只回 live pending；`server/agent/cards.ts` 删 fork 生命周期函数；`server/agent/types.ts` 删字段 | `server/tools.ts` 工具装配（保留 `requiresTask` 的 `hub_report`、`hub_ask/answer/forward`）；`server/index.ts` 其余路由；`server/scheduler.ts`；`server/chat/archive-guard.ts`（按新 7 状态/`waitingFor` 重写判据） |
 | `web` | `web/src/components/agents/MemoryHistoryTree.tsx`、`web/src/lib/memory-history.ts`；`AgentsView.tsx` 的 history/rollback 入口；`HubView.tsx` 的 budget/roster 独立块与 `hub-debt` 三元组展示 | `HubView.tsx` 7 状态+`waitingFor`、11 工具文案、决策批量文案；`web/src/lib/hub-status.ts`/`hub-debt.ts`/`hub-tone.ts` 改 7 状态口径；`api.ts` 删版本/树接口 | `HubView.tsx` 任务/计划/团队/决策/收件箱 tab、`AgentsView.tsx` 记忆编辑（MEMORY.md + experience 视图）、`JobsView.tsx` |
-| `scripts/check-*.mjs` | `check-hub-budget*`（3）、`check-hub-exhausted`、`check-hub-fork-merge`、`check-hub-card-lifecycle`、`check-hub-memory-history`、`check-hub-memory-integration`、`check-hub-plan-tree`、`check-hub-plan-rev-required`、`check-hub-plan-resources`、`check-hub-plan-judgments`、`check-hub-plan-ownership`、`check-hub-plan-status`、`check-hub-plan-structure`、`check-web-memory-history` | `check-hub`、`check-hub-task-fold`、`check-hub-state-truth`、`check-hub-accept`、`check-hub-decisions`、`check-hub-decision-clear`、`check-hub-inbox`、`check-hub-pause`（新语义）、`check-hub-aging`（保留）、`check-hub-ticker`、`check-hub-usage`、`check-hub-metrics`、`check-hub-plan`、`check-hub-plan-close`、`check-hub-plan-fold`、`check-hub-memory-merge`（按 §K.4 改写或删除）、`check-web-hub-debt`、`check-web-hub-ui`、`check-tools`、`check-assembly`、`check-agent-spec`、`check-session-archive-guard`、`check-closing-driver`、`check-hub-cancel-cascade`、`check-hub-gate-messages` 按新模型改 | `check-docs-index`、`check-markdown`、`check-architecture`、`check-server*`、`check-tools`（装配接入不变）、`check-hub-clean`、`check-hub-auto-sync`、`check-gate*` |
+| `scripts/check-*.mjs` | `check-hub-budget*`（3）、`check-hub-exhausted`、`check-hub-fork-merge`、`check-hub-card-lifecycle`、`check-hub-memory-history`、`check-hub-memory-integration`、`check-hub-plan-tree`、`check-hub-plan-rev-required`、`check-hub-plan-resources`、`check-hub-plan-judgments`、`check-hub-plan-ownership`、`check-hub-plan-status`、`check-hub-plan-structure`、`check-web-memory-history` | `check-hub`、`check-hub-task-fold`、`check-hub-state-truth`、`check-hub-accept`、`check-hub-decisions`、`check-hub-decision-clear`、`check-hub-inbox`、`check-hub-pause`（新语义）、`check-hub-aging`（保留）、`check-hub-ticker`、`check-hub-usage`、`check-hub-metrics`、`check-hub-plan`、`check-hub-plan-close`、`check-hub-plan-fold`、`check-hub-memory-merge`（按 §D.1 的 fork 记忆快照改写或删除）、`check-web-hub-debt`、`check-web-hub-ui`、`check-tools`、`check-assembly`、`check-agent-spec`、`check-session-archive-guard`、`check-closing-driver`、`check-hub-cancel-cascade`、`check-hub-gate-messages` 按新模型改 | `check-docs-index`、`check-markdown`、`check-architecture`、`check-server*`、`check-tools`（装配接入不变）、`check-hub-clean`、`check-hub-auto-sync`、`check-gate*` |
 | `scripts/gate.mjs` REGISTRY | 删除上列被删脚本的登记；新增 `check-hub-memory-compaction`（若新增）、`check-hub-permissions` 等 | 更新 SUITES（hub/plan 自动按前缀）与各 note | 未删脚本登记 |
 | `package.json` | 删除对应 `check:*` 脚本（budget/exhausted/fork-merge/card-lifecycle/memory-history/memory-integration/plan-tree/plan-rev/plan-resources/plan-judgments/plan-ownership/plan-status/plan-structure/web-memory-history） | 新增 `check:hub-minimal-*` / `check:hub-permissions` / `check:hub-memory-compaction`、迁移脚本入口；`check:hub-pause`/`check:hub-aging` 保留并按新语义改写 | 既有 `start/dev/build/typecheck/check:web/check:hub` 等 |
 | `docs` | 旧计划稿被本文取代后移入 roadmap 归档并删：`plan_hub-card-fork-merge.md`、`plan_hub-card-teardown.md`、`plan_hub-card-autofork.md`、`plan_hub-card-memory-merge.md`；`known-issues.md` 的旧 12 情形/三元组/计划树/预算小节改写 | `known-issues.md`、`roadmap.md` 同步新 7 状态/11 工具/权限/记忆；`docs/README.md` 登记本文并更新状态 | `README.md` 索引、其余非 hub 计划文档 |
@@ -218,7 +219,7 @@
 
 | 阶段 | 内容 | 可机检验收命令 |
 |---|---|---|
-| P1 任务模型 | `task-fold.ts` 7 状态/11 事件/`waitingFor`/`closing`/`interrupted`；删 debt/exec/outcome、预算/暂停字段、`PER_CARD_CAP`；`task-store.ts`/`task-format.ts`/`timer.ts`/`usage.ts` 更新；`HUB_LIMITS` 清理 | `npm run check:hub-task-fold`、`npm run check:hub-state-truth`、`npm run check:hub-active-ms`、`npm run check:hub-usage`、`npm run check:hub-metrics`、`npm run typecheck` |
+| P1 任务模型 | `task-fold.ts` 7 状态/11 事件/`waitingFor`/`closing`/`interrupted`；删 debt/exec/outcome、预算/暂停字段、`PER_CARD_CAP`；`task-store.ts`/`task-format.ts`/`timer.ts`/`usage.ts` 更新；`HUB_LIMITS` 收敛（保留 `maxDepth`/`maxChildren`/`maxLive`/`maxAgents`/`maxRejects`） | `npm run check:hub-task-fold`、`npm run check:hub-state-truth`、`npm run check:hub-active-ms`、`npm run check:hub-usage`、`npm run check:hub-metrics`、`npm run typecheck` |
 | P2 工具+权限 | 11 工具（删 say/roster/budget/memory、pause 重写、status roster、plan ops、decision 约束）；`can()` 全量替换旧守卫与 `orphanOf`；收件箱形状 | `npm run check:tools`、`npm run check:assembly`、`npm run check:hub`、`npm run check:hub-decisions`、`npm run check:hub-decision-clear`、`npm run check:hub-inbox`、`npm run check:hub-gate-messages`、`npm run check:hub-cancel-cascade` |
 | P3 计划 | `plan.json` 清单化、`ownerTaskId`、删 judgments/rev/树/资源账；done/reopen/cancel/close 与级联；spawn 自动建计划（B）、verify 取用、accept 权限门 | `npm run check:hub-plan`、`npm run check:hub-plan-close`、`npm run check:hub-plan-fold`、`npm run check:hub-plan-binding`、`npm run check:hub-accept`、`npm run check:closing-driver` |
 | P4 卡片/记忆 | 删 CARD fork 生命周期与 `fork-merge`/`memory-history`/`memory-integration`；`experience.jsonl` + 水位线 + 压缩 job + internal 任务；`hub_report.lessons[]` 单写者 | `npm run check:agent-card`、`npm run check:agent-card-templates`、`npm run check:agent-spec`、`npm run check:hub-memory-compaction`（新增）、`npm run check:tools` |
@@ -226,11 +227,4 @@
 | P6 提示词/文档 | `prompts.ts`/`PLAN_GUIDELINES`/`REPORT_GUIDELINES`/`SAY/BUDGET/MEMORY/ROSTER` 清理；`docs/known-issues.md`、`docs/roadmap.md`、`docs/README.md`、本 spec 状态更新；删除旧 `plan_hub-*.md` 并归档 | `npm run check:markdown`、`npm run check:docs-index`、`npm run check:reference`、`npm run check:agent-card-templates` |
 | P7 全量验证 | 迁移脚本 dry-run/重跑/回放；门禁 REGISTRY 与 `package.json` 清理；全量门禁与端到端回归 | `node scripts/gate.mjs --all`、`npm run check:typecheck`、`node scripts/migrate-hub-minimal-*.mjs --dry-run`（0 error）、`node scripts/hub-task-fold-replay.mjs`、`node scripts/hub-plan-fold-replay.mjs`、`npm run check:docs-index` |
 
-## K. 未决问题（方向内部待拍板，不自行改方向）
 
-1. **`close done` 的 `skipped` 步骤**：最终口径写「所有 step 已 done/skipped」，但步骤字段只有 `doneAt` / `cancelledAt`，没有 `skipped` 字段或 `skip` 操作；需确认 cancelled 是否等同 skipped，或新增 `skippedAt`/`hub_plan skip`。
-2. **`lessons[]` 写入时机**：口径写「终态 `hub_report.lessons[]`」，但 `hub_report` 在 `reported` 尚未终态，被 `reject` 打回后是否已写经验未明；按 `(taskId,index)` 幂等是否会留下被打回草案的经验需确认（建议 accept 通过后才追加，或明确 report 即追加）。
-3. **`verify` 兜底**：旧 `closing.ts` 的 `verifyStep` 在 `plan.step.verify` 为空时回退 `PI_HUB_VERIFY_CMD`；最终口径未提该变量，需确认是保留兜底还是只用计划步骤的 `verify`。
-4. **fork 是否复制记忆**：最终口径只说「一次性配置复制（生成普通新卡）」，未明确是否复制父卡 `MEMORY.md`/`experience.jsonl`；本 spec 暂按仅配置复制、不继承记忆描述。
-5. **`CARD.maxActive` 去留**：`PER_CARD_CAP=1` 已删，但 `maxActive` 仍用于「`maxActive=0` 不可激活」与旧 `kind` 默认值；需确认保留该语义还是整字段删除。
-6. **`PI_HUB_WARN_TOKENS` 默认值**：口径只给环境变量名作为例子，未给默认阈值与是否按 session 累计口径；实现前需定默认值（建议写入 P1 配置并在文档标明）。
