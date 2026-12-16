@@ -22,7 +22,8 @@
  *   4. 只能暂停自己派出的班次（E_FORBIDDEN）；
  *   5. hub_send 在 waiting(send) 上 → running、waitingFor 清掉、注入【恢复】摘要（带原因与主脑原话）；
  *   6. hub_send 在 waiting(answer) 上 → E_STATE（等决策的路走 hub_answer）；
- *   7. hub_pause 工具回执 = 中文句子 + 一行结构化 JSON（`{taskId,status:'waiting',waitingFor}`）；
+ *   7. hub_pause 工具回执 = 中文句子 + 一行结构化 JSON（`{taskId,status:'waiting',waitingFor,cascade?}`）；
+ *   7b. 暂停级联：running/queued 后代 abort/转 waiting（ref=pausedBy=<根任务>），已 waiting 后代不动，恢复不自动级联；
  *   8. hub_status / taskView：waitingFor 可读，暂停计时字段（pauseRequestedAt/pausedAt）不再出现；
  *   9. 判定：waiting(send) 不占并发额度、不占串行写槽，但仍是 live（不许重复派活）；
  *  10. K7 延续：写槽被别的任务占着时恢复报 E_WORKSPACE_BUSY、任务继续等着；
@@ -267,6 +268,83 @@ await ok('hub_pause 工具回执：中文句子 + 一行结构化 JSON（按字�
 	assert.equal(again.status, 'waiting');
 	assert.equal(again.waitingFor.reason, '回执', '幂等回执保留第一次的原因');
 	assert.equal(live.chat.aborts, 1, '幂等不再 abort');
+});
+
+await ok('暂停级联：running/queued 后代转 waiting（ref=pausedBy 根任务），已 waiting 不动，恢复不自动级联', async () => {
+	const root = await hubStore.createTask({ goal: '级联根', agent: 'agent-pause', parent });
+	const rootChat = fakeChat('s-cascade-root', { busy: true });
+	await hubStore.transition(root.id, 'running', { sessionId: 's-cascade-root' });
+
+	const child = await hubStore.createTask({
+		goal: '级联 running 子',
+		agent: 'agent-pause',
+		parent: { sessionId: 'web-pause', taskId: root.id },
+	});
+	const childChat = fakeChat('s-cascade-child', { busy: true });
+	await hubStore.transition(child.id, 'running', { sessionId: 's-cascade-child' });
+
+	const queued = await hubStore.createTask({
+		goal: '级联 queued 孙',
+		agent: 'agent-pause',
+		parent: { sessionId: 'web-pause', taskId: child.id },
+	});
+
+	const alreadyWaiting = await hubStore.createTask({
+		goal: '已 waiting 子',
+		agent: 'agent-pause',
+		parent: { sessionId: 'web-pause', taskId: root.id },
+	});
+	await hubStore.transition(alreadyWaiting.id, 'running', { sessionId: 's-cascade-wait' });
+	await hubStore.transition(alreadyWaiting.id, 'waiting', {
+		waitingFor: { by: 'user', action: 'decide', reason: '原有等待' },
+	});
+
+	const receipt = await hubSpawn.pauseTask({ task: root.id, reason: '级联检查' }, { sessionId: 'web-pause' });
+	assert.equal(receipt.status, 'waiting');
+	assert.equal(receipt.cascade?.tasks, 2, `应级联暂停 2 个后代，实际 ${JSON.stringify(receipt.cascade)}`);
+	assert.deepEqual([...receipt.cascade.paused].sort(), [child.id, queued.id].sort());
+	assert.equal(rootChat.aborts, 1);
+	assert.equal(childChat.aborts, 1, 'running 后代要立即 abort');
+
+	const childAfter = await hubStore.getTask(child.id);
+	assert.equal(childAfter.status, 'waiting');
+	assert.equal(childAfter.waitingFor?.action, 'send');
+	assert.equal(childAfter.waitingFor?.ref, `pausedBy=${root.id}`);
+	const queuedAfter = await hubStore.getTask(queued.id);
+	assert.equal(queuedAfter.status, 'waiting', 'queued 后代也要转 waiting');
+	assert.equal(queuedAfter.waitingFor?.ref, `pausedBy=${root.id}`);
+	const waitingAfter = await hubStore.getTask(alreadyWaiting.id);
+	assert.equal(waitingAfter.status, 'waiting');
+	assert.equal(waitingAfter.waitingFor?.action, 'decide', '已是 waiting 的后代不动');
+	assert.equal(waitingAfter.waitingFor?.reason, '原有等待');
+
+	// 恢复不自动级联：根恢复后，后代仍停在 waiting，等父任务自己决定 send / accept / cancel。
+	await hubSpawn.sendToTask({ task: root.id, text: '根恢复' }, { sessionId: 'web-pause' });
+	assert.equal((await hubStore.getTask(root.id)).status, 'running');
+	assert.equal((await hubStore.getTask(child.id)).status, 'waiting', '恢复根任务不自动恢复后代');
+	await hubSpawn.cancelTask(root.id, { sessionId: 'web-pause' }).catch(() => undefined);
+});
+
+await ok('hub_pause 工具回执：有级联时 JSON 带 cascade（tasks/paused）', async () => {
+	const pauseTool = hubTools
+		.createHubTools({ sessionId: 'web-pause', cardKind: 'orchestrator', agentId: 'main' })
+		.find((tool) => tool.name === 'hub_pause');
+	const root = await hubStore.createTask({ goal: '回执级联根', agent: 'agent-pause', parent });
+	fakeChat('s-receipt-root', { busy: true });
+	await hubStore.transition(root.id, 'running', { sessionId: 's-receipt-root' });
+	const child = await hubStore.createTask({
+		goal: '回执级联子',
+		agent: 'agent-pause',
+		parent: { sessionId: 'web-pause', taskId: root.id },
+	});
+	fakeChat('s-receipt-child', { busy: true });
+	await hubStore.transition(child.id, 'running', { sessionId: 's-receipt-child' });
+	const body = await pauseTool.execute('call-cascade', { task: root.id, reason: '带级联' });
+	const receipt = pauseReceiptLine(body);
+	assert.equal(receipt.status, 'waiting');
+	assert.equal(receipt.cascade?.tasks, 1);
+	assert.deepEqual(receipt.cascade.paused, [child.id]);
+	await hubSpawn.cancelTask(root.id, { sessionId: 'web-pause' }).catch(() => undefined);
 });
 
 await ok('hub_status / taskView：waitingFor 可读，暂停计时字段不再出现', async () => {

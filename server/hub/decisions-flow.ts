@@ -11,7 +11,6 @@ import {
 	getTask,
 	inClosing,
 	isActive,
-	isTerminal,
 	listTasks,
 	owes,
 	patchTask,
@@ -35,8 +34,6 @@ import {
 	DECISIONS_DIR,
 	assertCanAnswer,
 	batchRequests,
-	batchSettled,
-	expireDue,
 	forwardRequest,
 	answerRequest,
 	getRequest,
@@ -166,7 +163,6 @@ export interface DecisionView {
 	options: { id: string; label: string; hint?: string }[];
 	multi: boolean;
 	defaultOptionId?: string;
-	expiresAt?: number;
 	status: DecisionStatus;
 	from: { taskId: string | null; agent: string | null; sessionId: string };
 	path: { sessionId: string; agent?: string | null; at: number; note?: string }[];
@@ -181,15 +177,15 @@ export interface DecisionView {
 }
 
 /**
- * 单条视图。`facts` 不给时只算「时间上能确定」的那一条（过期）：
+ * 单条视图。`facts` 不给时不清算（不知道任务/会话事实就不给 clear 资格）：
  * 任务 / 会话的 IO 由 `listDecisionViews` / `clearDecisions` 查好再传，
  * 免得 SSE 推一条新卡也去扫目录。
  */
 export function decisionView(request: DecisionRequest, facts?: DecisionClearFacts): DecisionView {
 	const clearFacts: DecisionClearFacts = {
 		status: request.status,
-		expiresAt: request.expiresAt ?? null,
 		taskId: request.from.taskId,
+		batchId: request.batchId,
 		sessionId: request.from.sessionId,
 		...(facts ?? {}),
 	};
@@ -203,7 +199,6 @@ export function decisionView(request: DecisionRequest, facts?: DecisionClearFact
 		options: request.options.map((option) => ({ ...option })),
 		multi: request.multi,
 		...(request.defaultOptionId ? { defaultOptionId: request.defaultOptionId } : {}),
-		...(request.expiresAt ? { expiresAt: request.expiresAt } : {}),
 		status: request.status,
 		from: { taskId: request.from.taskId, agent: request.from.agent, sessionId: request.from.sessionId },
 		path: request.path.map((step) => ({ ...step })),
@@ -254,11 +249,11 @@ async function clearFactsFor(request: DecisionRequest): Promise<DecisionClearFac
 	const names = request.status === 'pending' ? await sessionFileNames() : null;
 	return {
 		status: request.status,
-		expiresAt: request.expiresAt ?? null,
 		taskId: request.from.taskId,
-		taskStatus: task?.status ?? null,
-		// 任务记录查不到 ≠ 任务结束了：不知道就不给清除。
-		taskTerminal: request.from.taskId ? (task ? isTerminal(task) : null) : null,
+		// 有 taskId 但记录查不到 = 'missing'（孤儿任务），由 clear 规则判 task-ended。
+		taskStatus: request.from.taskId ? (task ? task.status : 'missing') : null,
+		taskWaitingFor: task?.waitingFor ?? null,
+		batchId: request.batchId,
 		sessionId: request.from.sessionId,
 		sessionAlive: sessionAliveFrom(names, request.from.sessionId),
 	};
@@ -280,10 +275,20 @@ export async function listDecisionViews(options: { status?: DecisionStatus; limi
 		if (aPending !== bPending) return aPending ? -1 : 1;
 		return aPending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt;
 	});
-	const page = ordered.slice(0, Math.max(1, options.limit ?? 50));
-	return Promise.all(
-		page.map(async (request) => (request.status === 'pending' ? decisionView(request, await clearFactsFor(request)) : decisionView(request))),
-	);
+	const limit = Math.max(1, options.limit ?? 50);
+	const views: DecisionView[] = [];
+	for (const request of ordered) {
+		if (request.status === 'pending') {
+			const facts = await clearFactsFor(request);
+			// 决策 tab 只返回活着的 pending：请求方任务已结束/不再等答案的，等 ticker 落 cleared。
+			if (decisionClearCause(facts) !== null) continue;
+			views.push(decisionView(request, facts));
+		} else {
+			views.push(decisionView(request));
+		}
+		if (views.length >= limit) break;
+	}
+	return views;
 }
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
@@ -312,11 +317,11 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 }
 
 /**
- * 能不能把球交回去：每一条都必须是 answered / deferred。
- * `stale` 不行——过期且没有默认值就是「没人答」，沉默不等于同意，任务继续等。
+ * 能不能把球交回去：每一条都必须是 answered。
+ * 被清除（cleared）不算答案——沉默不等于同意，任务继续等或由人另行处理。
  */
 function batchReadyToResume(requests: readonly DecisionRequest[]): boolean {
-	return requests.length > 0 && requests.every((request) => request.status === 'answered' || request.status === 'deferred');
+	return requests.length > 0 && requests.every((request) => request.status === 'answered');
 }
 
 /** 一批都能交回去了才投递；只 resume 一次（状态守卫在 waiting → running）。 */
@@ -332,7 +337,7 @@ async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void>
 			await appendInbox(step.sessionId, {
 				v: 2,
 				id: `msg-answer-${request.id}`,
-				kind: 'answer',
+				kind: 'system',
 				seq: 0,
 				at: Date.now(),
 				taskId: task.id,
@@ -402,7 +407,6 @@ export interface AskInput {
 		multi?: boolean;
 		defaultOptionId?: string;
 	}[];
-	expiresAt?: number;
 	evidence?: unknown;
 }
 
@@ -423,9 +427,16 @@ export async function askDecisions(
 	if (task && task.status !== 'running') {
 		throw hubError('E_STATE', `任务在 ${task.status}，现在不能提问（只有 running 能交棒）`);
 	}
-	const to = task ? (input.to ?? 'parent') : 'user';
+	// 决策路由：worker 只能问派活者（parent）；只有没有任务的会话（主脑）能直接问用户。
+	if (task && input.to === 'user') {
+		throw hubError('E_FORBIDDEN', 'worker 的 hub_ask 只能 to=parent，不能直接问用户；需要用户拍板请交给主脑 hub_forward');
+	}
+	if (!task && input.to === 'parent') {
+		throw hubError('E_NO_PARENT', '主脑会话没有派活者：请直接 to=user 提问');
+	}
+	const to = task ? 'parent' : 'user';
 	const { batchId, requests } = await askBatch(
-		{ to, questions: input.questions, expiresAt: input.expiresAt, evidence: input.evidence },
+		{ to, questions: input.questions, evidence: input.evidence },
 		{
 			sessionId: caller.sessionId,
 			taskId: caller.taskId,
@@ -475,7 +486,6 @@ export interface AnswerInput {
 	ids: string[];
 	optionIds?: string[];
 	text?: string;
-	defer?: boolean;
 	/** 'user' = 用户通道（非模型），不受会话 ACL 限制。 */
 	kind?: 'user' | 'agent';
 }
@@ -492,7 +502,7 @@ export async function answerDecisions(
 		answered.push(
 			await answerRequest(
 				id,
-				{ optionIds: input.optionIds, text: input.text, defer: input.defer },
+				{ optionIds: input.optionIds, text: input.text },
 				{ sessionId: caller.sessionId, kind },
 			),
 		);
@@ -554,21 +564,24 @@ export async function clearDecisions(
 	return { ids, causes };
 }
 
-/** 转发：原样上浮（不换 id、记 path、可收窄）；没派活者的会话（主脑）直接给用户。 */
+/** 转发：原样上浮（不换 id、记 path、可带 note / defaultOptionId 推荐）；worker 只能给 parent，main 可 to:user。 */
 export async function forwardDecisions(
-	input: { ids: string[]; to?: 'parent' | 'user'; note?: string; optionIds?: string[] },
+	input: { ids: string[]; to?: 'parent' | 'user'; note?: string; defaultOptionId?: string },
 	caller: { sessionId: string; taskId: string | null; agent?: string | null },
 ): Promise<{ ids: string[]; to: string }> {
 	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要转发的决策 id');
 	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
+	if (task && input.to === 'user') {
+		throw hubError('E_FORBIDDEN', 'worker 的 hub_forward 只能上浮给 parent，不能直接给用户');
+	}
 	const parentSessionId = task?.parent.sessionId ?? null;
-	const to = input.to ?? (parentSessionId ? 'parent' : 'user');
+	const to = task ? 'parent' : input.to ?? 'user';
 	const forwarded: DecisionRequest[] = [];
 	for (const id of input.ids) {
 		forwarded.push(
 			await forwardRequest(
 				id,
-				{ to, note: input.note, optionIds: input.optionIds },
+				{ to, note: input.note, defaultOptionId: input.defaultOptionId },
 				{ sessionId: caller.sessionId, kind: 'agent', agent: caller.agent ?? null, parentSessionId },
 			),
 		);
@@ -590,12 +603,11 @@ export async function forwardDecisions(
 	return { ids: forwarded.map((request) => request.id), to };
 }
 
-/** 过期扫描（ticker）：有默认值自动答，没有标 stale；落定的批次投递回 origin。 */
 /**
  * 决策 aging（P3-4）：挂满 30 分钟还没答，就在派活者的收件箱里放一条 system 消息。
  *
- * 为什么需要：决策没有 `expiresAt` 就永远 pending，而列表又按新到旧排——
- * 卡住的会悄悄沉底，任务停在 `waiting` 谁也不知道。这条提醒不叫醒、只落收件箱：
+ * 为什么需要：决策没有过期时间，不答就一直 pending，而列表又按等最久排前——
+ * 卡住的没人处理，任务停在 `waiting`。这条提醒不叫醒、只落收件箱：
  * 它是一条提醒，不是新指令。
  *
  * 一张卡只提醒一次（`nudgedAt` 幂等）；同一批里只要有一条提醒过就整批跳过。
@@ -606,6 +618,8 @@ export async function ageDecisions(now = Date.now()): Promise<string[]> {
 	const pending = await listRequests({ status: 'pending', limit: 200 });
 	const batches = new Map<string, DecisionRequest[]>();
 	for (const request of pending) {
+		// 只提醒活着的 pending：请求方已结束 / 不再等答案（等 sweep 清）的不刷提醒。
+		if (decisionClearCause(await clearFactsFor(request)) !== null) continue;
 		const list = batches.get(request.batchId) ?? [];
 		list.push(request);
 		batches.set(request.batchId, list);
@@ -639,19 +653,25 @@ export async function ageDecisions(now = Date.now()): Promise<string[]> {
 	return nudged;
 }
 
-export async function expireDecisions(now = Date.now()): Promise<string[]> {
-	const changed = await expireDue(now);
-	if (!changed.length) return [];
-	const delivered = new Set<string>();
-	for (const request of changed) {
-		if (delivered.has(request.batchId)) continue;
-		const requests = await batchRequests(request.batchId);
-		if (!batchReadyToResume(requests)) continue;
-		delivered.add(request.batchId);
-		if (requests[0].from.taskId) await deliverBatch(requests);
-		else await deliverToSession(requests[0].from.sessionId, requests[0].from.agent, renderDecisionResume(requests));
+/**
+ * 决策自动清理（ticker + 启动对账）：只清「请求方任务终态/丢失、会话不在、任务已不在等答案」
+ * 的 pending；写 cleared + cause/reason。活着的 pending 一条不动。
+ */
+export async function sweepDecisions(): Promise<string[]> {
+	const pending = await listRequests({ status: 'pending', limit: 200 });
+	const cleared: string[] = [];
+	for (const request of pending) {
+		const facts = await clearFactsFor(request);
+		const cause = decisionClearCause(facts);
+		if (!cause) continue;
+		await clearRequest(
+			request.id,
+			{ cause, reason: decisionClearReason(cause, facts) },
+			{ sessionId: 'decision-sweep', kind: 'system' },
+		);
+		cleared.push(request.id);
 	}
-	return changed.map((request) => request.id);
+	return cleared;
 }
 
 /** waitingFor 的一句人话：谁在等谁、等什么。 */
@@ -669,10 +689,7 @@ function waitingWho(waiting: Task['waitingFor']): string {
 
 /**
  * `hub_status` 的文字视图：任务多的时候只回最近 20 条。
- * `detail: true`（hub_status 查单个任务）= 连暂停的**原值**时间戳一起给，
- * 没有就是 `null`：调用方要能直接判断「请求了没 / 冻了没」，不用拿 `pausedMs` 汇总去猜（K5）。
- * `notes`（按任务 id）= 额外多渲染一行，目前只有孤儿提示（K11）：**只是展示**，
- * 不据此改状态、也不加字段。
+ * `detail: true`（hub_status 查单个任务）= 连时间戳与计时明细一起给（暂停计时早已删除）。
  *
  * 一组任务（K20 接线）：传一个列表就一次读完。`at` = 这一组的读取时刻，所有行共用；
  * 超过一条时末尾多一行合计（单项时不变）。帮 fork 卡 roll-up 留的口就在这里。

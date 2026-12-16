@@ -358,6 +358,7 @@ const VIEW_ONLY_KEYS: readonly string[] = [
 /** 事件已经表达过的字段：不再重复写进 `patched`（否则同一件事两行）。 */
 const CONSUMED_BY_EVENT: Partial<Record<TaskEvent['kind'], readonly string[]>> = {
 	started: ['sessionId'],
+	resumed: ['sessionId'],
 	waiting: ['waitingFor'],
 	reported: ['result'],
 	closing: [],
@@ -387,7 +388,8 @@ function runningEvent(current: TaskView, patch: TaskTransitionPatch, now: number
 		case 'waiting':
 		case 'running':
 			// 进程重启后原地接着跑：**没先写 `session_lost`**，事件就是 `resumed`。
-			return { kind: 'resumed', ...base, ...lostMsField(meta) };
+			// 排队期被级联暂停的任务恢复时通过 patch 带新 sessionId（旧任务/常规恢复没有）。
+			return { kind: 'resumed', ...base, ...lostMsField(meta), ...(patch.sessionId ? { sessionId: patch.sessionId } : {}) };
 		default:
 			return {
 				kind: 'started',

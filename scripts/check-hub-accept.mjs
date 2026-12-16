@@ -39,6 +39,7 @@ const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubInbox = await import(join(root, 'server/hub/inbox.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
 const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
+const hubDecisions = await import(join(root, 'server/hub/decisions.ts'));
 
 /**
  * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
@@ -308,6 +309,53 @@ await ok('子任务交卷被验收后，父任务从「等执行者」里放出�
 	assert.equal(child.id, child.id);
 	assert.equal(parentAfter.status, 'done', '父任务应该接着跑完收尾');
 	assert.equal(parentAfter.waitingFor, null);
+});
+
+await ok('父任务有未答子决策时不能 report / 被 accept（报错列出待答项）', async () => {
+	const parentTask = await runningTask('父任务待子决策', 's-parent-pending');
+	const child = await hubStore.createTask({
+		goal: '子任务提问',
+		agent: 'agent-accept',
+		parent: { sessionId: 'web-accept-parent', taskId: parentTask.id },
+	});
+	await hubStore.transition(child.id, 'running', { sessionId: 's-child-pending' });
+	const asked = await hubDecisions.askBatch(
+		{ to: 'parent', questions: [{ question: '子决策问题' }] },
+		{ sessionId: 's-child-pending', taskId: child.id, agent: child.agent, depth: child.depth, parentSessionId: 'web-accept-parent' },
+	);
+	await hubStore.transition(child.id, 'waiting', {
+		waitingFor: { by: 'main', action: 'answer', ref: asked.batchId },
+	});
+	const reportError = await hubSpawn
+		.reportTask({ outcome: 'done', did: '父想交卷' }, { sessionId: 's-parent-pending', taskId: parentTask.id })
+		.then(() => null)
+		.catch((error) => error);
+	assert.equal(reportError?.code, 'E_STATE');
+	assert.match(reportError.message, new RegExp(asked.requests[0].id), '要列出待答项 id');
+	assert.equal((await hubStore.getTask(parentTask.id)).status, 'running', '被拒的 report 不改状态');
+
+	// accept 前置：父任务已经 reported，但子决策仍未答 → 拒绝验收。
+	await hubStore.transition(child.id, 'cancelled', { error: null });
+	await hubSpawn.reportTask({ outcome: 'done', did: '父已交卷' }, { sessionId: 's-parent-pending', taskId: parentTask.id });
+	const child2 = await hubStore.createTask({
+		goal: '子任务提问 2',
+		agent: 'agent-accept',
+		parent: { sessionId: 'web-accept-parent', taskId: parentTask.id },
+	});
+	await hubStore.transition(child2.id, 'running', { sessionId: 's-child-pending-2' });
+	const asked2 = await hubDecisions.askBatch(
+		{ to: 'parent', questions: [{ question: '子决策问题 2' }] },
+		{ sessionId: 's-child-pending-2', taskId: child2.id, agent: child2.agent, depth: child2.depth, parentSessionId: 'web-accept-parent' },
+	);
+	await hubStore.transition(child2.id, 'waiting', {
+		waitingFor: { by: 'main', action: 'answer', ref: asked2.batchId },
+	});
+	const acceptError = await hubAccept.acceptTask(parentTask.id, { sessionId: 'web-accept-parent' }).then(() => null).catch((error) => error);
+	assert.equal(acceptError?.code, 'E_STATE');
+	assert.match(acceptError.message, new RegExp(asked2.requests[0].id), 'accept 也要列出待答项');
+	// 子任务取消后（不再 waiting）验收放行。
+	await hubStore.transition(child2.id, 'cancelled', { error: null });
+	assert.equal((await hubAccept.acceptTask(parentTask.id, { sessionId: 'web-accept-parent' })).status, 'done');
 });
 
 await ok('非派活者不能验收', async () => {

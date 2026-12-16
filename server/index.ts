@@ -78,7 +78,7 @@ import { initHub } from './hub/contracts.ts';
 import { createAutoSyncJob } from './hub/auto-sync.ts';
 import { countPlans, listPlanViews, nudgeClosablePlans } from './hub/plan-store.ts';
 import { readPlanTree } from './hub/plan-tree.ts';
-import { ageDecisions, answerDecisions, clearDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
+import { ageDecisions, answerDecisions, clearDecisions, forwardDecisions, listDecisionViews, roster, sweepDecisions } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
 import {
 	MEMORY_DOC_MAX,
@@ -1556,7 +1556,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		if (req.method === 'GET' && path === '/api/hub/decisions') {
 			const status = url.searchParams.get('status');
-			const allowed = ['pending', 'answered', 'deferred', 'expired', 'stale'] as const;
+			const allowed = ['pending', 'answered', 'cleared'] as const;
 			const filter = allowed.find((item) => item === status);
 			return json(res, 200, { decisions: await listDecisionViews({ status: filter, limit: 100 }) });
 		}
@@ -1566,13 +1566,19 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			const ids = Array.isArray(body.ids) ? body.ids.map(String) : body.id ? [String(body.id)] : [];
 			try {
-				// `clear` = 留痕的「不回答」：只对过期 / 请求方任务已终态 / 请求方会话已不在的卡开放。
+				// `clear` = 留痕的「不回答」：只对请求方任务已终态 / 不再等答案 / 会话已不在的卡开放。
 				// 不走 answerDecisions：那条路会把答案投递回 origin 并叫醒任务，清除不该叫醒任何人。
 				const result = body.clear === true
 					? await clearDecisions({ ids }, { sessionId: 'web', kind: 'user' })
 					: body.forward
 						? await forwardDecisions(
-								{ ids, to: 'user', note: typeof body.note === 'string' ? body.note : undefined },
+								{
+									ids,
+									to: 'user',
+									note: typeof body.note === 'string' ? body.note : undefined,
+									defaultOptionId:
+										typeof body.defaultOptionId === 'string' ? body.defaultOptionId : undefined,
+								},
 								{ sessionId: 'web', taskId: null },
 							)
 						: await answerDecisions(
@@ -1580,7 +1586,6 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 									ids,
 									optionIds: Array.isArray(body.optionIds) ? body.optionIds.map(String) : undefined,
 									text: typeof body.text === 'string' ? body.text : undefined,
-									defer: body.defer === true,
 								},
 								{ sessionId: 'web', kind: 'user' },
 							);
@@ -1997,7 +2002,8 @@ await initWakeme({
 // 迁移函数随清理删除，这里不再有启动动作。
 // 决策过期扫描不在 hub/spawn.ts 里（那会与 decisions-flow 成环），从这里注入。
 startHubTicker(60_000, [
-	{ label: '决策过期扫描', run: () => expireDecisions() },
+	// 决策自动清理：请求方任务终态/取消/会话丢失/不再等答案的 pending 落 cleared。
+	{ label: '决策自动清理', run: () => sweepDecisions() },
 	// 挂满 30 分钟没答的决策：在派活者收件箱里留一条提醒（不叫醒）。
 	{ label: '决策 aging 提醒', run: () => ageDecisions() },
 	// 任务 aging：reported 等验收 / blocked 等续跑，卡久了在派活者收件箱留一条。
@@ -2087,6 +2093,12 @@ for (const taskId of reconciled.closing) {
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务接不回来，记为会话丢失（欠 system 的 resume）\n`);
 }
+// 启动对账（决策层）：请求方任务终态/取消/会话丢失/不再等答案的 pending 决策自动 clear。
+const sweptDecisions = await sweepDecisions().catch((error) => {
+	process.stderr.write(`[hub] 决策自动清理失败：${error instanceof Error ? error.message : String(error)}\n`);
+	return [] as string[];
+});
+process.stdout.write(`[hub] 决策自动清理：cleared=${sweptDecisions.length}${sweptDecisions.length ? `（${sweptDecisions.join('、')}）` : ''}\n`);
 // 启动对账（第四步，卡层）：孤儿目录只报告不删、回收站超期的真删、每张临时卡跑一次对账（上限 20）。
 // 它兜的是「合并失败只写 stderr、不存在下一次收尾」那条泄漏（设计稿 §2.1 ③）。
 const cards = await startupCardReconcile();

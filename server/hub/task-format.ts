@@ -321,7 +321,12 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 			// 0 会声称「这一轮没丢时间」，而日志里根本没有这个数。
 			const raw = got.lostMs;
 			const lostMs = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
-			return { kind, ...base, ...(raw === undefined ? {} : { lostMs }) };
+			return {
+				kind,
+				...base,
+				...(raw === undefined ? {} : { lostMs }),
+				...(typeof got.sessionId === 'string' && got.sessionId ? { sessionId: clip(got.sessionId, 120) } : {}),
+			};
 		}
 		case 'closing':
 			return { kind, ...base, stage: String(got.stage ?? 'merge') };

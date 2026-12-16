@@ -51,6 +51,9 @@ const UPDATE = process.env.UPDATE_GOLDEN === '1';
  * `worker` 场景那 12 条是显式卡（tools: [read, grep, find, ls] + 固定自定义工具），未变。
  */
 const RECORD_NOTE = [
+	'2026-12-16（P2b）收件箱只剩 ask/report/system（旧 say 夹具改 system），所以 worker 第二轮的 hub-result 标签变成【系统】；',
+	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
+	'',
 	'2026-12-16（P2a）hub 工具面收敛为 11 个：worker 会话不再有 hub_memory / hub_say（12→10 个工具），roster 并入 hub_status；',
 	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
 	'',
@@ -229,8 +232,8 @@ const scenarios = {
 			// 第二轮：记忆不再重复注入，新的 inbox 才进来。
 			await hubInbox.appendInbox(chat.sessionId, {
 				v: 2,
-				id: 'task:t-golden01:say:1',
-				kind: 'say',
+				id: 'task:t-golden01:system:1',
+				kind: 'system',
 				seq: 2,
 				at: Date.now(),
 				taskId: 't-golden01',

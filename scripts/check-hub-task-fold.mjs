@@ -187,7 +187,7 @@ await ok('A2 7 个公开状态 ↔ (waitingFor, closing, interrupted, final) 全
 
 await ok('A3 非法事件顺序抛 E_EVENT_ORDER（不猜、不静默忽略）', async () => {
 	const cases = [
-		['queued → waiting', [base, ev('waiting', { waitingFor: { by: 'main', action: 'send' } })]],
+		['queued → reported', [base, ev('reported', REPORTED)]],
 		['done → started', [base, ...SEQUENCES.done, ev('started', { sessionId: 's-1' })]],
 		['waiting → waiting（等两份答案）', [base, ...SEQUENCES.waitingAnswer, ev('waiting', { waitingFor: { by: 'main', action: 'send' } }, 1_300)]],
 		['closed(done) 无收尾标记', [base, ev('started', { sessionId: 's-1' }), ev('closed', { outcome: 'done' }, 1_200)]],
@@ -204,9 +204,13 @@ await ok('A3 非法事件顺序抛 E_EVENT_ORDER（不猜、不静默忽略）',
 		'E_EVENT_ORDER',
 	);
 	assert.match(String(doneError.message), /收尾标记/, `closed(done) 的报错要说「没有收尾标记」：${doneError.message}`);
-	// 对照：合法边都认（`reported → reported` / `waiting → resumed` / `waiting → reported`）。
+	// 对照：合法边都认（`queued → waiting` 级联暂停 / `reported → reported` / `waiting → resumed` / `waiting → reported`）。
+	const queuedPaused = fold.foldTask([base, ev('waiting', { waitingFor: { by: 'main', action: 'send', ref: 'pausedBy=t-root' } })]);
+	assert.equal(queuedPaused.status, 'waiting', 'queued 被级联暂停可以转 waiting');
+	assert.equal(queuedPaused.waitingFor.ref, 'pausedBy=t-root');
 	fold.foldTask([base, ...SEQUENCES.reported, ev('reported', { did: '再来一次', how: '', pitfalls: [], tools: [], evidence: [] }, 1_300)]);
-	fold.foldTask([base, ...SEQUENCES.waitingSend, ev('resumed', {}, 1_300)]);
+	const resumedWithSession = fold.foldTask([base, ...SEQUENCES.waitingSend, ev('resumed', { sessionId: 's-new' }, 1_300)]);
+	assert.equal(resumedWithSession.sessionId, 's-new', 'resumed 可以带新会话（排队期暂停后恢复）');
 	fold.foldTask([base, ...SEQUENCES.waitingDecide, ev('reported', REPORTED, 1_300)]);
 });
 
@@ -470,8 +474,8 @@ await ok('B3 重载后视图一致（fold 只依赖盘上的事件）', async ()
 await ok('B4 非法迁移被 fold 拦下（E_TRANSITION）且**没有**落盘', async () => {
 	const task = await store.createTask({ goal: '非法', agent: 'agent-dev', parent: { sessionId: 'web-main' } });
 	const before = readFileSync(fileOf(task.id), 'utf8');
-	const error = await rejectionCode(() => store.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'send' } }), 'E_TRANSITION');
-	assert.match(String(error.message), /不能从 queued 变成 waiting/, String(error.message));
+	const error = await rejectionCode(() => store.transition(task.id, 'reported'), 'E_TRANSITION');
+	assert.match(String(error.message), /不能从 queued 变成 reported/, String(error.message));
 	assert.equal(readFileSync(fileOf(task.id), 'utf8'), before, '被拒绝的迁移不该写盘');
 	await rejectionCode(() => store.transition(task.id, 'done'), 'E_TRANSITION');
 	assert.equal(readFileSync(fileOf(task.id), 'utf8'), before, 'queued → done 同样不落盘');

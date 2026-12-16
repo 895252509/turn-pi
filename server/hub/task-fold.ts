@@ -205,6 +205,8 @@ export interface WaitingEvent extends EventBase {
 export interface ResumedEvent extends EventBase {
 	kind: 'resumed';
 	lostMs?: number | null;
+	/** 排队期被级联暂停的任务恢复时会新建会话：`resumed` 带上新 sessionId（旧事件没有这个字段）。 */
+	sessionId?: string | null;
 }
 
 /** 交卷（`hub_report`）。终态之后才到的记 `late`，不改结果。 */
@@ -316,7 +318,8 @@ export const FACT_EVENT_KINDS: readonly TaskEventKind[] = ['usage', 'turn', 'pat
  */
 const ALLOWED: Record<TaskSituation, readonly TaskEventKind[]> = {
 	// 刚建好：等系统起会话；起身失败 / 建了没起就是 closed。
-	queued: ['started', 'session_lost', 'closed'],
+	// 级联暂停可以把还在排队的后代直接转 waiting（§A.4）；已 waiting 的后代不动。
+	queued: ['started', 'waiting', 'session_lost', 'closed'],
 	// 做着的：`waiting` = 暂停 / 交棒 / 阻塞；`resumed` = 进程重启后原地接着跑（能恢复就不先记 session_lost）。
 	running: ['waiting', 'reported', 'closing', 'resumed', 'session_lost', 'closed'],
 	// 等待中：恢复（resumed）、启动补记账成 reported、会话又丢一次、直接落地。
@@ -640,6 +643,7 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 			happen('running');
 			draft.waitingFor = null;
 			draft.interrupted = false;
+			if (typeof event.sessionId === 'string' && event.sessionId) draft.sessionId = event.sessionId;
 			break;
 		}
 		case 'waiting': {

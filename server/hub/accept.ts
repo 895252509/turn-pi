@@ -27,6 +27,7 @@ import {
 	getTask,
 	inClosing,
 	isTerminal,
+	listTasks,
 	patchTask,
 	transition,
 } from './task-store.ts';
@@ -34,6 +35,7 @@ import { spawnTask } from './spawn.ts';
 import type { SpawnBinding } from './spawn.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
+import { listRequests, pendingDecisionsForTaskTree } from './decisions.ts';
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	const { registry, wire } = deps();
@@ -115,12 +117,27 @@ async function delegateClosingWorker(input: { task: Task; step: string; goal: st
 /** 恢复路径（决策答完）也要能委托：注册一次，驱动自己取。 */
 setClosingDelegate(delegateClosingWorker);
 
+async function assertNoPendingChildDecisions(task: Task): Promise<void> {
+	const [tasks, requests] = await Promise.all([
+		listTasks({ limit: 1000 }),
+		listRequests({ status: 'pending', limit: 200 }),
+	]);
+	const pending = pendingDecisionsForTaskTree(task.id, tasks, requests);
+	if (!pending.length) return;
+	throw hubError(
+		'E_STATE',
+		`任务 ${task.id} 还有未答子决策：${pending.map((request) => `${request.id}（${request.question}）`).join('、')}；先用 hub_answer / hub_forward 处理再验收`,
+	);
+}
+
 /** 验收通过：reported → closing → done。重复调用直接返回已完成的任务（幂等）。 */
 export async function acceptTask(taskId: string, caller: { sessionId: string }): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	assertParent(task, caller);
 	if (isTerminal(task)) return task;
+	// 父任务有未答子决策时不能验收：先让主脑处理子决策（spec §E）。
+	await assertNoPendingChildDecisions(task);
 	// 已经在收尾（closing 标记）：接着跑流水线，幂等。
 	if (inClosing(task)) return runClosing(task.id);
 	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported`；迁移期的 legacy-exhausted 也能直接验收）。

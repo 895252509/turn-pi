@@ -56,27 +56,28 @@ const SPAWN_GUIDELINES = [
 const ASK_GUIDELINES = [
 	'hub_ask 是交棒，不是阻塞：发出去本轮就结束（后续工具一律被拒），答案回来会开新一轮。一次把要问的问清楚。',
 	'hub_ask 一次最多 4 题，且每题必须互相独立；有依赖的（先选 A/B，再定 A 的细节）要分两次问，否则答案会互相矛盾。',
-	'hub_ask 能自己决定的技术细节自己定，不要问；只有「需要授权」或「用户偏好」才上行。问的时候给出你倾向的默认选项。',
-	'hub_ask 不填 expiresAt 就一直等（等待期间不计时）；填了就必须同时给 defaultOptionId，否则过期只会标 stale，等于白问。',
+	'hub_ask 能自己决定的技术细节自己定，不要问；只有「需要授权」或「用户偏好」才上行。问的时候用 defaultOptionId 给出你倾向的推荐项（只作推荐、不会自动生效）。',
+	'hub_ask 的 worker 只能 to=parent（问派活者）；需要用户拍板由主脑 to=user 或 hub_forward。没有 expiresAt——不答就一直等，直到父处理或取消。',
 	'hub_ask 的 details 是给人和派活者看的背景（可选），不要把密钥或整段日志塞进去。',
 ];
 
 const ANSWER_GUIDELINES = [
 	'hub_answer 只能答 to 指向你的决策；问用户的那类只能 hub_forward，不能代答。',
 	'hub_answer 的 text 是补充约束（和选项一起用时以文字为准），不是装饰：写清范围、例外、验收标准。',
-	'hub_answer 要么选一个选项、要么写一句话；两个都不给就等于空回答，要跳过请显式 defer:true。',
-	'hub_answer 答完就是最终答案：同一批只 resume 一次，之后不能再改；不确定就 defer，不要猜。',
+	'hub_answer 要么选一个选项、要么写一句话；两个都不给是空回答（没有 defer，答不了就 hub_forward）。',
+	'hub_answer 答完就是最终答案：同一批只 resume 一次，之后不能再改。',
 ];
 
 const FORWARD_GUIDELINES = [
-	'hub_forward 用于「我答不了」：原样上浮给派活者或用户，保留 requestId，不换 id、不改写问题。',
-	'hub_forward 可以用 note 补充上下文、可以收窄选项（去掉明显不可行的），但绝不能新增选项。',
+	'hub_forward 用于「我答不了」：原样上浮给派活者或用户，保留 requestId，不换 id、不改写问题；worker 只能上浮给 parent。',
+	'hub_forward 可以用 note 补充上下文，也可以用 defaultOptionId 标出推荐的默认项（必须是原问题已有 option id，只作推荐、不会自动生效）；不能收窄或新增选项。',
 	'hub_forward 之前先确认自己是不是真答不了：技术细节、命名、实现取舍由你决定，不要把球踢给用户。',
 ];
 
 const SEND_GUIDELINES = [
 	'hub_send 只给自己派出的班次发话；任务结束后不能续写，要接着干就新开一个任务（hub_spawn）。',
 	'hub_send 在班次生成中时排队（followUp），不会打断当前轮。',
+	'hub_send 只恢复 waiting(action=send) 等可恢复等待；等决策答案（waiting action=answer）会被拒绝（E_STATE），请用 hub_answer / hub_forward。',
 ];
 
 const CANCEL_GUIDELINES = [
@@ -86,10 +87,10 @@ const CANCEL_GUIDELINES = [
 ];
 
 const PAUSE_GUIDELINES = [
-	'hub_pause 立即停掉当前轮并把任务转成 waiting（等主脑发话恢复）：会话与模型上下文都保留。',
+	'hub_pause 立即 abort 当前轮并把任务转成 waiting{by:main,action:send}：会话与模型上下文都保留。',
 	'hub_pause 只接受 running；queued 还没起会话，要放弃用 hub_cancel；hub_pause 在已在等待（action=send）的任务上再调是幂等（不报错）。',
-	'hub_pause 暂停后用 hub_send 恢复，断点摘要由系统自动带上，不用手写前情。',
-	'hub_pause 会腾出并发额度（可以派别的活），但班次仍是 live：同一个活不要再派一次。',
+	'hub_pause 会级联暂停 running/queued 后代（waitingFor.ref 记 pausedBy=<根任务 id>）；已是 waiting 的后代不动。恢复不自动级联，由父任务 hub_status 后决定 send/accept/cancel。',
+	'hub_pause 暂停后用 hub_send 恢复，断点摘要由系统自动带上，不用手写前情；暂停会腾出并发额度，但班次仍是 live。',
 ];
 
 const hubSpawnMeta = {
@@ -366,13 +367,13 @@ const hubAskMeta = {
 	name: 'hub_ask',
 	label: 'Ask the orchestrator (or user) for a decision, ending this turn',
 	description:
-		'Ask 1–4 independent questions and end this turn. The task goes to waiting; when the answers come back a new turn starts. Use only for authorisation or user preference, not for things you can decide yourself.',
+		'Ask 1–4 independent questions and end this turn. Workers can only ask their parent; main can ask the user. The task goes to waiting; when the answers come back a new turn starts. Use only for authorisation or user preference, not for things you can decide yourself.',
 	promptSnippet: 'ask for a decision and end this turn',
 	promptGuidelines: ASK_GUIDELINES,
 	parameters: Type.Object({
 		to: Type.Optional(
 			Type.Union([Type.Literal('parent'), Type.Literal('user')], {
-				description: 'parent (default) = whoever spawned you; user = the human decision page. No parent means user.',
+				description: 'parent (default) = whoever spawned you (worker must use parent); user = the human decision page (main only).',
 			}),
 		),
 		questions: Type.Array(
@@ -391,13 +392,10 @@ const hubAskMeta = {
 				),
 				multi: Type.Optional(Type.Boolean({ description: 'Allow several options (default false).' })),
 				defaultOptionId: Type.Optional(
-					Type.String({ description: 'Option answered automatically when expiresAt passes. Silence is never consent without this.' }),
+					Type.String({ description: 'Recommended default option (must be an existing option id). Recommendation only; never auto-applied.' }),
 				),
 			}),
 			{ description: '1–4 questions. Each must be independent of the others.' },
-		),
-		expiresAt: Type.Optional(
-			Type.Number({ description: 'Optional epoch ms. Without it the request waits forever (the clock pauses).' }),
 		),
 		evidence: Type.Optional(
 			Type.Array(
@@ -419,14 +417,13 @@ const hubAnswerMeta = {
 	name: 'hub_answer',
 	label: 'Answer a decision request addressed to you',
 	description:
-		'Answer one or more pending decision requests that are addressed to this session. Pick options and/or write text; text overrides options where they conflict. defer = deliberately do not decide.',
+		'Answer one or more pending decision requests that are addressed to this session. Pick options and/or write text; text overrides options where they conflict.',
 	promptSnippet: 'answer a decision request addressed to me',
 	promptGuidelines: ANSWER_GUIDELINES,
 	parameters: Type.Object({
 		ids: Type.Array(Type.String(), { description: 'Decision request ids (req-...), usually one batch.' }),
 		optionIds: Type.Optional(Type.Array(Type.String(), { description: 'Chosen option ids. Single-choice questions take at most one.' })),
 		text: Type.Optional(Type.String({ description: 'Extra constraint or free-form answer. ≤2000 chars.' })),
-		defer: Type.Optional(Type.Boolean({ description: 'Deliberately not deciding now (task stays waiting).' })),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -437,16 +434,18 @@ const hubForwardMeta = {
 	name: 'hub_forward',
 	label: 'Forward a decision to my parent or the user',
 	description:
-		'Pass a decision request upward unchanged (same id, recorded path). Use when you cannot answer it. You may add a note and narrow the options, never add new ones.',
+		'Pass a decision request upward unchanged (same id, recorded path). Use when you cannot answer it. Workers can only forward to their parent; main can forward to the user. You may add a note and recommend a defaultOptionId (an existing option id), never narrow or add options.',
 	promptSnippet: 'forward a decision I cannot answer',
 	promptGuidelines: FORWARD_GUIDELINES,
 	parameters: Type.Object({
 		ids: Type.Array(Type.String(), { description: 'Decision request ids to forward (keep the same ids).' }),
 		to: Type.Optional(
-			Type.Union([Type.Literal('parent'), Type.Literal('user')], { description: 'parent (default, or user when you have no parent)' }),
+			Type.Union([Type.Literal('parent'), Type.Literal('user')], { description: 'parent (worker must use parent; main defaults to user)' }),
 		),
 		note: Type.Optional(Type.String({ description: 'Context for the next reader. ≤500 chars. Do not restate the question.' })),
-		optionIds: Type.Optional(Type.Array(Type.String(), { description: 'Optional: narrow to these existing option ids (never add).' })),
+		defaultOptionId: Type.Optional(
+			Type.String({ description: 'Recommended default option (must be an existing option id from the original question). Recommendation only; never auto-applied.' }),
+		),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -457,7 +456,7 @@ const hubSendMeta = {
 	name: 'hub_send',
 	label: 'Send a message to a worker session',
 	description:
-		'Send a follow-up instruction to a task you spawned. Queues as followUp when the worker is busy; resumes blocked or interrupted tasks.',
+		'Send a follow-up instruction to a task you spawned. Queues as followUp when the worker is busy; resumes waiting tasks only when waitingFor.action is send (waiting for a decision answer is rejected with E_STATE).',
 	promptSnippet: 'send a follow-up to a worker session',
 	promptGuidelines: SEND_GUIDELINES,
 	parameters: Type.Object({
@@ -492,7 +491,7 @@ const hubPauseMeta = {
 	name: 'hub_pause',
 	label: 'Pause a worker task (abort the current turn, keep the session)',
 	description:
-		'Pause a running task immediately: the current turn is aborted, the task becomes waiting (waitingFor action=send), the session and model context are kept, and hub_send resumes it with the same context plus an automatic progress summary.',
+		'Pause a running task immediately: the current turn is aborted, the task becomes waiting (waitingFor action=send), the session and model context are kept, and hub_send resumes it with the same context plus an automatic progress summary. running/queued descendants are cascade-paused with waitingFor.ref=pausedBy=<root task id>; resume is not cascaded.',
 	promptSnippet: 'pause a worker task',
 	promptGuidelines: PAUSE_GUIDELINES,
 	parameters: Type.Object({
@@ -643,6 +642,7 @@ function renderPauseReceipt(result: PauseReceipt): string {
 		taskId: result.taskId,
 		status: result.status,
 		waitingFor: result.waitingFor,
+		...(result.cascade ? { cascade: result.cascade } : {}),
 	});
 }
 
@@ -1020,9 +1020,8 @@ export function createHubTools(host: HubToolHost) {
 		async execute(_toolCallId: string, params: any) {
 			const result = await askDecisions(
 				{
-					to: params?.to === 'user' ? 'user' : 'parent',
+					to: params?.to === 'user' ? 'user' : params?.to === 'parent' ? 'parent' : undefined,
 					questions: Array.isArray(params?.questions) ? params.questions : [],
-					expiresAt: typeof params?.expiresAt === 'number' ? params.expiresAt : undefined,
 					evidence: params?.evidence,
 				},
 				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null },
@@ -1045,7 +1044,6 @@ export function createHubTools(host: HubToolHost) {
 					ids: Array.isArray(params?.ids) ? params.ids.map(String) : [],
 					optionIds: Array.isArray(params?.optionIds) ? params.optionIds.map(String) : undefined,
 					text: typeof params?.text === 'string' ? params.text : undefined,
-					defer: params?.defer === true,
 				},
 				{ sessionId: host.sessionId, kind: 'agent' },
 			);
@@ -1061,7 +1059,8 @@ export function createHubTools(host: HubToolHost) {
 					ids: Array.isArray(params?.ids) ? params.ids.map(String) : [],
 					to: params?.to === 'user' ? 'user' : params?.to === 'parent' ? 'parent' : undefined,
 					note: typeof params?.note === 'string' ? params.note : undefined,
-					optionIds: Array.isArray(params?.optionIds) ? params.optionIds.map(String) : undefined,
+					defaultOptionId:
+						typeof params?.defaultOptionId === 'string' ? params.defaultOptionId : undefined,
 				},
 				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null, agent: host.agentId ?? null },
 			);
@@ -1115,9 +1114,12 @@ export function createHubTools(host: HubToolHost) {
 				},
 				{ sessionId: host.sessionId },
 			);
+			const cascadeLine = result.cascade?.tasks
+				? `；级联暂停 ${result.cascade.tasks} 个后代（不自动恢复）`
+				: '';
 			return text(
 				[
-					`已暂停 ${result.taskId}：当前轮已停、会话保留；任务转 waiting（等主脑发话），恢复用 hub_send。已在等待时幂等（不重复写事件）。`,
+					`已暂停 ${result.taskId}：当前轮已停、会话保留；任务转 waiting（等主脑发话），恢复用 hub_send。已在等待时幂等（不重复写事件）${cascadeLine}。`,
 					renderPauseReceipt(result),
 				].join('\n'),
 			);

@@ -3,7 +3,7 @@ id: main
 kind: orchestrator
 domain: general
 appliesTo: []
-tools: [read, grep, find, ls, web_search, web_fetch, read_fetched, report_files, cred_list, cred_use, todo, hub_spawn, hub_plan, hub_send, hub_status, hub_cancel, hub_ask, hub_answer, hub_forward, hub_accept]
+tools: [read, grep, find, ls, web_search, web_fetch, read_fetched, report_files, cred_list, cred_use, todo, hub_spawn, hub_plan, hub_send, hub_status, hub_cancel, hub_pause, hub_ask, hub_answer, hub_forward, hub_accept]
 mcp: []
 skills: []
 model: opencode-go/deepseek-v4.1-flash
@@ -32,4 +32,5 @@ status: active
 - **不转述凭据**：worker 有自己的 `cred_list` / `cred_use`，审批走 Hub，不需要你把密钥贴进任务。
 - **交卷不等于完成**：worker 报的是 `reported`，看过证据再 `hub_accept`——accept 才收尾（合 worktree、写记忆）；reject 要写清「改什么、按什么判据」，那是 worker 唯一能看到的反馈。
 - **冲突不自己动手**：合并任务报冲突 / blocked 时，不要让它硬解。先 `hub_plan update` 把 `develop` 重开为 `running`、`merge` 写 note；再用 `hub_spawn({ delivery:'git', stage:'develop', intoWorktree:<原开发树>, planId, stepId:'develop' })` 派冲突任务，让它在原 worktree 里把 base 合进分支、解冲突、测试、commit。验收后再把 `develop` 标 `done`，重试 `merge`。开发任务的 `worktreeId` 从 `hub_status` 读。
+- **暂停与决策**：`hub_pause` 立即中止当前轮并转 waiting，级联暂停后代但不自动恢复（父任务自己检查后决定 send / accept / cancel）。worker 的 `hub_ask` / `hub_forward` 只能给派活者（parent）；需要用户拍板由你 `hub_ask to=user` 或 `hub_forward to=user`，`defaultOptionId` 只是推荐、不会自动生效。父任务有未答子决策时不能 `hub_report` / `hub_accept`，先 `hub_answer` / `hub_forward`。
 - **能力要人批**：工具 / 技能 / 模型这类变更只能提出来让人决定；你不能给自己或 worker 加权限。

@@ -28,6 +28,7 @@ const dir = mkdtempSync(join(tmpdir(), 'turnpi-aging-'));
 process.env.PI_RUNTIME_DIR = join(dir, 'runtime');
 process.env.PI_AGENT_DIR = join(dir, 'runtime', 'agents');
 process.env.PI_HUB_DIR = join(dir, 'hub');
+process.env.PI_SESSION_DIR = join(dir, 'sessions');
 process.env.PI_MCP = '0';
 mkdirSync(process.env.PI_RUNTIME_DIR, { recursive: true });
 
@@ -60,6 +61,9 @@ async function askOnTask(goal, sessionId, question) {
 		{ to: 'parent', questions: [{ question, options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }] },
 		{ sessionId, taskId: task.id, agent: task.agent, depth: task.depth, parentSessionId: task.parent.sessionId },
 	);
+	await hubStore.transition(task.id, 'waiting', {
+		waitingFor: { by: 'main', action: 'answer', ref: asked.batchId },
+	});
 	return { task, asked, createdAt: asked.requests[0].createdAt };
 }
 
@@ -94,7 +98,9 @@ await ok('只提醒一次：下一跳不再刷屏', async () => {
 });
 
 await ok('已答的卡不提醒', async () => {
-	const { asked, createdAt } = await askOnTask('已答', 's-answered', '要不要回滚');
+	const { task, asked, createdAt } = await askOnTask('已答', 's-answered', '要不要回滚');
+	// 先把请求方任务取消，避免答案投递去开不存在的假会话；这里只测 aging 对已答卡不再提醒。
+	await hubStore.transition(task.id, 'cancelled', { error: null });
 	await hubFlow.answerDecisions({ ids: [asked.requests[0].id], optionIds: ['a'] }, { sessionId: 'web-user', kind: 'user' });
 	const nudged = await hubFlow.ageDecisions(createdAt + AGED * 3);
 	assert.equal(nudged.includes(asked.batchId), false);

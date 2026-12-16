@@ -144,6 +144,25 @@
 					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]"
 				}
 			]
+		},
+		{
+			"at": "2026-12-16T03:59:53.753Z",
+			"baseCommit": "0c6143f",
+			"reason": "P2b：决策工具指南/schema（hub_ask/hub_forward/hub_answer/hub_send/hub_pause）删除 expiresAt/defer/optionIds 收窄并补 parent/user 路由与 defaultOptionId 推荐；orchestrator 与 task 的 system prompt 文案随指南变化，tools/specHash/omitted 未变；收件箱旧 say 夹具改 system 见 chat-golden",
+			"changed": [
+				{
+					"case": "orchestrator",
+					"key": "systemSha",
+					"from": "\"dea7795630a965bcf228659e9a4e73087ee98deeb7feabe76ad45d1161fa8490\"",
+					"to": "\"13223d6ee81db74c498bf0acdc0da5d0ff8d95943eedc71d02282e1885bd0d36\""
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50\"",
+					"to": "\"a277230f4b217e26086e90fc59c7cb263eb93dd7dde4337a735a5da8dcd19a02\""
+				}
+			]
 		}
 	],
 	"cases": {
@@ -199,7 +218,7 @@
 				"hub_forward",
 				"read"
 			],
-			"systemSha": "dea7795630a965bcf228659e9a4e73087ee98deeb7feabe76ad45d1161fa8490",
+			"systemSha": "13223d6ee81db74c498bf0acdc0da5d0ff8d95943eedc71d02282e1885bd0d36",
 			"specHash": "06bbb04990850cb80ef23e1941f6b5f91040668b436780c7431a8dc8bcf0e6e8",
 			"omitted": [
 				"hub_report:no-task",
@@ -218,7 +237,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50",
+			"systemSha": "a277230f4b217e26086e90fc59c7cb263eb93dd7dde4337a735a5da8dcd19a02",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"hub_memory:unknown",

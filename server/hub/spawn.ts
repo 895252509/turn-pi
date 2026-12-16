@@ -54,15 +54,14 @@ import { clip, hubError, positiveInt } from './util.ts';
 import { taskPrompt } from './prompts.ts';
 import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
-import { randomBytes } from 'node:crypto';
-import { CANCELLED_DID, SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
+import { CANCELLED_DID, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
 import { recordUnreportedAndMove } from './fork-merge.ts';
 // 计量统一入口（K20）：`hub_status` / 越界报文 / 交卷快照都从这里取数，不再各自读 `task.usage`。
 import { renderUsage, usageBreakdownOf, usageSnapshot } from './usage.ts';
 import type { UsageSnapshot, UsageStatsLike } from './usage.ts';
 import { commitTask } from './lifecycle.ts';
-import { appendInbox, normalizeEvidence, upsertInboxEntry } from './inbox.ts';
-import type { InboxEntry } from './inbox.ts';
+import { appendInbox } from './inbox.ts';
+import { clearRequest, listRequests, pendingDecisionsForTaskTree } from './decisions.ts';
 
 /* ------------------------------ 纯判定 ------------------------------ */
 
@@ -951,6 +950,25 @@ export async function sendToTask(
 	if (isTerminal(task)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再发话`);
 	const text = String(input.text ?? '').trim();
 	if (!text) throw hubError('E_TEXT', '要发的内容不能为空');
+	// 等答案的任务不归 hub_send 管：答案走 hub_answer / hub_forward（spec §B#3 / §E）。
+	if (task.status === 'waiting' && task.waitingFor?.action === 'answer') {
+		throw hubError(
+			'E_STATE',
+			`任务 ${task.id} 在等决策答案（${task.waitingFor.ref ?? '无 ref'}）：请用 hub_answer / hub_forward 回答，不能用 hub_send 续跑。`,
+		);
+	}
+	// 排队期被级联暂停的任务还没有会话：恢复时重新起班（resumed 带新 sessionId），再补恢复消息。
+	if (task.status === 'waiting' && !task.sessionId) {
+		const launched = await launchTask(task.id);
+		const resumed = (await getTask(task.id)) ?? task;
+		const launchedChat = launched.sessionId ? registry.find(launched.sessionId) : undefined;
+		if (launchedChat) {
+			const now = Date.now();
+			const body = `${resumeBrief(resumed, now)}${text}`;
+			launchedChat.prompt(body, 'prompt').catch(() => undefined);
+		}
+		return { taskId: task.id, status: 'running', mode: 'prompt' };
+	}
 	let chat = task.sessionId ? registry.find(task.sessionId) : undefined;
 	if (!chat && task.sessionId) {
 		chat = await registry.open({
@@ -969,10 +987,6 @@ export async function sendToTask(
 	const mode = input.mode ?? (chat.busy ? 'followUp' : 'prompt');
 	let body = text;
 	if (task.status === 'waiting') {
-		// 等答案的任务不归 hub_send 管：答案走 hub_answer / hub_forward（spec §B#3）。
-		if (task.waitingFor?.action === 'answer') {
-			throw hubError('E_STATE', `任务 ${task.id} 在等决策答案（${task.waitingFor.ref ?? '无 ref'}）：请用 hub_answer / hub_forward 回答，不能用 hub_send 续跑。`);
-		}
 		// 恢复：回到 running（会话不重开，模型上下文还在）。
 		// 断点摘要由系统注入——主脑会漏、会写错，恢复后的第一句必须自己带上现场。
 		// K7 的代价：waiting 不占串行写槽，等待期间同一工作区可能已经有别的写任务在跑。
@@ -1017,10 +1031,21 @@ export interface PauseInput {
  * 复活：名字按 §B#5 的「新回执可改名」叫 `PauseReceipt`，形状只有
  * `{taskId, status:'waiting', waitingFor}`（P2 加工具层职责时再补 `cascade?`）。
  */
+export interface PauseCascade {
+	/** 被级联暂停的后代数（不含根任务）。 */
+	tasks: number;
+	/** 被级联暂停的后代 taskId（按发现顺序）。 */
+	paused: string[];
+	/** 看了但没动的后代数（已经 waiting / 终态 / 其它）。 */
+	skipped: number;
+}
+
 export interface PauseReceipt {
 	taskId: string;
 	status: 'waiting';
 	waitingFor: TaskWaitingFor;
+	/** 有后代被级联暂停时给出（§A.4）；没有后代或都已是 waiting 时不带。 */
+	cascade?: PauseCascade;
 }
 
 function humanTime(ms: number): string {
@@ -1062,9 +1087,8 @@ export function resumeBrief(task: Task, now = Date.now()): string {
  * 只接受 running；已经是「等主脑 send」的 waiting 幂等返回；queued 还没起会话
  * （没东西可停）→ E_PAUSE_STATE，让主脑改用 hub_cancel。其它状态同样是 E_PAUSE_STATE。
  *
- * 阶段归属（P1 复审第 7 条）：**暂停级联**（spec §A.4：根任务暂停时把 running/queued
- * 后代 abort 并转 waiting，ref 记 pausedBy）归 P2——§J 的 P1 验收行只列「删暂停字段 /
- * PER_CARD_CAP / HUB_LIMITS 收敛」，级联跟 hub_pause 工具重构（§B#5）同一单落地。
+ * 级联暂停（spec §A.4）：根任务暂停时 abort 其 running/queued 后代并全部转 waiting
+ * （`waitingFor.ref = pausedBy=<根任务 id>`）；已是 waiting 的后代不动。恢复不自动级联。
  */
 export async function pauseTask(input: PauseInput, caller: { sessionId: string }): Promise<PauseReceipt> {
 	const { registry } = deps();
@@ -1094,9 +1118,73 @@ export async function pauseTask(input: PauseInput, caller: { sessionId: string }
 		{ reason: reason || '主脑暂停' },
 	);
 	emitTask(paused, 'waiting');
+	const cascade = await pauseDescendants(paused, reason);
 	// 暂停必须腾出并发额度：waiting(send) 不再占 maxLive；顺带推一下串行队列。
 	void pumpQueuedSerial().catch(() => undefined);
-	return { taskId: task.id, status: 'waiting', waitingFor };
+	return { taskId: task.id, status: 'waiting', waitingFor, ...(cascade ? { cascade } : {}) };
+}
+
+/**
+ * 级联暂停后代：沿 `parent.taskId` 找到所有后代；只动 `running` / `queued` 的，
+ * 已是 `waiting`（或 reported / 终态）的不动。`ref` 记 `pausedBy=<根任务 id>`。
+ */
+async function pauseDescendants(root: Task, reason: string): Promise<PauseCascade | undefined> {
+	const { registry } = deps();
+	const all = await listTasks({ limit: 1000 });
+	const children = new Map<string, Task[]>();
+	for (const item of all) {
+		const parentId = item.parent.taskId;
+		if (!parentId) continue;
+		const bucket = children.get(parentId) ?? [];
+		bucket.push(item);
+		children.set(parentId, bucket);
+	}
+	const visited = new Set<string>([root.id]);
+	const queue = [root.id];
+	const descendants: Task[] = [];
+	while (queue.length) {
+		const current = queue.shift()!;
+		for (const child of children.get(current) ?? []) {
+			if (visited.has(child.id)) continue;
+			visited.add(child.id);
+			descendants.push(child);
+			queue.push(child.id);
+		}
+	}
+	const result: PauseCascade = { tasks: 0, paused: [], skipped: 0 };
+	const ref = `pausedBy=${root.id}`;
+	for (const descendant of descendants) {
+		if (descendant.status !== 'running' && descendant.status !== 'queued') {
+			result.skipped += 1;
+			continue;
+		}
+		if (descendant.status === 'running') {
+			const chat = descendant.sessionId ? registry.find(descendant.sessionId) : undefined;
+			await chat?.abort?.().catch(() => undefined);
+		}
+		try {
+			const waiting = await transition(
+				descendant.id,
+				'waiting',
+				{
+					waitingFor: {
+						by: 'main',
+						action: 'send',
+						...(reason ? { reason } : {}),
+						ref,
+					},
+				},
+				Date.now(),
+				{ by: 'system', ref, reason: `父任务 ${root.id} 暂停（级联）` },
+			);
+			emitTask(waiting, 'waiting');
+			result.tasks += 1;
+			result.paused.push(descendant.id);
+		} catch {
+			result.skipped += 1;
+		}
+	}
+	return result.tasks || result.skipped ? result : undefined;
 }
 
 /** `cancelTask` 的返回：任务本身 + 级联统计（P2d2，可选字段，UI / 工具层用来显示「顺带停了几个」）。 */
@@ -1204,6 +1292,42 @@ export function orphanNote(orphan: OrphanFacts): string {
 	return `孤儿：父任务 ${orphan.parentTaskId} ${parent}（不归你管，但可以 hub_cancel 收尸）`;
 }
 
+/** 父任务还有未答子决策时不能收尾/验收（spec §E）：报错列出待答项。 */
+async function pendingChildDecisions(taskId: string): Promise<string[]> {
+	const [tasks, requests] = await Promise.all([
+		listTasks({ limit: 1000 }),
+		listRequests({ status: 'pending', limit: 200 }),
+	]);
+	return pendingDecisionsForTaskTree(taskId, tasks, requests).map((request) => `${request.id}（${request.question}）`);
+}
+
+/** 取消父任务时把它的 pending 决策一起清掉（级联取消子任务后也要清）。 */
+async function clearPendingDecisionsForTree(rootId: string, reason: string): Promise<void> {
+	const tasks = await listTasks({ limit: 1000 });
+	const tree = new Set<string>([rootId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const task of tasks) {
+			const parentId = task.parent.taskId;
+			if (!parentId || tree.has(task.id) || !tree.has(parentId)) continue;
+			tree.add(task.id);
+			grew = true;
+		}
+	}
+	// 级联取消按计划收集的任务可能不在 parent.taskId 链上：已经终态的请求方任务也一并清掉。
+	for (const task of tasks) if (isTerminal(task)) tree.add(task.id);
+	const requests = await listRequests({ status: 'pending', limit: 200 });
+	for (const request of requests) {
+		if (!request.from.taskId || !tree.has(request.from.taskId)) continue;
+		await clearRequest(
+			request.id,
+			{ cause: 'task-ended', reason },
+			{ sessionId: 'hub-cancel', kind: 'system' },
+		).catch(() => undefined);
+	}
+}
+
 /**
  * 取消：先 abort 再落状态；终态幂等返回，不重复写。
  *
@@ -1248,6 +1372,7 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 		);
 		return undefined;
 	});
+	await clearPendingDecisionsForTree(cancelled.id, `任务 ${cancelled.id} 已取消（${caller.sessionId}）`);
 	void pumpQueuedSerial().catch(() => undefined);
 	return cascade ? { ...cancelled, cascade } : cancelled;
 }
@@ -1416,7 +1541,7 @@ export interface HubTickJob {
 
 /**
  * 中枢心跳。默认只做本模块自己能做的事（超时扫除、串行队列补跑）；
- * 需要跨模块的跳（如决策过期扫描）由调用方通过 `extraJobs` 注入。
+ * 需要跨模块的跳（如决策自动清理 / aging）由调用方通过 `extraJobs` 注入。
  *
  * 2026-11-20 事故：这里曾经直接调用 `expireDecisions()` 却没 import（它在
  * decisions-flow.ts，而那个模块反过来 import 本模块，静态加 import 会成环）。
@@ -1453,101 +1578,6 @@ export function startHubTicker(intervalMs = 60_000, extraJobs: HubTickJob[] = []
 export function stopHubTicker(): void {
 	if (ticker) clearInterval(ticker);
 	ticker = undefined;
-}
-
-export interface SayInput {
-	text: string;
-	notify?: 'later' | 'now';
-	evidence?: unknown;
-}
-
-export interface SayResult {
-	id: string;
-	taskId: string;
-	/** 命中了限频窗口，并被合并进上一条。 */
-	merged: boolean;
-	/** 实际生效的通知方式（`now` 配额用完会降级成 `later`）。 */
-	notify: 'later' | 'now';
-}
-
-/**
- * `hub_say` 的限频与 `now` 配额：P1 已从 `HUB_LIMITS` 删除（spec §A.4），
- * 但 `hub_say` 工具本身到 P2 才删——先用模块常量顶住原默认值，P2 删工具时一并清。
- */
-const SAY_MIN_INTERVAL_MS = 2 * 60_000;
-const SAY_NOW_QUOTA = 5;
-
-/** 每任务 1 条 / 窗口；窗口内的新内容合并进同一条（保留最新 + 计数）。 */
-const sayWindows = new Map<string, { id: string; at: number; count: number }>();
-/** `now` 配额：每任务最多叫醒父会话 N 次，用完自动降级成 later。 */
-const nowUsed = new Map<string, number>();
-
-/**
- * 执行者 → 派活者的非阻塞消息：进父会话 inbox，默认不叫醒。
- * 不写记忆、不动任务状态：它不是交卷。
- */
-export async function sayToTask(
-	input: SayInput,
-	caller: { sessionId: string; taskId: string | null },
-): Promise<SayResult> {
-	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
-	if (!task) throw hubError('E_NO_TASK', '先有任务才能 hub_say：它只能发给派你活的会话');
-	if (task.sessionId && task.sessionId !== caller.sessionId) {
-		throw hubError('E_FORBIDDEN', '只能给自己的班次发消息');
-	}
-	const text = clip(String(input.text ?? '').trim(), 500);
-	if (!text) throw hubError('E_TEXT', '要说的话不能为空');
-	if (SECRET_RE.test(text)) throw hubError('E_SECRET', '消息里像是密钥，先删掉再发');
-	const evidence = normalizeEvidence(input.evidence);
-	const now = Date.now();
-	const window = sayWindows.get(task.id);
-
-	let entry: InboxEntry;
-	let merged = false;
-	if (window && now - window.at < SAY_MIN_INTERVAL_MS) {
-		merged = true;
-		window.count += 1;
-		entry = {
-			v: 2,
-			id: window.id,
-			kind: 'say',
-			seq: 0,
-			at: now,
-			taskId: task.id,
-			agent: task.agent,
-			text,
-			merged: window.count,
-			...(evidence.length ? { evidence } : {}),
-		};
-		await upsertInboxEntry(task.parent.sessionId, entry);
-	} else {
-		entry = {
-			v: 2,
-			id: `msg-say-${now.toString(36)}-${randomBytes(2).toString('hex')}`,
-			kind: 'say',
-			seq: 0,
-			at: now,
-			taskId: task.id,
-			agent: task.agent,
-			text,
-			...(evidence.length ? { evidence } : {}),
-		};
-		await appendInbox(task.parent.sessionId, entry);
-		sayWindows.set(task.id, { id: entry.id, at: now, count: 1 });
-	}
-
-	let notify: 'later' | 'now' = input.notify === 'now' ? 'now' : 'later';
-	if (notify === 'now') {
-		const used = nowUsed.get(task.id) ?? 0;
-		if (used >= SAY_NOW_QUOTA) notify = 'later';
-		else nowUsed.set(task.id, used + 1);
-	}
-	if (notify === 'now') {
-		void wakeSession(task.parent.sessionId, { agent: task.parent.agent, domain: task.parent.domain }).catch(
-			() => undefined,
-		);
-	}
-	return { id: entry.id, taskId: task.id, merged, notify };
 }
 
 export interface ReportInput {
@@ -1629,6 +1659,14 @@ export async function reportTask(
 			return { taskId: late.id, status: late.status, late: true };
 		}
 		return { taskId: task.id, status: task.status, late: true };
+	}
+
+	const pendingChild = await pendingChildDecisions(task.id);
+	if (pendingChild.length) {
+		throw hubError(
+			'E_STATE',
+			`任务 ${task.id} 还有未答子决策：${pendingChild.join('、')}；先用 hub_answer / hub_forward 处理再收尾`,
+		);
 	}
 
 	// 交卷 ≠ 验收（P4-1）：done/partial 交给 `hub_accept` 决定是否收尾；

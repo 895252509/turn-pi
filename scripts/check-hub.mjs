@@ -28,6 +28,7 @@ const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-hub-'));
 process.env.PI_HUB_BUDGET_ENFORCE = '1';
 process.env.PI_RUNTIME_DIR = sandbox;
 process.env.PI_HUB_DIR = join(sandbox, 'hub');
+process.env.PI_SESSION_DIR = join(sandbox, 'sessions');
 // 这组测试要连着起好几个班次；上限本身用显式 limits 单独测。
 process.env.PI_HUB_MAX_LIVE = '9';
 process.env.PI_HUB_MAX_CHILDREN = '9';
@@ -780,7 +781,7 @@ await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的�
 const inboxEntry = (id, text, overrides = {}) => ({
 	v: 2,
 	id,
-	kind: 'say',
+	kind: 'system',
 	seq: 0,
 	at: Date.now(),
 	taskId: 't-unread-1',
@@ -793,18 +794,18 @@ await ok('未读计数：按消息条数算，不是按任务去重', async () =
 	await hubInbox.appendInbox('web-unread', inboxEntry('msg-a', '进度一', { taskId: 't-unread-1' }));
 	await hubInbox.appendInbox('web-unread', inboxEntry('msg-b', '进度二', { taskId: 't-unread-2' }));
 	await hubInbox.appendInbox('web-unread', inboxEntry('msg-c', '进度三', { taskId: 't-unread-1' }));
-	assert.equal(await hubInbox.countInbox(), 3, '同一任务的两条 say 要算两条');
+	assert.equal(await hubInbox.countInbox(), 3, '同一任务的两条 system 要算两条');
 	const counts = await hubInbox.inboxCounts();
 	assert.equal(counts['web-unread'], 3);
-	assert.equal((await hubInbox.drainInbox('web-unread')).length, 3, 'say 一条都不许合并');
+	assert.equal((await hubInbox.drainInbox('web-unread')).length, 3, 'system 一条都不许合并');
 	assert.equal(await hubInbox.countInbox(), 0);
 });
 
-await ok('inbox 按消息 id 去重：report 重投幂等，say 不被吞', async () => {
+await ok('inbox 按消息 id 去重：report 重投幂等，system 不被吞', async () => {
 	const report = { v: 2, id: 'msg-report-t-dup-1-done', kind: 'report', seq: 0, at: Date.now(), taskId: 't-dup-1', agent: 'agent-ci', outcome: 'done', text: '结果' };
 	await hubInbox.appendInbox('web-dup', report);
 	await hubInbox.appendInbox('web-dup', report);
-	await hubInbox.appendInbox('web-dup', inboxEntry('msg-say-1', '还在跑', { taskId: 't-dup-1' }));
+	await hubInbox.appendInbox('web-dup', inboxEntry('msg-sys-1', '提醒', { taskId: 't-dup-1' }));
 	await hubInbox.appendInbox('web-dup', {
 		v: 2,
 		id: 'msg-report-t-dup-1-blocked',
@@ -819,10 +820,10 @@ await ok('inbox 按消息 id 去重：report 重投幂等，say 不被吞', asyn
 	const before = await hubInbox.peekInbox('web-dup', 10);
 	assert.equal(before.filter((entry) => entry.kind === 'report').length, 2, '同 id 重投只留一条（done 重投被吞，blocked 是新消息）');
 	const drained = await hubInbox.drainInbox('web-dup');
-	assert.equal(drained.length, 2, 'report 按任务合并成一条，say 保留');
+	assert.equal(drained.length, 2, 'report 按任务合并成一条，system 保留');
 	assert.equal(drained.filter((entry) => entry.kind === 'report').length, 1);
 	assert.equal(drained.find((entry) => entry.kind === 'report').outcome, 'blocked', 'report 合并取最新结论');
-	assert.equal(drained.filter((entry) => entry.kind === 'say').length, 1, 'say 不能被 report 合并掉');
+	assert.equal(drained.filter((entry) => entry.kind === 'system').length, 1, 'system 不能被 report 合并掉');
 });
 
 await ok('inbox v1 旧行仍然可读：补 legacy id，当 report', async () => {
@@ -1461,15 +1462,35 @@ await ok('P2 ACL：不是 to 指向的会话不能答，agent 不能替用户答
 	);
 });
 
-await ok('P2 defer：显式不决定，批次仍能落定并 resume', async () => {
+await ok('P2b 决策约束：worker 不能直接问用户，没有 defer（空答案 E_ANSWER），forward defaultOptionId 只推荐', async () => {
 	const { makeChat } = decisionHub();
 	const worker = makeChat('s-worker');
 	makeChat('s-lead');
 	const task = await runningTask();
-	const asked = await hubFlow.askDecisions({ questions: [{ question: '要不要动生产库？' }] }, { sessionId: 's-worker', taskId: task.id });
-	await hubFlow.answerDecisions({ ids: asked.ids, defer: true }, { sessionId: 's-lead', kind: 'agent' });
-	assert.equal((await hubStore.getTask(task.id)).status, 'running', 'defer 也把球交回去');
-	assert.ok(worker.delivered.at(-1).text.includes('暂不决定'), worker.delivered.at(-1).text);
+	await rejectionCode(
+		() => hubFlow.askDecisions({ to: 'user', questions: [{ question: '越级问用户' }] }, { sessionId: 's-worker', taskId: task.id }),
+		'E_FORBIDDEN',
+	);
+	const asked = await hubFlow.askDecisions(
+		{ questions: [{ question: '要不要动生产库？', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }] },
+		{ sessionId: 's-worker', taskId: task.id },
+	);
+	await rejectionCode(
+		() => hubFlow.answerDecisions({ ids: asked.ids, defer: true }, { sessionId: 's-lead', kind: 'agent' }),
+		'E_ANSWER',
+	);
+	assert.equal((await hubStore.getTask(task.id)).status, 'waiting', '空答案不把球交回去');
+	const forwarded = await hubFlow.forwardDecisions(
+		{ ids: asked.ids, note: '上浮', defaultOptionId: 'b' },
+		{ sessionId: 's-lead', taskId: null, agent: 'main' },
+	);
+	assert.equal(forwarded.to, 'user');
+	const request = (await hubFlow.listDecisionViews({ status: 'pending', limit: 50 })).find((item) => item.id === asked.ids[0]);
+	assert.ok(request, '活着 pending 仍在列表里');
+	const stored = JSON.parse(readFileSync(join(process.env.PI_HUB_DIR, 'decisions', `${asked.ids[0]}.json`), 'utf8'));
+	assert.equal(stored.defaultOptionId, 'b', 'defaultOptionId 只记推荐');
+	assert.equal(stored.status, 'pending', '不会自动生效');
+	assert.equal(stored.to, 'user');
 });
 
 await ok('P2 forward：主脑没有派活者时直接上浮给用户，path 留痕', async () => {
@@ -1490,35 +1511,28 @@ await ok('P2 forward：主脑没有派活者时直接上浮给用户，path 留�
 	assert.ok(worker.delivered.at(-1).text.includes('合并，但先跑测试'));
 });
 
-await ok('P2 过期：有默认值自动答并 resume；没默认标 stale 但不 resume', async () => {
+await ok('P2b 决策生命周期：defaultOptionId 不自动答；取消父任务清 pending；sweep 留活着 pending', async () => {
 	const { makeChat } = decisionHub();
-	const worker = makeChat('s-worker');
+	makeChat('s-worker');
 	makeChat('s-lead');
-	const withDefault = await runningTask();
+	const task = await runningTask();
 	const asked = await hubFlow.askDecisions(
 		{
-			questions: [{ question: '超时用哪个？', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], defaultOptionId: 'b' }],
-			expiresAt: Date.now() + 50,
+			questions: [{ question: '用哪个？', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], defaultOptionId: 'b' }],
 		},
-		{ sessionId: 's-worker', taskId: withDefault.id },
+		{ sessionId: 's-worker', taskId: task.id },
 	);
-	await new Promise((resolve) => setTimeout(resolve, 80));
-	const expiredIds = await hubFlow.expireDecisions(Date.now() + 200);
-	assert.ok(expiredIds.includes(asked.ids[0]));
-	assert.equal((await hubStore.getTask(withDefault.id)).status, 'running', '有默认值就自动答并继续');
-	assert.ok(worker.delivered.at(-1).text.includes('自动回答'), worker.delivered.at(-1).text);
-
-	const noDefault = await hubStore.createTask({ goal: '另一件事', agent: 'agent-ci', parent: { sessionId: 's-lead', agent: 'main' } });
-	await hubStore.transition(noDefault.id, 'running', { sessionId: 's-worker-2' });
-	const askedNoDefault = await hubFlow.askDecisions(
-		{ questions: [{ question: '没人答怎么办' }], expiresAt: Date.now() + 50 },
-		{ sessionId: 's-worker-2', taskId: noDefault.id },
-	);
-	await new Promise((resolve) => setTimeout(resolve, 80));
-	await hubFlow.expireDecisions(Date.now() + 200);
-	assert.equal((await hubStore.getTask(noDefault.id)).status, 'waiting', '沉默不等于同意：没有默认值就继续等');
-	const stale = (await hubFlow.listDecisionViews({ status: 'stale' })).map((item) => item.id);
-	assert.ok(stale.includes(askedNoDefault.ids[0]), '要标 stale 让人看见');
+	const stored = JSON.parse(readFileSync(join(process.env.PI_HUB_DIR, 'decisions', `${asked.ids[0]}.json`), 'utf8'));
+	assert.equal('expiresAt' in stored, false, '不再落 expiresAt');
+	assert.equal(stored.defaultOptionId, 'b');
+	assert.equal(stored.status, 'pending', 'defaultOptionId 只作推荐，不自动生效');
+	const swept = await hubFlow.sweepDecisions();
+	assert.equal(swept.includes(asked.ids[0]), false, '活着的 pending（任务还在等）不许清');
+	// 取消任务时清 pending 决策（不等 ticker）。
+	await hubSpawn.cancelTask(task.id, { sessionId: 's-lead' });
+	const cleared = JSON.parse(readFileSync(join(process.env.PI_HUB_DIR, 'decisions', `${asked.ids[0]}.json`), 'utf8'));
+	assert.equal(cleared.status, 'cleared');
+	assert.equal(cleared.cleared.cause, 'task-ended');
 });
 
 await ok('P2 主脑直接问用户：用户答完开它新一轮（不依赖任务）', async () => {

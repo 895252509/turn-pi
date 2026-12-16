@@ -36,7 +36,7 @@ process.env.PI_HUB_DIR = join(sandbox, 'hub');
 
 const { initHub } = await import(join(root, 'server/hub/contracts.ts'));
 const { startHubTicker, stopHubTicker } = await import(join(root, 'server/hub/spawn.ts'));
-const { expireDecisions } = await import(join(root, 'server/hub/decisions-flow.ts'));
+const { sweepDecisions } = await import(join(root, 'server/hub/decisions-flow.ts'));
 
 // 最小桩：ticker 内置的两跳会调 deps()，但不需要真的起会话。
 initHub({
@@ -68,7 +68,7 @@ process.stderr.write = (chunk, ...rest) => {
 };
 
 // 与 index.ts 同一组注入 —— 装配漏了/函数没了，都会在这里暴露。
-startHubTicker(20, [{ label: '决策过期扫描', run: () => expireDecisions() }]);
+startHubTicker(20, [{ label: '决策自动清理', run: () => sweepDecisions() }]);
 await new Promise((done) => setTimeout(done, 150));
 stopHubTicker();
 process.stderr.write = originalWrite;

@@ -63,7 +63,7 @@ export const REGISTRY = {
 	},
 	'check-hub-decisions': {},
 	'check-hub-decision-clear': {
-		note: '清除=留痕的不回答：三条可清除（过期/任务终态/会话不在），活着的 pending 必须拒绝；收回脚本 dry-run + 幂等',
+		note: '决策生命周期/自动清理：只有请求方任务仍在 waiting 等答案才算 pending；终态/丢失/会话不在/不再等答案由 sweep + 启动自动 clear；活着的 pending 不可清除',
 	},
 	'check-hub-evidence': {},
 	'check-hub-fork-merge': {

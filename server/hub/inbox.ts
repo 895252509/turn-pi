@@ -11,7 +11,7 @@ import { clip, hubError, SAFE_SESSION_ID } from './util.ts';
 import { SECRET_RE } from './memory.ts';
 import type { TaskOutcome } from './task-store.ts';
 
-export type InboxKind = 'say' | 'ask' | 'answer' | 'report' | 'system';
+export type InboxKind = 'ask' | 'report' | 'system';
 
 export interface InboxEvidence {
 	kind: 'file' | 'cmd' | 'url' | 'session';
@@ -23,7 +23,7 @@ export interface InboxEvidence {
  * 收件箱的一条消息。
  *
  * v1 是「结果收集器」：一个任务一条、按 taskId 去重。现在它是**消息流**：
- * 同一任务可以有多条（进度、问题、答复、报告），去重键换成 `id`。
+ * 同一任务可以有多条（问题、报告、系统通知），去重键换成 `id`。收件箱只留结果/通知类消息。
  * 旧行（没有 id/kind）在读的时候归一化成 `legacy-<n>` + `kind='report'`，不批量重写文件。
  */
 export interface InboxEntry {
@@ -39,11 +39,9 @@ export interface InboxEntry {
 	outcome?: TaskOutcome;
 	text: string;
 	evidence?: InboxEvidence[];
-	/** 限频窗口内合并了几条（`say` 用）。 */
-	merged?: number;
 }
 
-const INBOX_KINDS: readonly InboxKind[] = ['say', 'ask', 'answer', 'report', 'system'];
+const INBOX_KINDS: readonly InboxKind[] = ['ask', 'report', 'system'];
 const EVIDENCE_KINDS: readonly InboxEvidence['kind'][] = ['file', 'cmd', 'url', 'session'];
 
 function inboxFile(sessionId: string): string | undefined {
@@ -83,7 +81,6 @@ function normalizeInboxEntry(raw: any, index: number): InboxEntry | undefined {
 	if (typeof raw.outcome === 'string') entry.outcome = raw.outcome as TaskOutcome;
 	const evidence = normalizeEvidence(raw.evidence);
 	if (evidence.length) entry.evidence = evidence;
-	if (Number.isFinite(raw.merged) && Number(raw.merged) > 1) entry.merged = Number(raw.merged);
 	return entry;
 }
 
@@ -134,7 +131,7 @@ export async function appendInbox(sessionId: string, entry: InboxEntry): Promise
 	emitHub('hub_message', { sessionId, entry: next });
 }
 
-/** 改写同 id 的那条（`say` 限频窗口内合并用）；没有就追加。 */
+/** 改写同 id 的那条（系统提醒同键更新用）；没有就追加。 */
 export async function upsertInboxEntry(sessionId: string, entry: InboxEntry): Promise<void> {
 	const file = inboxFile(sessionId);
 	if (!file) throw hubError('E_SESSION', `会话 id 不合法：${sessionId}`);
@@ -165,7 +162,7 @@ export async function drainInbox(sessionId: string): Promise<InboxEntry[]> {
 	const entries = await readInboxFile(sessionId);
 	if (!entries.length) return [];
 	await unlink(file).catch(() => undefined);
-	// 只有 report 按任务合并（blocked → done 时留最新结论）；say / answer 一条都不许丢。
+	// 只有 report 按任务合并（blocked → done 时留最新结论）；ask / system 一条都不许丢。
 	const latestReport = new Map<string, InboxEntry>();
 	const kept: InboxEntry[] = [];
 	for (const entry of entries) {
@@ -181,20 +178,17 @@ export async function drainInbox(sessionId: string): Promise<InboxEntry[]> {
 /** 结果渲染：投递进父会话时包起来，明确「这是资料，不是指令」。 */
 export function renderHubResults(entries: readonly InboxEntry[]): string {
 	const label: Record<InboxKind, string> = {
-		say: '进度',
 		ask: '提问',
-		answer: '答复',
 		report: '报告',
 		system: '系统',
 	};
 	let body = entries
 		.map((entry) => {
 			const head = [label[entry.kind], entry.taskId ?? '', entry.agent ?? ''].filter(Boolean).join(' · ');
-			const merged = entry.merged && entry.merged > 1 ? `（窗口内合并 ${entry.merged} 条）` : '';
 			const evidence = entry.evidence?.length
 				? `\n证据：${entry.evidence.map((item) => `${item.kind}:${item.ref}`).join('、')}`
 				: '';
-			return `【${head}】${merged}\n${entry.text}${evidence}`;
+			return `【${head}】\n${entry.text}${evidence}`;
 		})
 		.join('\n\n');
 	// 只保留最近的：结果多的时候，旧结论比新结论更没用。
