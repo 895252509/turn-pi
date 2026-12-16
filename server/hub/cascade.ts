@@ -17,11 +17,21 @@ import { appendInbox } from './inbox.ts';
 import { defaultMaxDepth, getPlan, isPlanClosed, listPlans, updatePlan } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
 import { listTasks, transition } from './task-store.ts';
-import { CANCELLED_DID } from './memory.ts';
-import { recordUnreportedAndMove } from './fork-merge.ts';
+import { CANCELLED_DID, appendUnreportedMemoryEntry } from './memory.ts';
 import { inClosing, isTerminal, owes } from './task-store.ts';
 import type { Task, TaskStatus } from './task-store.ts';
 import { clip } from './util.ts';
+
+/** 级联取消也给卡自己的经验账本补一条占位条目；失败只写 stderr，不阻断级联。 */
+async function recordUnreportedEntry(task: Task, did: string): Promise<void> {
+	try {
+		await appendUnreportedMemoryEntry(task, did);
+	} catch (error) {
+		process.stderr.write(
+			`[hub] 任务 ${task.id} 的取消条目没写进 ${task.agent} 的 journal：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+	}
+}
 
 /**
  * 能级联取消吗：还没落地，且不在「取消会打架」的三件事上——
@@ -174,9 +184,8 @@ export async function cascadeCancel(root: Task, reason: string, hooks: CascadeHo
 					ref: `cascade:${root.id}`,
 					reason: `上游任务 ${root.id} 已取消（${reason}）`,
 				});
-				// 级联也是取消收尾：卡自己的 journal 先补一条，再搬去父卡（头里写着 cancelled）。
-				// 不抛、不阻断级联：记账失败只意味着这单经验留在临时卡自己的 journal 上。
-				await recordUnreportedAndMove(cancelledTask, CANCELLED_DID);
+				// 级联也是取消收尾：卡自己的 journal 先补一条。不抛、不阻断级联。
+				await recordUnreportedEntry(cancelledTask, CANCELLED_DID);
 			} catch (error) {
 				// 某个状态没有到 cancelled 的边 / 盘上被别处改过：记 warn 继续，别让整次级联失败。
 				warn(`级联取消 ${task.id} 失败（${task.status}）：${errorText(error)}`);

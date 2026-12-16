@@ -66,9 +66,9 @@ await worktrees.initWorktrees();
 hubContracts.initHub({
 	registry: { start: async () => undefined, open: async () => undefined, find: () => undefined },
 	wire() {},
-	readCard: async () => ({ id: 'agent-merge', kind: 'domain', maxActive: 2, tools: ['read', 'bash'] }),
+	readCard: async () => ({ id: 'agent-merge', kind: 'domain', tools: ['read', 'bash'] }),
 	listCards: async () => [],
-	forkCard: async () => ({ id: 'agent-merge', kind: 'domain', maxActive: 2, tools: [] }),
+	forkCard: async () => ({ id: 'agent-merge', kind: 'domain', tools: [] }),
 	countAgents: async () => 1,
 	workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: repo }),
 	isWriteTool: () => true,

@@ -122,7 +122,7 @@ function initDeps({ attach = true } = {}) {
 			find: (key) => chats.get(key),
 		},
 		wire: () => {},
-		readCard: async (id) => ({ id, kind: 'domain', domain: 'docs', maxActive: 1, tools: [] }),
+		readCard: async (id) => ({ id, kind: 'domain', domain: 'docs', tools: [] }),
 		listCards: async () => [],
 		forkCard: async () => {
 			throw new Error('no fork');

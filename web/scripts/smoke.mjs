@@ -838,7 +838,6 @@ const agentsMock = [
 		thinking: 'high',
 		status: 'active',
 		parent: null,
-		maxActive: 0,
 		external: false,
 		prompt: '原型说明',
 		path: '/runtime/agents/base/CARD.md',
@@ -858,7 +857,6 @@ const agentsMock = [
 		thinking: 'high',
 		status: 'active',
 		parent: 'base',
-		maxActive: 1,
 		external: false,
 		prompt: '你负责中汽 HR 项目的薪酬分摊域。',
 		path: '/runtime/agents/agent-hr/CARD.md',
@@ -1087,12 +1085,6 @@ globalThis.fetch = async (url, options = {}) => {
 	if (path === '/api/agents/save') {
 		agentSaveCalls.push(body);
 		return json({ ...agentsMock[1], ...body.card });
-	}
-	if (path === '/api/agents/merge-diff') {
-		return json({
-			changes: [],
-			blocked: 'base 是原型，永不作为合并目标（I14）。想合并请从 domain fork 出 variant。',
-		});
 	}
 	if (path === '/api/jobs') return json(jobsMock);
 	if (path === '/api/mcp' && method === 'GET') return json(mcpSnapshotMock());
@@ -1502,7 +1494,6 @@ globalThis.fetch = async (url, options = {}) => {
 					kind: 'domain',
 					domain: 'ci',
 					description: 'CI 修复',
-					maxActive: 1,
 					tools: 8,
 					spawnable: true,
 					active: 1,
@@ -3935,10 +3926,7 @@ saveButton.click();
 await waitFor('保存 CARD', () => agentSaveCalls.length === 1, 4000);
 assert(agentSaveCalls[0].card.prompt === '新的岗位说明', '保存提交的是编辑后的提示词');
 assert(agentSaveCalls[0].card.id === 'agent-hr', '保存目标是选中的模板');
-const mergeButton = $$('.agents-head-actions button').find((button) => button.textContent.includes('合并回'));
-mergeButton.click();
-await waitFor('合并差异返回', () => $('.agents-merge') !== null, 4000);
-assert(text('.agents-merge').includes('base 是原型'), '父模板是 base 时合并被明确拒绝');
+assert($$('.agents-head-actions button').every((button) => !button.textContent.includes('合并回')), 'Agent 页不再有合并回入口（临时卡生命周期已删）');
 const useButton = $$('.agents-head-actions button').find((button) => button.textContent.includes('开新对话'));
 useButton.click();
 await waitFor('回到对话模块', () => $('.chat') !== null);

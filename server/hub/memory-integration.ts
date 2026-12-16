@@ -411,7 +411,7 @@ export function buildIntegrationGoal(agentId: string, packageNames: string[], in
 		'   搬完后立刻记录整合时刻（done/ 的保留期按它算，不按归档时刻）：bash 跑',
 		`   node --experimental-strip-types --no-warnings -e "import('${join(REPO_ROOT, 'server', 'hub', 'memory-integration.ts')}').then(m => m.markIncomingIntegrated('${agentId}', [${packageNames.map((name) => `'${name}'`).join(', ')}]))"`,
 		'⑤ 崩了 / 被打断：**不要**动 incoming/（原文必须还在），下次重跑接着干。',
-		'⑥ 你自己这一单不许再产生新的待合并（不 fork 临时卡、不给别的岗位派活）。',
+		'⑥ 你自己这一单不许再产生新的待合并（不 fork 新卡、不给别的岗位派活）。',
 		'收尾照常用 hub_report 交卷。',
 	].join('\n');
 }

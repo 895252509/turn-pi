@@ -83,7 +83,7 @@ function writeCard(dir, { id, tools, kind = 'base', model = 'probe/model' }) {
 	mkdirSync(cardDir, { recursive: true });
 	writeFileSync(
 		join(cardDir, 'CARD.md'),
-		['---', `id: ${id}`, `kind: ${kind}`, 'description: skip-probe fixture', `tools: ${tools.join(',')}`, `model: ${model}`, 'maxActive: 1', '---', '这是探针夹具的正文。', ''].join('\n'),
+		['---', `id: ${id}`, `kind: ${kind}`, 'description: skip-probe fixture', `tools: ${tools.join(',')}`, `model: ${model}`, '---', '这是探针夹具的正文。', ''].join('\n'),
 		'utf8',
 	);
 	return cardDir;

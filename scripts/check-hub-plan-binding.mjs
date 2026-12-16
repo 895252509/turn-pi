@@ -76,9 +76,9 @@ async function rejectionCode(fn, code) {
 
 const state = { git: false, kind: 'dir' };
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] },
-	'agent-dev2': { id: 'agent-dev2', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] },
-	'agent-read': { id: 'agent-read', kind: 'domain', domain: 'docs', maxActive: 2, tools: ['read'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] },
+	'agent-dev2': { id: 'agent-dev2', kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] },
+	'agent-read': { id: 'agent-read', kind: 'domain', domain: 'docs', tools: ['read'] },
 };
 const chats = [];
 const registry = {

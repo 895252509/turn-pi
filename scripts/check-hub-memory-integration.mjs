@@ -16,16 +16,15 @@
  *  ⑦  整合成功 → 子目录进 incoming/done/，MEMORY.md 有新版本且 reason='integration'、≤4096；
  *  ⑧  中断（不搬 done/）→ 原文仍在 incoming/（字节不变，下次重跑能完成）；
  *      ⑧b 工具面：hub_memory 入口已删（模型不能直接写记忆），服务端整合写入仍落 reason=integration；
- *  ⑨  防递归：整合任务（agent = 父卡自己，非临时卡）收尾不产生新的 incoming；
+ *  ⑨  防递归：整合任务（agent = 父卡自己）收尾只写自己的经验账本，不产生新的 incoming；
  *  ⑩  job 默认 paused：注册进 scheduler 后 enabled=false（默认开着 = 静默烧钱，这条最关键）；
  *  ⑪  drainIncomingDone：>7 天才删（注入时钟），认不出年龄的不删；与 TRASH_RETENTION_DAYS 同参数；
- *      ⑪b 启动对账真的接上了 drainIncomingDone；
  *      ⑪c done/ 年龄优先认 integratedAt（归档很久后才整合的包回捞窗口不再≈0）；
  *  ⑮  **没有认领也没有锁**（这一单的正文）：API 面里没有认领/锁的导出，扫描不产生任何标记文件，
  *      模块源码的非注释行里不再出现 inflight / lock / pid 字样。
  *
  * **绝不真起会跑模型的会话**：spawn 全部注入假实现；时钟全部注入。
- * 用真的 `hub/memory-integration.ts` + 真的 `hub/memory.ts` / `hub/fork-merge.ts`（沙箱落盘）。
+ * 用真的 `hub/memory-integration.ts` + 真的 `hub/memory.ts` / `agent/cards.ts`（沙箱落盘）。
  */
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -47,8 +46,6 @@ process.env.PI_JOBS_FILE = join(sandbox, 'jobs', 'scheduler.json');
 const paths = await import(join(root, 'server/paths.ts'));
 const mi = await import(join(root, 'server/hub/memory-integration.ts'));
 const hubMemory = await import(join(root, 'server/hub/memory.ts'));
-const hubForkMerge = await import(join(root, 'server/hub/fork-merge.ts'));
-const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const agentCards = await import(join(root, 'server/agent/cards.ts'));
 const scheduler = await import(join(root, 'server/scheduler.ts'));
 
@@ -58,7 +55,6 @@ assert.equal(paths.AGENTS_DIR, resolve(agentsDir), '夹具前提：AGENTS_DIR �
 for (const name of ['runMemoryIntegrationScan', 'createMemoryIntegrationJob', 'drainIncomingDone', 'integrationGate', 'listIntegrationCandidates', 'queuedIntegrationOnCard']) {
 	assert.equal(typeof mi[name], 'function', `缺少 ${name}`);
 }
-assert.equal(typeof hubForkMerge.finalizeForkCard, 'function', '缺少 finalizeForkCard（⑨ 要用）');
 assert.equal(agentCards.TRASH_RETENTION_DAYS, 7, '夹具前提：TRASH_RETENTION_DAYS 得是 7（⑪ 的同参数前提）');
 
 /* ------------------------------ 夹具 ------------------------------ */
@@ -104,7 +100,7 @@ function makeParent(id, packages, { mtimeHoursAgo = 1 } = {}) {
 }
 
 /** 写一张真 CARD.md（frontmatter 用 `serializeCard` 的同一种写法）——⑨ 要真的卡而非「查无此卡」。 */
-function writeCard(id, { kind = 'domain', domain = 'docs', ephemeral = false } = {}) {
+function writeCard(id, { kind = 'domain', domain = 'docs' } = {}) {
 	const dir = join(agentsDir, id);
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(
@@ -126,8 +122,6 @@ function writeCard(id, { kind = 'domain', domain = 'docs', ephemeral = false } =
 			'forkOffset: 0',
 			'expiresAt: null',
 			'external: false',
-			'maxActive: 1',
-			`ephemeral: ${ephemeral}`,
 			'status: active',
 			'---',
 			'',
@@ -456,49 +450,26 @@ await ok('⑧b hub_memory 工具入口已删；服务端整合写入仍落 reaso
 
 /* ------------------------------ ⑨ 防递归：整合任务收尾不产生新 incoming ------------------------------ */
 
-await ok('⑨ 防递归：整合任务（agent=父卡自己、非临时卡）收尾不产生新的 incoming', async () => {
+await ok('⑨ 防递归：整合任务（agent=父卡自己）收尾只写自己的经验账本，不产生新的 incoming', async () => {
 	resetAgents();
-	// 整合任务的 agent 就是父卡本身；父卡不是临时卡 → finalizeForkCard 必须当场 kept('not-ephemeral')，
-	// **并且不调 deliverIncomingMemory**（调了就会给父卡自己归档一份 = 递归）。
-	const delivered = [];
-	hubContracts.initHub({
-		registry: {
-			async start() {
-				return { id: 'hub:x', sessionId: 's-x', busy: false, async prompt() {}, async abort() {}, setHubLocked() {}, on: () => () => {} };
-			},
-			async open() {
-				return undefined;
-			},
-			find() {
-				return undefined;
-			},
-		},
-		wire() {},
-		readCard: (id) => agentCards.cardById(id),
-		listCards: () => agentCards.listAgents(),
-		forkCard: async () => {
-			throw new Error('⑨ 夹具不该 fork');
-		},
-		patchCardMeta: async () => undefined,
-		countAgents: async () => 1,
-		workspaceInfo: () => undefined,
-		isWriteTool: () => false,
-		isApprovalPending: () => false,
-		deliverIncomingMemory: async (id) => {
-			delivered.push(id);
-			return { delivered: true };
-		},
-		emit() {},
-	});
 	const parentId = 'p-recursion';
-	writeCard(parentId); // 真卡：domain、非 ephemeral —— 验的是 not-ephemeral，不是 no-card
+	writeCard(parentId);
 	makeParent(parentId, ['child-r1', 'child-r2'], { mtimeHoursAgo: 1 });
 	const before = topLevelPackages(parentId).sort();
-	// 整合任务收尾（平台对这张「卡」跑 finalize）：父卡是 domain、非 ephemeral。
-	const result = await hubForkMerge.finalizeForkCard(parentId);
-	assert.equal(result.finalized, false, `⑨：非临时卡不该被 finalize：${JSON.stringify(result)}`);
-	assert.equal(result.reason, 'not-ephemeral', `⑨：该当场 kept('not-ephemeral')，实际 ${result.reason}`);
-	assert.deepEqual(delivered, [], `⑨：不该给父卡自己归档（deliverIncomingMemory 被调了：${JSON.stringify(delivered)}）`);
+	// 整合任务收尾走服务端单写者写父卡自己的经验账本；不再有任何临时卡 finalize/归档路径。
+	await hubMemory.appendMemoryEntry({
+		v: 1,
+		ts: Date.now(),
+		taskId: 't-integration-recursion',
+		agent: parentId,
+		workspaceId: null,
+		outcome: 'done',
+		did: '整合后的方法论',
+		how: '',
+		pitfalls: [],
+		tools: [],
+		evidence: [],
+	});
 	assert.deepEqual(topLevelPackages(parentId).sort(), before, '⑨：incoming/ 不该多出「属于父卡自己」的目录');
 	assert.equal(existsSync(join(incomingOf(parentId), parentId)), false, '⑨：incoming/ 下不许出现以父卡自己 id 命名的目录');
 });
@@ -561,18 +532,6 @@ await ok('⑪ drainIncomingDone：>7 天才删（注入时钟）；认不出年�
 	makeDone('boundary-exact', new Date(daysAgo(agentCards.TRASH_RETENTION_DAYS)).toISOString());
 	const again = await mi.drainIncomingDone(agentCards.TRASH_RETENTION_DAYS, { now: () => NOW });
 	assert.deepEqual(again, [`${parent}/done/boundary-exact`], `⑪：到 7 天整的按 TRASH_RETENTION_DAYS 判据该删：${JSON.stringify(again)}`);
-});
-
-await ok('⑪b 启动对账真的接上了 drainIncomingDone（注入的假实现被调用且上报）', async () => {
-	resetAgents();
-	const result = await hubForkMerge.startupCardReconcile({
-		limit: 0,
-		listCards: async () => [],
-		scanOrphans: async () => [],
-		drainTrash: async () => [],
-		drainIncomingDone: async () => ['p-x/done/y'],
-	});
-	assert.deepEqual(result.drainedIncoming, ['p-x/done/y'], `⑪b：drainIncomingDone 的结果该上报：${JSON.stringify(result)}`);
 });
 
 await ok('⑪c done/ 年龄优先认 integratedAt：归档很久后才整合的包回捞窗口不再≈0', async () => {

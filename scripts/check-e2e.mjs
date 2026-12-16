@@ -129,7 +129,6 @@ await cards.saveAgent({
 	description: 'e2e worker：按目标改文件，然后交卷',
 	prompt: '你是执行者。按目标改文件，做完用 hub_report 交卷，别做目标以外的事。',
 	tools: ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write'],
-	maxActive: 1,
 });
 
 const registered = await workspaces.ensureWorkspaceForCwd(repo);

@@ -100,8 +100,6 @@ import {
 	MEMORY_INTEGRATION_TITLE_PREFIX,
 } from './hub/memory-integration.ts';
 import { runClosing } from './hub/closing.ts';
-import { STARTUP_RECONCILE_LIMIT, startupCardReconcile } from './hub/fork-merge.ts';
-import { TRASH_RETENTION_DAYS } from './agent/cards.ts';
 import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, occupiesSlot, reconcileTasks, recoverInterruptedTasks, taskClaim, taskForSession } from './hub/task-store.ts';
 import { applySessionArchive, archiveBlock } from './chat/archive-guard.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
@@ -135,18 +133,11 @@ import {
 	environmentCard,
 	forkAgent,
 	listAgents,
-	mergeApply,
-	mergeDiff,
-	patchCardMeta,
 	PINNED_TOOLS,
 	previewAgent,
 	promoteSectionToShared,
 	saveAgent,
 	toolRegistry,
-	trashCard,
-	deliverIncomingMemory,
-	scanOrphanCardDirs,
-	drainTrash,
 } from './agents.ts';
 import { BUILTIN_SECTION_NAMES } from './agent/spec.ts';
 import {
@@ -729,29 +720,6 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 					domain: typeof body.domain === 'string' ? body.domain : undefined,
 				});
 				return json(res, 200, card);
-			} catch (error) {
-				return json(res, Number((error as any)?.status) || 400, {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-
-		if (req.method === 'POST' && path === '/api/agents/merge-diff') {
-			const body = await readBody(req);
-			try {
-				return json(res, 200, await mergeDiff(String(body.id ?? '')));
-			} catch (error) {
-				return json(res, Number((error as any)?.status) || 400, {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-
-		if (req.method === 'POST' && path === '/api/agents/merge') {
-			const body = await readBody(req);
-			try {
-				const fields = Array.isArray(body.fields) ? body.fields.map(String) : undefined;
-				return json(res, 200, await mergeApply(String(body.id ?? ''), fields));
 			} catch (error) {
 				return json(res, Number((error as any)?.status) || 400, {
 					error: error instanceof Error ? error.message : String(error),
@@ -1943,12 +1911,6 @@ initHub({
 			description: input.description,
 			prompt: input.prompt,
 		}),
-	// 临时卡生命周期（fork / 合并）：只改 fork / 合并元数据，不碰正文 —— 见 `hub/fork-merge.ts`。
-	patchCardMeta: (id, patch) => patchCardMeta(id, patch),
-	// finalize 的三块拼图：配置差异（只有确证零差异才删）、回收站、`MEMORY.md` 送父卡 incoming/。
-	configChanges: async (id) => (await mergeDiff(id)).changes.map((change) => change.field),
-	trashCard: (id) => trashCard(id),
-	deliverIncomingMemory: (id) => deliverIncomingMemory(id),
 	countAgents: async () => (await listAgents()).filter((card) => card.kind !== 'environment').length,
 	workspaceInfo: (id) => {
 		const workspace = id ? getWorkspace(id) : defaultWorkspace();
@@ -2086,27 +2048,6 @@ for (const taskId of reconciled.closing) {
 }
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务接不回来，记为会话丢失（欠 system 的 resume）\n`);
-}
-// 启动对账（第四步，卡层）：孤儿目录只报告不删、回收站超期的真删、每张临时卡跑一次对账（上限 20）。
-// 它兜的是「合并失败只写 stderr、不存在下一次收尾」那条泄漏（设计稿 §2.1 ③）。
-const cards = await startupCardReconcile();
-if (cards.orphans.length) {
-	process.stdout.write(
-		`[hub] 孤儿卡目录（有 memory 没 CARD.md）：${cards.orphans.length} 个 —— 不自动删：${cards.orphans.join('、')}\n`,
-	);
-}
-if (cards.drained.length) {
-	process.stdout.write(`[hub] 回收站清理：真删 ${cards.drained.length} 个（超过 ${TRASH_RETENTION_DAYS} 天）\n`);
-}
-if (cards.drainedIncoming.length) {
-	process.stdout.write(
-		`[hub] incoming/done 清理：真删 ${cards.drainedIncoming.length} 个（超过 ${TRASH_RETENTION_DAYS} 天）：${cards.drainedIncoming.join('、')}\n`,
-	);
-}
-if (cards.reconciled.length || cards.deferred) {
-	process.stdout.write(
-		`[hub] 临时卡对账：${cards.reconciled.length} 张${cards.deferred ? `，还有 ${cards.deferred} 张下次启动再说（上限 ${STARTUP_RECONCILE_LIMIT}）` : ''}\n`,
-	);
 }
 // 启动后台刷新工具发现：不阻塞 listen；失败会退回磁盘缓存 / 静态段。
 // 这样"能不能看见扩展工具"不再取决于有没有人打开过 Agent 页。

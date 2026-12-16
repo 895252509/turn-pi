@@ -252,7 +252,6 @@ interface HubAgent {
 	kind: string;
 	domain: string;
 	description: string;
-	maxActive: number;
 	tools: number;
 	spawnable: boolean;
 	active: number;

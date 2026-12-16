@@ -7,7 +7,6 @@
 import { hubError } from './util.ts';
 import { initInbox } from './inbox.ts';
 import type { Task } from './task-store.ts';
-import type { CardMetaPatch } from '../agent/types.ts';
 
 /* ------------------------------ 运行时（S2） ------------------------------ */
 
@@ -46,22 +45,9 @@ export interface HubCard {
 	id: string;
 	kind: string;
 	domain?: string;
-	maxActive: number;
+	/** 卡启停只看 status（`active` / `inactive`）；假 deps 缺省按 active。 */
+	status?: string;
 	tools: string[];
-	/**
-	 * fork / 合并元数据（临时卡生命周期，见 `docs/plan_hub-card-fork-merge.md`）。
-	 * 可选：离线检查的假 deps 只给前五个字段也能跑——缺 = 老卡（不是临时卡、没退役）。
-	 */
-	forkOf?: string | null;
-	ephemeral?: boolean;
-	forkTaskId?: string | null;
-	mergedInto?: string | null;
-	mergedAt?: string | null;
-	mergedFrom?: string | null;
-	mergedPartial?: boolean;
-	retired?: boolean;
-	/** 待合回的字段名（finalize 的「有差异」分支）。 */
-	pendingConfigMerge?: string[] | null;
 }
 
 export interface HubDeps {
@@ -70,8 +56,8 @@ export interface HubDeps {
 	readCard(id: string): Promise<HubCard | undefined>;
 	listCards(): Promise<HubCard[]>;
 	/**
-	 * `from` 是**任意已有卡 id**（默认 base）：非 base 的 fork 出临时卡（`forkOf` / `ephemeral`），
-	 * base 的 fork 出新岗位（永不合并回 base）。
+	 * `from` 是任意已有卡 id（默认 base）：一次性复制父卡配置并快照父卡 `MEMORY.md`，
+	 * 生成普通新卡（没有临时卡生命周期 / 合并 / 退役）。
 	 */
 	forkCard(input: {
 		from: string;
@@ -80,11 +66,6 @@ export interface HubDeps {
 		description: string;
 		prompt: string;
 	}): Promise<HubCard>;
-	/**
-	 * 写卡的 fork / 合并元数据（只碰 frontmatter 这几项，不碰正文）：由 `index.ts` 落到 `patchCardMeta`。
-	 * 可选：假 deps 不给时合并路径只跳过（旧用例里没有临时卡，不该为此改 40 个脚本）。
-	 */
-	patchCardMeta?(id: string, patch: CardMetaPatch): Promise<HubCard | undefined>;
 	countAgents(): Promise<number>;
 	/** 不给 id = 默认工作区。 */
 	workspaceInfo(id?: string): { id: string; kind: string; readonly: boolean; root?: string } | undefined;
@@ -103,25 +84,6 @@ export interface HubDeps {
 	attachTaskSession?(task: Task, chat: HubChat): void;
 	/** 收尾归档：写会话侧的 UI 元数据（hub 不认识 catalog）。 */
 	archiveSession?(sessionId: string): Promise<unknown>;
-	/**
-	 * 子卡相对父卡的**配置**差异字段名（空数组 = 无差异）。注入 `mergeDiff().changes.map(c => c.field)`。
-	 * 没注入 / 抛错 = 「算不出来」→ finalize **一律保留**（只有确证零差异才删）。
-	 */
-	configChanges?(id: string): Promise<string[]>;
-	/**
-	 * 把整张卡目录移进回收站（`runtime/agents/.trash/<id>-<ts>`）。守卫四条在实现里（`agent/cards.ts`）。
-	 * 没注入 → finalize 退回「只标 `retired`、不删」（旧用例里没有临时卡，不该为此改 40 个脚本）。
-	 */
-	trashCard?(id: string): Promise<{ ok: boolean; reason?: string; trashed?: string }>;
-	/**
-	 * 把子卡的 `MEMORY.md` + journal 副本 + `meta.json` 送进父卡 `incoming/<id>/`。
-	 * 删卡的前置条件（D6）：送不到就不删。
-	 *
-	 * **差分过滤**：子卡的 `MEMORY.md` 与卡上 `memoryDocHash` 逐字节相同时返回
-	 * `{ delivered: true, reason: 'unchanged' }` 且**什么都不写**（设计稿 §3.2）。调用方照常往下走：
-	 * 它不是失败，而是「本就不必归档」——`trashCard` 守卫 3 对这个态开了口子。
-	 */
-	deliverIncomingMemory?(id: string): Promise<{ delivered: boolean; reason?: string }>;
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision' | 'hub_plan', payload: unknown): void;
 }
 

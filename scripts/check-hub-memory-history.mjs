@@ -120,7 +120,6 @@ function writeCard(id, { kind = 'domain', domain = 'docs', body = '夹具卡正�
 			'forkOffset: 0',
 			'expiresAt: null',
 			'external: false',
-			'maxActive: 1',
 			'status: active',
 			'---',
 			'',

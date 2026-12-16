@@ -55,8 +55,7 @@ import { taskPrompt } from './prompts.ts';
 import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
 import { randomBytes } from 'node:crypto';
-import { CANCELLED_DID, SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
-import { recordUnreportedAndMove } from './fork-merge.ts';
+import { CANCELLED_DID, SECRET_RE, appendMemoryEntry, appendUnreportedMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
 // 计量统一入口（K20）：`hub_status` / 越界报文 / 交卷快照都从这里取数，不再各自读 `task.usage`。
 import { renderUsage, usageBreakdownOf, usageSnapshot } from './usage.ts';
 import type { UsageSnapshot, UsageStatsLike } from './usage.ts';
@@ -77,22 +76,15 @@ export interface SpawnFacts {
 
 export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children'; message: string };
 
-/**
- * 退役卡的派活报文：说清「它把活儿干完了、记忆在哪儿、下一单去哪儿」，不给「重试一下」的错路。
- * `mergedInto` 是父卡 id；老数据只有 `forkOf` 时退一步用它（同一个父卡）。
- *
- * 「记忆已经搬回父卡」这句现在由 `finalizeForkCard` 兜底：`retired` 只由它写，而它一定跑在
- * 搬家之后（`reconcileForkCards` 的偏序），所以看到 `retired` 就可以这么说。
- */
-export function retiredMessage(card: HubCard): string {
-	const parent = card.mergedInto ?? card.forkOf ?? null;
-	return (
-		`岗位 ${card.id} 已退役（retired）：它是临时卡，` +
-		(parent ? `记忆已经合并回父卡 ${parent}` : '记忆已经合并回父卡') +
-		'，不能再派活。' +
-		(parent ? `要继续这个方向就去 hub_spawn agent:'${parent}'；` : '用 hub_status roster:true 找它的父卡；') +
-		'要并行请从父卡重新 fork 一张临时卡（不要复用退役卡）'
-	);
+/** 收尾没交卷时给卡自己的经验账本补一条占位条目；失败只写 stderr，不阻断取消/收尾。 */
+async function recordUnreportedEntry(task: Task, did: string): Promise<void> {
+	try {
+		await appendUnreportedMemoryEntry(task, did);
+	} catch (error) {
+		process.stderr.write(
+			`[hub] 任务 ${task.id} 的收尾条目没写进 ${task.agent} 的 journal：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+	}
 }
 
 /** 派活前的上限检查；返回原因而不是布尔，UI/工具可以直接回给模型。 */
@@ -675,23 +667,18 @@ export async function spawnTask(
 	input: SpawnInput,
 	caller: SpawnCaller,
 ): Promise<SpawnResult> {
-	const { readCard, listCards, forkCard, countAgents, patchCardMeta, workspaceInfo, isWriteTool, emit } = deps();
+	const { readCard, forkCard, countAgents, workspaceInfo, isWriteTool, emit } = deps();
 
 	let card: HubCard | undefined;
 	if (input.fork) {
 		if (input.agent) throw hubError('E_ARGS', 'agent 和 fork 只能二选一');
-		// `description` 是 fork 的必填项：它是「为什么 fork、只做哪一件事」——没有它，临时卡
-		// 会变成 roster 里一堆没人认识的岗位（fork 太便宜就会长草）。
+		// `description` 是 fork 的必填项：一句话说清「为什么 fork、只做哪一件事」。
 		const description = String(input.fork.description ?? '').trim();
 		if (!description) {
-			throw hubError(
-				'E_FORK',
-				'fork 必须写 description：一句话说清「为什么 fork、只做哪一件事」（临时卡合并回父卡后，它就是这张卡的全部来历）',
-			);
+			throw hubError('E_FORK', 'fork 必须写 description：一句话说清「为什么 fork、只做哪一件事」');
 		}
 		const from = String(input.fork.from ?? 'base').trim() || 'base';
-		// `from` 从「只能是 base」放宽成任意已有卡：非 base 的 fork 出临时卡（`ephemeral`），
-		// base 的 fork 出新岗位（`agent-cards.ts` 的口径：`base → domain` 永不合并回 base）。
+		// `from` 可以是任意已有卡：一次性复制父卡配置并快照父卡 MEMORY.md，生成普通新卡。
 		const parent = await readCard(from);
 		// base 是内置原型：离线夹具里不落盘也要能 fork（旧行为不收紧）。
 		if (!parent && from !== 'base') {
@@ -700,18 +687,8 @@ export async function spawnTask(
 				`未知岗位：${from}；先 hub_status roster:true 看现有卡（按 domain / description 选），或从 base fork（fork:{from:'base', …}）`,
 			);
 		}
-		if (parent?.retired) throw hubError('E_AGENT_RETIRED', retiredMessage(parent));
-		// fork 深度限 1：父卡本身是临时卡（fork 出来的）就不能再 fork——临时工只做一件事，
-		// 要更深的分化就改父卡或从 base 新建岗位（不会靠一层层 fork 长出一棵没人能管的树）。
-		if (parent && (parent.ephemeral === true || parent.forkOf)) {
-			throw hubError(
-				'E_AGENT_FORK_DEPTH',
-				`fork 深度限 1：${from} 本身就是 fork 出来的临时卡（forkOf=${parent.forkOf ?? '—'}），不能再 fork；` +
-					'要做另一件事就把它合并回去（最后一个任务收尾会自动合），再从父卡 fork 一张新的',
-			);
-		}
 		if ((await countAgents()) >= HUB_LIMITS.maxAgents) {
-			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先合并或退役再 fork`);
+			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先清理不用的岗位再 fork`);
 		}
 		card = await forkCard({
 			from,
@@ -731,24 +708,17 @@ export async function spawnTask(
 					'没有合适的再从 base fork（hub_spawn fork:{from:\'base\', …}）',
 			);
 		}
-		// 退役的临时卡不能再派活：它已经把记忆合并回父卡，接着派只会把新的经验写进一张
-		// 不会再被合并的卡里。报文指向父卡，不让人去「重启这张卡」。
-		if (card.retired === true) throw hubError('E_AGENT_RETIRED', retiredMessage(card));
 	}
 
 	if (card.kind !== 'domain' && card.kind !== 'variant') {
 		throw hubError('E_CARD', `${card.id} 是 ${card.kind}，不接任务（只有 domain / variant 能开班）`);
 	}
-	if (!(card.maxActive > 0)) {
-		// 阶段归属（P1 复审）：删 CARD 的 `maxActive` 字段与这条「maxActive=0 不可激活」旁路
-		// 归 **P4（§D.1 卡片字段增删）**——卡启停只看 status（active/inactive）。P1 不碰卡层，
-		// 这里只保留对卡字段 `card.maxActive` 的读取（`SpawnFacts` 上曾有的死字段
-		// agentMaxActive 已删：checkSpawnLimits 从来不读它）。
-		// 这是卡的配置，不是调用方参数：说清改哪里、或者换卡（清单 #15）。
+	// 卡启停只看 status（active / inactive）：inactive 的卡不能开班。
+	if (card.status === 'inactive') {
 		throw hubError(
 			'E_CARD',
-			`${card.id} 的 maxActive=0，不能开班：它的卡配置写着不可激活（runtime/agents/${card.id}/CARD.md 的 maxActive）；` +
-				'要开班得把那张卡的 maxActive 改成 >0（或让主脑改），或者 hub_status roster:true 换一张能开班的卡',
+			`${card.id} 已停用（status=inactive），不能开班：把 runtime/agents/${card.id}/CARD.md 的 status 改回 active（或让主脑改），` +
+				'或者 hub_status roster:true 换一张能开班的卡',
 		);
 	}
 
@@ -895,16 +865,6 @@ export async function spawnTask(
 				blockedBy: waitFor,
 			},
 		});
-
-		// 临时卡落 `forkTaskId`：这个 id 建卡时还不知道（任务还没建），建完才能回写。
-		// 写失败只记 stderr：卡上少了这个指针只是「查不到是哪一单 fork 的」，不该把派活卡死。
-		if (card.ephemeral === true && patchCardMeta) {
-			await patchCardMeta(card.id, { forkTaskId: task.id }).catch((error) => {
-				process.stderr.write(
-					`[hub] 临时卡 ${card.id} 写 forkTaskId 失败：${error instanceof Error ? error.message : String(error)}\n`,
-				);
-			});
-		}
 
 		if (waitFor) {
 			await patchTask(task.id, {
@@ -1232,9 +1192,9 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
 	chat?.setHubLocked?.(false);
-	// 取消也是「收尾」：卡自己的 journal 先补一条（D10：没交卷也要有），再把整卡搬去父卡。
-	// 兄弟任务各自走 `cascade.ts` 的同一条路；重复调用的幂等靠 `(taskId, outcome)`，不靠卡上的锚点。
-	await recordUnreportedAndMove(cancelled, CANCELLED_DID);
+	// 取消也是「收尾」：卡自己的 journal 先补一条（D10：没交卷也要有）。
+	// 兄弟任务各自走 `cascade.ts` 的同一条路；重复调用的幂等靠 `(taskId, outcome)`。
+	await recordUnreportedEntry(cancelled, CANCELLED_DID);
 	const cascade = await cascadeCancel(cancelled, 'hub_cancel', {
 		stopSession: async (sessionId, abort) => {
 			const target = registry.find(sessionId);

@@ -4,7 +4,7 @@
  *
  *   node scripts/check-hub-gate-messages.mjs
  *
- * 为什么：四个闸门（步骤已终态 / 计划已关闭 / 未知岗位 / `maxActive=0`）以前只说「不行」，
+ * 为什么：四个闸门（步骤已终态 / 计划已关闭 / 未知岗位 / `status=inactive`）以前只说「不行」，
  * 模型收到这类报文只能猜——实跑里就是白跑一轮。做得好的样本在同一个文件里：
  * `server/hub/spawn.ts:268`（终态计划 → 新开计划 + supersedes）与 `:98` 的 `agentBusyMessage`
  * （fork / queue / hub_status roster:true 三条出路）。这里逐条断言报文里**真的写了出路**，
@@ -14,7 +14,7 @@
  *  ① 步骤已终态（done）→ 报文说清「要接着干怎么办」（addStep 新步 / read 看其它步）；
  *  ② 计划已关闭（`setStepAcceptance`）→ 报文给「新开计划 + supersedes」这条路；
  *  ③ 未知岗位 → 先 `hub_status roster:true`（真实注册的工具名）；
- *  ④ `maxActive=0` → 说清这是卡的配置（CARD.md）、该找谁改；
+ *  ④ `status=inactive` → 说清这是卡的配置（CARD.md）、该找谁改；
  *  ⑤ 四条报文里出现的 `hub_*` 都是 `hub-tools.ts` 里真实注册的工具名（不许编一个不存在的动作）；
  *  ⑥ 反向：闸门本身没被拆掉（四条都仍然抛原来的错误码）。
  *
@@ -44,9 +44,9 @@ const { createHubTools } = await import(join(root, 'server/hub-tools.ts'));
 /* ------------------------------ 夹具 ------------------------------ */
 
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash'] },
-	// maxActive=0 = 不可激活：卡自己的配置，跟调用方参数无关。
-	'agent-off': { id: 'agent-off', kind: 'domain', domain: 'docs', maxActive: 0, tools: ['read'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', status: 'active', tools: ['read', 'bash'] },
+	// status=inactive = 停用：卡自己的配置，跟调用方参数无关。
+	'agent-off': { id: 'agent-off', kind: 'domain', domain: 'docs', status: 'inactive', tools: ['read'] },
 };
 const registry = {
 	async start() {
@@ -180,14 +180,14 @@ await ok('③ 未知岗位 → 先 hub_status roster:true 看有哪些卡', asyn
 	assert.match(error.message, /hub_status roster:true/, `要给出「先看有哪些卡」这个动作：${error.message}`);
 });
 
-/* ------------------------------ ④ maxActive=0 ------------------------------ */
+/* ------------------------------ ④ status=inactive ------------------------------ */
 
-await ok('④ maxActive=0 → 说清这是卡的配置（CARD.md）、该找谁改', async () => {
+await ok('④ status=inactive → 说清这是卡的配置（CARD.md）、该找谁改', async () => {
 	const error = await rejection(
-		() => hubSpawn.spawnTask({ direct: true }, { goal: '派给不可激活的卡', agent: 'agent-off' }, caller),
+		() => hubSpawn.spawnTask({ direct: true }, { goal: '派给已停用的卡', agent: 'agent-off' }, caller),
 		'E_CARD',
 	);
-	assert.match(error.message, /maxActive=0/, error.message);
+	assert.match(error.message, /status=inactive/, error.message);
 	assert.match(error.message, /CARD\.md/, `要指出配置在哪：${error.message}`);
 	assert.match(error.message, /hub_status roster:true/, `或者换一张卡：${error.message}`);
 });

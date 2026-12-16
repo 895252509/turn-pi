@@ -22,8 +22,7 @@ import { isAbsolute, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
-import { appendMemoryEntry, UNREPORTED_DID } from './memory.ts';
-import { reconcileForkCards, recordUnreportedAndMove } from './fork-merge.ts';
+import { appendMemoryEntry, appendUnreportedMemoryEntry, UNREPORTED_DID } from './memory.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, awaitsAcceptance, getTask, inClosing, patchTask, transition } from './task-store.ts';
@@ -33,6 +32,17 @@ import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
 const execFileAsync = promisify(execFile);
+
+/** 收尾失败/无法委托时给卡自己的经验账本补占位条目；失败只写 stderr，不阻断收尾。 */
+async function recordUnreportedEntry(task: Task, did: string): Promise<void> {
+	try {
+		await appendUnreportedMemoryEntry(task, did);
+	} catch (error) {
+		process.stderr.write(
+			`[hub] 任务 ${task.id} 的收尾条目没写进 ${task.agent} 的 journal：${error instanceof Error ? error.message : String(error)}\n`,
+		);
+	}
+}
 
 export type StepOutcome =
 	| { kind: 'done'; data?: Record<string, unknown> }
@@ -623,8 +633,8 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			}
 			const failed = await transition(task.id, 'failed', { error: clip(outcome.error, 500) });
 			emitTask(failed, 'failed');
-			// 这一步失败 = 这一单没交卷就结束了：卡 journal 先留一条，再搬去父卡（D10）。
-			await recordUnreportedAndMove(failed, `（收尾没走完就失败了：步骤 ${step.name} —— ${clip(outcome.error, 200)}）`);
+			// 这一步失败 = 这一单没交卷就结束了：卡 journal 先留一条（D10）。
+			await recordUnreportedEntry(failed, `（收尾没走完就失败了：步骤 ${step.name} —— ${clip(outcome.error, 200)}）`);
 			return failed;
 		}
 
@@ -672,7 +682,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		if (!(options.delegate ?? delegateProvider)) {
 			const failed = await transition(task.id, 'failed', { error: '收尾需要执行者，但没有可用的委托入口' });
 			emitTask(failed, 'failed');
-			await recordUnreportedAndMove(failed, '（收尾需要执行者，但没有可用的委托入口：这一单停在收尾这一步）');
+			await recordUnreportedEntry(failed, '（收尾需要执行者，但没有可用的委托入口：这一单停在收尾这一步）');
 			return failed;
 		}
 		const delegate = options.delegate ?? delegateProvider;
@@ -687,8 +697,5 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 
 	const done = await transition(task.id, 'done', {}, undefined, history);
 	emitTask(done, 'done');
-	// 任务已经是终态了，才对这张卡做对账：先搬记忆，再（没有活任务时）finalize。
-	// 搬家可重放、不 gate；删除的前置条件是「记忆已搬完」，所以只能晚于搬家（D6）。
-	await reconcileForkCards(task.agent);
 	return done;
 }

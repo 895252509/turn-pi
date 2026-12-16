@@ -92,7 +92,7 @@ hubContracts.initHub({
 		},
 	},
 	wire() {},
-	readCard: async (id) => ({ id, kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] }),
+	readCard: async (id) => ({ id, kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] }),
 	listCards: async () => [],
 	forkCard: async () => undefined,
 	countAgents: async () => 0,

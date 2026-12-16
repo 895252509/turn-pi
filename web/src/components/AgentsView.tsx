@@ -8,7 +8,6 @@ import {
 	FileText,
 	GitFork,
 	Layers,
-	Merge,
 	Plus,
 	RefreshCw,
 	Save,
@@ -29,7 +28,6 @@ import { api } from '@/lib/api';
 import { useStore } from '@/lib/store';
 import type {
 	AgentMemory,
-	AgentMergeChange,
 	AgentPreview,
 	AgentSharedSection,
 	AgentSkillRef,
@@ -64,7 +62,6 @@ interface Draft {
 	thinking: string;
 	prompt: string;
 	parent: string | null;
-	maxActive: number;
 	external: boolean;
 	status: string;
 	writable: boolean;
@@ -105,7 +102,6 @@ function toDraft(card: AgentSummary): Draft {
 		thinking: card.thinking || 'high',
 		prompt: card.prompt ?? '',
 		parent: card.parent ?? null,
-		maxActive: card.maxActive ?? 1,
 		external: Boolean(card.external),
 		status: card.status || 'active',
 		writable: card.writable !== false,
@@ -116,7 +112,7 @@ function toDraft(card: AgentSummary): Draft {
 const KIND_LABELS: Record<Draft['kind'], string> = {
 	base: '原型',
 	domain: '岗位',
-	variant: '临时工',
+	variant: '变体',
 	orchestrator: '主脑',
 	environment: '环境',
 };
@@ -184,8 +180,6 @@ export function AgentsView() {
 	const [saving, setSaving] = useState(false);
 	const [loading, setLoading] = useState(true);
 	const [forkName, setForkName] = useState('');
-	const [merge, setMerge] = useState<{ changes: AgentMergeChange[]; blocked?: string } | null>(null);
-	const [mergePicked, setMergePicked] = useState<string[]>([]);
 	const [error, setError] = useState<string | null>(null);
 	/** 移动端一次只显示一块：模板 / 编辑 / 预览（桌面端忽略） */
 	const [pane, setPane] = useState<'list' | 'edit' | 'preview'>('list');
@@ -585,29 +579,6 @@ export function AgentsView() {
 		}
 	}
 
-	async function openMerge() {
-		if (!draft) return;
-		try {
-			const diff = await api<{ changes: AgentMergeChange[]; blocked?: string }>('/api/agents/merge-diff', { id: draft.id });
-			setMerge(diff);
-			setMergePicked(diff.changes.map((change) => change.field));
-		} catch (err) {
-			showToast(`读取差异失败：${err instanceof Error ? err.message : String(err)}`);
-		}
-	}
-
-	async function applyMerge() {
-		if (!draft) return;
-		try {
-			await api('/api/agents/merge', { id: draft.id, fields: mergePicked });
-			setMerge(null);
-			showToast('已合并回父模板');
-			await load(draft.parent ?? draft.id);
-		} catch (err) {
-			showToast(`合并失败：${err instanceof Error ? err.message : String(err)}`);
-		}
-	}
-
 	function useInNewChat() {
 		if (!draft) return;
 		if (draft.kind === 'base') {
@@ -674,7 +645,6 @@ export function AgentsView() {
 									setSelected(card.id);
 									setDraft(toDraft(card));
 									setSaved(toDraft(card));
-									setMerge(null);
 									// 手机上点模板 = 要看它，直接进编辑，不用再点一次 tab
 									if (isMobile) setPane('edit');
 								}}
@@ -725,7 +695,7 @@ export function AgentsView() {
 						</button>
 					</div>
 					<p className="agents-hint">
-						base → 岗位（永不并回）；岗位 → 临时工（可并回父模板）
+						base → 岗位；岗位 → 变体（一次性复制配置并快照父卡 MEMORY.md）
 					</p>
 				</div>
 			</aside>
@@ -750,10 +720,6 @@ export function AgentsView() {
 								</p>
 							</div>
 							<div className="agents-head-actions">
-								<button type="button" className="ghost" onClick={openMerge} disabled={!draft.parent || draft.kind === 'environment'}>
-									<Merge aria-hidden="true" />
-									合并回
-								</button>
 								<button type="button" className="primary" onClick={save} disabled={!draft.writable || saving}>
 									<Save aria-hidden="true" />
 									{saving ? '保存中…' : '保存'}
@@ -772,7 +738,7 @@ export function AgentsView() {
 						) : null}
 						{draft.kind === 'environment' ? (
 							<p className="agents-note">
-								环境工具集：没选模板的会话都按这份卡装载。不可 fork、不可合并；保存后新会话生效。
+								环境工具集：没选模板的会话都按这份卡装载。不可 fork；保存后新会话生效。
 							</p>
 						) : null}
 
@@ -1183,45 +1149,6 @@ export function AgentsView() {
 							</p>
 						</div>
 
-						{merge ? (
-							<div className="agents-merge">
-								<h3>合并回 {draft.parent}</h3>
-								{merge.blocked ? <p className="agents-warn">{merge.blocked}</p> : null}
-								{merge.changes.map((change) => (
-									<label key={change.field} className="agents-merge-row">
-										<input
-											type="checkbox"
-											checked={mergePicked.includes(change.field)}
-											onChange={() =>
-												setMergePicked((current) =>
-													current.includes(change.field)
-														? current.filter((field) => field !== change.field)
-														: [...current, change.field],
-												)
-											}
-										/>
-										<span>
-											<strong>{change.label}</strong>
-											<small className="agents-diff-from">{change.from}</small>
-											<small className="agents-diff-to">{change.to}</small>
-										</span>
-									</label>
-								))}
-								<div className="agents-merge-actions">
-									<button type="button" className="ghost" onClick={() => setMerge(null)}>
-										取消
-									</button>
-									<button
-										type="button"
-										className="primary"
-										disabled={Boolean(merge.blocked) || !mergePicked.length}
-										onClick={applyMerge}
-									>
-										合并选中项
-									</button>
-								</div>
-							</div>
-						) : null}
 					</>
 				)}
 			</section>

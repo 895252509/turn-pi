@@ -54,7 +54,7 @@ const { createHubTools } = await import(join(root, 'server/hub-tools.ts'));
 
 // spawn 的绑定校验要一个（假的）中枢：不建模型、不碰真 git / worktree。
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] },
 };
 hubContracts.initHub({
 	registry: {

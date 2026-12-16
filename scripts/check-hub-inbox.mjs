@@ -158,7 +158,7 @@ function initSayHub() {
 		wire() {},
 		readCard: async () => undefined,
 		listCards: async () => [],
-		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', tools: [] }),
 		countAgents: async () => 1,
 		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
 		isGitWorkspace: async () => true,

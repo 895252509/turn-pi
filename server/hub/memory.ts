@@ -364,9 +364,7 @@ function memoryLine(entry: MemoryEntry): string {
 /**
  * 注入给模型看的记忆摘要。只给**自己的**岗位。
  *
- * 别的岗位拿不到它 —— 但也不是「通过 roster 看摘要」（roster 压根不读记忆）：
- * 临时卡的经验是在收尾时**机械搬进父卡 journal** 的（`hub/fork-merge.ts` 的 `moveCardMemory`），
- * 父卡下次开会话时它已经在自己的摘要里了。
+ * 别的岗位拿不到它 —— 但也不是「通过 roster 看摘要」（roster 压根不读记忆）。
  * 上限按字符近似 token（4 字符 ≈ 1 token），保新弃旧。
  */
 export async function readMemoryDigest(

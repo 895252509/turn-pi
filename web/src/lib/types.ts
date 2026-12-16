@@ -883,7 +883,6 @@ export interface AgentSummary {
 	thinking: string;
 	status: string;
 	parent: string | null;
-	maxActive: number;
 	external: boolean;
 	prompt: string;
 	path: string;
@@ -1007,13 +1006,6 @@ export interface AgentSkillRef {
 	state: string;
 	version: string;
 	main: string;
-}
-
-export interface AgentMergeChange {
-	field: 'tools' | 'skills' | 'sections' | 'sectionTexts' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain' | 'mcp';
-	label: string;
-	from: string;
-	to: string;
 }
 
 export interface SendResponse {

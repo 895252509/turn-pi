@@ -50,7 +50,7 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
 	'hub_spawn 必须带 planId + stepId：不带 planId 报 E_PLAN_REQUIRED（报文列最近 3 个 active 计划），带了 planId 缺 stepId 报 E_PLAN_STEP_REQUIRED（列该计划所有未终态步骤）。运行期不再自动建计划、也不默认绑第一个步骤——缺什么就按报文补齐，别猜。',
 	'hub_spawn 不再有「单卡恒 1」闸门：同一张卡可以并行多个班次；只有工作区写锁忙时自动排队（共享写任务 FIFO），不报错。并发额度由全局 maxLive 管。',
-	'hub_spawn 的 fork.from 可以是任意已有卡：非 base 的 fork 出**临时卡**（ephemeral，fork 深度限 1，最后一个任务收尾——done 或 cancelled 都算——自动把记忆 append 回父卡并 retired）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true，退役卡（retired）不能派活，去它的父卡。',
+	'hub_spawn 的 fork.from 可以是任意已有卡：一次性复制父卡配置并快照父卡 MEMORY.md，生成普通新卡（无临时卡合并/退役生命周期）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true 看现有岗位。',
 ];
 
 const ASK_GUIDELINES = [
@@ -96,7 +96,7 @@ const hubSpawnMeta = {
 	name: 'hub_spawn',
 	label: 'Delegate a task to a worker agent',
 	description:
-		'Spawn a worker agent session for one task. fork creates a temporary card (from base or any existing card): it merges its memory back to the parent card and retires when its last task settles. Returns a taskId and sessionId immediately; the worker runs in the background.',
+		'Spawn a worker agent session for one task. fork creates a normal card (from base or any existing card) by copying the parent config once and snapshotting the parent MEMORY.md. Returns a taskId and sessionId immediately; the worker runs in the background.',
 	promptSnippet: 'spawn a worker agent session for one task',
 	promptGuidelines: SPAWN_GUIDELINES,
 	parameters: Type.Object({
@@ -108,14 +108,14 @@ const hubSpawnMeta = {
 				from: Type.Optional(
 					Type.String({
 						description:
-							"Any existing card id to fork from (default 'base'). Non-base forks create a temporary card: ephemeral, fork depth 1, memory merged back to the parent and retired after its last task settles.",
+							"Any existing card id to fork from (default 'base'). Fork copies the parent config once and snapshots its MEMORY.md into a normal new card.",
 					}),
 				),
 				name: Type.String({ description: 'Slug for the new agent id (agent-<name>).' }),
 				domain: Type.String({ description: 'Short domain label, e.g. ci, docs, frontend.' }),
 				description: Type.String({
 					description:
-						'Required. Why this fork exists and the one thing it does; it becomes the roster line and is carried into the parent card memory when it retires.',
+						'Required. Why this fork exists and the one thing it does; it becomes the roster line for the new card.',
 				}),
 				prompt: Type.String({ description: 'Role instructions appended to the new agent system prompt.' }),
 			}),
@@ -511,15 +511,14 @@ const STATUS_GUIDELINES = [
 	'hub_status 不用轮询：结果到了会进你的收件箱，下一次你运行时自动带上。',
 	'hub_status roster:true 派活前先看：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多（可用 query 过滤 id / domain / description）。',
 	'hub_status roster:true 里的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
-	'hub_status roster:true 里标 `临时（fork of <父卡>）` 的是一次性卡：最后一个任务收尾时记忆自动合并回父卡并 retired，不要拿它当长期岗位。',
-	'hub_status roster:true 里标 `retired · 已合并 → <父卡>` 的卡不能派活（会报 E_AGENT_RETIRED）：它的经验已经在父卡，去父卡派活。',
+	'hub_status roster:true 里不可派活的卡（status=inactive）要先把卡改回 active，或者换一张卡。',
 ];
 
 const hubStatusMeta = {
 	name: 'hub_status',
 	label: 'List task status or the agent roster',
 	description:
-		'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors; roster:true lists agent cards with domain, description, active task count, fork/retired markers and the last thing they learned (query filters id / domain / description).',
+		'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors; roster:true lists agent cards with domain, description, active task count and the last thing they learned (query filters id / domain / description).',
 	promptSnippet: 'list task status or the agent roster',
 	promptGuidelines: STATUS_GUIDELINES,
 	parameters: Type.Object({

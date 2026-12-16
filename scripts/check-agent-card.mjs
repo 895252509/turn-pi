@@ -22,7 +22,7 @@
  * 不是「缺 CARD.md 的模板」，不能报红。反过来，缺 CARD.md 又不像记忆目录的（空目录、只剩
  * `lineage.json` 的半成品、混着别的文件）仍然是坏模板，照旧报红 —— 这条不是放宽判据。
  *
- * `.` 开头的目录一律跳过（当前是 `runtime/agents/.trash/`，见 `cardFiles()` 里的注释）。
+ * `.` 开头的目录一律跳过（见 `cardFiles()` 里的注释）。
  * 只跳过点目录，别的一律不放宽。反向用例见 `scripts/check-agent-card-templates.mjs`。
  */
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -120,12 +120,9 @@ async function cardFiles() {
 		const entries = await readdir(agentsDir, { withFileTypes: true });
 		for (const entry of entries) {
 			if (!entry.isDirectory()) continue;
-			// `.` 开头的目录不是卡模板，直接跳过。当前唯一的是 `runtime/agents/.trash/`：
-			// `server/agent/cards.ts` 的 `TRASH_DIR`（`trashCard()` / `drainTrash()` 往里搬待回收的卡）。
-			// 为什么不能按模板校验：卡目录以 `CARD.md` 为存在标志，但回收站里的东西可能是「删一半」的
-			// （CARD.md 已经搬走、只剩 lineage.json / memory/），拿模板判据去量它必然报「缺 CARD.md」。
-			// 那是清理动作把门禁弄红，不是卡坏了 —— 于是清理单一动回收站，gate 就红。
-			// 同口径的先例：`cards.ts` 的 `scanOrphanCardDirs()` 也只报告非点目录。
+			// `.` 开头的目录不是卡模板，直接跳过（如 `.hidden/`）：
+			// 为什么不能按模板校验：点目录（如缓存 / 遗留回收目录）不是卡模板，里面可能只剩
+			// lineage.json / memory/ 而没有 CARD.md，拿模板判据去量它会报假红。
 			// 只跳点目录：普通目录缺 CARD.md 仍旧是坏模板（反向用例 ⑨）。
 			if (entry.name.startsWith('.')) continue;
 			const dir = join(agentsDir, entry.name);

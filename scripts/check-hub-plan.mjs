@@ -73,9 +73,9 @@ async function rejectionCode(fn, code) {
 
 const state = { git: true, kind: 'git' };
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] },
-	'agent-merge': { id: 'agent-merge', kind: 'domain', domain: 'git', maxActive: 2, tools: ['read', 'bash'] },
-	'agent-read': { id: 'agent-read', kind: 'domain', domain: 'docs', maxActive: 2, tools: ['read'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] },
+	'agent-merge': { id: 'agent-merge', kind: 'domain', domain: 'git', tools: ['read', 'bash'] },
+	'agent-read': { id: 'agent-read', kind: 'domain', domain: 'docs', tools: ['read'] },
 };
 const chats = [];
 const registry = {
@@ -110,7 +110,7 @@ hubContracts.initHub({
 	wire() {},
 	readCard: async (id) => cards[id],
 	listCards: async () => Object.values(cards),
-	forkCard: async () => ({ id: 'agent-fork', kind: 'domain', maxActive: 1, tools: ['read'] }),
+	forkCard: async () => ({ id: 'agent-fork', kind: 'domain', tools: ['read'] }),
 	countAgents: async () => 2,
 	workspaceInfo: (id) => ({ id: id ?? 'ws', kind: state.kind, readonly: false, root: '/tmp/ws' }),
 	isGitWorkspace: async () => state.git,
