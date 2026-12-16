@@ -218,6 +218,11 @@ ok('固定出口即使没写也会加回', PINNED_TOOL_NAMES.every((name) => unk
 
 const withTask = applyToolFacts(resolveToolSelection({ tools: ['read'], registry: specs }), { codemode: 'auto', taskId: 't-1' }, specs);
 ok('有 taskId 时注入 hub_report', withTask.tools.includes('hub_report'), withTask.tools.join(','));
+ok('有 taskId 时注入 hub_accept（验收权限由 can() 判自己派生的子任务）', withTask.tools.includes('hub_accept'), withTask.tools.join(','));
+const withTaskCaps = resolveCapabilities(resolveToolSelection({ tools: ['read'], registry: specs }), { readonly: false, codemode: 'auto', mcpEnabled: true, taskId: 't-1' }, specs);
+ok('能力解析同一口径：有 taskId 也授予 hub_accept', withTaskCaps.tools.includes('hub_accept'), withTaskCaps.tools.join(','));
+const noTaskCaps = resolveCapabilities(resolveToolSelection({ tools: ['read', 'hub_accept'], registry: specs }), { readonly: false, codemode: 'auto', mcpEnabled: true }, specs);
+ok('没有 taskId 且非主脑时不装 hub_accept（记 no-task）', !noTaskCaps.tools.includes('hub_accept') && noTaskCaps.omitted.some((item) => item.name === 'hub_accept' && item.reason === 'no-task'), JSON.stringify(noTaskCaps));
 const withoutTask = applyToolFacts(resolveToolSelection({ tools: ['read', 'hub_report'], registry: specs }), { codemode: 'auto' }, specs);
 ok('没有 taskId 时不装 hub_report，并记 no-task', !withoutTask.tools.includes('hub_report') && withoutTask.omitted.some((item) => item.name === 'hub_report' && item.reason === 'no-task'), JSON.stringify(withoutTask));
 

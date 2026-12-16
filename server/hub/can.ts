@@ -112,21 +112,26 @@ function ownsPlan(principal: Principal, plan: CanPlan, ownerTask?: CanTask | nul
 		return false;
 	}
 	const createdBy = plan.createdBy ?? null;
+	const creating = plan.id == null;
 	if (createdBy?.taskId) {
-		// 班次建的计划只属于那个任务：别再靠同会话的旧字段兜底。
-		if (!principal.taskId || createdBy.taskId !== principal.taskId) return false;
-		// 新建计划（无 id）或调用方交了归属任务时必须校步骤：只能挂在自己正在执行的 (planId, stepId) 下。
-		if (plan.id == null || ownerTask !== undefined) {
+		if (principal.taskId && createdBy.taskId === principal.taskId) {
+			if (!creating) return true;
+			// 新建计划（无 id）必须校步骤：只能挂在自己正在执行的 (planId, stepId) 下。
 			if (!ownerTask || !ownerTask.planId || !ownerTask.stepId) return false;
 			const parentPlanId = (plan as { parentPlanId?: string | null }).parentPlanId ?? null;
 			const parentStepId = (plan as { parentStepId?: string | null }).parentStepId ?? null;
 			if (parentPlanId !== ownerTask.planId || parentStepId !== ownerTask.stepId) return false;
+			return true;
 		}
-		return true;
+		if (creating) return false;
+		// 已有计划的读 / 改 / 关：同一会话（建计划的会话 / 计划归属会话）仍视为拥有者。
+		if (createdBy?.sessionId && createdBy.sessionId === principal.sessionId) return true;
+		if (plan.parentSessionId && plan.parentSessionId === principal.sessionId) return true;
+		return false;
 	}
 	// 班次（worker）没有任务归属时不能凭「同会话」新建顶层计划：新建只能由 main 做，
 	// 班次走的路径是上面 createdBy.taskId + 自己正在执行的步骤。
-	if (plan.id == null && principal.kind === 'worker') return false;
+	if (creating && principal.kind === 'worker') return false;
 	if (createdBy?.sessionId && createdBy.sessionId === principal.sessionId) return true;
 	if (plan.parentSessionId && plan.parentSessionId === principal.sessionId) return true;
 	return false;

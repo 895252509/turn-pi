@@ -163,6 +163,25 @@
 					"to": "\"a277230f4b217e26086e90fc59c7cb263eb93dd7dde4337a735a5da8dcd19a02\""
 				}
 			]
+		},
+		{
+			"at": "2026-12-16T05:11:09.868Z",
+			"baseCommit": "0b3c956",
+			"reason": "P2c 权限收敛：can() 接管 accept/plan；hub_accept 注入领了任务的班次（worker/task 装配多一个 hub_accept，由 can 判自己派生任务）；hub_plan schema/CARD 指南同步",
+			"changed": [
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"a277230f4b217e26086e90fc59c7cb263eb93dd7dde4337a735a5da8dcd19a02\"",
+					"to": "\"564a714f2d3f63254d749bbd2bdfe6cbefa0d4c2cad59dd17c46d2ae603d01b4\""
+				},
+				{
+					"case": "task",
+					"key": "tools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_accept\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]"
+				}
+			]
 		}
 	],
 	"cases": {
@@ -230,6 +249,7 @@
 				"cred_list",
 				"cred_use",
 				"grep",
+				"hub_accept",
 				"hub_answer",
 				"hub_ask",
 				"hub_forward",
@@ -237,7 +257,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "a277230f4b217e26086e90fc59c7cb263eb93dd7dde4337a735a5da8dcd19a02",
+			"systemSha": "564a714f2d3f63254d749bbd2bdfe6cbefa0d4c2cad59dd17c46d2ae603d01b4",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"hub_memory:unknown",

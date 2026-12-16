@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 回归检查：`can(principal, action, resource)` 权限矩阵（P2c-1 / spec §F）。
+ * 回归检查：`can(principal, action, resource)` 权限矩阵（P2c / spec §F）。
  *
  *   node scripts/check-hub-can.mjs
  *
@@ -145,6 +145,17 @@ await ok('worker：计划归属（ownerTaskId / createdBy / parentSessionId 等�
 		false,
 		'班次没有任务归属不能凭同会话建顶层计划',
 	);
+	// 已有计划（有 id）：createdBy.taskId 的建计划会话 / 归属会话仍能读改关。
+	const existingPlan = {
+		id: 'p-child',
+		parentSessionId: 's-worker',
+		parentPlanId: 'p-parent',
+		parentStepId: 'develop',
+		createdBy: { sessionId: 's-worker', taskId: 't-current', agent: 'agent-x' },
+	};
+	assert.equal(can({ kind: 'worker', sessionId: 's-worker', taskId: null }, 'plan', { plan: existingPlan }), true);
+	assert.equal(can(worker, 'plan', { plan: existingPlan }), true);
+	assert.equal(can({ kind: 'worker', sessionId: 's-other' }, 'plan', { plan: existingPlan }), false);
 });
 
 await ok('worker：决策路由与 ACL（P2b 行为不回退）', () => {
