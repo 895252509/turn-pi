@@ -51,6 +51,8 @@ export interface HubCard {
 	domain?: string;
 	/** 卡启停只看 status（`active` / `inactive`）；假 deps 缺省按 active。 */
 	status?: string;
+	/** 新 fork 卡的交付技能引用（如 `pr-delivery`）；历史卡缺省。 */
+	deliverySkill?: string | null;
 	tools: string[];
 }
 

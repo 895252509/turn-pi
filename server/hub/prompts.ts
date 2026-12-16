@@ -14,6 +14,10 @@ export interface PromptContext {
 	acceptance?: readonly string[];
 	/** 派活当时读到的现场（base / worktree / 上游）；见 handoff.ts。 */
 	handoff?: readonly string[];
+	/** 代码交付任务开工时按需读取的已审核技能正文（不是只列名称）。 */
+	deliverySkill?: { name: string; treeHash: string; content: string };
+	/** 卡引用了交付技能但当前不可自动注入时的可区分提示（未注入正文）。 */
+	deliverySkillNotice?: string;
 }
 
 /** base / worktree 的未提交改动不属于执行者：这条写死在每个 git 步骤里。 */
@@ -45,20 +49,36 @@ export function taskPrompt(task: PromptTask, context: PromptContext = {}): strin
 		for (const item of context.handoff.slice(0, 12)) lines.push(`- ${item}`);
 	}
 
+	if (context.deliverySkill?.content.trim()) {
+		const { name, treeHash, content } = context.deliverySkill;
+		const body = content.trim();
+		// 去重：goal 里若已带同一份正文，不再重复一遍。
+		if (!task.goal.includes(body)) {
+			lines.push(
+				'',
+				`已审核交付技能（${name} @ ${treeHash.slice(0, 12)}）：以下是技能库里通过审核的同一份正文，只在本次任务开工时按需读取；不要改写它，也不要自动执行其中的脚本。`,
+				body,
+			);
+		}
+	}
+	if (context.deliverySkillNotice) {
+		lines.push('', `交付技能提示：${context.deliverySkillNotice}`);
+	}
+
 	if (task.delivery === 'git' && task.stage === 'develop') {
 		lines.push(
-			'这是 git 开发步骤：在独立 worktree 里改代码、跑测试、commit；不要改 base，不要自己提 PR / 合并，PR 由合并步骤的执行者做。hub_report 写清 commit hash 和测试命令。',
+			'这是 git 开发步骤：在独立 worktree 里改代码、跑测试、commit；不要改 base，不要自己 push / 提 PR / 合并，push 与 PR 由授权的合并步骤执行者负责。hub_report 写清 commit hash 和测试命令。',
 			LEAVE_WORKING_TREE_ALONE,
 			'引用 `文件:行号` 时用 `sed -n \'<行>p\'` 复核那一行是不是你要说的内容；行数用 `wc -l` / `awk`，不要用 read 工具回报的「还有 N 行」（它会多算一行）。',
 		);
 	} else if (task.delivery === 'git' && task.stage === 'merge') {
 		lines.push(
-			'这是合并步骤：在 base 共享目录操作。不要 checkout / 切换 base 当前分支；用 git push origin <开发分支> 推送已有分支。',
+			'这是合并步骤（授权合并角色）：在 base 共享目录操作。不要 checkout / 切换 base 当前分支；用 git push origin <开发分支> 推送已有分支、提/更新 PR；严格档须独立复审通过并取得合并授权后再合，审核通过不等于合并授权。',
 			'顺序反过来会很贵：先确认 PR 的 merge_base 就是最新的 base main，再合并；否则 PR 建在旧 main 上，base 就只能 3-way merge 或 rebase。',
 			'同步 base 的方式按现场快照决定：base 落后 origin 就先取；base 有自己的未提交改动就别用会覆盖它们的命令；能不能 `--ff-only` 由实际状态说了算，不是默认就能。拿不准就 hub_report(blocked)。',
 			LEAVE_WORKING_TREE_ALONE,
-			'不要改业务代码，不要新开 worktree。hub_report 写 PR URL、merge commit 和验证结果。',
-			'遇到 PR 冲突 / push 被拒 / base 同步冲突：不要自己解业务冲突，不要动 base 工作区；立即 hub_report(outcome:\'blocked\', did:\'合并冲突：…\', evidence:[PR URL、冲突文件、开发分支])，让主脑回到开发步骤。',
+			'不要改业务代码，不要新开 worktree。hub_report 写 PR URL、复审/授权状态、merge commit（如已合并）和验证结果。',
+			'遇到 PR 冲突 / push 被拒 / base 同步冲突：不要自己解业务冲突，不要动 base 工作区；立即 hub_report(outcome:\'blocked\', did:\'合并冲突：…\', evidence:[PR URL、冲突文件、开发分支])，交直接派发会话协调原开发步骤；技术冲突不要直接问用户。',
 		);
 	} else if (task.delivery === 'git' && task.stage === 'cleanup') {
 		lines.push(

@@ -22,6 +22,13 @@ export interface AgentCard {
 	mcp: string[];
 	/** `id` 或 `id@sha256`；空 = 走域自动授权 */
 	skills: string[];
+	/**
+	 * 新 fork 卡的代码交付技能引用（如 `pr-delivery`）；历史卡为 null / 缺省。
+	 *
+	 * 与 `skills` 分开：不改原技能顺序与组合，只作为「这张卡是新 fork、代码交付任务开工时
+	 * 可按需读取已审核正文」的可验证卡级标记。
+	 */
+	deliverySkill?: string | null;
 	/** 提示词段名（选择 `SECTIONS` 里的注册项）；空 = 不覆盖任何段，pi 基线原样保留 */
 	sections?: string[];
 	/** 卡自定义段的正文：name → text。注册表里没有的段靠它生效。 */

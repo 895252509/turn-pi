@@ -537,6 +537,7 @@ export interface CreateTaskInput {
 	internal?: boolean;
 	depth?: number;
 	delivery?: Task['delivery'];
+	deliveryExplicit?: boolean;
 	stage?: TaskStage;
 	planId?: string | null;
 	stepId?: string | null;
@@ -584,6 +585,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 		...(input.internal === true ? { internal: true } : {}),
 		depth: Number.isInteger(input.depth) ? Number(input.depth) : 1,
 		delivery: input.delivery ?? (input.worktreeId || input.isolation?.mode === 'worktree' ? 'git' : 'shared'),
+		...(input.deliveryExplicit === true ? { deliveryExplicit: true } : {}),
 		stage: input.stage ?? 'develop',
 		...(input.planId ? { planId: input.planId } : {}),
 		...(input.stepId ? { stepId: input.stepId } : {}),

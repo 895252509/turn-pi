@@ -202,6 +202,8 @@ export interface CreatedEvent extends EventBase {
 	internal?: boolean;
 	depth?: number;
 	delivery?: TaskDelivery;
+	/** 派单显式声明了 git 交付信号；缺省/false = 仅按工作区与工具推断，不能当作代码交付注入交付技能。 */
+	deliveryExplicit?: boolean;
 	stage?: TaskStage;
 	planId?: string | null;
 	stepId?: string | null;
@@ -468,6 +470,7 @@ export interface TaskView {
 	internal: boolean;
 	depth: number;
 	delivery: TaskDelivery;
+	deliveryExplicit: boolean;
 	stage: TaskStage;
 	planId: string | null;
 	stepId: string | null;
@@ -938,6 +941,7 @@ export function foldTask(events: readonly TaskEvent[], options: FoldOptions = {}
 		internal: created.internal === true,
 		depth: Number.isInteger(created.depth) ? Number(created.depth) : 1,
 		delivery: created.delivery ?? (created.worktreeId || created.isolation?.mode === 'worktree' ? 'git' : 'shared'),
+		deliveryExplicit: created.deliveryExplicit === true,
 		stage: created.stage ?? 'develop',
 		planId: typeof created.planId === 'string' ? created.planId : null,
 		stepId: typeof created.stepId === 'string' ? created.stepId : null,
