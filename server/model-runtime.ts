@@ -30,6 +30,20 @@ export interface ModelInfo {
 	defaultThinking: string;
 }
 
+/**
+ * 手动刷新某个内置供应商的远端模型目录。
+ *
+ * 本地 SDK 的 `Models.refresh` 支持 `allowNetwork` / `providers` / `force`：
+ *   - `allowNetwork: true` 才会真正发起目录请求，不会只重读 models-store 缓存；
+ *   - `providers: [providerId]` 只刷新目标供应商，不碰其它供应商；
+ *   - `force: true` 跳过内置目录的新鲜度窗口，手动刷新不必等缓存过期。
+ * 内置供应商仍是原来的内置 provider（不转成自定义配置）。
+ */
+export async function refreshRuntimeProviderModels(providerId: string) {
+	const runtime = await getRuntime();
+	return runtime.refresh({ allowNetwork: true, providers: [providerId], force: true });
+}
+
 export async function listModels(): Promise<ModelInfo[]> {
 	const runtime = await getRuntime();
 	const models = await runtime.getAvailable();
