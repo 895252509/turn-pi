@@ -916,7 +916,7 @@ export function AgentsView() {
 									{memoryError ? <p className="agents-error">{memoryError}</p> : null}
 									<div className="agents-memory-actions">
 										<span className="agents-hint">
-											MEMORY.md 在新会话开始时注入一次（上限 {memory?.max ?? 4096} 字符）；这里保存后，下一个班次生效。
+											MEMORY.md 在新会话开始时全文注入一次（上限 {memory?.max ?? 4096} 字符）；这里保存后，下一个班次生效。
 										</span>
 										<ActionButton
 											tone="primary"

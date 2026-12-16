@@ -767,6 +767,11 @@ const queueCalls = [];
 let agentPreviewCalls = 0;
 const agentSaveCalls = [];
 const agentMemorySaveCalls = [];
+/** 已删除入口的反向探针：万一 UI 又去调版本树 / 回滚接口，次数不为 0。 */
+let memoryHistoryCalls = 0;
+let memoryRollbackCalls = 0;
+/** 中枢暂停入口（POST /api/hub/pause）请求体。 */
+const pauseCalls = [];
 const agentsMock = [
 	{
 		id: 'base',
@@ -976,6 +981,15 @@ globalThis.fetch = async (url, options = {}) => {
 			entries: [],
 			state: { v: 1, compactedThrough: 0, lastCompactedAt: null },
 		});
+	}
+	// 已删除的记忆版本树 / 回滚入口：真调用到就记数并 404，smoke 收尾断言计数为 0。
+	if (/^\/api\/agents\/[^/]+\/memory\/history(\/|$)/.test(path)) {
+		memoryHistoryCalls += 1;
+		return json({ error: 'memory history removed' }, 404);
+	}
+	if (/^\/api\/agents\/[^/]+\/memory\/rollback$/.test(path)) {
+		memoryRollbackCalls += 1;
+		return json({ error: 'memory rollback removed' }, 404);
 	}
 	if (path === '/api/agents/preview') {
 		agentPreviewCalls += 1;
@@ -1227,19 +1241,19 @@ globalThis.fetch = async (url, options = {}) => {
 					endedAt: null,
 					usage: { tokens: 1234, calls: 3 },
 					outcome: null,
-					// fold 的投影：「在跑」的欠账是 executor 的 execute。
-					exec: 'running',
-					debt: { owedBy: 'executor', actions: ['execute'], since: now - 60_000 },
 					final: null,
+					waitingFor: null,
+					closing: false,
+					interrupted: false,
 					error: null,
 					busy: true,
 					approvalPending: true,
 				},
 				{
-					// 冻结中的班次（清单 #10 / #11）：状态必须是中文「已暂停」，并说出在等谁。
+					// 暂停中的班次（7 状态模型）：status=waiting + waitingFor{by,action,reason}。
 					id: 't-mock-2',
-					title: '冻结中的班次',
-					status: 'paused',
+					title: '暂停中的班次',
+					status: 'waiting',
 					agent: 'agent-ci',
 					sessionId: 'sess-2',
 					parent: { sessionId: 'web-main', taskId: null },
@@ -1249,16 +1263,35 @@ globalThis.fetch = async (url, options = {}) => {
 					endedAt: null,
 					usage: { tokens: 42, calls: 1 },
 					outcome: null,
-					// 冻结：欠主脑一个 hub_send（徽标写「已暂停 · 等主脑恢复」）。
-					exec: 'frozen',
-					debt: { owedBy: 'main', actions: ['send'], since: now - 300_000 },
 					final: null,
+					waitingFor: { by: 'main', action: 'send', reason: '用户暂停', since: now - 300_000 },
+					closing: false,
+					interrupted: false,
 					error: null,
 					busy: false,
 					approvalPending: false,
-					pausedMs: 0,
-					pausedAt: now - 300_000,
-					waitingOn: { kind: 'decision', ref: 'batch-mock-1', owner: 'main', since: now - 300_000 },
+				},
+				{
+					// 等答案的班次：只能走 answer / forward，hub_send 会拒绝（不该出现续跑按钮）。
+					id: 't-mock-4',
+					title: '等答案的班次',
+					status: 'waiting',
+					agent: 'agent-ci',
+					sessionId: 'sess-4',
+					parent: { sessionId: 'web-main', taskId: null },
+					depth: 1,
+					createdAt: now - 800_000,
+					startedAt: now - 800_000,
+					endedAt: null,
+					usage: { tokens: 12, calls: 1 },
+					outcome: null,
+					final: null,
+					waitingFor: { by: 'user', action: 'answer', reason: '第 1 题未答', since: now - 120_000 },
+					closing: false,
+					interrupted: false,
+					error: null,
+					busy: false,
+					approvalPending: false,
 				},
 				{
 					// 已交卷的班次（清单 #13）：收件箱列出它，所以徽标必须数得到。
@@ -1274,15 +1307,16 @@ globalThis.fetch = async (url, options = {}) => {
 					endedAt: now - 120_000,
 					usage: { tokens: 99, calls: 2 },
 					outcome: 'done',
-					exec: 'none',
-					debt: null,
 					final: 'done',
+					waitingFor: null,
+					closing: false,
+					interrupted: false,
 					error: null,
 					busy: false,
 					approvalPending: false,
 				},
 				{
-					// 旧服务（没有 exec / debt / final）：状态词说 paused，但页面不许猜成「已暂停 · 等主脑恢复」。
+					// 旧服务（没有 final / waitingFor）：旧状态词 paused，页面不许猜成「已暂停 · 等主脑恢复」。
 					id: 't-mock-legacy',
 					title: '旧服务留下的班次',
 					status: 'paused',
@@ -1303,7 +1337,6 @@ globalThis.fetch = async (url, options = {}) => {
 			decisions: [
 				...[1, 2, 3].map((index) => ({
 					// 同一批 3 题全 pending（清单 #14）：页面只能诚实地说「全部待答」。
-					// 这批**没有** clear 字段（旧后端 / 活着的卡）：卡片上不许出现清除按钮。
 					id: `d-mock-${index}`,
 					batchId: 'batch-mock-1',
 					to: 'user',
@@ -1314,32 +1347,25 @@ globalThis.fetch = async (url, options = {}) => {
 					],
 					multi: false,
 					status: 'pending',
+					...(index === 1 ? { defaultOptionId: 'a' } : {}),
 					from: { taskId: 't-mock-2', agent: 'agent-ci', sessionId: 'sess-2' },
-					path: [],
+					path: index === 1 ? [{ sessionId: 'web-main', at: now - 100_000, note: '主脑补充：优先低成本方案' }] : [],
 					createdAt: now - 300_000,
 					waitedMs: 300_000,
 				})),
 				{
-					// 孤儿请求（A）：请求方任务已结束 → 服务端判成可清除。
-					id: 'd-mock-clear',
-					batchId: 'batch-mock-clear',
+					// 旧死决策（已清除 / 已答）：决策 tab 只显示活着的 pending，这条必须自动消失。
+					id: 'd-mock-dead',
+					batchId: 'batch-mock-dead',
 					to: 'user',
-					question: '孤儿问题：要不要清理旧分支？',
-					options: [{ id: 'a', label: '清理' }],
+					question: '旧死决策：不该出现',
+					options: [{ id: 'a', label: '旧选项' }],
 					multi: false,
-					status: 'pending',
+					status: 'cleared',
 					from: { taskId: 't-mock-3', agent: 'agent-ci', sessionId: 'sess-3' },
 					path: [],
 					createdAt: now - 4 * 86_400_000,
 					waitedMs: 4 * 86_400_000,
-					clear: {
-						eligible: true,
-						cause: 'task-ended',
-						summary: '已清除 · 未回答 · 请求方已结束',
-						reason: '请求方任务 t-mock-3 已结束（done）',
-						taskStatus: 'done',
-						sessionAlive: true,
-					},
 				},
 			],
 			plans: [
@@ -1446,6 +1472,10 @@ globalThis.fetch = async (url, options = {}) => {
 	}
 	if (path === '/api/hub/decision' && method === 'POST') {
 		decisionCalls.push(body);
+		return json({ ok: true });
+	}
+	if (path === '/api/hub/pause' && method === 'POST') {
+		pauseCalls.push(body);
 		return json({ ok: true });
 	}
 	if (path === '/api/sessions')
@@ -3426,59 +3456,94 @@ assert(text('#module-hub').includes('已结算 · 完成 1 / 取消 1'), '计划
 assert(text('#module-hub').includes('待判断'), '计划步骤：事实 settled + 判断 pending 时显式标「待判断」');
 assert(text('#module-hub').includes('t-missing'), '计划步骤：taskIds[] 每个 id 都渲染');
 assert($('#module-hub .hub-plan-step-task code') !== null, '计划步骤：旧数据只有 taskId 时回退成单元素任务行');
-// 清单 #10 / #11：paused 有中文标签，waitingOn 说出了在等谁、等了多久，并且有续跑入口。
-const pausedRow = $('#module-hub .hub-task.status-paused');
-assert(pausedRow !== null, '冻结中的班次单独一行');
-assert(pausedRow.textContent.includes('已暂停'), 'paused 显示中文「已暂停」（清单 #11）');
+// 7 状态 + waitingFor{by,action,reason}：状态词说停在哪，waiting 行说等谁 / 等什么 / 原因 / 等了多久。
+const taskRow = (title) =>
+	[...document.querySelectorAll('#module-hub .hub-task')].find((row) => row.textContent.includes(title));
+const pausedRow = taskRow('暂停中的班次');
+assert(pausedRow !== undefined, 'waiting 的班次单独一行');
+assert(pausedRow.classList.contains('status-waiting'), 'waiting 状态用新 7 状态类名（不再有 status-paused）');
+assert(pausedRow.textContent.includes('已暂停'), 'waiting+send 显示中文「已暂停」');
 assert(!/\bpaused\b/.test(pausedRow.textContent), '任务行不出现生英文 paused');
-assert(pausedRow.textContent.includes('等派活者决策'), 'waitingOn 说出在等谁（清单 #10）');
-assert(pausedRow.textContent.includes('等主脑恢复'), '「等谁」由 debt.owedBy 驱动（已暂停 · 等主脑恢复）');
-// 未知就显示未知：旧服务没有 exec / debt / final，状态词说 paused 也不许猜成「等主脑恢复」。
-const legacyRow = [...document.querySelectorAll('#module-hub .hub-task')].find((row) =>
-	row.textContent.includes('旧服务留下的班次'),
+assert(pausedRow.textContent.includes('等主脑恢复'), '「等谁」由 waitingFor.by / action 驱动（等主脑恢复）');
+assert(pausedRow.textContent.includes('原因：用户暂停'), 'waiting 行说出为什么等（waitingFor.reason）');
+assert(pausedRow.textContent.includes('已等 5m'), 'waiting 行说出等了多久（waitingFor.since）');
+assert(
+	[...pausedRow.querySelectorAll('button')].some((button) => button.textContent.includes('续跑')),
+	'waiting+send 有恢复入口（hub_send）',
 );
-assert(legacyRow !== undefined, '没有 exec / debt / final 的任务也要渲染出一行');
+// running 任务有暂停入口（pause = 立即 abort 转 waiting）；点它发 POST /api/hub/pause。
+const runningRow = taskRow('修凭据前缀');
+assert(runningRow !== undefined, 'running 的班次单独一行');
+const pauseButton = [...runningRow.querySelectorAll('button')].find((button) => button.textContent.includes('暂停'));
+assert(pauseButton !== undefined, 'running 任务有暂停入口');
+pauseButton.click();
+await waitFor('暂停请求发出', () => pauseCalls.length === 1, 4000);
+assert(pauseCalls[0].id === 't-mock-1', `暂停发的是 { id }（实际 ${JSON.stringify(pauseCalls[0])}）`);
+// waiting+answer 只能答 / 转交，hub_send 会拒绝 → 不该给续跑按钮。
+const answerRow = taskRow('等答案的班次');
+assert(answerRow !== undefined, 'waiting+answer 的班次单独一行');
+assert(answerRow.textContent.includes('等你答题'), 'waiting+answer 显示等谁答题（waitingFor.by=user）');
+assert(answerRow.textContent.includes('原因：第 1 题未答'), 'waiting+answer 说出原因');
+assert(
+	![...answerRow.querySelectorAll('button')].some((button) => button.textContent.includes('续跑')),
+	'waiting+answer 不显示续跑按钮（走 answer / forward）',
+);
+// 未知就显示未知：旧服务没有 status 的合法值（status=paused），页面不许猜成「等主脑恢复」。
+const legacyRow = taskRow('旧服务留下的班次');
+assert(legacyRow !== undefined, '旧服务留下的任务也要渲染出一行');
 assert(legacyRow.textContent.includes('未知（无状态依据）'), '缺依据时显示未知（无状态依据）');
 assert(!legacyRow.textContent.includes('等主脑恢复'), '缺依据时不许猜「等主脑恢复」');
 assert(!legacyRow.textContent.includes('已暂停'), '缺依据时不许回落到状态词「已暂停」');
-assert(pausedRow.textContent.includes('已等 5m'), 'waitingOn 说出等了多久');
-assert(
-	[...pausedRow.querySelectorAll('button')].some((button) => button.textContent.includes('续跑')),
-	'冻结的班次有恢复入口（清单 #11）',
-);
-// 清单 #13：收件箱徽标 = 列表行数（1 条审批 + 1 条有结果的任务），未读消息只作说明。
+// 清单 #13：收件箱徽标 = 列表行数（1 条审批 + 1 条有落地结果的任务），未读消息只作说明。
 assert($('#hub-inbox-title').parentElement.querySelector('.hub-badge')?.textContent === '2', '收件箱徽标数列表里的行（清单 #13）');
 assert(text('#module-hub').includes('父会话还有 1 条未读消息'), '未读消息单独说明，不算进徽标');
+// 决策 tab：只显示活着的 pending，旧死决策自动消失。
+const decisionsTab = [...document.querySelectorAll('#module-hub .hub-tab')].find((tab) => tab.textContent.includes('决策'));
+assert(decisionsTab?.querySelector('.hub-badge')?.textContent === '3', '决策 tab 徽标只数活着的 pending（3 题）');
+assert(!text('#module-hub').includes('旧死决策'), '已清除 / 已答的旧死决策自动消失');
 // 清单 #14：不写恒为 0 的「已答 x/N」。
 assert(text('#module-hub').includes('3 题 · 全部待答'), '多题批次说「全部待答」而不是「0/3 已答」');
 assert(!text('#module-hub').includes('已答'), '不再出现「x/N 已答」这种恒为 0 的数字');
-// A 反向断言：活着的 pending 不显示清除按钮（只能回答或转交）。
+// 决策卡：推荐默认项只作推荐（不自动选中），转交说明可见；清除 / defer 入口已删。
 const liveCard = [...document.querySelectorAll('#module-hub .hub-decision')].find((card) =>
 	card.textContent.includes('第 1 题'),
 );
 assert(liveCard !== null, '活着的那一批决策还在');
-assert(liveCard.querySelector('.hub-decision-clear') === null, '活着的 pending 不显示清除按钮（只能回答或转交）');
+assert(liveCard.textContent.includes('推荐默认项：选项 A1（仅推荐，不会自动作答）'), 'defaultOptionId 作为推荐展示，不自动生效');
+const recommended = liveCard.querySelector('.hub-choice .hub-recommend');
+assert(recommended !== null, '推荐项带「推荐」徽标');
+assert(recommended.closest('button')?.getAttribute('aria-pressed') === 'false', '推荐默认项不会自动选中');
+assert(liveCard.textContent.includes('转交说明：主脑补充：优先低成本方案'), '转发 path.note 在卡片上可见');
+assert(!text('#module-hub').includes('暂不决定'), 'defer 入口已删');
 assert(
 	[...liveCard.querySelectorAll('button')].every((button) => !button.textContent.trim().startsWith('清除')),
-	'活着的 pending 连「清除」文案都不该有',
+	'决策卡不再有清除入口',
 );
-// A：可清除的卡（服务端 clear.eligible）有入口；点了走 clear:true，并收起成一行留痕。
-const clearCard = [...document.querySelectorAll('#module-hub .hub-decision')].find((card) =>
-	card.textContent.includes('孤儿问题'),
+// 转交入口：note + defaultOptionId 推荐随 forward 请求一起发。
+const forwardItem = [...liveCard.querySelectorAll('.hub-decision-item')].find((item) =>
+	item.textContent.includes('第 1 题'),
 );
-assert(clearCard !== null, '可清除的孤儿卡要出现');
-const clearButton = [...clearCard.querySelectorAll('.hub-decision-clear button')].find((button) =>
-	button.textContent.includes('清除'),
+assert(forwardItem !== undefined, '第 1 题的决策项存在');
+const openForward = [...forwardItem.querySelectorAll('button')].find((button) => button.textContent.trim() === '转交');
+assert(openForward !== undefined, '决策项有转交入口');
+openForward.click();
+await waitFor('转交表单展开', () => forwardItem.querySelector('.hub-decision-forward-note') !== null);
+const noteInput = forwardItem.querySelector('.hub-decision-forward-note');
+Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(noteInput, '请优先 A1');
+noteInput.dispatchEvent(new window.Event('input', { bubbles: true }));
+const forwardSelect = forwardItem.querySelector('.hub-decision-forward-select');
+Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(forwardSelect, 'a');
+forwardSelect.dispatchEvent(new window.Event('change', { bubbles: true }));
+const confirmForward = [...forwardItem.querySelectorAll('button')].find((button) =>
+	button.textContent.includes('确认转交'),
 );
-assert(clearButton !== undefined, '可清除的卡有清除入口');
-clearButton.click();
-await waitFor('清除请求', () => decisionCalls.some((call) => call?.clear === true));
-assert(
-	decisionCalls.some((call) => call?.id === 'd-mock-clear' && call?.clear === true),
-	'清除发的是 { id, clear: true }，不是 defer / answer',
-);
-await waitFor('清除后的摘要', () => text('#module-hub').includes('已清除 · 未回答 · 请求方已结束'));
-assert(text('#module-hub').includes('已清除 1 题 · 未回答'), '批次 footer 说清「已清除 1 题 · 未回答」');
+assert(confirmForward !== undefined, '转交表单有确认按钮');
+confirmForward.click();
+await waitFor('转交请求发出', () => decisionCalls.some((call) => call?.forward === true), 4000);
+const forwardCall = decisionCalls.find((call) => call?.forward === true);
+assert(forwardCall.ids?.includes('d-mock-1'), '转交带上决策 id');
+assert(forwardCall.note === '请优先 A1', '转交带上 note');
+assert(forwardCall.defaultOptionId === 'a', '转交带上 defaultOptionId 推荐');
 // C：语义色类别。颜色只是第二信号 —— 文字在上面几条里已经单独断言过了。
 assert(
 	$('#module-hub .hub-plan.status-active .hub-status.hub-tone-accent') !== null,
@@ -3711,7 +3776,26 @@ await waitFor(
 $('.agents-memory-actions .ui-action-primary').click();
 await waitFor('保存岗位记忆', () => agentMemorySaveCalls.length > 0, 3000);
 assert(agentMemorySaveCalls.at(-1).doc === '新的方法论', '记忆保存把 MEMORY.md 正文发给后端');
+await waitFor(
+	'记忆保存结束',
+	() => [...document.querySelectorAll('.agents-memory-actions button')].some((button) => button.textContent.includes('保存记忆')),
+	3000,
+);
 
+// ---------- 岗位记忆：版本历史 / 回滚 / 清空入口已删 ----------
+assert($('.agents-memory-history') === null, '记忆版本历史树入口不存在（MemoryHistoryTree 已删）');
+assert($$('.agents-memory-version').length === 0, '不再渲染任何记忆版本节点');
+assert(
+	$$('.agents-memory-actions button').some((button) => button.textContent.includes('保存记忆')),
+	'MEMORY.md 仍可手动保存',
+);
+assert(
+	$$('.agents-memory-actions button').every((button) => !button.textContent.includes('清空')),
+	'记忆清空入口已删（clear 随版本历史移出 UI）',
+);
+assert(!text('#module-agents').includes('回滚到此版本'), '不再有回滚入口');
+assert(memoryHistoryCalls === 0, '不再请求 /memory/history');
+assert(memoryRollbackCalls === 0, '不再请求 /memory/rollback');
 assert(text('.agents-budget p').includes('tokens'), '预览给出首轮 token 预算');
 assert($$('.agents-preview-block').length >= 3, '预览分块展示工具/技能/提示词');
 // 技能只列名字（不再铺 description），一行一个、右侧「查看」打开原文 + 中文对照

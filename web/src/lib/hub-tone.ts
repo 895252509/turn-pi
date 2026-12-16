@@ -129,6 +129,7 @@ export function taskTone(task: TaskToneLike | null | undefined): HubTone {
 	if (task.status === 'waiting') {
 		// 会话丢了等系统续跑：这是故障（不是等人发话），用 err。
 		if (task.interrupted === true) return 'err';
+		if (task.waitingFor?.by === 'system' && task.waitingFor?.action === 'resume') return 'err';
 		// 等待中：会话还在，等人发话（恢复 / 答题 / 决定 / 补齐）。
 		return 'warn';
 	}
