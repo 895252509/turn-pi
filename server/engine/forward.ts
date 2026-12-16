@@ -10,7 +10,7 @@
 
 import { appendToolAudit } from '../tool-audit.ts';
 import { clipText, editPatchOf, nestedCallsOf, textBlocks, toolArgsFor, userMessageText } from '../chat/history.ts';
-import type { LiveState, RetryState } from './session-types.ts';
+import type { LiveState, RetryState, TurnOutcome } from './session-types.ts';
 
 export interface ForwardHost {
 	/** 会话身份（审计日志用）。函数而不是字段：转发器在构造期先建好，身份后到。 */
@@ -29,7 +29,10 @@ export interface ForwardHost {
 	takeIgnoredUserMessage(): boolean;
 	/** 首个 token 到达的时间（工具延迟统计用）。 */
 	noteFirstToken(): void;
-	markSettled(): void;
+	/** 记下一条 assistant 消息的 stopReason（error/aborted 会决定本轮 outcome）。 */
+	noteStopReason(stopReason: string | undefined): void;
+	/** 标记 settle，返回本轮最终 outcome（aborted 优先于最后一条消息的 stopReason）。 */
+	markSettled(aborted: boolean): TurnOutcome;
 }
 
 const FIRST_TOKEN_EVENTS = new Set([
@@ -90,6 +93,10 @@ export function createForwarder(host: ForwardHost): (event: any) => void {
 			if (host.takeIgnoredUserMessage()) return;
 			const text = userMessageText(event.message);
 			if (text) host.emit('user', { text });
+			return;
+		}
+		if (event.type === 'message_end' && event.message?.role === 'assistant') {
+			host.noteStopReason(event.message.stopReason);
 			return;
 		}
 		if (event.type === 'message_update' && FIRST_TOKEN_EVENTS.has(String(event.assistantMessageEvent?.type))) {
@@ -190,9 +197,9 @@ export function createForwarder(host: ForwardHost): (event: any) => void {
 			return;
 		}
 		if (event.type === 'agent_settled') {
-			host.markSettled();
+			const outcome = host.markSettled(Boolean(event.aborted));
 			host.emitStats();
-			host.emit('settled', {});
+			host.emit('settled', { outcome });
 		}
 	};
 }
