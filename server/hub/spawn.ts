@@ -39,10 +39,8 @@ import type {
 	TaskWaitingFor,
 } from './task-store.ts';
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
-import { getPlan, listPlans } from './plan-store.ts';
+import { createPlan, getPlan } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
-import { STEP_KINDS } from './plan-fold.ts';
-import type { PlanStepKind } from './plan-fold.ts';
 import { cascadeCancel } from './cascade.ts';
 import type { CascadeResult } from './cascade.ts';
 import { deps } from './contracts.ts';
@@ -127,14 +125,12 @@ export interface SpawnCaller {
 }
 
 /**
- * 任务归属：`spawnTask` **只接收**归属，不再自己决定归属（P0b）。
- *
- *  - `{ planId, stepId }`：落在某个计划的某一步上（内部委派把父任务的这一对原样继承下去）；
- *  - `{ direct: true }`：显式声明「这次派活没有计划归属」（只有 agent 模块直开对话那一支用）。
- *
- * 「忘了传」是**类型错误**：运行期不再有「没给 planId 就自动建一个计划」的兜底。
+ * 任务归属（P3 显式清单）：
+ *  - `{ planId, stepId }`：显式落点（内部委派继承父任务同一对）；
+ *  - `{ auto: true }`（兼容内部旧 `{ direct: true }`）：缺失归属时由 spawn 自动建
+ *    `ownerTaskId=caller.taskId`（main 为 null）的最简计划并绑定。
  */
-export type SpawnBinding = { planId: string; stepId: string } | { direct: true };
+export type SpawnBinding = { planId: string; stepId: string } | { auto: true } | { direct: true };
 
 export interface SpawnInput {
 	goal: string;
@@ -200,63 +196,8 @@ function isolationReason(
 }
 
 /**
- * 步骤 kind ↔ 它能承载的任务 stage（`null` = 主脑自己的步骤，不接任务）。
- *
- * 为什么 review / investigate / verify / spike 都承载 `develop`：审核要动手跑命令（fetch 分支、
- * 在临时树里跑判据、读 diff、贴证据），它就是 **develop 形态**的任务，只是产出是结论不是代码；
- * 走 `merge` / `cleanup` 那两档 stage 才需要 base 共享目录和 git 权限。
- *
- * 旧的 `step.kind === stage` 逼出了「计划里写着 review，实际承载它的是一个叫 review-run 的
- * develop 假步骤」——计划和事实对不上，每审一轮还多一个假步骤。
- */
-export const STEP_STAGE_ALLOWED: Record<PlanStepKind, TaskStage | null> = {
-	dispatch: null,
-	develop: 'develop',
-	accept: null,
-	merge: 'merge',
-	cleanup: 'cleanup',
-	review: 'develop',
-	investigate: 'develop',
-	verify: 'develop',
-	spike: 'develop',
-};
-
-/**
- * kind ↔ stage 对照表的一句话版本：**由 `STEP_STAGE_ALLOWED` 派生，不手写**。
- *
- * 手写一份文案就等于偷偷多一份真相：改表不改文案没人红。分组顺序跟 `STEP_KINDS` 一致
- * （同一 stage 下的 kind 按值域顺序排），所以输出稳定、可以在回归里整串比对。
- */
-export function stageTableText(): string {
-	const byStage = new Map<TaskStage, PlanStepKind[]>();
-	const unbound: PlanStepKind[] = [];
-	for (const kind of STEP_KINDS) {
-		const stage = STEP_STAGE_ALLOWED[kind];
-		if (!stage) {
-			unbound.push(kind);
-			continue;
-		}
-		const list = byStage.get(stage);
-		if (list) list.push(kind);
-		else byStage.set(stage, [kind]);
-	}
-	const parts = [...byStage].map(([stage, kinds]) => `${kinds.join(' / ')} → stage=${stage}`);
-	if (unbound.length) parts.push(`${unbound.join(' / ')} 由主脑自己做，不承载任务`);
-	return parts.join('；');
-}
-
-/** `E_PLAN_STAGE` 的报文：先给这一步的可选值，再给整张对照表（表从 `STEP_STAGE_ALLOWED` 现算）。 */
-function stageMismatchMessage(step: { id: string; kind: PlanStepKind }, stage: TaskStage): string {
-	const allowed = STEP_STAGE_ALLOWED[step.kind];
-	const allowedText = allowed ? `这一步的可选 stage：${allowed}` : '这一步由主脑自己执行，不承载任务（可选 stage：无）';
-	return `步骤 ${step.id} 是 ${step.kind}，不能跑 ${stage} 任务：${allowedText}。kind ↔ stage 对照：${stageTableText()}`;
-}
-
-/**
- * 显式归属的校验，**不写计划、也不挑步骤**（P0b）：归属由调用方给，spawn 只核对它成立。
- *
- * 挑步骤以前是「默认绑第一个同 stage 未决步骤」——那是运行期推定：推错了任务照样跑，
- * 收尾时才发现绑错步。现在缺什么由 `resolveSpawnBinding` 一次报清，这里一步都不猜。
+ * 显式归属校验：计划存在 / 未关闭 / 交付方式一致 / 步骤存在 / 未终结 / 有权派活。
+ * 子计划关系由 ownerTaskId 推导；worker 可以派在自己拥有的计划，或自己当前执行的同一步骤下。
  */
 async function validateSpawnBinding(
 	binding: { planId: string; stepId: string },
@@ -265,105 +206,66 @@ async function validateSpawnBinding(
 ): Promise<{ planId: string; stepId: string }> {
 	const plan = await getPlan(binding.planId);
 	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${binding.planId}`);
-	if (!can(principalOf(caller), 'spawn', { plan })) {
-		throw hubError('E_FORBIDDEN', '只能绑定自己主脑会话的计划');
-	}
-	if (plan.close) {
+	if (plan.closed) {
 		throw hubError(
 			'E_PLAN_CLOSED',
-			`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
+			`计划 ${plan.id} 已关闭（${plan.closed.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
 		);
-	}
-	// 只拦终态（done / cancelled）；已关闭的更早一步按 `close` 拦，不在这里重复（:250）。
-	// **blocked 必须放行**：`blocked` 是「计划还活着、只是卡住」，正是最该允许往里面派解阻塞任务的状态。
-	// 步骤层本来就不拦 blocked 步（下面只拦 removed / done / skipped），计划层拦它等于多拦一层，
-	// 会造出死锁：计划 blocked → 禁派活 → 产生不了 running 步 → `derivePlanStatus` 的 `&& !running` 永远成立。
-	// 派进去后该步派生 running，计划就自动派生回 active，不需要谁去「解除 blocked」。
-	if (plan.status === 'done' || plan.status === 'cancelled') {
-		throw hubError('E_PLAN_STATE', `计划 ${plan.id} 已经是 ${plan.status}（终态），不能派新任务：要接着干请新开计划`);
 	}
 	if (plan.delivery !== facts.delivery) {
 		throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${facts.delivery}`);
 	}
 	const step = plan.steps.find((item) => item.id === binding.stepId);
 	if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${binding.stepId}`);
-	// 不是「kind 等于 stage」：一个 kind 只承载一种 stage，但几种 kind 承载同一种 stage
-	// （对照表见 `STEP_STAGE_ALLOWED`）。非法组合照样拒，报文要说清可选值。
-	if (STEP_STAGE_ALLOWED[step.kind] !== facts.stage) {
-		throw hubError('E_PLAN_STAGE', stageMismatchMessage(step, facts.stage));
+	const principal = principalOf(caller, 'main');
+	const ownerTask = plan.ownerTaskId ? await getTask(plan.ownerTaskId).catch(() => undefined) : undefined;
+	const callerTask = caller.taskId ? await getTask(caller.taskId).catch(() => undefined) : undefined;
+	const ownsPlan = can(principal, 'spawn', { plan, ownerTask: ownerTask ?? null });
+	const currentStep = Boolean(
+		callerTask && callerTask.planId === plan.id && callerTask.stepId === binding.stepId,
+	);
+	if (!ownsPlan && !currentStep) {
+		throw hubError(
+			'E_PLAN_FORBIDDEN',
+			`无权在计划 ${plan.id} 的步骤 ${step.id} 上派活：只有计划所有者或正在执行该步骤的班次可以派`,
+		);
 	}
-	// 已软删（P2）的步不再接收任务：它的判断 / 历史还在，但已经不在范围里了。
-	if (step.removed) {
-		throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已被移除（${step.removed.reason}）：不能再往它派任务`);
-	}
-	if (step.status === 'done' || step.status === 'skipped') {
-		// 不只说「不行」：终态步接不了活，得说清该往哪儿干（清单 #15，对齐 `:268` / `:98` 的写法）。
-		// 注意这里**不能**建议 dropStep：已 done 的步删不了（`plan-store.ts` 报 `E_PLAN_STEP_DONE`），
-		// 所以出路是「加新步承接」或「换一个还没终态的步」。
+	if (step.status === 'done' || step.status === 'cancelled') {
 		throw hubError(
 			'E_PLAN_STEP_STATE',
-			`步骤 ${step.id} 已经是 ${step.status}，不能再派任务（这一步已收口，往里派活等于改写历史）；要接着干：` +
-				`hub_plan update plan=${plan.id} step=${step.id} addStep={…} reason=… 加一步新的承接（已完成的步不能 dropStep），` +
-				`或 hub_plan read plan=${plan.id} 看还有哪些未终态的步可以派`,
+			`步骤 ${step.id} 已经是 ${step.status}，不能再派任务；要接着干先 hub_plan reopen plan=${plan.id} step=${step.id}`,
 		);
 	}
 	return { planId: plan.id, stepId: step.id };
 }
 
-/** 计划里「未终态」的步骤（fold 出来的生效状态）：缺 stepId 时的候选清单。 */
-async function openStepCandidates(plan: HubPlan): Promise<string[]> {
-	return plan.steps.flatMap((step) => {
-		if (step.status === 'done' || step.status === 'skipped') return [];
-		return [`${step.id}（${step.kind} · ${step.status}）`];
-	});
-}
-
 /**
- * 工具层参数 → 归属：**一次往返把缺的参数和候选说清**，绝不推定（P0b）。
- *
- *  - 没有 `planId`（又不声明 direct）→ `E_PLAN_REQUIRED`，报文列最近 3 个 active 计划；
- *  - 有 `planId` 没 `stepId` → `E_PLAN_STEP_REQUIRED`，报文列该计划所有未终态步骤；
- *  - 只有 `stepId` → `E_PLAN_STEP`（不知道是哪个计划）。
- *
- * 这里只读计划；能不能真绑由 `spawnTask` 的 `validateSpawnBinding` 再核一遍
- * （所有权 / 已关闭 / 交付方式 / stage，错误码沿用既有语义）。
+ * 工具层参数 → 归属：显式给了 `planId + stepId` 就用它；缺任意一个返回 `{ auto: true }`，
+ * 由 `spawnTask` 自动建最简计划并绑定（ownerTaskId = caller.taskId / main null）。
  */
 export async function resolveSpawnBinding(
 	input: { planId?: string; stepId?: string },
-	caller: SpawnCaller,
+	_caller: SpawnCaller,
 ): Promise<SpawnBinding> {
 	const planId = input.planId?.trim();
 	const stepId = input.stepId?.trim();
-	if (!planId) {
-		if (stepId) throw hubError('E_PLAN_STEP', 'stepId 必须和 planId 一起给：只给 stepId 不知道绑到哪个计划');
-		const plans = await listPlans({ parentSessionId: caller.sessionId, limit: 20 });
-		const active = plans.filter((plan) => plan.status === 'active' && !plan.close).slice(0, 3);
-		const listed = active.map((plan) => `${plan.id}（${clip(plan.goal.replace(/\s+/g, ' ').trim(), 60)}）`);
-		throw hubError(
-			'E_PLAN_REQUIRED',
-			'派活必须写清归属：planId（+ stepId）没给，运行期不再自动建计划。' +
-				(listed.length
-					? `最近 ${listed.length} 个 active 计划：${listed.join('；')}`
-					: '当前没有 active 计划：先 hub_plan create 再派活'),
-		);
-	}
-	const plan = await getPlan(planId);
-	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${planId}`);
-	if (plan.close) {
-		throw hubError(
-			'E_PLAN_CLOSED',
-			`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
-		);
-	}
-	if (!stepId) {
-		const open = await openStepCandidates(plan);
-		throw hubError(
-			'E_PLAN_STEP_REQUIRED',
-			`计划 ${plan.id} 给了 planId 但没给 stepId（不再默认绑第一个未决步骤）：` +
-				(open.length ? `未终态步骤：${open.join('；')}` : '这个计划没有未终态步骤'),
-		);
-	}
-	return { planId: plan.id, stepId };
+	if (planId && stepId) return { planId, stepId };
+	return { auto: true };
+}
+
+/** 自动建最简计划：一步（id=work），ownerTaskId 按调用方身份（main null / 其余 caller.taskId）。 */
+async function createAutoPlan(
+	input: { goal: string; title?: string; delivery: TaskDelivery },
+	caller: SpawnCaller,
+): Promise<SpawnBinding> {
+	const ownerTaskId = caller.kind === 'main' ? null : (caller.taskId ?? null);
+	const plan = await createPlan({
+		goal: input.goal || input.title || '自动计划',
+		delivery: input.delivery,
+		ownerTaskId,
+		steps: [{ id: 'work', title: input.title?.trim() || '执行', owner: 'worker' }],
+	});
+	return { planId: plan.id, stepId: 'work' };
 }
 
 /**
@@ -551,7 +453,7 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 
 /**
  * 派活提示词的补充内容。两样东西主脑以前只能手抄进 goal：
- *  - 计划里这一步骤的验收判据（`step.criteria`：P3 起判断在 `step.acceptance`，判据在 `criteria`）；
+ *  - 计划里这一步骤的备注（显式清单 `step.note`）；
  *  - 现场快照（`handoff.ts`，base / worktree / 上游的真实状态）。
  * 全部 best-effort：读不到就不注入，不能因为快照读不出来就派不出活。
  */
@@ -567,7 +469,8 @@ async function promptContext(task: Task): Promise<PromptContext> {
 async function acceptanceOf(task: Task): Promise<string[] | undefined> {
 	if (!task.planId || !task.stepId) return undefined;
 	const plan = await getPlan(task.planId).catch(() => undefined);
-	return plan?.steps.find((step) => step.id === task.stepId)?.criteria;
+	const note = plan?.steps.find((step) => step.id === task.stepId)?.note?.trim();
+	return note ? [note] : undefined;
 }
 
 /** 把任务真正跑起来：建会话（必要时 worktree）、转 running、挂钩子、发首条消息。 */
@@ -844,9 +747,12 @@ export async function spawnTask(
 		}
 	}
 
-	// 归属由调用方给（`SpawnBinding`）：spawn 只核对它成立，不挑步骤、也不建计划。
-	// `{ direct: true }` = 明确声明没有计划归属（agent 模块直开对话那一支），任务 planId/stepId 留空。
-	const bound = 'direct' in binding ? null : await validateSpawnBinding(binding, caller, { delivery, stage });
+	// 归属：显式 pair 校验后用；缺失（auto / 旧 direct）自动建最简单计划并绑定。
+	const boundPair =
+		'planId' in binding && binding.planId && 'stepId' in binding && binding.stepId
+			? binding
+			: await createAutoPlan({ goal: input.goal, title: input.title, delivery }, caller);
+	const bound = await validateSpawnBinding(boundPair, caller, { delivery, stage });
 	// 开发任务在 worktree；合并/清理在 base 共享目录；shared 交付永远不开树。
 	const mode: IsolationMode = input.intoWorktree
 		? 'worktree'
@@ -887,8 +793,8 @@ export async function spawnTask(
 			depth,
 			delivery,
 			stage,
-			planId: bound?.planId ?? null,
-			stepId: bound?.stepId ?? null,
+			planId: bound.planId,
+			stepId: bound.stepId,
 			workspaceId: workspace?.id ?? null,
 			worktreeId: input.intoWorktree ?? null,
 			isolation: {

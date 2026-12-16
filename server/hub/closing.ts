@@ -120,8 +120,8 @@ export const freezeStep: ClosingStep = {
 };
 
 /**
- * 一步的验证命令：计划里写的优先，其次是环境变量。
- * 以前只有全局 `PI_HUB_VERIFY_CMD`，文档任务和要跑测试的仓库只能用同一条（于是只能是空）。
+ * 一步的验证命令：只取 `plan.steps[stepId].verify`（P3 删掉 PI_HUB_VERIFY_CMD 兜底；
+ * 步骤没写 verify 就不验证）。
  */
 async function stepVerifyCommand(task: Task): Promise<string | undefined> {
 	if (!task.planId || !task.stepId) return undefined;
@@ -345,15 +345,12 @@ export const evidenceStep: ClosingStep = {
 };
 
 /**
- * 验证（P4-3）：跑一条命令，默认不跑。
- *
- * 为什么默认关：验证命令是项目自己的事，服务端猜不到；猜错会给出假的安全感。
- * 计划步骤写了 `verify` 就优先用它，否则看 `PI_HUB_VERIFY_CMD`；两者都没有就跳过。
+ * 验证（P4-3）：跑计划步骤里的 verify 命令；步骤没写 verify 就跳过（不再有全局 env 兜底）。
  */
 export const verifyStep: ClosingStep = {
 	name: 'verify',
 	async run({ task, answer }) {
-		const command = (await stepVerifyCommand(task)) ?? process.env.PI_HUB_VERIFY_CMD?.trim();
+		const command = await stepVerifyCommand(task);
 		if (!command) return { kind: 'done', data: { verify: 'skipped' } };
 		const choice = answer?.optionIds?.[0];
 		if (choice === 'manual') return { kind: 'blocked', reason: '验证未通过，等人工处理' };

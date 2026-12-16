@@ -18,7 +18,7 @@ import type { HubChat } from './contracts.ts';
 import { appendInbox } from './inbox.ts';
 import { deliverInBackground } from './deliver.ts';
 import { runClosing, setClosingDelegate } from './closing.ts';
-import { setStepAcceptance } from './plan-store.ts';
+import { listPlans } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import {
 	HUB_LIMITS,
@@ -92,12 +92,12 @@ async function resumeParentOf(task: Task): Promise<void> {
  * 收尾需要执行者时：在同一个 worktree 里派一个子任务，交卷后父任务接着收尾。
  *
  * 归属**继承**父任务的 `planId` / `stepId`（P0b）：解冲突是这个步骤下的活，不是新的一支，
- * 更不该替主脑新建计划。父任务是退役前派下的、没有计划归属时才退成 `{ direct: true }`。
+ * 更不该替主脑新建计划。父任务没有计划归属时走 `{ auto: true }` 自动建最简计划。
  */
 async function delegateClosingWorker(input: { task: Task; step: string; goal: string; agent?: string }): Promise<{ taskId: string }> {
 	const { task } = input;
 	const binding: SpawnBinding =
-		task.planId && task.stepId ? { planId: task.planId, stepId: task.stepId } : { direct: true };
+		task.planId && task.stepId ? { planId: task.planId, stepId: task.stepId } : { auto: true };
 	const result = await spawnTask(
 		binding,
 		{
@@ -139,6 +139,14 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	assertCanAccept(task, caller);
 	if (isTerminal(task)) return task;
+	// 任务拥有计划（ownerTaskId=task.id）时，accept 前必须已 close，否则拒绝并列出。
+	const ownedOpen = (await listPlans({ ownerTaskId: task.id, limit: 1000 })).filter((plan) => !plan.isClosed);
+	if (ownedOpen.length) {
+		throw hubError(
+			'E_PLAN_OPEN_CHILDREN',
+			`任务 ${task.id} 名下还有未关闭的计划：${ownedOpen.map((plan) => plan.id).join('、')}；先 hub_plan close 再 accept`,
+		);
+	}
 	// 父任务有未答子决策时不能验收：先让主脑处理子决策（spec §E）。
 	await assertNoPendingChildDecisions(task);
 	// 已经在收尾（closing 标记）：接着跑流水线，幂等。
@@ -149,14 +157,13 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 	}
 	try {
 		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。
-		// 验收是主脑的动作：事实层（history）记 by=main + reason，判断层写 step.acceptance。
+		// 验收是主脑的动作：事实层（history）记 by=main + reason；步骤终态由主脑显式 hub_plan done。
 		const done = await runClosing(task.id, {
 			delegate: delegateClosingWorker,
 			historyBy: 'main',
 			historyReason: `hub_accept：验收通过（${caller.sessionId}）`,
 		});
 		if (done.status === 'done') {
-			await markStepAccepted(done);
 			await resumeParentOf(done);
 		}
 		return done;
@@ -170,28 +177,6 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 			if (patched) emitTask(patched, 'closing');
 		}
 		throw error;
-	}
-}
-
-/**
- * 验收顺带写判断层：任务所属的 step 追加一条 `accepted` 判断（`by: 'main'`，
- * `plan-store.setStepAcceptance`）。状态不落盘：读的时候按判断 + 任务事实现算。
- *
- * 计划侧写失败**不能**把已经收完的任务打回去：任务是既成事实，判断可以补；
- * 这里只告警。没绑计划 / 计划已关闭也同样跳过。
- */
-async function markStepAccepted(task: Task): Promise<void> {
-	if (!task.planId || !task.stepId) return;
-	try {
-		await setStepAcceptance(task.planId, task.stepId, {
-			state: 'accepted',
-			by: 'main',
-			reason: `hub_accept：任务 ${task.id} 验收通过`,
-		});
-	} catch (error) {
-		process.stderr.write(
-			`[hub] 写计划步骤判断失败（${task.planId}/${task.stepId}）：${error instanceof Error ? error.message : String(error)}\n`,
-		);
 	}
 }
 

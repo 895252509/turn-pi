@@ -9,12 +9,11 @@
  *  - `main`：全部允许（问用户的决策除外：agent 身份不能代答 / 代转）；
  *  - `worker`：自己会话派生的任务（`task.parent.sessionId`：send / cancel / pause / accept /
  *    status）、自己当前执行的任务（`task.sessionId`：report / ask / status）、自己拥有的计划
- *    （`ownerTaskId` / 现有 `createdBy` / `parentSessionId` 等价字段，含班次在自己正在执行的
- *    step 下建子计划的约束）、问/答/转交指向自己的决策；不能替别人问用户（`to=user`）；
+ *    （`plan.ownerTaskId` 属于自己 task 或自己会话任务）、问/答/转交指向自己的决策；
+ *    不能替别人问用户（`to=user`）；
  *  - `system`：只允许 `internal`（internal 任务与自动清理）。
  */
 import type { Task } from './task-store.ts';
-import type { PlanView } from './plan-store.ts';
 
 export type PrincipalKind = 'main' | 'worker' | 'system';
 
@@ -53,22 +52,16 @@ export interface CanTask {
 	id?: string | null;
 	sessionId?: string | null;
 	parent?: { sessionId?: string | null; taskId?: string | null } | null;
-	/** 班次任务自己的计划归属（校「班次只能在自己正在执行的 step 下开子计划」）。 */
+	/** 班次当前任务所属计划归属（spawn 校验「在自己正在执行的 step 下派活」）。 */
 	planId?: string | null;
 	stepId?: string | null;
 }
 
-/** 计划资源：兼容现有 PlanView，也预留 spec §F 的 `ownerTaskId`。 */
-export type CanPlan =
-	| Pick<PlanView, 'id' | 'parentSessionId' | 'createdBy' | 'parentPlanId' | 'parentStepId'>
-	| {
-			id?: string | null;
-			ownerTaskId?: string | null;
-			parentSessionId?: string | null;
-			parentPlanId?: string | null;
-			parentStepId?: string | null;
-			createdBy?: { sessionId?: string | null; taskId?: string | null; agent?: string | null } | null;
-	  };
+/** 计划资源（P3 显式清单）：归属只看 `ownerTaskId`。 */
+export interface CanPlan {
+	id?: string | null;
+	ownerTaskId?: string | null;
+}
 
 export interface CanDecision {
 	to?: string | null;
@@ -80,7 +73,7 @@ export interface CanResource {
 	task?: CanTask | null;
 	plan?: CanPlan | null;
 	decision?: CanDecision | null;
-	/** 计划归属任务（`plan.ownerTaskId` / `createdBy.taskId` 对应任务）：调用方查得到时一并给，纯函数不查盘。 */
+	/** 计划归属任务（`plan.ownerTaskId` 对应任务）：调用方查得到时一并给，纯函数不查盘。 */
 	ownerTask?: CanTask | null;
 	/** 路由目标（ask / forward）：worker 只能 to=parent，main 才可 to=user。 */
 	to?: 'parent' | 'user' | null;
@@ -97,43 +90,17 @@ export function principalOf(caller: CanCaller, fallback: PrincipalKind = 'worker
 }
 
 function ownsPlan(principal: Principal, plan: CanPlan, ownerTask?: CanTask | null): boolean {
-	const ownerTaskId = (plan as { ownerTaskId?: string | null }).ownerTaskId ?? null;
-	if (ownerTaskId) {
-		if (principal.taskId && ownerTaskId === principal.taskId) return true;
-		if (
-			ownerTask &&
-			ownerTask.id === ownerTaskId &&
-			ownerTask.sessionId &&
-			ownerTask.sessionId === principal.sessionId
-		) {
-			return true;
-		}
-		// ownerTaskId 是别的任务的：不能再靠旧字段兜底（否则「属于自己会话任务」这条会被绕过）。
-		return false;
+	const ownerTaskId = plan.ownerTaskId ?? null;
+	if (!ownerTaskId) return false;
+	if (principal.taskId && ownerTaskId === principal.taskId) return true;
+	if (
+		ownerTask &&
+		ownerTask.id === ownerTaskId &&
+		ownerTask.sessionId &&
+		ownerTask.sessionId === principal.sessionId
+	) {
+		return true;
 	}
-	const createdBy = plan.createdBy ?? null;
-	const creating = plan.id == null;
-	if (createdBy?.taskId) {
-		if (principal.taskId && createdBy.taskId === principal.taskId) {
-			if (!creating) return true;
-			// 新建计划（无 id）必须校步骤：只能挂在自己正在执行的 (planId, stepId) 下。
-			if (!ownerTask || !ownerTask.planId || !ownerTask.stepId) return false;
-			const parentPlanId = (plan as { parentPlanId?: string | null }).parentPlanId ?? null;
-			const parentStepId = (plan as { parentStepId?: string | null }).parentStepId ?? null;
-			if (parentPlanId !== ownerTask.planId || parentStepId !== ownerTask.stepId) return false;
-			return true;
-		}
-		if (creating) return false;
-		// 已有计划的读 / 改 / 关：同一会话（建计划的会话 / 计划归属会话）仍视为拥有者。
-		if (createdBy?.sessionId && createdBy.sessionId === principal.sessionId) return true;
-		if (plan.parentSessionId && plan.parentSessionId === principal.sessionId) return true;
-		return false;
-	}
-	// 班次（worker）没有任务归属时不能凭「同会话」新建顶层计划：新建只能由 main 做，
-	// 班次走的路径是上面 createdBy.taskId + 自己正在执行的步骤。
-	if (creating && principal.kind === 'worker') return false;
-	if (createdBy?.sessionId && createdBy.sessionId === principal.sessionId) return true;
-	if (plan.parentSessionId && plan.parentSessionId === principal.sessionId) return true;
 	return false;
 }
 
