@@ -935,6 +935,62 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次转 waiti
 	assert.equal(task.waitingFor?.reason, 'worker 未调用 hub_report');
 });
 
+await ok('收尾兜底：API 失败/异常中断的 settled 不催 hub_report、不转 waiting', async () => {
+	const listeners = [];
+	const prompts = [];
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: 's-nudge-error',
+		busy: false,
+		async prompt(text) {
+			prompts.push(text);
+		},
+		async abort() {},
+		setHubLocked() {},
+		stats() {
+			return { usage: { total: 10 }, toolCalls: 0 };
+		},
+		on(event, fn) {
+			if (event === 'settled') listeners.push(fn);
+			return () => {};
+		},
+	};
+	hubContracts.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-nudge-error', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const result = await hubSpawn.spawnTask(
+		{ direct: true },
+		{ goal: '测试失败不催办', agent: 'agent-nudge-error' },
+		{ sessionId: 'web-main', taskId: null, workspaceId: 'ws' },
+	);
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(listeners.length, 3, 'spawn 注册了三个 settled 监听（active + 用量 + 兜底）');
+	const nudges = () => prompts.filter((text) => text.includes('这个任务还没有收尾')).length;
+	// API 超时/失败：本轮 outcome=error，不是「忘了收尾」
+	listeners[2]({ outcome: 'error' });
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	let task = await hubStore.getTask(result.taskId);
+	assert.equal(task.nudgedAt, null, 'API 失败不能记提醒');
+	assert.equal(task.status, 'running', 'API 失败不能因催办转 waiting');
+	assert.equal(nudges(), 0, 'API 失败不能发催办');
+	// 异常中断：本轮 outcome=aborted，同样不催办
+	listeners[2]({ outcome: 'aborted' });
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	task = await hubStore.getTask(result.taskId);
+	assert.equal(task.nudgedAt, null, '异常中断不能记提醒');
+	assert.equal(task.status, 'running', '异常中断不能因催办转 waiting');
+	assert.equal(nudges(), 0, '异常中断不能发催办');
+});
+
 /* ------------------- P0：隔离自证 / 串行队列 / 目标工作区 ------------------- */
 
 /**

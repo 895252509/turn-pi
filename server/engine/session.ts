@@ -89,6 +89,7 @@ import type {
 	RetryState,
 	SearchSourcesEvent,
 	ToolCallEvent,
+	TurnOutcome,
 } from './session-types.ts';
 export type {
 	ChatEvents,
@@ -134,8 +135,13 @@ export class Session {
 		noteFirstToken: () => {
 			if (this.pendingCall && !this.pendingCall.firstTokenAt) this.pendingCall.firstTokenAt = Date.now();
 		},
-		markSettled: () => {
+		noteStopReason: (stopReason) => {
+			this.turnOutcome = stopReason === 'aborted' ? 'aborted' : stopReason === 'error' ? 'error' : 'completed';
+		},
+		markSettled: (aborted) => {
 			this.settled = true;
+			if (aborted) this.turnOutcome = 'aborted';
+			return this.turnOutcome;
 		},
 	});
 
@@ -182,6 +188,8 @@ export class Session {
 	/** 技能库组合的当前快照：loader 的 skillsOverride 用它判断 trust。 */
 	private skillEntries: SkillCompositionItem[] = [];
 	private settled = false;
+	/** 本轮结束原因：正常答完 / API 失败 / 异常中断（`settled` 事件带出去）。 */
+	private turnOutcome: TurnOutcome = 'completed';
 	/** 客户端期望的工具集（未按 readonly 过滤）；工作区状态变化时以它为基准重算 */
 	private desiredTools: string[] = [...TOOLS, ...PINNED_CUSTOM_TOOLS, ...DEFAULT_CUSTOM_TOOLS];
 	/** 注册表快照（静态段；发现段由 Agent 页刷新后进缓存）。 */
@@ -938,6 +946,7 @@ export class Session {
 		if (this.session) this.applyToolAllowlist();
 		this.busy = true;
 		this.settled = false;
+		this.turnOutcome = 'completed';
 		this.retry = undefined;
 		this.emit('turn', { at: Date.now() });
 		this.live = { text: '', thinking: '', tools: [], startedAt: Date.now() };
@@ -956,6 +965,7 @@ export class Session {
 		} catch (error) {
 			// 排空了却没发出去：写回 inbox，别把子任务结果弄丢。
 			if (pendingContext?.rollback) await pendingContext.rollback().catch(() => undefined);
+			this.turnOutcome = 'error';
 			this.emit('error', { message: error instanceof Error ? error.message : String(error) });
 		} finally {
 			this.pendingReferenceContext = undefined;
@@ -966,7 +976,7 @@ export class Session {
 			this.live = null;
 			this.lastActiveAt = Date.now();
 			this.emitStats();
-			if (!this.settled) this.emit('settled', {});
+			if (!this.settled) this.emit('settled', { outcome: this.turnOutcome });
 			void this.bridge.onSettled();
 		}
 	}

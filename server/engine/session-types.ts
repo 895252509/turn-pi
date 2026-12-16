@@ -95,6 +95,13 @@ export type RetryEvent =
 	| { state: 'success'; attempt: number; maxAttempts: number }
 	| { state: 'failed'; attempt: number; maxAttempts: number; finalError: string };
 
+/**
+ * 一轮结束时的真实结果：`completed` 是正常答完（含 max_tokens 截断）；
+ * `error` 是模型/API 失败（超时、5xx、重试耗尽等）；`aborted` 是用户或进程主动中断。
+ * 中枢的收尾兜底只认 `completed`（见 `server/hub/spawn.ts`），异常结束不能催 hub_report。
+ */
+export type TurnOutcome = 'completed' | 'error' | 'aborted';
+
 export interface ChatEvents {
 	delta: { text: string };
 	thinking: { text: string };
@@ -103,7 +110,8 @@ export interface ChatEvents {
 	retry: RetryEvent;
 	/** 一轮真正开始（模型开始干活）；中枢据此累计 activeMs。 */
 	turn: { at: number };
-	settled: Record<string, never>;
+	/** 一轮结束；`outcome` 区分正常答完 / API 失败 / 异常中断。 */
+	settled: { outcome: TurnOutcome };
 	/** 轻量实时统计：轮/步/工具/token/上下文，供状态栏边执行边更新 */
 	stats: LiveStats;
 	error: { message: string };

@@ -413,8 +413,11 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	});
 	chat.on?.('settled', syncUsage);
 	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
+	// 只在**正常答完一轮**且未收尾时提醒；API 失败/异常中断（error/aborted）不是
+	// 「忘了收尾」，催 hub_report 只会再打一次注定失败的请求，更不能因此转 waiting。
 	let settling = false;
-	chat.on?.('settled', () => {
+	chat.on?.('settled', (payload) => {
+		if (payload?.outcome === 'error' || payload?.outcome === 'aborted') return;
 		void (async () => {
 			if (settling) return;
 			settling = true;

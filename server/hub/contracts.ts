@@ -27,7 +27,11 @@ export interface HubChat {
 	stats?(): { usage?: number | { total?: number }; toolCalls?: number };
 	/** 中枢只关心两个边界：一轮开始（turn）和一轮结束（settled）。 */
 	on?(event: 'turn', listener: (payload: { at: number }) => void): () => void;
-	on?(event: 'settled', listener: () => void): () => void;
+	/** `outcome` 缺省按 completed 处理（旧假会话只发空事件）；真会话总是带本轮真实结果。 */
+	on?(
+		event: 'settled',
+		listener: (payload?: { outcome?: 'completed' | 'error' | 'aborted' }) => void,
+	): () => void;
 	/** 中枢叫醒：有子任务结果就起一轮；忙时只记 pending。urgent = 跳过前导节流。 */
 	wake?(options?: { urgent?: boolean }): Promise<void>;
 	/** 决策交棒后的投递：不走 HTTP 的 hubLocked 限制；忙就 steer，闲就 prompt。 */
