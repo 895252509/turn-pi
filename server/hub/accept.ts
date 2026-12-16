@@ -102,7 +102,14 @@ async function resumeParentOf(task: Task): Promise<void> {
  * 归属**继承**父任务的 `planId` / `stepId`（P0b）：解冲突是这个步骤下的活，不是新的一支，
  * 更不该替主脑新建计划。父任务没有计划归属时走 `{ auto: true }` 自动建最简计划。
  */
-async function delegateClosingWorker(input: { task: Task; step: string; goal: string; agent?: string }): Promise<{ taskId: string }> {
+async function delegateClosingWorker(input: {
+	task: Task;
+	step: string;
+	goal: string;
+	agent?: string;
+	delegationId?: string;
+	onSpawned?: (childTaskId: string) => Promise<void>;
+}): Promise<{ taskId: string }> {
 	const { task } = input;
 	const binding: SpawnBinding =
 		task.planId && task.stepId ? { planId: task.planId, stepId: task.stepId } : { auto: true };
@@ -113,6 +120,10 @@ async function delegateClosingWorker(input: { task: Task; step: string; goal: st
 			agent: input.agent ?? task.agent,
 			intoWorktree: task.worktreeId ?? undefined,
 			workspaceId: task.workspaceId ?? undefined,
+			// 在子任务拿到首条 prompt 之前把它的 id 写回父任务的委托关联：父任务随后中断也能复用这个子任务。
+			onCreated: async (child) => {
+				await input.onSpawned?.(child.id);
+			},
 		},
 		{
 			sessionId: task.parent.sessionId,
@@ -146,7 +157,12 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	const principal = assertCanAccept(task, caller);
-	if (isTerminal(task)) return task;
+	if (isTerminal(task)) {
+		// 重入已 done 的子任务时补核一次指定父等待：崩溃在「子 done → 父恢复」之间时，
+		// 不需要重启或额外验收，且父已解除后这里无副作用。
+		if (task.status === 'done') await resumeParentOf(task);
+		return task;
+	}
 	// 任务拥有计划（ownerTaskId=task.id）时，accept 前必须已 close，否则拒绝并列出。
 	const ownedOpen = (await listPlans({ ownerTaskId: task.id, limit: 1000 })).filter((plan) => !plan.isClosed);
 	if (ownedOpen.length) {
@@ -161,8 +177,10 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 	// 人工处理（blocked）的等待只允许直接派发会话显式重新验收来解除（有步骤依据才生效）；
 	// 等子任务/未答决策/缺树核对仍由 runClosing 的守卫保持等待。
 	if (inClosing(task)) {
-		const manualWait = task.status === 'waiting' && task.waitingFor?.by === 'user' && task.waitingFor?.action === 'decide';
-		return runClosing(task.id, {
+		const manualWaiting = task.status === 'waiting' && task.waitingFor?.by === 'user' && task.waitingFor?.action === 'decide';
+		const manualPrefix = task.status === 'running' && !task.waitingFor;
+		const manualWait = Boolean(task.closingPending?.manual?.step) && (manualWaiting || manualPrefix);
+		const done = await runClosing(task.id, {
 			manualReaccept: manualWait,
 			...(manualWait
 				? {
@@ -171,6 +189,9 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 					}
 				: {}),
 		});
+		// 验收成功出口统一：人工重验走上面这条提前返回时也要放行指定父等待（等本子任务的父任务）。
+		if (done.status === 'done') await resumeParentOf(done);
+		return done;
 	}
 	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported`；迁移期的 legacy-exhausted 也能直接验收）。
 	if (!awaitsAcceptance(task)) {

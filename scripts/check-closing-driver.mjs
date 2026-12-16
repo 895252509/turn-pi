@@ -510,6 +510,177 @@ await ok('不在收尾状态：拒绝执行', async () => {
 	await assert.rejects(() => hubClosing.runClosing(task.id, { steps: [step('x', async () => ({ kind: 'done' }))] }), /不能在收尾/);
 });
 
+await ok('manual 凭据落盘但 waiting 未写：冷恢复补回人工等待、不跑步骤且保留选择；仅显式重验可解除', async () => {
+	let runs = 0;
+	const steps = [
+		step('merge', async () => {
+			runs += 1;
+			return { kind: 'done' };
+		}),
+	];
+	const task = await reportedTask('manual 断点前缀');
+	await hubStore.transition(task.id, 'closing', {}, Date.now(), { stage: 'develop' });
+	await hubStore.patchTask(task.id, {
+		closingPending: {
+			picks: { verify: { optionIds: ['retry'], batchId: 'batch-old' } },
+			manual: { step: 'merge', reason: 'merge 冲突待人工处理；worktree 保留，处理完再验收' },
+			mergeRequired: true,
+		},
+	});
+	const before = await hubStore.getTask(task.id);
+	assert.equal(before.status, 'running');
+	assert.equal(before.closing, true);
+	assert.equal(before.waitingFor, null);
+
+	const restored = await hubClosing.runClosing(task.id, { steps });
+	assert.equal(runs, 0, 'manual 未解除时不能执行任何步骤（不能合并/删树）');
+	assert.equal(restored.status, 'waiting');
+	assert.equal(restored.waitingFor?.by, 'user');
+	assert.equal(restored.waitingFor?.action, 'decide');
+	assert.equal(restored.waitingFor?.reason, 'merge 冲突待人工处理；worktree 保留，处理完再验收');
+	assert.deepEqual(restored.closingPending?.manual, before.closingPending?.manual, 'manual 凭据保留');
+	assert.deepEqual(restored.closingPending?.picks?.verify?.optionIds, ['retry'], '其他步骤选择不丢');
+	assert.equal(restored.closingPending?.mergeRequired, true, 'merge 欠账不丢');
+	assert.equal((await hubStore.getTaskEvents(task.id)).filter((event) => event.kind === 'closing').at(-1)?.stage, 'merge', '恢复时补齐实际发问步骤，显式重验才能绑定');
+
+	// 无授权重入 / 重启不推进也不写事件。
+	const beforeEvents = (await hubStore.getTaskEvents(task.id)).length;
+	await hubClosing.runClosing(task.id, { steps });
+	assert.equal(runs, 0);
+	assert.equal((await hubStore.getTaskEvents(task.id)).length, beforeEvents);
+
+	// 直接派发会话显式重验（manualReaccept）才清掉 manual 并执行。
+	const done = await hubClosing.runClosing(task.id, { steps, manualReaccept: true });
+	assert.equal(done.status, 'done');
+	assert.equal(runs, 1);
+	assert.equal(done.closingPending?.manual, undefined, '解除后 manual 标记被消费');
+});
+
+await ok('收尾委托落盘但 waiting 未写：冷恢复复用指定子任务，不重派不跑步骤；子已验后自动继续', async () => {
+	let runs = 0;
+	let delegated = 0;
+	const waitSteps = [
+		step('merge', async () => {
+			runs += 1;
+			return { kind: 'needs-worker', goal: '解冲突' };
+		}),
+	];
+	const task = await reportedTask('委托断点前缀');
+	await hubStore.transition(task.id, 'closing', {}, Date.now(), { stage: 'merge' });
+	const child = await hubStore.createTask({
+		goal: '解冲突子任务',
+		agent: 'agent-closing',
+		parent: { sessionId: 'web-parent', taskId: task.id },
+	});
+	await hubStore.transition(child.id, 'running', { sessionId: `s-${child.id}` });
+	await hubStore.patchTask(task.id, {
+		closingPending: {
+			picks: { merge: { optionIds: ['abandon'], batchId: 'batch-abandon' } },
+			delegation: { step: 'merge', id: 'd-prefix', childTaskId: child.id },
+			mergeRequired: true,
+		},
+	});
+	await hubStore.reloadTasks();
+	assert.equal(
+		(await hubStore.getTask(task.id)).closingPending?.delegation?.childTaskId,
+		child.id,
+		'委托关联从日志重载后仍完整',
+	);
+
+	const recovered = await hubClosing.runClosing(task.id, {
+		steps: waitSteps,
+		delegate: async () => {
+			delegated += 1;
+			return { taskId: 't-should-not' };
+		},
+	});
+	assert.equal(runs, 0, '未解除委托不能重跑 merge/删树');
+	assert.equal(delegated, 0, '不能重复派同树子任务');
+	assert.equal(recovered.status, 'waiting');
+	assert.equal(recovered.waitingFor?.by, 'worker');
+	assert.equal(recovered.waitingFor?.ref, child.id, '等待必须指向原指定子任务');
+	assert.equal(recovered.waitingFor?.reason, 'closing:merge');
+	assert.equal(recovered.closingPending?.delegation?.childTaskId, child.id, '委托关联保持可恢复');
+	assert.deepEqual(recovered.closingPending?.picks?.merge?.optionIds, ['abandon'], 'abandon 选择不能丢');
+
+	// 子任务验收 done 后，父收尾解除并只推进一次。
+	await hubStore.transition(child.id, 'reported', {
+		result: { outcome: 'done', did: '冲突已解', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubClosing.runClosing(child.id, { steps: [step('finish', async () => ({ kind: 'done' }))] });
+	const parentDone = await hubClosing.runClosing(task.id, {
+		steps: [step('merge', async () => { runs += 1; return { kind: 'done' }; })],
+		delegate: async () => { delegated += 1; return { taskId: 't-should-not' }; },
+	});
+	assert.equal(parentDone.status, 'done');
+	assert.equal(runs, 1, '解除后只推进一次');
+	assert.equal(delegated, 0);
+	assert.equal(parentDone.closingPending?.delegation, undefined, '已解除的委托关联被消费');
+});
+
+await ok('收尾委托事实不清或关联不符：保树安全等待，不派工不跑步骤', async () => {
+	let runs = 0;
+	let delegated = 0;
+	const steps = [step('merge', async () => { runs += 1; return { kind: 'done' }; })];
+	const delegate = async () => { delegated += 1; return { taskId: 't-should-not' }; };
+
+	// 只落了委托意图、没有 childTaskId（可能派过也可能没派）：转 waiting(main,decide)。
+	const missingId = await reportedTask('委托无 child id');
+	await hubStore.transition(missingId.id, 'closing', {}, Date.now(), { stage: 'merge' });
+	await hubStore.patchTask(missingId.id, {
+		closingPending: {
+			picks: { merge: { optionIds: ['manual'], batchId: 'batch-manual' } },
+			delegation: { step: 'merge', id: 'd-no-child' },
+		},
+	});
+	const wait1 = await hubClosing.runClosing(missingId.id, { steps, delegate });
+	assert.equal(wait1.status, 'waiting');
+	assert.equal(wait1.waitingFor?.by, 'main');
+	assert.equal(wait1.waitingFor?.action, 'decide');
+	assert.match(wait1.waitingFor?.reason ?? '', /收尾委托恢复需要人工核对/);
+	assert.equal(runs, 0);
+	assert.equal(delegated, 0);
+	assert.deepEqual(wait1.closingPending?.picks?.merge?.optionIds, ['manual'], 'manual 选择不丢');
+	assert.equal(wait1.closingPending?.delegation?.id, 'd-no-child', '事实不清时保留委托依据');
+
+	// childTaskId 指向别的父任务的同树子任务：不能当成这次委托。
+	const wrongParent = await reportedTask('委托关联错父');
+	await hubStore.transition(wrongParent.id, 'closing', {}, Date.now(), { stage: 'merge' });
+	const otherParent = await reportedTask('别的父');
+	const foreignChild = await hubStore.createTask({
+		goal: '别人的子任务',
+		agent: 'agent-closing',
+		parent: { sessionId: 'web-parent', taskId: otherParent.id },
+	});
+	await hubStore.transition(foreignChild.id, 'running', { sessionId: `s-${foreignChild.id}` });
+	await hubStore.patchTask(wrongParent.id, {
+		closingPending: { delegation: { step: 'merge', id: 'd-foreign', childTaskId: foreignChild.id } },
+	});
+	const wait2 = await hubClosing.runClosing(wrongParent.id, { steps, delegate });
+	assert.equal(wait2.status, 'waiting');
+	assert.equal(wait2.waitingFor?.by, 'main');
+	assert.equal(runs, 0);
+	assert.equal(delegated, 0);
+
+	// 等待里的指定子任务与已落盘委托关联不一致：不解除、不写事件。
+	const mismatch = await reportedTask('委托关联不一致');
+	await hubStore.transition(mismatch.id, 'closing', {}, Date.now(), { stage: 'merge' });
+	const childA = await hubStore.createTask({ goal: 'A', agent: 'agent-closing', parent: { sessionId: 'web-parent', taskId: mismatch.id } });
+	await hubStore.transition(childA.id, 'running', { sessionId: `s-${childA.id}` });
+	await hubStore.transition(childA.id, 'reported', { result: { outcome: 'done', did: 'A', how: 'h', pitfalls: [], tools: [], evidence: [] } });
+	await hubClosing.runClosing(childA.id, { steps: [step('finish', async () => ({ kind: 'done' }))] });
+	await hubStore.patchTask(mismatch.id, {
+		closingPending: { delegation: { step: 'merge', id: 'd-other', childTaskId: 't-not-a' } },
+	});
+	await hubStore.transition(mismatch.id, 'waiting', { waitingFor: { by: 'worker', action: 'decide', ref: childA.id, reason: 'closing:merge' } });
+	const beforeEvents = (await hubStore.getTaskEvents(mismatch.id)).length;
+	const kept = await hubClosing.runClosing(mismatch.id, { steps, delegate });
+	assert.equal(kept.status, 'waiting');
+	assert.equal(kept.waitingFor?.ref, childA.id);
+	assert.equal((await hubStore.getTaskEvents(mismatch.id)).length, beforeEvents, '关联不符不推进也不写事件');
+	assert.equal(runs, 0);
+});
+
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`closing-driver check: ${failures.length} 项失败`);

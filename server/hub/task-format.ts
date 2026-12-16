@@ -197,10 +197,20 @@ function closingPendingOf(raw: unknown): ClosingPending | null | undefined {
 			manual = { step, ...(reason ? { reason } : {}) };
 		}
 	}
+	let delegation: { step: string; id: string; childTaskId?: string | null } | undefined;
+	if (got.delegation && typeof got.delegation === 'object' && !Array.isArray(got.delegation)) {
+		const raw = got.delegation as Record<string, unknown>;
+		const step = clip(String(raw.step ?? '').trim(), 40);
+		const id = typeof raw.id === 'string' && raw.id.trim() ? clip(raw.id, 120) : '';
+		const childTaskId =
+			typeof raw.childTaskId === 'string' && raw.childTaskId.trim() ? clip(raw.childTaskId, 80) : undefined;
+		if (step && id) delegation = { step, id, ...(childTaskId ? { childTaskId } : {}) };
+	}
 	return {
 		picks,
 		...(manual ? { manual } : {}),
 		...(got.mergeRequired === true ? { mergeRequired: true } : {}),
+		...(delegation ? { delegation } : {}),
 	};
 }
 

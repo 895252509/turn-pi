@@ -132,6 +132,8 @@ export interface SpawnInput {
 	/** 交付方式与流程位置；不传时按工作区/岗位自动判断，保持旧调用兼容。 */
 	delivery?: TaskDelivery;
 	stage?: TaskStage;
+	/** 内部收尾委托：任务建好、发出首条 prompt 之前把关联落盘（恢复时能复用同一子任务）。 */
+	onCreated?: (task: Task) => Promise<void> | void;
 }
 
 export interface SpawnResult {
@@ -911,6 +913,15 @@ export async function spawnTask(
 				blockedBy: waitFor,
 			},
 		});
+		if (input.onCreated) {
+			try {
+				await input.onCreated(task);
+			} catch (error) {
+				// 关联落盘失败就不能起会话/发首条 prompt：否则恢复端不知道这次已经派过工。
+				await transition(task.id, 'cancelled', { error: clipError(error) }).catch(() => undefined);
+				throw error;
+			}
+		}
 
 		if (waitFor) {
 			await patchTask(task.id, {

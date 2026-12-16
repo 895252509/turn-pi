@@ -113,6 +113,16 @@ export interface ClosingPendingPick {
 	batchId?: string;
 }
 
+/** 收尾里一次进行中的委托：关联父任务、步骤与已建子任务，重启后据此复用而不重复派工。 */
+export interface ClosingDelegation {
+	/** 哪一步需要执行者。 */
+	step: string;
+	/** 本轮委派标识（父任务内唯一，防止把别的同树/同名任务当成这次委派）。 */
+	id: string;
+	/** 已创建的子任务 id；在子任务发出首条 prompt 之前落盘。 */
+	childTaskId?: string | null;
+}
+
 /** 收尾等待的持久控制语义：步骤答复、人工处理标记、develop 的 merge 欠账依据。 */
 export interface ClosingPending {
 	/** 按收尾步骤名保存的选择；步骤真正跑过（abandon 例外保持幂等）后消费。 */
@@ -121,6 +131,8 @@ export interface ClosingPending {
 	manual?: { step: string; reason?: string };
 	/** develop 任务已因合法 merge 欠账把 merge 放进本次收尾，后续重跑不能悄悄裁掉。 */
 	mergeRequired?: boolean;
+	/** 进行中的收尾委托（未解除前重启复用 / 安全等待，不重复派发或继续合并删树）。 */
+	delegation?: ClosingDelegation;
 }
 
 /**
@@ -858,6 +870,15 @@ function applyPatch(draft: Draft, fields: TaskPatch): void {
 						),
 						...(pending.manual?.step ? { manual: { ...pending.manual } } : {}),
 						...(pending.mergeRequired === true ? { mergeRequired: true } : {}),
+						...(pending.delegation?.step && pending.delegation?.id
+							? {
+									delegation: {
+										step: pending.delegation.step,
+										id: pending.delegation.id,
+										...(pending.delegation.childTaskId ? { childTaskId: pending.delegation.childTaskId } : {}),
+									},
+								}
+							: {}),
 					};
 	}
 }

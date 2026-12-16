@@ -1229,6 +1229,194 @@ await ok('P7⑤ 迁移 → 启动：旧 closing 等子任务保留 waiting(worke
 	}
 });
 
+await ok('P7⑥ manual 凭据落盘但 waiting 未写：启动对账先补人工等待，不跑步骤；显式验收才解除', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const task = await hubStore.createTask({ goal: 'manual 前缀启动恢复', agent: 'agent-recover', parent: { sessionId: 's-p7-parent', taskId: null } });
+	await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: '原稿', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubStore.transition(task.id, 'closing', {}, Date.now(), { stage: 'merge' });
+	const reason = 'merge 冲突待人工处理；worktree 保留，处理完再验收';
+	await hubStore.patchTask(task.id, {
+		closingPending: {
+			picks: { verify: { optionIds: ['retry'], batchId: 'batch-p7-keep' } },
+			manual: { step: 'merge', reason },
+		},
+	});
+	const sideEffects = [];
+	const steps = [
+		{
+			name: 'merge',
+			async run({ task: current }) {
+				sideEffects.push(current.id);
+				return { kind: 'done' };
+			},
+		},
+	];
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		const out = await runStartupSequence();
+		assert.ok(out.reconciled.closing.includes(task.id), '无 waiting 的 manual 前缀交给收尾对账');
+		const restored = await hubStore.getTask(task.id);
+		assert.equal(restored.status, 'waiting');
+		assert.equal(restored.closing, true);
+		assert.equal(restored.waitingFor?.by, 'user');
+		assert.equal(restored.waitingFor?.action, 'decide');
+		assert.equal(restored.waitingFor?.reason, reason);
+		assert.deepEqual(restored.closingPending?.manual, { step: 'merge', reason }, 'manual 凭据保留');
+		assert.deepEqual(restored.closingPending?.picks?.verify?.optionIds, ['retry'], '其他选择不丢');
+		assert.deepEqual(sideEffects, [], '未获显式重验不执行任何收尾步骤');
+		const eventsAfter = (await hubStore.getTaskEvents(task.id)).length;
+		for (let index = 0; index < 2; index += 1) {
+			const repeated = await runStartupSequence();
+			assert.equal(repeated.reconciled.closing.includes(task.id), false, '已恢复人工等待后启动不再推');
+		}
+		assert.equal((await hubStore.getTaskEvents(task.id)).length, eventsAfter, '重复启动不写事件');
+		assert.deepEqual(sideEffects, []);
+
+		// 直接派发会话显式重验才解除 manual 并跑收尾一次。
+		const done = await hubAccept.acceptTask(task.id, { sessionId: 's-p7-parent', kind: 'worker' });
+		assert.equal(done.status, 'done');
+		assert.equal(done.closingPending?.manual, undefined);
+		assert.deepEqual(sideEffects, [task.id], '显式重验后只推进一次');
+		for (let index = 0; index < 2; index += 1) await runStartupSequence();
+		assert.deepEqual(sideEffects, [task.id], '落地后重复启动零副作用');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('P7⑦ 已验子任务/已答决策窗口：启动只放行关联一致或批次已答的等待，重复启动只推进一次', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const makeClosingTask = async (goal) => {
+		const task = await hubStore.createTask({ goal, agent: 'agent-recover', parent: { sessionId: 's-p7-parent', taskId: null } });
+		await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` });
+		await hubStore.transition(task.id, 'reported', {
+			result: { outcome: 'done', did: '原稿', how: 'h', pitfalls: [], tools: [], evidence: [] },
+		});
+		await hubStore.transition(task.id, 'closing', {}, Date.now(), { stage: 'merge' });
+		return task.id;
+	};
+	const makeDoneChild = async (parentId, goal) => {
+		const child = await hubStore.createTask({
+			goal,
+			agent: 'agent-recover',
+			parent: { sessionId: 's-p7-parent', taskId: parentId },
+		});
+		await hubStore.transition(child.id, 'running', { sessionId: `s-${child.id}` });
+		await hubStore.transition(child.id, 'reported', {
+			result: { outcome: 'done', did: goal, how: 'h', pitfalls: [], tools: [], evidence: [] },
+		});
+		await hubClosing.runClosing(child.id, { steps: [{ name: 'finish', async run() { return { kind: 'done' }; } }] });
+		assert.equal((await hubStore.getTask(child.id)).status, 'done');
+		return child.id;
+	};
+
+	const sideEffects = [];
+	const seenAnswers = [];
+	const steps = [
+		{
+			name: 'merge',
+			async run({ task, answer }) {
+				sideEffects.push(task.id);
+				seenAnswers.push(answer?.optionIds?.[0] ?? null);
+				return { kind: 'done' };
+			},
+		},
+	];
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		// 1) 等待的指定子任务已验收 done，且委托关联一致 → 启动放行父收尾一次。
+		const parentDoneChild = await makeClosingTask('等待已验子任务');
+		const doneChildId = await makeDoneChild(parentDoneChild, '已验子任务');
+		await hubStore.patchTask(parentDoneChild, {
+			closingPending: { delegation: { step: 'merge', id: 'd-done', childTaskId: doneChildId } },
+		});
+		await hubStore.transition(parentDoneChild, 'waiting', {
+			waitingFor: { by: 'worker', action: 'decide', ref: doneChildId, reason: 'closing:merge' },
+		});
+
+		// 2) 等待的子任务已 done，但落盘委托指向别的子任务 → 关联不符，不推进。
+		const parentMismatch = await makeClosingTask('等待关联不符');
+		await hubStore.patchTask(parentMismatch, {
+			closingPending: { delegation: { step: 'merge', id: 'd-other', childTaskId: 't-other-child' } },
+		});
+		await hubStore.transition(parentMismatch, 'waiting', {
+			waitingFor: { by: 'worker', action: 'decide', ref: doneChildId, reason: 'closing:merge' },
+		});
+
+		// 3) 等待决策批次已答（answerRequest 落盘但 runClosing 前中断）→ 启动回放同一步一次。
+		const parentAnswered = await makeClosingTask('等待已答决策');
+		const asked = await hubDecisions.askBatch(
+			{
+				to: 'parent',
+				questions: [{ question: '怎么处理？', options: [{ id: 'abandon', label: '放弃合并（保树）' }] }],
+			},
+			{ sessionId: `s-${parentAnswered}`, taskId: parentAnswered, agent: 'agent-recover', depth: 1, parentSessionId: 's-p7-parent' },
+		);
+		await hubStore.transition(parentAnswered, 'waiting', {
+			waitingFor: { by: 'main', action: 'answer', ref: asked.batchId },
+		});
+		await hubDecisions.answerRequest(
+			asked.requests[0].id,
+			{ optionIds: ['abandon'] },
+			{ sessionId: 's-p7-parent', kind: 'user', role: 'main' },
+		);
+		assert.equal((await hubDecisions.getRequest(asked.requests[0].id)).status, 'answered');
+		assert.equal((await hubStore.getTask(parentAnswered)).status, 'waiting', 'answerRequest 本身不推进任务');
+
+		// 4) 等待决策仍未答 → 启动不动。
+		const parentPending = await makeClosingTask('等待未答决策');
+		const pendingAsk = await hubDecisions.askBatch(
+			{
+				to: 'parent',
+				questions: [{ question: '还在等？', options: [{ id: 'abandon', label: '放弃' }] }],
+			},
+			{ sessionId: `s-${parentPending}`, taskId: parentPending, agent: 'agent-recover', depth: 1, parentSessionId: 's-p7-parent' },
+		);
+		await hubStore.transition(parentPending, 'waiting', {
+			waitingFor: { by: 'main', action: 'answer', ref: pendingAsk.batchId },
+		});
+
+		const first = await runStartupSequence();
+		assert.ok(first.reconciled.closing.includes(parentDoneChild), '已验指定子任务放行父收尾');
+		assert.equal(first.reconciled.closing.includes(parentMismatch), false, '委托关联不符不推');
+		assert.ok(first.reconciled.closing.includes(parentAnswered), '已答决策批次放行收尾');
+		assert.equal(first.reconciled.closing.includes(parentPending), false, '未答决策仍等待');
+		assert.equal((await hubStore.getTask(parentDoneChild)).status, 'done');
+		assert.equal((await hubStore.getTask(parentDoneChild)).closingPending?.delegation, undefined);
+		assert.equal((await hubStore.getTask(parentAnswered)).status, 'done');
+		assert.deepEqual(seenAnswers.filter((value) => value === 'abandon'), ['abandon'], '已答的 abandon 回放同一步且不丢');
+		assert.equal((await hubStore.getTask(parentMismatch)).status, 'waiting');
+		assert.equal((await hubStore.getTask(parentMismatch)).waitingFor?.ref, doneChildId);
+		assert.equal((await hubStore.getTask(parentPending)).status, 'waiting');
+		assert.deepEqual(sideEffects.slice().sort(), [parentDoneChild, parentAnswered].sort(), '只推进应放行的两条');
+
+		// 重复启动不重复推进、不改等待中的事件。
+		const mismatchEvents = (await hubStore.getTaskEvents(parentMismatch)).length;
+		const pendingEvents = (await hubStore.getTaskEvents(parentPending)).length;
+		const doneEvents = (await hubStore.getTaskEvents(parentDoneChild)).length;
+		const answeredEvents = (await hubStore.getTaskEvents(parentAnswered)).length;
+		for (let index = 0; index < 2; index += 1) {
+			const repeated = await runStartupSequence();
+			assert.equal(repeated.reconciled.closing.includes(parentMismatch), false);
+			assert.equal(repeated.reconciled.closing.includes(parentPending), false);
+		}
+		assert.deepEqual(sideEffects.slice().sort(), [parentDoneChild, parentAnswered].sort());
+		assert.equal((await hubStore.getTaskEvents(parentMismatch)).length, mismatchEvents);
+		assert.equal((await hubStore.getTaskEvents(parentPending)).length, pendingEvents);
+		assert.equal((await hubStore.getTaskEvents(parentDoneChild)).length, doneEvents);
+		assert.equal((await hubStore.getTaskEvents(parentAnswered)).length, answeredEvents);
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
 await ok('启动日志带可核对的计数行，且序列是「先恢复、后记丢失」', async () => {
 	const source = readFileSync(join(root, 'server/index.ts'), 'utf8');
 	assert.match(source, /\[hub\] 启动归一：reported=\$\{recovered\.reported\.length\} stale=/, '启动时要落一行计数日志');

@@ -544,6 +544,200 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 	}
 });
 
+await ok('真实技术委派闭环（accept 生产委托 + spawnTask 同树）：指定子验收后父自动合并回收，重入不重派', async () => {
+	const { archived, starts, prompts } = initHubForSpawnDelegation();
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'README.md', '# base\nworktree 版本\n', 'delegation worktree side');
+	commitIn(repo, 'README.md', '# base\n主工作区版本\n', 'delegation main side');
+	const headBefore = git(repo, ['rev-parse', 'HEAD']);
+
+	const parent = await hubStore.createTask({
+		goal: '父任务委派闭环',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null, agent: 'main' },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+		delivery: 'git',
+		stage: 'merge',
+	});
+	await hubStore.transition(parent.id, 'running', { sessionId: `s-${parent.id}` });
+	await hubStore.transition(parent.id, 'reported', {
+		result: { outcome: 'done', did: '父稿', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	const hubAccept = await import(join(serverDir, 'hub/accept.ts'));
+	const waiting = await hubAccept.acceptTask(parent.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.waitingFor?.by, 'worker');
+	assert.equal(waiting.waitingFor?.action, 'decide');
+	assert.equal(waiting.waitingFor?.reason, 'closing:merge');
+	const childId = waiting.waitingFor?.ref;
+	assert.ok(childId, '技术冲突要真实派出指定子任务');
+	assert.equal(starts.length, 1);
+	assert.equal(prompts.length, 1, '子任务收到首条 prompt');
+	const child = await hubStore.getTask(childId);
+	assert.equal(child.worktreeId, worktree.id, '子任务复用同一棵树');
+	assert.equal(child.parent.taskId, parent.id);
+	assert.equal(child.parent.sessionId, 'web-parent');
+	assert.deepEqual(
+		{ step: waiting.closingPending?.delegation?.step, childTaskId: waiting.closingPending?.delegation?.childTaskId },
+		{ step: 'merge', childTaskId: childId },
+		'委托关联落盘指定步骤与子任务 id',
+	);
+
+	// 子任务按真实提示把 main 合进树里并解决冲突，再交卷、由直接派发会话验收。
+	assert.equal(spawnSync('git', ['merge', '--no-edit', 'main'], { cwd: worktree.path }).status, 1);
+	writeFileSync(join(worktree.path, 'README.md'), '# base\n两边都要\n');
+	commitIn(worktree.path, 'README.md', '# base\n两边都要\n', 'resolve delegation conflict');
+	await hubStore.transition(child.id, 'reported', {
+		result: { outcome: 'done', did: '解冲突', how: '保留两边', pitfalls: [], tools: [], evidence: [] },
+	});
+	const childDone = await hubAccept.acceptTask(child.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal(childDone.status, 'done');
+	const parentDone = await hubStore.getTask(parent.id);
+	assert.equal(parentDone.status, 'done', '子任务验收后父任务自动解除等待并完成收尾');
+	assert.equal(parentDone.waitingFor, null);
+	assert.equal(parentDone.closingPending?.delegation, undefined, '解除后委托关联被消费');
+	assert.ok(git(repo, ['rev-parse', 'HEAD']) !== headBefore);
+	assert.match(readFileSync(join(repo, 'README.md'), 'utf8'), /两边都要/);
+	assert.equal(existsSync(worktree.path), false, '合并后回收树');
+	assert.equal(archived.filter((sessionId) => sessionId === child.sessionId).length, 1);
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${parent.id}`).length, 1);
+
+	// 重入验收/重复核对不重复派工、归档或推进。
+	const eventsAfter = (await hubStore.getTaskEvents(parent.id)).length;
+	await hubAccept.acceptTask(child.id, { sessionId: 'web-parent', kind: 'main' });
+	await hubAccept.acceptTask(parent.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal(starts.length, 1, '重入不再派第二个子任务');
+	assert.equal((await hubStore.getTaskEvents(parent.id)).length, eventsAfter, '重入不再写父事件');
+	assert.equal(archived.length, 2, '重入不重复归档');
+});
+
+await ok('manual 凭据落盘前缀（真实 Git）：冷恢复先补人工等待保树，直接派发会话显式重验才合并回收', async () => {
+	const { archived } = initHubForSpawnDelegation();
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'manual-prefix.txt', 'feature\n', 'manual prefix feature');
+	commitIn(repo, 'main-prefix.txt', 'main\n', 'manual prefix main');
+	const headBefore = git(repo, ['rev-parse', 'HEAD']);
+	const parent = await reportedWorktreeTask('manual 落盘前缀', worktree.id, { stage: 'merge' });
+	await hubStore.transition(parent.id, 'closing', {}, Date.now(), { stage: 'merge' });
+	await hubStore.patchTask(parent.id, {
+		closingPending: {
+			picks: { verify: { optionIds: ['retry'], batchId: 'batch-keep' } },
+			manual: { step: 'merge', reason: 'merge 冲突待人工处理；worktree 保留，处理完再验收' },
+		},
+	});
+	const prefix = await hubStore.getTask(parent.id);
+	assert.equal(prefix.status, 'running');
+	assert.equal(prefix.closing, true);
+	assert.equal(prefix.waitingFor, null);
+
+	const restored = await hubClosing.runClosing(parent.id);
+	assert.equal(restored.status, 'waiting');
+	assert.equal(restored.waitingFor?.by, 'user');
+	assert.equal(restored.waitingFor?.action, 'decide');
+	assert.equal(restored.waitingFor?.reason, prefix.closingPending?.manual?.reason);
+	assert.deepEqual(restored.closingPending?.picks?.verify?.optionIds, ['retry'], '人工等待恢复不丢其他步骤选择');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '未获显式重验前主工作区不动');
+	assert.equal(existsSync(worktree.path), true, '人工等待未解除前树保留');
+	assert.equal(
+		spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status,
+		1,
+		'分支未合入主工作区',
+	);
+	assert.equal(existsSync(join(repo, 'manual-prefix.txt')), false);
+	assert.equal(archived.length, 0);
+
+	// 只有直接派发会话显式重新验收才解除 manual 并真正走合并/回收。
+	const hubAccept = await import(join(serverDir, 'hub/accept.ts'));
+	const done = await hubAccept.acceptTask(parent.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal(done.status, 'done');
+	assert.equal(done.closingPending?.manual, undefined, '显式重验后 manual 标记被消费');
+	assert.equal(existsSync(join(repo, 'manual-prefix.txt')), true, '合并结果进主工作区');
+	assert.equal(existsSync(worktree.path), false, '合并后才回收树');
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${parent.id}`).length, 1);
+});
+
+await ok('techmanual 闭环：委派子验证失败选 manual，直接重验子 done 后父自动恢复并完成（不额外验父）', async () => {
+	const { archived, starts } = initHubForSpawnDelegation();
+	const verifyMarker = join(root, 'techmanual-verify.ok');
+	rmSync(verifyMarker, { force: true });
+	writeFileSync(verifyMarker, 'ok\n');
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'README.md', '# base\nchild manual wt\n', 'techmanual worktree side');
+	commitIn(repo, 'README.md', '# base\nchild manual main\n', 'techmanual main side');
+	const plan = await hubPlans.createPlan({
+		goal: 'techmanual verify plan',
+		delivery: 'git',
+		steps: [{ id: 'merge', title: 'merge', owner: 'worker', verify: `test -f ${JSON.stringify(verifyMarker)}` }],
+	});
+	const parent = await reportedWorktreeTask('techmanual 父任务', worktree.id, {
+		planId: plan.id,
+		stepId: 'merge',
+		stage: 'merge',
+	});
+	const hubAccept = await import(join(serverDir, 'hub/accept.ts'));
+	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+	const parentWait = await hubAccept.acceptTask(parent.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal(parentWait.status, 'waiting');
+	assert.equal(parentWait.waitingFor?.by, 'worker');
+	assert.equal(parentWait.waitingFor?.reason, 'closing:merge');
+	const childId = parentWait.waitingFor?.ref;
+	assert.ok(childId);
+	assert.equal(starts.length, 1);
+	const child = await hubStore.getTask(childId);
+	assert.equal(child.worktreeId, worktree.id);
+	assert.equal(child.planId, plan.id);
+	assert.equal(child.stepId, 'merge');
+
+	// 子任务先把冲突解决在共享树上（把 main 合进 worktree 再合两边）。
+	assert.equal(spawnSync('git', ['merge', '--no-edit', 'main'], { cwd: worktree.path }).status, 1);
+	writeFileSync(join(worktree.path, 'README.md'), '# base\n两边都保留\n');
+	commitIn(worktree.path, 'README.md', '# base\n两边都保留\n', 'child resolve conflict');
+	rmSync(verifyMarker, { force: true });
+	await hubStore.transition(child.id, 'reported', {
+		result: { outcome: 'done', did: '子解冲突', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	const childVerifyWait = await hubAccept.acceptTask(child.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal(childVerifyWait.status, 'waiting');
+	assert.equal(childVerifyWait.waitingFor?.action, 'answer');
+	const [verifyRequest] = await hubDecisions.batchRequests(childVerifyWait.waitingFor.ref);
+	assert.ok(verifyRequest?.options?.some((option) => option.id === 'manual'));
+	await flow.answerDecisions({ ids: [verifyRequest.id], optionIds: ['manual'] }, { sessionId: 'web-parent', kind: 'user', role: 'main' });
+	const childManual = await hubStore.getTask(child.id);
+	assert.equal(childManual.status, 'waiting');
+	assert.equal(childManual.waitingFor?.by, 'user');
+	assert.equal(childManual.waitingFor?.action, 'decide');
+	assert.match(childManual.waitingFor?.reason ?? '', /验证未通过，等人工处理/);
+	const parentStillWait = await hubStore.getTask(parent.id);
+	assert.equal(parentStillWait.status, 'waiting');
+	assert.equal(parentStillWait.waitingFor?.ref, child.id);
+
+	// 修好验证条件后由直接派发会话显式重验子任务：子 done 后父自动解除等待、合并回收。
+	writeFileSync(verifyMarker, 'ok\n');
+	const childDone = await hubAccept.acceptTask(child.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal(childDone.status, 'done');
+	assert.equal(childDone.closingPending?.manual, undefined);
+	const parentDone = await hubStore.getTask(parent.id);
+	assert.equal(parentDone.status, 'done', '子任务 manual 重验成功出口必须放行指定父等待，不能等额外验父/重启');
+	assert.equal(parentDone.waitingFor, null);
+	assert.equal(parentDone.closingPending?.delegation, undefined);
+	assert.match(readFileSync(join(repo, 'README.md'), 'utf8'), /两边都保留/);
+	assert.equal(existsSync(worktree.path), false, '父任务完成后回收树');
+	assert.equal(starts.length, 1, '全程没有重复派工');
+	assert.equal(archived.filter((sessionId) => sessionId === child.sessionId).length, 1);
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${parent.id}`).length, 1);
+
+	// 重入验子/验父不再推进会重复归档或改事件。
+	const parentEvents = (await hubStore.getTaskEvents(parent.id)).length;
+	const childEvents = (await hubStore.getTaskEvents(child.id)).length;
+	await hubAccept.acceptTask(child.id, { sessionId: 'web-parent', kind: 'main' });
+	await hubAccept.acceptTask(parent.id, { sessionId: 'web-parent', kind: 'main' });
+	assert.equal((await hubStore.getTaskEvents(child.id)).length, childEvents);
+	assert.equal((await hubStore.getTaskEvents(parent.id)).length, parentEvents);
+	assert.equal(archived.length, 2);
+});
+
 await ok('合并冲突回退：冲突任务显式挂回 develop 步，步骤终态只看显式 doneAt/cancelledAt', async () => {
 	const plan = await hubPlans.createPlan({ goal: '冲突回退', delivery: 'git' });
 	// P3 显式清单：步骤状态只看显式时间字段；spawn 不改计划结构（只写任务归属）。
@@ -768,6 +962,66 @@ function initHubForRecovery() {
 		emit() {},
 	});
 	return archived;
+}
+
+/** 真实 spawnTask 委派用：假会话层只记录起会话 / 首条 prompt / 归档，不碰真实模型。 */
+function initHubForSpawnDelegation() {
+	const archived = [];
+	const starts = [];
+	const prompts = [];
+	const chats = new Map();
+	const makeChat = (sessionId, worktreeId) => {
+		const chat = {
+			sessionId,
+			worktreeId,
+			busy: false,
+			async prompt(text) {
+				prompts.push({ sessionId, text: String(text) });
+			},
+			async abort() {},
+			setHubLocked() {},
+			on() {
+				return () => {};
+			},
+			stats: () => ({ usage: 0, toolCalls: 0 }),
+			async wake() {},
+		};
+		chats.set(sessionId, chat);
+		return chat;
+	};
+	hubContracts.initHub({
+		registry: {
+			start: async (options) => {
+				const sessionId = `s-${options.hub.taskId}`;
+				const chat = makeChat(sessionId, options.worktreeId ?? null);
+				starts.push({ sessionId, taskId: options.hub.taskId, worktreeId: options.worktreeId ?? null });
+				return chat;
+			},
+			open: async (options) => chats.get(options.sessionId) ?? makeChat(options.sessionId, options.worktreeId ?? null),
+			find: (sessionId) => chats.get(sessionId),
+		},
+		wire() {},
+		readCard: async () => ({
+			id: 'agent-wt',
+			kind: 'domain',
+			domain: 'general',
+			tools: ['read', 'edit', 'bash'],
+			status: 'active',
+		}),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', tools: ['read', 'edit'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: repo }),
+		isGitWorkspace: async () => true,
+		isWriteTool: (name) => ['edit', 'bash'].includes(name),
+		isApprovalPending: () => false,
+		archiveSession: async (sessionId) => {
+			archived.push(sessionId);
+			return { sessionId, archived: true };
+		},
+		emit() {},
+	});
+	return { archived, starts, prompts };
 }
 
 async function reportedWorktreeTask(goal, worktreeId, extra = {}) {

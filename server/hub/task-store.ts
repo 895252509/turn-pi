@@ -871,8 +871,32 @@ export async function reconcileTasks(
 		// 本轮已经续跑起来的：它现在是 running，但不是「丢了的」。
 		if (except.has(task.id)) continue;
 		// 收尾中（P4-6）：没在等谁就接着跑，别让「验收后重启」永远停在 closing。
+		// 正在等、但解除事实已经全部落盘（指定子任务已验收 done / 决策批次已全部答完）的，
+		// 也交给收尾对账只推进一次；未答决策、未验收子任务、普通人工等待仍不动。
 		if (inClosing(task)) {
-			if (!task.waitingFor) closing.push(task.id);
+			if (!task.waitingFor) {
+				closing.push(task.id);
+				continue;
+			}
+			const waiting = task.waitingFor;
+			if (waiting.by === 'worker' && waiting.action === 'decide' && waiting.ref) {
+				const reason = String(waiting.reason ?? '');
+				const step = reason.startsWith('closing:') ? reason.slice('closing:'.length).trim() : '';
+				const child = index!.get(waiting.ref)?.view;
+				const delegation = task.closingPending?.delegation;
+				const linked = !delegation || (delegation.step === step && delegation.childTaskId === waiting.ref);
+				if (step && linked && child && child.status === 'done' && child.parent.taskId === task.id) {
+					closing.push(task.id);
+					continue;
+				}
+			}
+			if (waiting.by === 'main' && waiting.action === 'answer' && waiting.ref) {
+				const { batchRequests } = await import('./decisions.ts');
+				const requests = await batchRequests(waiting.ref).catch(() => []);
+				if (requests.length && requests.every((request) => request.status === 'answered')) {
+					closing.push(task.id);
+				}
+			}
 			continue;
 		}
 		// 已交卷待验收：worker 那边做完了，重启不该把它判成中断。
