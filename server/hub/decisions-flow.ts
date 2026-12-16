@@ -373,6 +373,46 @@ async function deliverToSession(sessionId: string, agent: string | null, text: s
 	deliverInBackground(chat, text, '决策答复', sessionId);
 }
 
+/** 决策路由统一判定（ask / forward）：按 principal.kind + input.to 决定落 parent 还是 user。
+ *  - main 才可 to=user（带任务时也一样，不能因为 taskId 在就强行问派活者）；
+ *  - worker 只能 to=parent（无任务时的 to=user 同样拒绝）；
+ *  - to=parent 必须有父会话，没有就报 E_NO_PARENT（不静默改问用户）。
+ */
+function resolveDecisionTo(
+	principal: ReturnType<typeof principalOf>,
+	task: Task | undefined,
+	requested: 'parent' | 'user' | undefined,
+	action: 'ask' | 'forward',
+): 'parent' | 'user' {
+	if (principal.kind === 'system') {
+		throw hubError('E_FORBIDDEN', `system 班次不能 ${action} 决策`);
+	}
+	const explicit = requested === 'user' || requested === 'parent' ? requested : undefined;
+	const fallback: 'parent' | 'user' = principal.kind === 'main' ? (task ? 'parent' : 'user') : 'parent';
+	const to = explicit ?? fallback;
+	if (to === 'user') {
+		if (principal.kind !== 'main') {
+			throw hubError(
+				'E_FORBIDDEN',
+				action === 'ask'
+					? 'worker 的 hub_ask 只能 to=parent，不能直接问用户；需要用户拍板请交给主脑 hub_forward'
+					: 'worker 的 hub_forward 只能上浮给 parent，不能直接给用户',
+			);
+		}
+		return 'user';
+	}
+	const parentSessionId = task?.parent.sessionId ?? null;
+	if (!parentSessionId) {
+		throw hubError(
+			'E_NO_PARENT',
+			action === 'ask'
+				? '这个会话没有派活者（父会话）：要问用户请用 hub_ask(to:"user")'
+				: '这个会话没有派活者（父会话），上浮不了：需要用户决定请由主脑 hub_forward(to:"user")',
+		);
+	}
+	return 'parent';
+}
+
 export interface AskInput {
 	to?: 'parent' | 'user';
 	questions: {
@@ -406,14 +446,8 @@ export async function askDecisions(
 	if (task && task.status !== 'running') {
 		throw hubError('E_STATE', `任务在 ${task.status}，现在不能提问（只有 running 能交棒）`);
 	}
-	// 决策路由：worker 只能问派活者（parent）；只有主脑（或没有任务的会话）能直接问用户。
-	if (task && input.to === 'user' && !can(principal, 'ask', { task, to: 'user' })) {
-		throw hubError('E_FORBIDDEN', 'worker 的 hub_ask 只能 to=parent，不能直接问用户；需要用户拍板请交给主脑 hub_forward');
-	}
-	if (!task && input.to === 'parent') {
-		throw hubError('E_NO_PARENT', '主脑会话没有派活者：请直接 to=user 提问');
-	}
-	const to = task ? 'parent' : 'user';
+	// 决策路由：按 principal.kind + input.to 统一判定（main 才能 to=user；to=parent 必须有父会话）。
+	const to = resolveDecisionTo(principal, task, input.to, 'ask');
 	const { batchId, requests } = await askBatch(
 		{ to, questions: input.questions, evidence: input.evidence },
 		{
@@ -427,7 +461,7 @@ export async function askDecisions(
 	if (task) {
 		const waiting = await transition(task.id, 'waiting', {
 			waitingFor: {
-				by: requests[0].toSessionId ? 'main' : 'user',
+				by: to === 'parent' ? 'main' : 'user',
 				action: 'answer',
 				ref: batchId,
 			},
@@ -554,11 +588,9 @@ export async function forwardDecisions(
 		{ sessionId: caller.sessionId, kind: caller.role, taskId: caller.taskId, agent: caller.agent ?? null },
 		task ? 'worker' : 'main',
 	);
-	if (task && input.to === 'user' && !can(principal, 'forward', { task, to: 'user' })) {
-		throw hubError('E_FORBIDDEN', 'worker 的 hub_forward 只能上浮给 parent，不能直接给用户');
-	}
+	// 与 ask 同一套路由判定：main 带任务 to=user 也落 user；worker 无任务不能 to=user；无父会话 E_NO_PARENT。
+	const to = resolveDecisionTo(principal, task, input.to, 'forward');
 	const parentSessionId = task?.parent.sessionId ?? null;
-	const to = task ? 'parent' : input.to ?? 'user';
 	const forwarded: DecisionRequest[] = [];
 	for (const id of input.ids) {
 		forwarded.push(

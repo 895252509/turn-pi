@@ -501,6 +501,55 @@ await ok('K7：waiting 不占串行写槽、恢复撞写槽报 E_WORKSPACE_BUSY�
 	await hubSpawn.cancelTask(first.taskId, { sessionId: 'web-serial' });
 });
 
+await ok('K7b：无会话 waiting 恢复也守共享写槽（被占报 E_WORKSPACE_BUSY 保持 waiting）', async () => {
+	const { registry } = serialHub({ git: false });
+	const parent = { sessionId: 'web-serial-b', taskId: null };
+	const runner = await hubStore.createTask({
+		goal: '占着写槽的写任务',
+		agent: 'agent-pause-w',
+		parent,
+		workspaceId: 'ws-k7b',
+		isolation: { mode: 'shared', reason: 'K7b 用例', write: true, blockedBy: null },
+	});
+	await hubStore.transition(runner.id, 'running', { sessionId: 's-runner-b' });
+	const waiting = await hubStore.createTask({
+		goal: '排队期被暂停的无会话写任务',
+		agent: 'agent-pause-w',
+		parent,
+		workspaceId: 'ws-k7b',
+		isolation: { mode: 'shared', reason: 'K7b 用例', write: true, blockedBy: runner.id },
+	});
+	await hubStore.transition(waiting.id, 'waiting', {
+		waitingFor: { by: 'main', action: 'send', reason: '排队期暂停' },
+	});
+	const before = await hubStore.getTask(waiting.id);
+	assert.equal(before.status, 'waiting');
+	assert.equal(before.sessionId, null, '无会话 waiting 夹具成立');
+	assert.equal(before.isolation.write, true);
+	assert.equal(before.isolation.mode, 'shared');
+
+	const busy = await rejectionCode(
+		() => hubSpawn.sendToTask({ task: waiting.id, text: '继续' }, { sessionId: 'web-serial-b' }),
+		'E_WORKSPACE_BUSY',
+	);
+	assert.match(busy.message, new RegExp(runner.id), '报错要说清谁占着写槽');
+	const still = await hubStore.getTask(waiting.id);
+	assert.equal(still.status, 'waiting', '写槽被占时保持 waiting');
+	assert.equal(still.sessionId, null, '没有起会话');
+	assert.equal(still.waitingFor?.reason, '排队期暂停', '等待原因保持不变');
+
+	// 写槽空了才恢复：launchTask 新起会话后转 running，并补发恢复消息。
+	await hubSpawn.cancelTask(runner.id, { sessionId: 'web-serial-b' });
+	const startsBefore = registry.starts.length;
+	const resumed = await hubSpawn.sendToTask({ task: waiting.id, text: '继续把活干完' }, { sessionId: 'web-serial-b' });
+	assert.equal(resumed.status, 'running');
+	const after = await hubStore.getTask(waiting.id);
+	assert.equal(after.status, 'running');
+	assert.ok(after.sessionId, '恢复后绑定了新会话');
+	assert.equal(registry.starts.length, startsBefore + 1, '恢复只起一个会话');
+	await hubSpawn.cancelTask(waiting.id, { sessionId: 'web-serial-b' });
+});
+
 rmSync(dir, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`hub-pause check: ${failures.length} 项失败`);

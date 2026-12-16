@@ -354,6 +354,106 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
 }
 
 /**
+ * API 失败 / 异常中断后的自动续跑：同一任务会话再发一条「继续工作」。
+ *
+ * 只认本轮 `settled.outcome === 'error' | 'aborted'` 且任务仍在 running；不记 nudgedAt、
+ * 不催 hub_report（那不是「忘了收尾」）。为了避免超时死循环：连续失败按指数退避，
+ * 超过上限就转 waiting{by:'main', action:'decide'} 并在 `error` 留痕，等主脑 / 人决定。
+ */
+const RESUME_AFTER_ERROR_PROMPT = '继续工作：上一轮因 API 失败或异常中断，请从中断处继续完成任务。';
+
+interface InterruptedResumeState {
+	/** 连续失败轮数（正常 completed 清零）。 */
+	failures: number;
+	timer: ReturnType<typeof setTimeout> | null;
+}
+
+const interruptedResumeStates = new Map<string, InterruptedResumeState>();
+
+function resetInterruptedResume(taskId: string): void {
+	const state = interruptedResumeStates.get(taskId);
+	if (!state) return;
+	if (state.timer) clearTimeout(state.timer);
+	interruptedResumeStates.delete(taskId);
+}
+
+function cancelPendingInterruptedResume(taskId: string): void {
+	const state = interruptedResumeStates.get(taskId);
+	if (!state?.timer) return;
+	clearTimeout(state.timer);
+	state.timer = null;
+}
+
+function interruptedResumeLimits(): { maxResumes: number; baseDelayMs: number } {
+	const maxRaw = Number(process.env.PI_HUB_ERROR_RESUME_MAX);
+	const maxResumes = Number.isFinite(maxRaw) && maxRaw >= 1 ? Math.floor(maxRaw) : 3;
+	const baseRaw = Number(process.env.PI_HUB_ERROR_RESUME_DELAY_MS);
+	const baseDelayMs = Number.isFinite(baseRaw) && baseRaw >= 0 ? Math.floor(baseRaw) : 1000;
+	return { maxResumes, baseDelayMs };
+}
+
+async function resumeAfterInterruptedTurn(
+	task: Task,
+	chat: HubChat,
+	outcome: 'error' | 'aborted',
+): Promise<void> {
+	const current = await getTask(task.id).catch(() => undefined);
+	if (!current || current.status !== 'running') {
+		resetInterruptedResume(task.id);
+		return;
+	}
+	let existing = interruptedResumeStates.get(task.id);
+	if (!existing) {
+		existing = { failures: 0, timer: null };
+		interruptedResumeStates.set(task.id, existing);
+	}
+	const state = existing;
+	if (state.timer) {
+		clearTimeout(state.timer);
+		state.timer = null;
+	}
+	state.failures += 1;
+	const { maxResumes, baseDelayMs } = interruptedResumeLimits();
+	if (state.failures > maxResumes) {
+		const reason = `连续 ${state.failures} 轮因 API 失败/异常中断（${outcome}），自动续跑已达上限 ${maxResumes} 次，停止自动续跑，等主脑/人决定`;
+		interruptedResumeStates.delete(task.id);
+		process.stderr.write(`[hub] 任务 ${task.id} ${reason}\n`);
+		const stopped = await transition(
+			task.id,
+			'waiting',
+			{
+				error: reason,
+				waitingFor: { by: 'main', action: 'decide', reason: clip(reason, 200) },
+			},
+			Date.now(),
+			{ by: 'system', ref: 'error-resume-limit', reason },
+		).catch(() => undefined);
+		if (stopped) {
+			emitTask(stopped, 'waiting');
+			await pumpQueuedSerial().catch(() => undefined);
+		}
+		return;
+	}
+	// 简单退避：第一次立即续跑；连续失败后按 base * 2^(n-2) 递增，最长 60s。
+	const delayMs = state.failures <= 1 ? 0 : Math.min(60_000, baseDelayMs * 2 ** (state.failures - 2));
+	const fire = () => {
+		state.timer = null;
+		void (async () => {
+			if (interruptedResumeStates.get(task.id) !== state) return;
+			const latest = await getTask(task.id).catch(() => undefined);
+			if (!latest || latest.status !== 'running') return;
+			void chat.prompt(RESUME_AFTER_ERROR_PROMPT, 'followUp').catch(() => undefined);
+		})();
+	};
+	if (delayMs <= 0) {
+		fire();
+		return;
+	}
+	state.timer = setTimeout(fire, delayMs);
+	state.timer.unref?.();
+}
+
+/**
  * 用量与收尾兜底：spawn、串行队列提上来的任务、以及启动自动续跑（K12）重开的会话共用。
  * 导出是为了让组合根把它注入成 `HubDeps.attachTaskSession`（中枢不能 import 这里）。
  *
@@ -376,6 +476,8 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	let sawTurn = false;
 	chat.on?.('turn', ({ at }) => {
 		sawTurn = true;
+		// 新一轮都开始了，上一轮排着的「继续工作」定时器作废，别再补发一条。
+		cancelPendingInterruptedResume(task.id);
 		void startTurn(task.id, at).catch(() => undefined);
 	});
 	// 轮次结束：结算这一轮（`activeMs` 只累计轮次）。
@@ -397,11 +499,17 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	});
 	chat.on?.('settled', syncUsage);
 	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
-	// 只在**正常答完一轮**且未收尾时提醒；API 失败/异常中断（error/aborted）不是
-	// 「忘了收尾」，催 hub_report 只会再打一次注定失败的请求，更不能因此转 waiting。
+	// 只在**正常答完（completed）**且未收尾时催 hub_report；API 失败/异常中断（error/aborted）
+	// 不是「忘了收尾」，走自动续跑（带退避与连续失败上限），不记 nudgedAt、不催报。
 	let settling = false;
 	chat.on?.('settled', (payload) => {
-		if (payload?.outcome === 'error' || payload?.outcome === 'aborted') return;
+		const outcome = payload?.outcome ?? 'completed';
+		if (outcome === 'error' || outcome === 'aborted') {
+			void resumeAfterInterruptedTurn(task, chat, outcome).catch(() => undefined);
+			return;
+		}
+		// 正常答完一轮：连续失败计数清零，上一轮可能排着的续跑定时器作废。
+		resetInterruptedResume(task.id);
 		void (async () => {
 			if (settling) return;
 			settling = true;
@@ -856,7 +964,18 @@ export async function sendToTask(
 		);
 	}
 	// 排队期被级联暂停的任务还没有会话：恢复时重新起班（resumed 带新 sessionId），再补恢复消息。
+	// 恢复前同样要现查共享写槽：waiting 不占槽，期间可能已有别的写任务在跑；被占就报冲突并
+	// 保持 waiting（不改状态、不抢写），等写槽空了再恢复。
 	if (task.status === 'waiting' && !task.sessionId) {
+		if (task.isolation.write && task.isolation.mode === 'shared') {
+			const holder = await serialWriter(task.workspaceId ?? null, task.id);
+			if (holder) {
+				throw hubError(
+					'E_WORKSPACE_BUSY',
+					`工作区 ${task.workspaceId ?? '（无）'} 上还有写任务 ${holder.id}（${holder.status}）在推进，先不恢复 ${task.id}：等它结束再 hub_send；要抢写就用 hub_cancel 它。`,
+				);
+			}
+		}
 		const launched = await launchTask(task.id);
 		const resumed = (await getTask(task.id)) ?? task;
 		const launchedChat = launched.sessionId ? registry.find(launched.sessionId) : undefined;

@@ -182,6 +182,19 @@
 					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_accept\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]"
 				}
 			]
+		},
+		{
+			"at": "2026-12-16T08:03:16.027Z",
+			"baseCommit": "10c2734",
+			"reason": "P4b 合入主干：hub_report 增加 lessons 参数/说明（经验账本候选，只在 accept/failed 终态落账），与主线 P2c/P3 11 工具（task 带 hub_accept）合并后 task system prompt 变化；tools/specHash/omitted 未变",
+			"changed": [
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"564a714f2d3f63254d749bbd2bdfe6cbefa0d4c2cad59dd17c46d2ae603d01b4\"",
+					"to": "\"c6cec452658b807a504decf853367a2bb47a80379df83cf9f9f75351357d3941\""
+				}
+			]
 		}
 	],
 	"cases": {
@@ -257,7 +270,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "564a714f2d3f63254d749bbd2bdfe6cbefa0d4c2cad59dd17c46d2ae603d01b4",
+			"systemSha": "c6cec452658b807a504decf853367a2bb47a80379df83cf9f9f75351357d3941",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"hub_memory:unknown",
