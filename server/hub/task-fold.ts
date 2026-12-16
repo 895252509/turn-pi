@@ -833,7 +833,7 @@ function summaryOf(draft: Draft, facts: readonly TaskFactRef[]): string {
 		// 待验收的起点是**本轮有效交卷**那条事件（打回后的 started 会另起一轮）；后续 usage / turn / patched
 		// 只推进 updatedAt，不能把「自何时」往后拉。
 		const reportedAt = [...draft.history].reverse().find((entry) => entry.s === 'reported')?.t ?? draft.updatedAt;
-		return `情形 ${draft.status}：欠 main 的 accept，自 ${new Date(reportedAt).toISOString()}（${cited}）`;
+		return `情形 ${draft.status}：欠派发会话的 accept，自 ${new Date(reportedAt).toISOString()}（${cited}）`;
 	}
 	if (draft.waitingFor) {
 		return `情形 ${draft.status}：等 ${draft.waitingFor.by} 的 ${draft.waitingFor.action}${draft.waitingFor.reason ? `（${draft.waitingFor.reason}）` : ''}（${cited}）`;

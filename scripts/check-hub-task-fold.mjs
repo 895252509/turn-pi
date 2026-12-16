@@ -441,6 +441,8 @@ await ok('A14 reported 自何时 = 本轮有效交卷事件时刻：后续事实
 	assert.equal(reportThenFacts.updatedAt, later, 'updatedAt 仍是最新事实事件的时间');
 	assert.equal(reportThenFacts.resultFresh, true);
 	assertStartsAt('4ms 同例', reportThenFacts, reportAt, later, []);
+	assert.match(reportThenFacts.why.summary, /欠派发会话的 accept/, `reported 摘要要说清欠派发会话验收而不是只有 main：${reportThenFacts.why.summary}`);
+	assert.doesNotMatch(reportThenFacts.why.summary, /欠 main 的 accept/, '直接派单下摘要不能误导只有 main 可验收');
 	// 较大时间偏移：同一轮交卷后隔一天多再来事实事件，起点也不能被拉走。
 	const farLater = reportAt + 26 * 60 * 60 * 1000 + 321;
 	const reportThenFarFacts = fold.foldTask([
