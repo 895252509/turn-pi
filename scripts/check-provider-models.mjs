@@ -392,6 +392,53 @@ try {
 }
 check(customRecovered.ok && customRecovered.added.includes('new-d') && customRecovered.total === 6, '失败后重试刷新能正常追加新增模型');
 
+// 自定义刷新写入新模型后注册到运行时失败：必须返回 ok=false 与错误，且已保存模型不丢
+await saveCustomProvider({
+	...base,
+	id: 'probe-register-fail',
+	name: '探针·注册失败',
+	baseUrl: 'https://register-fail.invalid/v1',
+	apiKeyEnv: 'PROVIDER_REFRESH_KEY',
+	models: [{ id: 'reg-old', contextWindow: 30000 }],
+});
+const registerFailRuntime = await getRuntime();
+const realRegisterProvider = registerFailRuntime.registerProvider;
+globalThis.fetch = async (url) => {
+	const target = String(url);
+	if (target === 'https://register-fail.invalid/v1/models') {
+		return new Response(JSON.stringify({ data: [{ id: 'reg-new', name: 'Reg New' }] }), {
+			status: 200,
+			headers: { 'content-type': 'application/json' },
+		});
+	}
+	throw new Error(`unexpected register-fail fetch: ${target}`);
+};
+registerFailRuntime.registerProvider = () => {
+	throw new Error('simulated register failure');
+};
+let registerFailRefresh;
+try {
+	registerFailRefresh = await refreshProviderModels('probe-register-fail');
+} finally {
+	registerFailRuntime.registerProvider = realRegisterProvider;
+	globalThis.fetch = realFetch;
+}
+check(
+	registerFailRefresh.ok === false &&
+		/新模型已保存但注册到运行时失败/.test(registerFailRefresh.error ?? '') &&
+		/simulated register failure/.test(registerFailRefresh.error ?? '') &&
+		JSON.stringify(registerFailRefresh.added) === JSON.stringify(['reg-new']) &&
+		registerFailRefresh.total === 2,
+	`自定义刷新注册失败返回 ok=false、错误与已保存新增（added=${JSON.stringify(registerFailRefresh.added)}, error=${registerFailRefresh.error}）`,
+);
+const afterRegisterFailRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+const registerFailRecord = afterRegisterFailRaw.providers.find((item) => item.id === 'probe-register-fail');
+check(
+	registerFailRecord?.models?.some((model) => model.id === 'reg-old') &&
+		registerFailRecord?.models?.some((model) => model.id === 'reg-new'),
+	'自定义刷新注册失败时新模型已持久化且旧模型保留',
+);
+
 // ---- 6b. useBuiltinModels 继承目录：远端只回 B/C 时保留旧内置 A/B，重复刷新不丢不重复 ----
 // deepseek 内置目录恰好两个模型 A/B，便于验证不完整 /models 不会把继承目录替掉。
 const builtinDeepseekBefore = runtimeForRefresh.getModels('deepseek') ?? [];
