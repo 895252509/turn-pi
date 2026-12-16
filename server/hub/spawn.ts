@@ -10,6 +10,7 @@ import {
 	createTask,
 	endTurn,
 	getTask,
+	inClosing,
 	isActive,
 	isQueued,
 	isTerminal,
@@ -962,6 +963,27 @@ export async function sendToTask(
 			'E_STATE',
 			`任务 ${task.id} 在等决策答案（${task.waitingFor.ref ?? '无 ref'}）：请用 hub_answer / hub_forward 回答，不能用 hub_send 续跑。`,
 		);
+	}
+	// 收尾中的等待（等子任务 / 人工处理 / 安全核对）不是暂停恢复：普通 hub_send 不能清等待，
+	// 否则会把原报告 result 清空并绕过收尾守卫。普通任务的暂停恢复（waiting send）不受影响。
+	if (inClosing(task) && task.status === 'waiting') {
+		const waiting = task.waitingFor;
+		const ordinaryPause = waiting?.by === 'main' && waiting?.action === 'send';
+		if (!ordinaryPause) {
+			const target = waiting?.by && waiting?.action
+				? `（等 ${waiting.by} 的 ${waiting.action}${waiting.reason ? `：${waiting.reason}` : ''}）`
+				: '';
+			const next =
+				waiting?.by === 'user' && waiting?.action === 'decide'
+					? '人工处理后由直接派发会话用 hub_accept 重新验收'
+					: waiting?.by === 'worker' && waiting?.action === 'decide'
+						? '先验收指定的子任务（hub_accept），不能用 hub_send 续跑'
+						: '按等待事项处理后再继续';
+			throw hubError(
+				'E_STATE',
+				`任务 ${task.id} 正在收尾等待${target}：普通 hub_send 不能清除收尾等待或丢掉原报告；${next}。`,
+			);
+		}
 	}
 	// 排队期被级联暂停的任务还没有会话：恢复时重新起班（resumed 带新 sessionId），再补恢复消息。
 	// 恢复前同样要现查共享写槽：waiting 不占槽，期间可能已有别的写任务在跑；被占就报冲突并

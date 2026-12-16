@@ -112,7 +112,7 @@ await ok('冲突：不 force，主工作区恢复原样，worktree 保留', asyn
 	if (git(repo, ['status', '--porcelain'])) throw new Error('主工作区应恢复干净');
 });
 
-await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲突文件', async () => {
+await ok('技术冲突默认委托解冲突：不创建用户决策，直接等同 worktree 执行者并带冲突文件', async () => {
 	// 造一个真冲突的 worktree。
 	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
 	commitIn(worktree.path, 'README.md', '# base\n解决冲突任务\n', 'conflict setup');
@@ -143,7 +143,6 @@ await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲�
 		result: { outcome: 'done', did: '做完了', how: '按计划', pitfalls: [], tools: [], evidence: [] },
 	});
 
-	// 第一步：merge 真冲突 → 挂决策卡，卡片里要有「起解冲突任务」这个选项。
 	hubClosing.setClosingSteps(() => [hubClosing.mergeStep]);
 	const delegated = [];
 	hubClosing.setClosingDelegate(async (input) => {
@@ -152,25 +151,31 @@ await ok('冲突后选「起解冲突任务」：需要执行者，且带上冲�
 	});
 	try {
 		const waiting = await hubClosing.runClosing(task.id, { steps: [hubClosing.mergeStep] });
-		// P1：waitingOn 没了——「等决策」= 公开 waiting + waitingFor{by:main, action:answer, ref:批次}。
+		// 技术冲突不再挂用户决策卡：默认直接委托同 worktree 的执行者解冲突。
 		assert.equal(waiting.status, 'waiting');
-		assert.equal(waiting.waitingFor?.action, 'answer');
-		const requests = await (await import(join(serverDir, 'hub/decisions.ts'))).batchRequests(waiting.waitingFor.ref);
-		assert.ok(requests[0].options.some((option) => option.id === 'delegate'), '卡片要给出解冲突任务选项');
-		assert.match(requests[0].question, /README\.md/, '冲突文件要写进问题');
-
-		// 第二步：答「delegate」→ 驱动委托出去，父任务等执行者。
-		const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
-		await flow.answerDecisions({ ids: [requests[0].id], optionIds: ['delegate'] }, { sessionId: 'web-parent', kind: 'agent' });
-		const after = await hubStore.getTask(task.id);
-		assert.equal(delegated.length, 1, '要真的委托出去');
+		assert.equal(waiting.waitingFor?.by, 'worker');
+		assert.equal(waiting.waitingFor?.action, 'decide');
+		assert.equal(waiting.waitingFor?.ref, 't-conflict-child');
+		assert.equal(waiting.waitingFor?.reason, 'closing:merge');
+		assert.equal(delegated.length, 1, '技术冲突默认委托一次');
 		assert.match(delegated[0].goal, /有冲突/);
 		assert.match(delegated[0].goal, /README\.md/);
-		// 委托出去后：等子任务交卷（waitingFor{by:worker, ref:子任务}），收尾流水线还挂着（closing 标记）。
-		assert.equal(after.waitingFor?.by, 'worker');
-		assert.equal(after.waitingFor?.ref, 't-conflict-child');
+		const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+		const requests = await hubDecisions.listRequests({ taskId: task.id, limit: 200 });
+		assert.deepEqual(requests, [], '技术冲突不创建用户决策卡');
+
+		// 等子任务时普通 hub_send 不能清等待或丢报告。
+		const before = await hubStore.getTask(task.id);
+		const beforeEvents = (await hubStore.getTaskEvents(task.id)).length;
+		const sendError = await hubSpawn.sendToTask({ task: task.id, text: 'progress?' }, { sessionId: 'web-parent', kind: 'main' })
+			.then(() => null)
+			.catch((error) => error);
+		assert.equal(sendError?.code, 'E_STATE', '收尾等子任务不能被 hub_send 清除');
+		const after = await hubStore.getTask(task.id);
 		assert.equal(after.status, 'waiting');
-		assert.equal(after.closing, true, '收尾还在跑：closing 是内部标记，公开状态是 waiting');
+		assert.deepEqual(after.waitingFor, before.waitingFor);
+		assert.equal(after.result?.did, before.result?.did, '原报告不能被普通发话清掉');
+		assert.equal((await hubStore.getTaskEvents(task.id)).length, beforeEvents, '被拒的 send 不写事件');
 	} finally {
 		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
 		hubClosing.setClosingDelegate(undefined);
@@ -483,7 +488,7 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
 	});
 
-	// 冲突 → 决策卡 → 选 delegate → 真起子任务（同一棵树）。
+	// 技术冲突 → 默认委托（不建用户决策）→ 真起子任务（同一棵树）。
 	hubClosing.setClosingDelegate(async (input) => {
 		// 委派要继承父任务的归属（accept.ts 的 delegateClosingWorker 就是这样做的）：
 		// 父任务没有归属（退役前派下的）才退成 direct。
@@ -501,15 +506,12 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 	try {
 		const waiting = await hubClosing.runClosing(parent.id, { steps: [hubClosing.mergeStep] });
 		assert.equal(waiting.status, 'waiting');
-		assert.equal(waiting.waitingFor?.action, 'answer');
+		assert.equal(waiting.waitingFor?.by, 'worker');
+		assert.equal(waiting.waitingFor?.action, 'decide');
+		assert.equal(waiting.waitingFor?.reason, 'closing:merge');
 		const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
-		const [request] = await hubDecisions.batchRequests(waiting.waitingFor.ref);
-		const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
-		await flow.answerDecisions({ ids: [request.id], optionIds: ['delegate'] }, { sessionId: 'web-parent', kind: 'agent' });
-
-		const afterAnswer = await hubStore.getTask(parent.id);
-		assert.equal(afterAnswer.waitingFor?.by, 'worker');
-		const childId = afterAnswer.waitingFor?.ref;
+		assert.deepEqual(await hubDecisions.listRequests({ taskId: parent.id, limit: 200 }), [], '技术冲突不创建用户决策');
+		const childId = waiting.waitingFor?.ref;
 		assert.ok(childId, '要派出去子任务');
 		const child = await hubStore.getTask(childId);
 		assert.equal(child.worktreeId, worktree.id, '子任务落在同一棵树');
@@ -802,42 +804,250 @@ function makeVerifyPlan(goal, verifyMarker) {
 	});
 }
 
-await ok('真实 Git 冲突选 abandon：保树跳过合并，不再让 verify 误判 failed（新任务）', async () => {
+async function seedBusinessMergeDecision(task, optionIds = ['abandon', 'manual']) {
+	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	await hubStore.transition(task.id, 'closing', {}, Date.now(), { stage: 'merge' });
+	const asked = await hubDecisions.askBatch(
+		{
+			to: 'parent',
+			questions: [
+				{
+					question: '业务确认：这次合并是放弃合并、保留树人工处理，还是继续？',
+					options: optionIds.map((id) => ({ id, label: id })),
+				},
+			],
+		},
+		{
+			sessionId: `s-${task.id}`,
+			taskId: task.id,
+			agent: task.agent,
+			depth: task.depth,
+			parentSessionId: 'web-parent',
+		},
+	);
+	await hubStore.transition(task.id, 'waiting', {
+		waitingFor: { by: 'main', action: 'answer', ref: asked.batchId },
+	});
+	return { asked, request: asked.requests[0], batchId: asked.batchId };
+}
+
+await ok('业务 abandon 跨 verify 批次/重启仍保树跳过合并：verify retry 不得越权合并删树', async () => {
 	const archived = initHubForRecovery();
-	const verifyMarker = join(root, 'abandon-verify.marker');
-	rmSync(verifyMarker, { force: true });
+	const checks = join(root, 'interabandon-checks.log');
+	const okMarker = join(root, 'interabandon.ok');
+	rmSync(checks, { force: true });
+	rmSync(okMarker, { force: true });
 	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
-	commitIn(worktree.path, 'README.md', '# base\nworktree abandon\n', 'worktree abandon edit');
-	commitIn(repo, 'README.md', '# base\nmain abandon edit\n', 'main abandon edit');
+	commitIn(worktree.path, 'abandon-unique.txt', 'keep me\n', 'feature commit');
 	const headBefore = git(repo, ['rev-parse', 'HEAD']);
 	const plan = await hubPlans.createPlan({
-		goal: 'merge abandon verify plan',
+		goal: 'business abandon across verify batch',
 		delivery: 'git',
-		steps: [{ id: 'work', title: 'work', owner: 'worker', verify: `touch ${JSON.stringify(verifyMarker)}` }],
+		steps: [
+			{
+				id: 'work',
+				title: 'work',
+				owner: 'worker',
+				verify: `printf x >> ${JSON.stringify(checks)}; test -f ${JSON.stringify(okMarker)}`,
+			},
+		],
 	});
-	const task = await reportedWorktreeTask('真实冲突放弃合并', worktree.id, { planId: plan.id, stepId: 'work' });
-	const waiting = await hubClosing.runClosing(task.id, { steps: hubClosing.DEFAULT_CLOSING_STEPS });
-	assert.equal(waiting.status, 'waiting');
-	assert.equal(waiting.waitingFor?.action, 'answer');
-	assert.equal(existsSync(verifyMarker), true, 'verify 命令应先正常跑过（不是被答案短路）');
-	const events = await hubStore.getTaskEvents(task.id);
-	assert.equal(events.filter((event) => event.kind === 'closing').at(-1)?.stage, 'merge', '真实 merge 发问步骤落盘');
-	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	const task = await reportedWorktreeTask('业务 abandon 跨批次', worktree.id, {
+		planId: plan.id,
+		stepId: 'work',
+		stage: 'merge',
+	});
 	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
-	const [request] = await hubDecisions.batchRequests(waiting.waitingFor.ref);
-	await flow.answerDecisions({ ids: [request.id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const decision = await seedBusinessMergeDecision(task, ['abandon', 'manual', 'retry']);
+	await flow.answerDecisions({ ids: [decision.request.id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const afterAbandon = await hubStore.getTask(task.id);
+	assert.equal(afterAbandon.status, 'waiting', 'verify 先失败挂第二张卡');
+	assert.equal(afterAbandon.closing, true);
+	assert.equal(afterAbandon.waitingFor?.action, 'answer');
+	assert.notEqual(afterAbandon.waitingFor?.ref, decision.batchId, '新卡属于 verify，不是合并业务卡');
+	const verifyBatchId = afterAbandon.waitingFor?.ref;
+	assert.ok(verifyBatchId);
+	assert.equal(afterAbandon.result?.did, 'x', '原报告保留');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '尚未合并');
+	assert.equal(existsSync(worktree.path), true, '树保留');
+	assert.notEqual(spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status, 0, '分支未合');
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${task.id}`).length, 0);
+
+	// 模拟重启：未消费的 merge=abandon 选择必须从任务日志恢复，仍只认 verify 新卡的答案。
+	await hubStore.reloadTasks();
+	const afterRestart = await hubStore.getTask(task.id);
+	assert.equal(afterRestart.status, 'waiting');
+	assert.equal(afterRestart.waitingFor?.ref, verifyBatchId);
+	assert.deepEqual(afterRestart.closingPending?.picks?.merge?.optionIds, ['abandon'], '未消费业务选择跨重启保留');
+
+	// 错批次/重入直接驱动不得清等待或推进。
+	const beforeEvents = (await hubStore.getTaskEvents(task.id)).length;
+	await hubClosing.runClosing(task.id, { answerBatchId: 'wrong-batch', answer: { optionIds: ['manual'] } });
+	assert.equal((await hubStore.getTask(task.id)).status, 'waiting');
+	assert.equal((await hubStore.getTaskEvents(task.id)).length, beforeEvents, '错批次不写事件');
+
+	writeFileSync(okMarker, 'ok\n');
+	const verifyRequests = await (await import(join(serverDir, 'hub/decisions.ts'))).batchRequests(verifyBatchId);
+	await flow.answerDecisions({ ids: [verifyRequests[0].id], optionIds: ['retry'] }, { sessionId: 'web-parent', kind: 'agent' });
 	const done = await hubStore.getTask(task.id);
-	assert.equal(done.status, 'done', 'merge 的 abandon 应跳过合并并正常收尾');
+	assert.equal(done.status, 'done', 'verify retry 后仍按已答 abandon 跳过合并并完成');
 	assert.equal(done.error, null);
-	assert.equal(existsSync(worktree.path), true, '放弃合并要保留 worktree');
-	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '放弃合并不动主工作区');
-	assert.equal(readFileSync(join(repo, 'README.md'), 'utf8'), '# base\nmain abandon edit\n', '主工作区内容不变');
-	assert.ok(archived.includes(`s-${task.id}`), '收尾归档一次');
-	assert.notEqual(
-		spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status,
-		0,
-		'放弃合并的分支没有进主工作区',
+	assert.equal(done.result?.did, 'x', '原报告保留');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '放弃合并不动主工作区 HEAD');
+	assert.notEqual(spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status, 0, '分支不能成为祖先');
+	assert.equal(existsSync(worktree.path), true, '放弃合并必须保留 worktree');
+	assert.notEqual(worktrees.getWorktree(worktree.id)?.state, 'removed', '注册表不能标 removed');
+	assert.equal(existsSync(join(repo, 'abandon-unique.txt')), false, '开发提交不能进主工作区');
+	const archiveCount = archived.filter((sessionId) => sessionId === `s-${task.id}`).length;
+	assert.equal(archiveCount, 1, '完成后归档一次');
+	const doneEvents = (await hubStore.getTaskEvents(task.id)).length;
+	// 重复回答同一批：拒绝且不重复推进/归档。
+	await assert.rejects(
+		() => flow.answerDecisions({ ids: [verifyRequests[0].id], optionIds: ['retry'] }, { sessionId: 'web-parent', kind: 'agent' }),
 	);
+	assert.equal((await hubStore.getTask(task.id)).status, 'done');
+	assert.equal((await hubStore.getTaskEvents(task.id)).length, doneEvents, '重复回答不写事件');
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${task.id}`).length, archiveCount, '重复回答不重复归档');
+});
+
+await ok('业务 manual 跨 verify 批次仍等人工：verify retry 不自动合并；直接验收处理完才收尾', async () => {
+	const archived = initHubForRecovery();
+	const okMarker = join(root, 'intermanual.ok');
+	rmSync(okMarker, { force: true });
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'README.md', '# base\nworktree manual\n', 'worktree manual edit');
+	commitIn(worktree.path, 'manual-unique.txt', 'feature\n', 'worktree feature');
+	commitIn(repo, 'README.md', '# base\nmain manual\n', 'main manual edit');
+	const headBefore = git(repo, ['rev-parse', 'HEAD']);
+	const plan = await hubPlans.createPlan({
+		goal: 'business manual across verify batch',
+		delivery: 'git',
+		steps: [{ id: 'work', title: 'work', owner: 'worker', verify: `test -f ${JSON.stringify(okMarker)}` }],
+	});
+	const task = await reportedWorktreeTask('业务 manual 跨批次', worktree.id, {
+		planId: plan.id,
+		stepId: 'work',
+		stage: 'merge',
+	});
+	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+	const decision = await seedBusinessMergeDecision(task, ['abandon', 'manual', 'retry']);
+	await flow.answerDecisions({ ids: [decision.request.id], optionIds: ['manual'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const afterManualPick = await hubStore.getTask(task.id);
+	assert.equal(afterManualPick.status, 'waiting');
+	assert.notEqual(afterManualPick.waitingFor?.ref, decision.batchId, 'verify 先失败挂第二张卡');
+	const verifyBatchId = afterManualPick.waitingFor?.ref;
+	assert.ok(verifyBatchId);
+	assert.equal(afterManualPick.result?.did, 'x');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore);
+
+	// 人工解完冲突、修好验证条件后答 verify retry：不得自动合并，必须停在 merge 的人工等待。
+	commitIn(worktree.path, 'README.md', '# base\nmain manual\n', 'resolve conflict by hand');
+	writeFileSync(okMarker, 'ok\n');
+	await hubStore.reloadTasks();
+	const verifyRequests = await (await import(join(serverDir, 'hub/decisions.ts'))).batchRequests(verifyBatchId);
+	await flow.answerDecisions({ ids: [verifyRequests[0].id], optionIds: ['retry'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const manualWait = await hubStore.getTask(task.id);
+	assert.equal(manualWait.status, 'waiting', 'manual 不得因另张卡 retry 自动解除');
+	assert.equal(manualWait.closing, true);
+	assert.equal(manualWait.waitingFor?.by, 'user');
+	assert.equal(manualWait.waitingFor?.action, 'decide');
+	assert.match(manualWait.waitingFor?.reason ?? '', /merge 冲突待人工处理/);
+	assert.equal(manualWait.result?.did, 'x', '人工等待保留原报告');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '还没合并主工作区');
+	assert.notEqual(spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status, 0);
+	assert.equal(existsSync(worktree.path), true);
+	assert.equal(existsSync(join(repo, 'manual-unique.txt')), false);
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${task.id}`).length, 0);
+
+	// 普通发话不能清掉人工等待/原报告。
+	const beforeSend = await hubStore.getTask(task.id);
+	const beforeSendEvents = (await hubStore.getTaskEvents(task.id)).length;
+	const sendError = await hubSpawn.sendToTask({ task: task.id, text: 'manual done?' }, { sessionId: 'web-parent', kind: 'main' })
+		.then(() => null)
+		.catch((error) => error);
+	assert.equal(sendError?.code, 'E_STATE');
+	const afterSend = await hubStore.getTask(task.id);
+	assert.equal(afterSend.status, 'waiting');
+	assert.deepEqual(afterSend.waitingFor, beforeSend.waitingFor);
+	assert.equal(afterSend.result?.did, beforeSend.result?.did);
+	assert.equal((await hubStore.getTaskEvents(task.id)).length, beforeSendEvents);
+
+	// 只有直接派发会话的显式重新验收才重跑 merge，合入后回收树并归档一次（真实 hub_accept 工具入口）。
+	const hubTools = await import(join(serverDir, 'hub-tools.ts'));
+	const acceptTool = hubTools
+		.createHubTools({ sessionId: 'web-parent', cardKind: 'orchestrator' })
+		.find((tool) => tool.name === 'hub_accept');
+	const acceptReceipt = (await acceptTool.execute('manual-reaccept', { task: task.id, decision: 'accept' })).content[0].text;
+	assert.match(acceptReceipt, /done/, '工具回执如实说已收尾');
+	const done = await hubStore.getTask(task.id);
+	assert.equal(done.status, 'done');
+	assert.equal(done.result?.did, 'x');
+	assert.equal(spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status, 0, '分支已合入主工作区');
+	assert.equal(existsSync(join(repo, 'manual-unique.txt')), true, '人工处理后合并结果进主工作区');
+	assert.equal(existsSync(worktree.path), false, '合过后回收树');
+	assert.equal(worktrees.getWorktree(worktree.id)?.state, 'removed');
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${task.id}`).length, 1);
+	const doneEvents = (await hubStore.getTaskEvents(task.id)).length;
+	const againReceipt = (await acceptTool.execute('manual-reaccept-again', { task: task.id, decision: 'accept' })).content[0].text;
+	assert.match(againReceipt, /done/);
+	assert.equal((await hubStore.getTaskEvents(task.id)).length, doneEvents, '重入验收不重复推进');
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${task.id}`).length, 1);
+});
+
+await ok('验证失败选 manual：等人工修复后直接验收重验成功，develop 只验证不合树', async () => {
+	const archived = initHubForRecovery();
+	const okMarker = join(root, 'devmanual.ok');
+	rmSync(okMarker, { force: true });
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'devmanual.txt', 'dev\n', 'devmanual commit');
+	const headBefore = git(repo, ['rev-parse', 'HEAD']);
+	const plan = await hubPlans.createPlan({
+		goal: 'develop verify manual',
+		delivery: 'git',
+		steps: [{ id: 'work', title: 'work', owner: 'worker', verify: `test -f ${JSON.stringify(okMarker)}` }],
+	});
+	const task = await reportedWorktreeTask('验证 manual 修复后重验', worktree.id, {
+		planId: plan.id,
+		stepId: 'work',
+		stage: 'develop',
+	});
+	const hubTools = await import(join(serverDir, 'hub-tools.ts'));
+	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+	const acceptTool = hubTools
+		.createHubTools({ sessionId: 'web-parent', cardKind: 'orchestrator' })
+		.find((tool) => tool.name === 'hub_accept');
+	const firstReceipt = (await acceptTool.execute('devmanual-first', { task: task.id, decision: 'accept' })).content[0].text;
+	assert.match(firstReceipt, /waiting/);
+	const firstWait = await hubStore.getTask(task.id);
+	assert.equal(firstWait.status, 'waiting');
+	assert.equal(firstWait.waitingFor?.action, 'answer');
+	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	const [verifyRequest] = await hubDecisions.batchRequests(firstWait.waitingFor.ref);
+	await flow.answerDecisions({ ids: [verifyRequest.id], optionIds: ['manual'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const manualWait = await hubStore.getTask(task.id);
+	assert.equal(manualWait.status, 'waiting');
+	assert.equal(manualWait.waitingFor?.by, 'user');
+	assert.equal(manualWait.waitingFor?.action, 'decide');
+	assert.match(manualWait.waitingFor?.reason ?? '', /验证未通过，等人工处理/);
+	assert.equal(manualWait.result?.did, 'x');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore);
+	assert.equal(existsSync(worktree.path), true);
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${task.id}`).length, 0);
+
+	// 人工补齐验证条件后直接验收：verify 正常重跑，develop 不合并、保留开发树（真实工具入口）。
+	writeFileSync(okMarker, 'ok\n');
+	const fixReceipt = (await acceptTool.execute('devmanual-reaccept', { task: task.id, decision: 'accept' })).content[0].text;
+	assert.match(fixReceipt, /done/);
+	const done = await hubStore.getTask(task.id);
+	assert.equal(done.status, 'done');
+	assert.equal(done.error, null);
+	assert.equal(done.result?.did, 'x');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, 'develop 不合树、主分支 HEAD 不变');
+	assert.notEqual(spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status, 0);
+	assert.equal(existsSync(worktree.path), true, 'develop 开发树保留');
+	assert.notEqual(worktrees.getWorktree(worktree.id)?.state, 'removed');
+	assert.equal(existsSync(join(repo, 'devmanual.txt')), false);
+	assert.equal(archived.filter((sessionId) => sessionId === `s-${task.id}`).length, 1);
 });
 
 await ok('verify 自己的 abandon 正常落 failed（分步绑定不把 verify 的放弃推给 merge）', async () => {

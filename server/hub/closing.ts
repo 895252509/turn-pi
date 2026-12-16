@@ -27,6 +27,7 @@ import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, awaitsAcceptance, getTask, getTaskEvents, inClosing, patchTask, transition } from './task-store.ts';
 import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree, worktreeRecoveryFact } from '../worktrees.ts';
 import { REPO_ROOT } from '../paths.ts';
+import type { ClosingPending } from './task-fold.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 
@@ -76,6 +77,8 @@ export interface ClosingOptions {
 	historyReason?: string;
 	/** `needs-worker` 的落点：默认由 accept.ts 起一个同 worktree 的子任务。 */
 	delegate?: (input: { task: Task; step: string; goal: string; agent?: string }) => Promise<{ taskId: string }>;
+	/** 直接派发会话的显式重新验收：只解除有明确步骤依据的人工等待，不解除等子任务/决策/缺树核对。 */
+	manualReaccept?: boolean;
 }
 
 /**
@@ -408,10 +411,16 @@ export const archiveStep: ClosingStep = {
 };
 
 /**
- * 合并 worktree（P4-4）：干净合入就继续，冲突就让人决定。
+ * 合并 worktree（P4-4）：干净合入、测试通过就继续直接做；技术冲突默认委托同 worktree 的
+ * 执行者解冲突（`needs-worker`），不把「怎么解代码冲突」抛成用户决策卡。
  *
- * 它只说「我需要一个决定」，不写状态、不建卡——怎么问、问到哪一层是驱动的事。
+ * decision 只用于业务确认（例如旧卡/明确业务选择里的 abandon 放弃合并、manual 保留树），
+ * 仍严格绑定 merge 步骤，不被 verify 的 retry 等其它步骤答复越权。
  */
+function conflictWorkerGoal(task: Task, files: string[]): string {
+	return `合并 ${task.worktreeId} 有冲突（${files.join('、') || '未知文件'}）：先把主工作区的当前分支合进这棵 worktree（git merge 主分支）再解冲突——只在树上改文件不够，回到主工作区还会再冲一次。不要 force、不要改主工作区；机械可解的合并直接做，改完运行测试并调用 hub_report，写清楚保留了哪边的实现和为什么。`;
+}
+
 export const mergeStep: ClosingStep = {
 	name: 'merge',
 	async run({ task, data, answer, setData }) {
@@ -423,9 +432,10 @@ export const mergeStep: ClosingStep = {
 		const choice = answer?.optionIds?.[0];
 		if (choice === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
 		if (choice === 'delegate') {
-			// P1：handoff 只在一次收尾调用内传递——回答「起解冲突任务」时多半是新的一次调用，
-			// conflictFiles 已经丢了。重跑一次 mergeWorktree 把冲突文件捞回来（冲突时它自己会
-			// `merge --abort`，主工作区不落痕；万一这期间已经被人工合掉，就按已合并收尾）。
+			// 旧业务/旧决策卡兼容：已回答过 delegate 时同样走委托，不重新问卡。
+			// P1：handoff 只在一次收尾调用内传递——conflictFiles 可能已经丢了。重跑一次
+			// mergeWorktree 把冲突文件捞回来（冲突时它自己会 `merge --abort`，主工作区不落痕；
+			// 万一这期间已经被人工合掉，就按已合并收尾）。
 			const rerun = await mergeWorktree(task.worktreeId);
 			if (rerun.status === 'merged') return { kind: 'done', data: { mergeCommit: rerun.commit, alreadyMerged: rerun.alreadyMerged } };
 			const files = Array.isArray(data.conflictFiles) && data.conflictFiles.length
@@ -433,11 +443,7 @@ export const mergeStep: ClosingStep = {
 				: rerun.status === 'conflict'
 					? rerun.files
 					: [];
-			return {
-				kind: 'needs-worker',
-				goal: `合并 ${task.worktreeId} 有冲突（${files.join('、') || '未知文件'}）：先把主工作区的当前分支合进这棵 worktree（git merge 主分支）再解冲突——只在树上改文件不够，回到主工作区还会再冲一次。不要 force、不要改主工作区；改完运行测试并调用 hub_report，写清楚保留了哪边的实现和为什么。`,
-				agent: task.agent,
-			};
+			return { kind: 'needs-worker', goal: conflictWorkerGoal(task, files), agent: task.agent };
 		}
 		if (choice === 'manual') {
 			return { kind: 'blocked', reason: 'merge 冲突待人工处理；worktree 保留，处理完再验收' };
@@ -448,18 +454,8 @@ export const mergeStep: ClosingStep = {
 		}
 		if (result.status === 'conflict') {
 			await setData({ conflictFiles: result.files });
-			const files = result.files.join('、') || '（git 没给出文件名）';
-			return {
-				kind: 'needs-decision',
-				question: `合并 ${task.worktreeId} 有冲突：${files}`,
-				details: '主工作区已经恢复到合并前；冲突现场在 worktree 里，不会被自动清理。',
-				options: [
-					{ id: 'delegate', label: '起一个解冲突任务（同一个 worktree）' },
-					{ id: 'manual', label: '保留 worktree，我手动处理' },
-					{ id: 'abandon', label: '放弃合并（worktree 保留）' },
-					{ id: 'retry', label: '再试一次' },
-				],
-			};
+			// 技术冲突默认派同 worktree 的执行者解冲突；不创建用户决策卡。
+			return { kind: 'needs-worker', goal: conflictWorkerGoal(task, result.files), agent: task.agent };
 		}
 		return { kind: 'failed', error: result.error, retryable: true };
 	},
@@ -533,17 +529,63 @@ function nextStepName(steps: readonly ClosingStep[], current: string): string {
 /**
  * 当前这次「收尾等待」允许解除的证据（没有就保持等待，绝不跑步骤）。
  *
- * 等待分三种，只有前两种有可核对的解除事实：
+ * 等待分四种，前三种有可核对的解除事实：
  *  - 等决策：`waitingFor{by:'main',action:'answer',ref:批次}` 必须对应**已全部答完**的同一批次，
  *    且实际发问步骤能从任务事件日志里确认（上一条 `closing` 事件的 stage——迁移旧任务同样保留），
  *    答案只交给这一步；
  *  - 等子任务：`waitingFor{by:'worker',action:'decide',ref:子任务,reason:'closing:<步骤>'}` 要求
  *    指定子任务本身已经验收完成（done）且确实挂在当前任务名下，步骤有效；
- *  - 其它（人工核对 / blocked / 缺批次或步骤）：不是自动解除，保持原等待。
+ *  - 等人工（blocked）：`waitingFor{by:'user',action:'decide'}` 且落盘 manual 凭据的步骤/原因、
+ *    最近 closing 步骤都一致，并带调用方的显式重新验收授权（`manualReaccept`）；
+ *  - 其它（人工核对 / 缺批次或步骤 / 普通发话）：不是自动解除，保持原等待。
  */
 type ClosingRelease =
 	| { kind: 'decision'; step: string; answer: { optionIds: string[]; text?: string }; batchId: string }
-	| { kind: 'worker'; step: string };
+	| { kind: 'worker'; step: string }
+	| { kind: 'manual'; step: string };
+
+function makeClosingPending(
+	picks: ClosingPending['picks'],
+	manual?: ClosingPending['manual'] | null,
+	mergeRequired?: boolean,
+): ClosingPending {
+	const out: ClosingPending = { picks };
+	if (manual?.step) out.manual = { ...manual };
+	if (mergeRequired === true) out.mergeRequired = true;
+	return out;
+}
+
+function normalizeClosingPending(task: Pick<Task, 'closingPending'>): ClosingPending {
+	const picks: ClosingPending['picks'] = {};
+	for (const [step, pick] of Object.entries(task.closingPending?.picks ?? {})) {
+		picks[step] = {
+			optionIds: [...(pick?.optionIds ?? [])],
+			...(pick?.text ? { text: pick.text } : {}),
+			...(pick?.batchId ? { batchId: pick.batchId } : {}),
+		};
+	}
+	return makeClosingPending(picks, task.closingPending?.manual, task.closingPending?.mergeRequired);
+}
+
+function closingPendingKey(pending: ClosingPending): string {
+	const picks = Object.keys(pending.picks)
+		.sort()
+		.map((step) => [
+			step,
+			{
+				optionIds: pending.picks[step].optionIds,
+				...(pending.picks[step].text ? { text: pending.picks[step].text } : {}),
+				...(pending.picks[step].batchId ? { batchId: pending.picks[step].batchId } : {}),
+			},
+		]);
+	return JSON.stringify({ picks, manual: pending.manual ?? null, mergeRequired: pending.mergeRequired === true });
+}
+
+async function persistClosingPending(task: Task, pending: ClosingPending): Promise<Task> {
+	if (closingPendingKey(normalizeClosingPending(task)) === closingPendingKey(pending)) return task;
+	const empty = !Object.keys(pending.picks).length && !pending.manual?.step && pending.mergeRequired !== true;
+	return patchTask(task.id, { closingPending: empty ? null : pending });
+}
 
 async function lastClosingStep(taskId: string): Promise<string | null> {
 	const events = await getTaskEvents(taskId);
@@ -587,6 +629,16 @@ async function resolveClosingRelease(
 		if (!child || child.status !== 'done' || child.parent.taskId !== task.id) return null;
 		return { kind: 'worker', step };
 	}
+	// 人工处理（blocked）：只有直接派发会话显式重新验收、且等人工的步骤/原因与落盘凭据、
+	// 实际发问步骤一致才解除；等决策/坏批次/缺树核对/旧日志无步骤依据都不走这条路。
+	if (options.manualReaccept === true && waiting.by === 'user' && waiting.action === 'decide') {
+		const manual = task.closingPending?.manual;
+		if (!manual?.step) return null;
+		if (!steps.some((candidate) => candidate.name === manual.step)) return null;
+		if ((manual.reason ?? '') !== (waiting.reason ?? '')) return null;
+		if ((await lastClosingStep(task.id)) !== manual.step) return null;
+		return { kind: 'manual', step: manual.step };
+	}
 	return null;
 }
 
@@ -595,13 +647,27 @@ async function resolveClosingRelease(
  *
  * `steps` 由调用方给——生产用 `DEFAULT_CLOSING_STEPS`，检查用假步骤证明机制不是 merge 形状。
  */
-export async function runClosing(taskId: string, options: Partial<ClosingOptions> = {}): Promise<Task> {
+const activeClosing = new Map<string, Promise<Task>>();
+
+/** 同一任务的收尾单飞：重入（重复验收/并发恢复）共用同一次推进，不重复跑副作用/落账。 */
+export function runClosing(taskId: string, options: Partial<ClosingOptions> = {}): Promise<Task> {
+	const running = activeClosing.get(taskId);
+	if (running) return running;
+	let promise: Promise<Task>;
+	promise = runClosingOnce(taskId, options).finally(() => {
+		if (activeClosing.get(taskId) === promise) activeClosing.delete(taskId);
+	});
+	activeClosing.set(taskId, promise);
+	return promise;
+}
+
+async function runClosingOnce(taskId: string, options: Partial<ClosingOptions> = {}): Promise<Task> {
 	const baseSteps = options.steps ?? stepsProvider();
 	if (!baseSteps.length) throw hubError('E_ARGS', '收尾步骤不能为空');
 	let task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
 	if (task.status === 'done') return task;
-	// 收尾中正在等：解除必须有可核对的证据（匹配的决策批次/指定子任务完成验收 + 有效步骤）。
+	// 收尾中正在等：解除必须有可核对的证据（匹配的决策批次/指定子任务完成验收/显式人工重验 + 有效步骤）。
 	// 重复验收、错子、未验、未解除重启等只能保持等待，不能清等待/跑步骤/归档/落经验。
 	const closingWait = inClosing(task) && task.status === 'waiting';
 	const release = closingWait ? await resolveClosingRelease(task, baseSteps, options) : null;
@@ -618,19 +684,42 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	const interruptedClosingRecovery = inClosing(task) && task.status === 'running' && !task.waitingFor;
 	// P1：收尾游标不再落盘（`closing` 只是布尔标记），游标是**本次调用内的局部量**：
 	// 重启 / 等答案后的恢复都从头重跑——步骤按约定必须幂等（下面重试注释同一条理由）。
+	// 但跨批次/跨重启还没消费的步骤选择必须留住：例如 merge 答了 abandon/manual 后 verify 又失败
+	// 挂新卡，下次只答 verify 时必须仍按 merge 的原选择走，绝不能默认放行合并/删树。
+	let pending = normalizeClosingPending(task);
+	let pendingChanged = false;
+	if (release?.kind === 'decision') {
+		const pick = {
+			optionIds: [...release.answer.optionIds],
+			...(release.answer.text ? { text: release.answer.text } : {}),
+			batchId: release.batchId,
+		};
+		const previous = pending.picks[release.step];
+		if (!previous || closingPendingKey(makeClosingPending({ [release.step]: previous })) !== closingPendingKey(makeClosingPending({ [release.step]: pick }))) {
+			pending = makeClosingPending({ ...pending.picks, [release.step]: pick }, pending.manual, pending.mergeRequired);
+			pendingChanged = true;
+		}
+	}
 	// develop 任务只有在「确实欠 merge」时才保留 merge 步骤，绝不能凭调用方带了任意
 	// `options.answer` 就开启合并（verify 的 retry 也可能带 answer；否则 verify 通过后会误合并/删树）：
 	//  ① 等子任务委托解除（`waitingFor.reason = 'closing:merge'`）：子任务交卷后要重跑 mergeStep；
-	//  ② 已确认绑定到 merge 的决策答复/旧任务（release.kind='decision' 且 step='merge'）。
+	//  ② 已确认绑定到 merge 的决策答复/人工重验/旧任务（release.step='merge'）；
+	//  ③ 持久化的未消费 merge 选择 / 人工标记 / 上一次合法 merge 欠账。
 	// 绑定到 verify 等其他步骤的答复（含 retry）只解除那一步，不把 merge 放回来。
 	const mergeDebt = String(task.waitingFor?.reason ?? '') === 'closing:merge';
 	const decisionMergeDebt = release?.kind === 'decision' && release.step === 'merge';
-	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && !mergeDebt && !decisionMergeDebt) {
-		steps = steps.filter((step) => step.name !== 'merge');
+	const manualMergeDebt = release?.kind === 'manual' && release.step === 'merge';
+	const pendingMergeDebt =
+		Boolean(pending.picks.merge) || pending.manual?.step === 'merge' || pending.mergeRequired === true;
+	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop') {
+		if (!mergeDebt && !decisionMergeDebt && !manualMergeDebt && !pendingMergeDebt) {
+			steps = steps.filter((step) => step.name !== 'merge');
+		} else if (pending.mergeRequired !== true) {
+			pending = makeClosingPending(pending.picks, pending.manual, true);
+			pendingChanged = true;
+		}
 	}
-	// 答案只交给绑定的那一步；没有绑定（不是从合法解除来的）就不带任何答案。
-	let pendingAnswer = release?.kind === 'decision' ? release.answer : undefined;
-	let pendingAnswerStep = release?.kind === 'decision' ? release.step : undefined;
+	if (pendingChanged) task = await persistClosingPending(task, pending);
 	// reported 是正常入口；迁移期的 legacy-exhausted（预算烧完但稿子在手上）也能直接验收。
 	const history = { by: options.historyBy ?? ('system' as const), reason: options.historyReason };
 	// 等答案 / 等子任务 / legacy-exhausted 的收尾恢复路径：先回 running（resumed），再进流水线。
@@ -638,8 +727,15 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	// 否则迁移期的预算任务 resume 后就再也进不了收尾（旧模型里 exhausted 能直接 accept）。
 	const acceptableAfterResume = awaitsAcceptance(task);
 	if (task.status === 'waiting') {
-		task = await transition(task.id, 'running', {}, Date.now(), { by: 'system', ref: 'closing-resume' });
+		task = await transition(task.id, 'running', task.error ? { error: null } : {}, Date.now(), { by: 'system', ref: 'closing-resume' });
 		emitTask(task, 'resumed');
+		if (release?.kind === 'manual') {
+			// 人工等待已获显式重验授权：清掉步骤选择与人工标记，只重跑对应步骤（verify/merge 正常重验）。
+			const picks = { ...pending.picks };
+			delete picks[release.step];
+			pending = makeClosingPending(picks, null, pending.mergeRequired);
+			task = await persistClosingPending(task, pending);
+		}
 	}
 	// 等验收的欠账（`reported` = 等直接派发会话验收）能直接进收尾：问 fold 的 `accept`，不列状态字面量。
 	if (awaitsAcceptance(task) || acceptableAfterResume) {
@@ -719,7 +815,10 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		// P1：交接数据是**本次调用内**的内存量（不落盘），但要跨步骤累积：
 		// setData 写进去的字段下一步能读到（旧模型靠 task.closing.data 落盘实现同一件事）。
 		const data = handoff;
-		const stepAnswer = pendingAnswer && pendingAnswerStep === step.name ? pendingAnswer : undefined;
+		const stepPick = pending.picks[step.name];
+		const stepAnswer = stepPick
+			? { optionIds: [...stepPick.optionIds], ...(stepPick.text ? { text: stepPick.text } : {}) }
+			: undefined;
 		const ctx: ClosingContext = {
 			task,
 			step: step.name,
@@ -740,10 +839,35 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			process.stderr.write(`[hub] 收尾步骤 ${step.name} 抛错（${task.id}）：${message}\n`);
 			outcome = { kind: 'failed', error: clip(message, 300), retryable: true };
 		}
-		// 答案只属于绑定步骤：该步跑完（无论结果）就消费掉，后面任何步骤（即使重名选项）都拿不到。
-		if (pendingAnswer && pendingAnswerStep === step.name) {
-			pendingAnswer = undefined;
-			pendingAnswerStep = undefined;
+		// 人工处理（blocked）：删除该步的选择（人工已消费，重验不能再自动套用 manual），
+		// 落盘步骤依据与原因，再进 waiting(user,decide)。没有凭据的旧等待不会因此被放行。
+		if (outcome.kind === 'blocked') {
+			const picks = { ...pending.picks };
+			delete picks[step.name];
+			pending = makeClosingPending(picks, { step: step.name, reason: clip(outcome.reason, 200) }, pending.mergeRequired);
+			task = await persistClosingPending(task, pending);
+			task = await transition(task.id, 'closing', {}, Date.now(), { ref: 'closing-blocked', stage: step.name });
+			const blocked = await transition(
+				task.id,
+				'waiting',
+				{ waitingFor: { by: 'user', action: 'decide', reason: clip(outcome.reason, 200) }, error: clip(outcome.reason, 300) },
+				Date.now(),
+				{ reason: clip(outcome.reason, 300) },
+			);
+			emitTask(blocked, 'waiting');
+			return blocked;
+		}
+		// 步骤已经跑过：消费该步选择，防止历史答案套到以后的新问题上；
+		// 唯一例外是 done + abandon（放弃/跳过是安全承诺：重启重跑时仍必须保持不合并/不执行）。
+		if (Object.hasOwn(pending.picks, step.name)) {
+			const picked = pending.picks[step.name]!;
+			const keepPick = outcome.kind === 'done' && picked.optionIds.includes('abandon');
+			if (!keepPick) {
+				const picks = { ...pending.picks };
+				delete picks[step.name];
+				pending = makeClosingPending(picks, pending.manual, pending.mergeRequired);
+				task = await persistClosingPending(task, pending);
+			}
 		}
 		if (outcome.kind === 'done') {
 			// 步骤自己交回来的 data（如 mergeStep 的 mergeCommit）也要进 handoff：
@@ -771,18 +895,6 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			const failed = await transition(task.id, 'failed', { error: clip(outcome.error, 500) });
 			emitTask(failed, 'failed');
 			return failed;
-		}
-
-		if (outcome.kind === 'blocked') {
-			const blocked = await transition(
-				task.id,
-				'waiting',
-				{ waitingFor: { by: 'user', action: 'decide', reason: clip(outcome.reason, 200) }, error: clip(outcome.reason, 300) },
-				Date.now(),
-				{ reason: clip(outcome.reason, 300) },
-			);
-			emitTask(blocked, 'waiting');
-			return blocked;
 		}
 
 		if (outcome.kind === 'needs-decision') {

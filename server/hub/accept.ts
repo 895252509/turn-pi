@@ -158,7 +158,20 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 	// 父任务有未答子决策时不能验收：先让主脑处理子决策（spec §E）。
 	await assertNoPendingChildDecisions(task);
 	// 已经在收尾（closing 标记）：接着跑流水线，幂等。
-	if (inClosing(task)) return runClosing(task.id);
+	// 人工处理（blocked）的等待只允许直接派发会话显式重新验收来解除（有步骤依据才生效）；
+	// 等子任务/未答决策/缺树核对仍由 runClosing 的守卫保持等待。
+	if (inClosing(task)) {
+		const manualWait = task.status === 'waiting' && task.waitingFor?.by === 'user' && task.waitingFor?.action === 'decide';
+		return runClosing(task.id, {
+			manualReaccept: manualWait,
+			...(manualWait
+				? {
+						historyBy: acceptHistoryBy(principal),
+						historyReason: `hub_accept：人工处理后重新验收（${caller.sessionId}）`,
+					}
+				: {}),
+		});
+	}
 	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported`；迁移期的 legacy-exhausted 也能直接验收）。
 	if (!awaitsAcceptance(task)) {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能验收`);

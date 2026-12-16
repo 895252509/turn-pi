@@ -400,6 +400,20 @@ await ok('重复验收不越过等待：等子任务只认指定子已验收，�
 	const beforeMemory = await memoryCount(parentTask.id);
 
 	// 子任务还只是 reported（未验收）→ 直接派发者重复 accept 父任务必须保持等待且零副作用。
+	// 真实工具入口：等子任务时 hub_send 不能清等待/丢报告，hub_accept 也不能越过等待推进。
+	const parentTools = hubTools.createHubTools({ sessionId: 'web-accept-parent', cardKind: 'orchestrator' });
+	const toolSendError = await parentTools
+		.find((tool) => tool.name === 'hub_send')
+		.execute('send-while-child', { task: parentTask.id, text: 'progress?' })
+		.then(() => null)
+		.catch((error) => error);
+	assert.equal(toolSendError?.code, 'E_STATE', '收尾等子任务不能被 hub_send 清除');
+	assert.deepEqual((await hubStore.getTask(parentTask.id)).waitingFor, beforeParent.waitingFor, 'send 后等待语义不变');
+	assert.equal((await hubStore.getTask(parentTask.id)).result?.did, '父稿', 'send 不能清掉原报告');
+	const toolAcceptText = (await parentTools
+		.find((tool) => tool.name === 'hub_accept')
+		.execute('accept-while-child', { task: parentTask.id, decision: 'accept' })).content[0].text;
+	assert.match(toolAcceptText, /waiting/, '工具回执如实说还在等');
 	const repeated = await hubAccept.acceptTask(parentTask.id, { sessionId: 'web-accept-parent' });
 	assert.equal(repeated.status, 'waiting', '未验子任务不能放行父任务');
 	assert.deepEqual((await hubStore.getTask(parentTask.id)).waitingFor, beforeParent.waitingFor, '等待语义不被覆盖');
@@ -1023,6 +1037,54 @@ await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async ()
 	assert.equal(waiting.waitingFor?.action, 'answer', '验证失败要挂决策卡，不是静默通过');
 	assert.equal(waiting.waitingFor?.by, 'main');
 	assert.ok(waiting.waitingFor?.ref, 'ref 要指向那一批决策');
+});
+
+await ok('manual 等待无会话分支：重启保留原报告，send 不清等待，直接验收重验后 done 不用归档', async () => {
+	const okMarker = join(dir, 'no-session-manual.ok');
+	rmSync(okMarker, { force: true });
+	const plan = await hubPlans.createPlan({
+		goal: '无会话 manual 验证',
+		delivery: 'shared',
+		steps: [{ id: 'work', title: '工作', owner: 'worker', verify: `test -f ${JSON.stringify(okMarker)}` }],
+	});
+	const task = await hubStore.createTask({
+		goal: '无会话 manual',
+		agent: 'agent-accept',
+		parent,
+		planId: plan.id,
+		stepId: 'work',
+		delivery: 'shared',
+	});
+	await hubStore.transition(task.id, 'running', {});
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: '无会话稿', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	const waiting = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent', kind: 'main' });
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.sessionId, null, '确实没有会话');
+	const [request] = await hubDecisions.batchRequests(waiting.waitingFor.ref);
+	await hubFlow.answerDecisions({ ids: [request.id], optionIds: ['manual'] }, { sessionId: 'web-accept-parent', kind: 'agent' });
+	const manualWait = await hubStore.getTask(task.id);
+	assert.equal(manualWait.status, 'waiting');
+	assert.equal(manualWait.waitingFor?.by, 'user');
+	assert.equal(manualWait.result?.did, '无会话稿');
+	const beforeEvents = (await hubStore.getTaskEvents(task.id)).length;
+	const archivedBefore = archivedAccept.length;
+	await hubStore.reloadTasks();
+	const sendError = await hubSpawn
+		.sendToTask({ task: task.id, text: '继续' }, { sessionId: 'web-accept-parent', kind: 'main' })
+		.then(() => null)
+		.catch((error) => error);
+	assert.equal(sendError?.code, 'E_STATE', '无会话也不能被 hub_send 清掉收尾等待');
+	assert.equal((await hubStore.getTask(task.id)).waitingFor?.by, 'user');
+	assert.equal((await hubStore.getTask(task.id)).result?.did, '无会话稿');
+	assert.equal((await hubStore.getTaskEvents(task.id)).length, beforeEvents, '被拒 send 不写事件');
+	writeFileSync(okMarker, 'ok\n');
+	const done = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent', kind: 'main' });
+	assert.equal(done.status, 'done');
+	assert.equal(done.result?.did, '无会话稿');
+	assert.equal(archivedAccept.length, archivedBefore, '无会话不调归档');
+	assert.equal(await memoryCount(task.id), 1, '无 lessons 只落一条终态摘要');
 });
 
 rmSync(dir, { recursive: true, force: true });

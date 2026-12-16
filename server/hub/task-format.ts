@@ -12,6 +12,8 @@
  *  - 序列化只写事件字段，顺序固定，便于 diff。
  */
 import type {
+	ClosingPending,
+	ClosingPendingPick,
 	TaskEvent,
 	TaskEventBy,
 	TaskEventKind,
@@ -48,6 +50,7 @@ const PATCH_FIELDS = [
 	'isolation',
 	'worktreeId',
 	'waitingFor',
+	'closingPending',
 	'result',
 	'activeMs',
 	'startedAt',
@@ -166,6 +169,41 @@ function waitingForOf(raw: unknown): TaskWaitingFor | undefined {
 	};
 }
 
+/** 收尾持久控制语义的归一：只认步骤名 / 选项 / 人工标记 / develop merge 欠账；未知字段丢弃。 */
+function closingPendingOf(raw: unknown): ClosingPending | null | undefined {
+	if (raw === null) return null;
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+	const got = raw as Record<string, unknown>;
+	const picks: Record<string, ClosingPendingPick> = {};
+	const rawPicks = got.picks && typeof got.picks === 'object' && !Array.isArray(got.picks) ? (got.picks as Record<string, unknown>) : {};
+	for (const [rawStep, rawPick] of Object.entries(rawPicks)) {
+		const step = clip(String(rawStep ?? '').trim(), 40);
+		if (!step || !rawPick || typeof rawPick !== 'object' || Array.isArray(rawPick)) continue;
+		const pick = rawPick as Record<string, unknown>;
+		const optionIds = Array.isArray(pick.optionIds)
+			? pick.optionIds.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => clip(item, 60)).slice(0, 8)
+			: [];
+		const text = typeof pick.text === 'string' && pick.text.trim() ? clip(pick.text, 2000) : undefined;
+		if (!optionIds.length && !text) continue;
+		const batchId = typeof pick.batchId === 'string' && pick.batchId.trim() ? clip(pick.batchId, 200) : undefined;
+		picks[step] = { optionIds, ...(text ? { text } : {}), ...(batchId ? { batchId } : {}) };
+	}
+	let manual: { step: string; reason?: string } | undefined;
+	if (got.manual && typeof got.manual === 'object' && !Array.isArray(got.manual)) {
+		const rawManual = got.manual as Record<string, unknown>;
+		const step = clip(String(rawManual.step ?? '').trim(), 40);
+		if (step) {
+			const reason = typeof rawManual.reason === 'string' && rawManual.reason.trim() ? clip(rawManual.reason, 200) : undefined;
+			manual = { step, ...(reason ? { reason } : {}) };
+		}
+	}
+	return {
+		picks,
+		...(manual ? { manual } : {}),
+		...(got.mergeRequired === true ? { mergeRequired: true } : {}),
+	};
+}
+
 function resultOf(raw: unknown): TaskResult | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	const got = raw as Record<string, unknown>;
@@ -231,6 +269,10 @@ export function normalizePatch(raw: unknown): TaskPatch | undefined {
 	if (isolation) patch.isolation = isolation;
 	if ('worktreeId' in got) patch.worktreeId = typeof got.worktreeId === 'string' ? got.worktreeId : null;
 	if ('waitingFor' in got) patch.waitingFor = got.waitingFor === null ? null : (waitingForOf(got.waitingFor) ?? null);
+	if ('closingPending' in got) {
+		const pending = closingPendingOf(got.closingPending);
+		if (pending !== undefined) patch.closingPending = pending;
+	}
 	if ('result' in got) patch.result = got.result === null ? null : (resultOf(got.result) ?? null);
 	if (Number.isFinite(Number(got.activeMs))) patch.activeMs = Math.max(0, Number(got.activeMs));
 	if ('startedAt' in got) patch.startedAt = optionalNum(got.startedAt) ?? null;

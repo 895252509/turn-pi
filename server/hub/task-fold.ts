@@ -105,6 +105,24 @@ export interface TaskIsolation {
 	blockedBy?: string | null;
 }
 
+/** 收尾里某一步尚未消费/已绑定的人选答复（跨决策批次、跨重启保留，只交给对应步骤）。 */
+export interface ClosingPendingPick {
+	optionIds: string[];
+	text?: string;
+	/** 这次选择来自哪一批决策（审计 / 区分过期答复，不靠选项名猜）。 */
+	batchId?: string;
+}
+
+/** 收尾等待的持久控制语义：步骤答复、人工处理标记、develop 的 merge 欠账依据。 */
+export interface ClosingPending {
+	/** 按收尾步骤名保存的选择；步骤真正跑过（abandon 例外保持幂等）后消费。 */
+	picks: Record<string, ClosingPendingPick>;
+	/** 某一步返回 blocked（人工处理）时的证据：步骤名 + 等人工时写下的原因。 */
+	manual?: { step: string; reason?: string };
+	/** develop 任务已因合法 merge 欠账把 merge 放进本次收尾，后续重跑不能悄悄裁掉。 */
+	mergeRequired?: boolean;
+}
+
 /**
  * 事件里能带的「非状态事实」：只收纯字段，不允许出现状态 / 时间线（那些是事件本身）。
  * `status` / `closing` / `interrupted` / `closed` / `closedAt` / `sessionId` 不在这里：
@@ -136,6 +154,8 @@ export interface TaskPatch {
 	activeMs?: number;
 	/** 迁移用：直接声明起点（旧文件里的 `startedAt`）。 */
 	startedAt?: number | null;
+	/** 收尾等待/选择的持久控制语义；不改情形，只给收尾驱动跨批次/重启使用。 */
+	closingPending?: ClosingPending | null;
 }
 
 /* ------------------------------------------------------------------ 事件 */
@@ -448,6 +468,8 @@ export interface TaskView {
 	closing: boolean;
 	/** 内部标记：被重启打断、待续跑（公开仍是 `waiting`，`waitingFor.by='system'`）。 */
 	interrupted: boolean;
+	/** 收尾等待的持久控制语义（旧日志缺省为空，不猜历史选择）。 */
+	closingPending: ClosingPending;
 	createdAt: number;
 	updatedAt: number;
 	/** 情形变化的时间线（最近 `HISTORY_LIMIT` 条，首条常驻）。 */
@@ -818,6 +840,26 @@ function applyPatch(draft: Draft, fields: TaskPatch): void {
 	}
 	if (fields.activeMs !== undefined) draft.activeMs = Math.max(0, Number(fields.activeMs) || 0);
 	if (fields.startedAt !== undefined) draft.startedAt = fields.startedAt === null ? null : Number(fields.startedAt) || null;
+	if (fields.closingPending !== undefined) {
+		const pending = fields.closingPending;
+		draft.closingPending =
+			pending === null
+				? { picks: {} }
+				: {
+						picks: Object.fromEntries(
+							Object.entries(pending.picks ?? {}).map(([step, pick]) => [
+								step,
+								{
+									optionIds: [...(pick?.optionIds ?? [])],
+									...(pick?.text ? { text: pick.text } : {}),
+									...(pick?.batchId ? { batchId: pick.batchId } : {}),
+								},
+							]),
+						),
+						...(pending.manual?.step ? { manual: { ...pending.manual } } : {}),
+						...(pending.mergeRequired === true ? { mergeRequired: true } : {}),
+					};
+	}
 }
 
 /** 一句人话：现在什么情形、在等谁什么、凭哪一行；落地了就说落地在哪儿。 */
@@ -884,6 +926,7 @@ export function foldTask(events: readonly TaskEvent[], options: FoldOptions = {}
 		waitingFor: null,
 		closing: false,
 		interrupted: false,
+		closingPending: { picks: {} },
 		createdAt: created.at,
 		updatedAt: created.at,
 		history: [{ t: created.at, s: 'queued', by: created.by, ref: 'created' }],
