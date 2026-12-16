@@ -82,6 +82,7 @@ const CASES = [
 	{ name: 'waiting+answer(main)', input: { status: 'waiting', waitingFor: { by: 'main', action: 'answer' } }, expect: { word: '等决策', who: '等主脑答', next: '答完自动续跑' } },
 	{ name: 'waiting+answer(user)', input: { status: 'waiting', waitingFor: { by: 'user', action: 'answer' } }, expect: { word: '等决策', who: '等你答', next: '答完自动续跑' } },
 	{ name: 'waiting+decide(user)', input: { status: 'waiting', waitingFor: { by: 'user', action: 'decide' } }, expect: { word: '等决定', who: '等你决定', next: '给出决定后解挂' } },
+	{ name: 'waiting+decide(worker)', input: { status: 'waiting', waitingFor: { by: 'worker', action: 'decide' } }, expect: { word: '等决定', who: '等执行者决定', next: '给出决定后解挂' } },
 	{ name: 'waiting+decide(main,legacy-exhausted)', input: { status: 'waiting', waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } }, expect: { word: '等决定', who: '等主脑决定', next: '给出决定后解挂' } },
 	{ name: 'waiting+fix', input: { status: 'waiting', waitingFor: { by: 'user', action: 'fix' } }, expect: { word: '等补齐', who: '等你补齐', next: '补齐材料后解挂' } },
 	{ name: 'waiting+interrupted', input: { status: 'waiting', waitingFor: { by: 'system', action: 'resume' }, interrupted: true }, expect: { word: '已中断', who: '等系统续跑', next: '重启后自动续跑或补记账' } },
@@ -107,6 +108,7 @@ await ok('①b 「等谁」跟着 waitingFor.by 走：同一个 waiting，by 不
 	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'main', action: 'answer' } }).who, '等主脑答');
 	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'user', action: 'answer' } }).who, '等你答');
 	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'system', action: 'answer' } }).who, '等系统');
+	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'worker', action: 'answer' } }).who, '等执行者答');
 	// 不认识的 by：说未知，不猜归属。
 	assert.match(debt.debtLabel({ ...base, waitingFor: { by: 'ghost', action: 'answer' } }).who, /未知/);
 	// 等待没写 by：也是未知，不猜。

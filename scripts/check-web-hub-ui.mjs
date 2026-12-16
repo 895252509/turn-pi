@@ -199,20 +199,25 @@ await ok('② #8 没快照 = loading（不是「没有数据」）；请求真�
 
 /* ------------------------------ ③ #10 waitingOn ------------------------------ */
 
-await ok('③ #10 waitingFor 有一句中文，未知 action 也有兜底', async () => {
+await ok('③ #10 waitingFor 同时说等谁 / 等什么，未知 action/by 也有兜底，组件带 reason', async () => {
 	assert.equal(hub.waitingLabel(null), null, '没在等就不渲染');
-	// P1：kind 没了，细分语义在 `waitingFor{by, action}` 里（send / answer / decide / fix / resume）。
-	assert.equal(hub.waitingLabel({ action: 'send', by: 'main' }), '等恢复（hub_send 一句就能续）');
+	// P1：细分语义在 `waitingFor{by, action}` 里（send / answer / decide / fix / resume）。
+	assert.equal(hub.waitingLabel({ action: 'send', by: 'main' }), '等主脑恢复（hub_send 一句就能续）');
 	assert.equal(hub.waitingLabel({ action: 'answer', by: 'user' }), '等你答题');
-	assert.equal(hub.waitingLabel({ action: 'answer', by: 'main' }), '等派活者答题');
+	assert.equal(hub.waitingLabel({ action: 'answer', by: 'main' }), '等主脑答题');
 	assert.equal(hub.waitingLabel({ action: 'decide', by: 'user' }), '等你决定');
-	assert.equal(hub.waitingLabel({ action: 'fix', by: 'user' }), '等补齐材料');
+	assert.equal(hub.waitingLabel({ action: 'decide', by: 'worker' }), '等执行者决定');
+	assert.equal(hub.waitingLabel({ action: 'fix', by: 'user' }), '等你补齐材料');
 	assert.equal(hub.waitingLabel({ action: 'resume', by: 'system' }), '等系统续跑');
 	const unknown = hub.waitingLabel({ action: 'brand_new_action', by: 'nobody' });
 	assert.match(unknown, /未知等待原因/, `未知 action 要有中文兜底，实际：${unknown}`);
+	const unknownBy = hub.waitingLabel({ action: 'answer', by: 'nobody' });
+	assert.match(unknownBy, /未知对象（nobody）/, `未知 by 要说不认识原值，实际：${unknownBy}`);
+	assert.match(hub.waitingLabel({ action: '', by: '' }), /等待中（未知原因）/, '缺 action / by 也要有中文兜底');
 	const view = read('web/src/components/HubView.tsx');
 	assert.match(view, /waitingFor\?:/, 'HubTask 类型必须有 waitingFor（清单 #10）');
 	assert.match(view, /waitingLine\(task\.waitingFor\)/, '任务行必须真的把它渲染出来');
+	assert.match(view, /原因：\$\{reason\}/, 'waiting 行要带上 waitingFor.reason（等什么 / 为什么等）');
 });
 
 /* ------------------------------ ④ #11 状态标签 ------------------------------ */
@@ -243,11 +248,35 @@ await ok('④ #11 状态标签覆盖服务端 7 个公开状态，未知状态�
 	assert.match(view, /\{label\.word\}/, '任务行要渲染状态词（来自 debtLabel，不许回落到生英文）');
 	assert.match(view, /debtLabel\(\{/, '状态词 + 等谁出自 hub-debt 的 debtLabel');
 	assert.doesNotMatch(view, /\bSTATUS_LABELS\[/, '本地捡一份标签表会漂，删掉');
-	// 续跑 / 取消按钮问 fold 的投影（`final` / `debt`），不读状态字面量（与服务端同一份判据）。
-	assert.match(view, /canResumeTask\(task\)/, '暂停的班次要能续跑（清单 #11）');
-	assert.equal(hub.canResumeTask({ final: null, sessionId: 's-1' }), true);
-	assert.equal(hub.canResumeTask({ final: null, sessionId: null }), false, '没有会话就没法续跑');
-	assert.equal(hub.canResumeTask({ final: 'done', sessionId: 's-1' }), false, '落地了不能再续跑');
+	// 续跑 / 暂停 / 取消按钮问 fold 的投影（final / waitingFor / 内部标记），不读旧 12 状态。
+	assert.match(view, /canResumeTask\(task\)/, '可恢复的等待要能续跑（清单 #11）');
+	assert.match(view, /canPauseTask\(task\)/, 'running 任务要有暂停入口');
+	assert.match(view, /api\('\/api\/hub\/pause'/, '暂停入口走 /api/hub/pause（服务端 pauseTask：abort 后转 waiting）');
+	assert.equal(
+		hub.canResumeTask({ final: null, status: 'waiting', waitingFor: { action: 'send' }, sessionId: 's-1' }),
+		true,
+		'waiting+send 能续跑',
+	);
+	assert.equal(
+		hub.canResumeTask({ final: null, status: 'waiting', waitingFor: { action: 'answer' }, sessionId: 's-1' }),
+		false,
+		'waiting+answer 只能 answer / forward，hub_send 会拒绝 E_STATE',
+	);
+	assert.equal(hub.canResumeTask({ final: null, status: 'running', sessionId: 's-1' }), false, 'running 不需要续跑按钮');
+	assert.equal(
+		hub.canResumeTask({ final: null, status: 'waiting', waitingFor: { action: 'send' }, sessionId: null }),
+		false,
+		'没有会话就没法续跑',
+	);
+	assert.equal(
+		hub.canResumeTask({ final: 'done', status: 'waiting', waitingFor: { action: 'send' }, sessionId: 's-1' }),
+		false,
+		'落地了不能再续跑',
+	);
+	assert.equal(hub.canPauseTask({ status: 'running' }), true, 'running 可以暂停');
+	assert.equal(hub.canPauseTask({ status: 'running', closing: true }), false, '收尾流水线中不打断');
+	assert.equal(hub.canPauseTask({ status: 'waiting' }), false, 'waiting 不再暂停');
+	assert.equal(hub.canPauseTask({ status: 'running', final: 'done' }), false, '终态不暂停');
 	// P1：canCancel 只看 final + 内部标记（收尾中 / 等系统续跑时取消会和服务端打架）。
 	assert.equal(hub.canCancelTask({ final: null }), true, '还没落地的班次要能取消（与 server/hub/task-fold.ts 的 canCancel 同一口径）');
 	assert.equal(hub.canCancelTask({ final: 'done' }), false, '落地了不能再取消');
@@ -264,6 +293,7 @@ await ok('⑤ #13 收件箱徽标 = 列表行数（审批 + 有结果的任务�
 	assert.equal(hub.inboxEntryCount({ approvals: [], tasks: [] }), 0);
 	const view = read('web/src/components/HubView.tsx');
 	assert.match(view, /inboxEntryCount\(\{ approvals, tasks: reported \}\)/, '徽标要数列表里的行');
+	assert.match(view, /tasks\.filter\(\(task\) => Boolean\(task\.final\)\)/, '「有结果」按 fold 的 final 判，不按 worker 自述 outcome');
 	assert.doesNotMatch(view, /unread \+ approvals\.length/, '旧口径（未读消息数 + 审批）必须删掉');
 	assert.match(view, /条未读消息（在父会话里读）/, '未读消息要单独说明它不在这个列表里');
 	assert.match(view, /\['inbox', '收件箱', inboxEntries\]/, 'tab 徽标与列表同一口径');
@@ -352,13 +382,70 @@ await ok('⑦ 类别只认令牌：不写死十六进制，两套主题都有这
 	assert.doesNotMatch(view, /hub-status status-\$\{plan\.status\}/, '计划状态不再走旧的 status-* 上色');
 });
 
-/* ------------------------------ ⑧ A 决策清除入口 ------------------------------ */
+/* ------------------------------ ⑧ 决策：只显示活着 pending + forward ------------------------------ */
 
-await ok('⑧ 清除入口只挂在服务端判定的 clear.eligible 上（活着的 pending 没有）', async () => {
+await ok('⑧ A 决策 tab 只显示活着的 pending（死决策自动消失），清除 / defer 入口已删', async () => {
 	const view = read('web/src/components/HubView.tsx');
-	assert.match(view, /decision\.clear\?\.eligible && !locked/, '清除按钮必须判 clear.eligible（旧后端没这个字段就不画）');
-	assert.match(view, /api\('\/api\/hub\/decision', \{ id: decision\.id, clear: true \}\)/, '清除走 clear:true，不复用 defer / answer');
-	assert.match(view, /已清除 · 未回答/, '清除后的摘要要写明「未回答」');
+	assert.match(
+		view,
+		/\(snapshot\?\.decisions \?\? \[\]\)\.filter\(\(item\) => item\.status === 'pending'\)/,
+		'决策列表要过滤 status=pending（旧死决策不渲染）',
+	);
+	assert.doesNotMatch(view, /clearDecision/, '清除入口删除');
+	assert.doesNotMatch(view, /decision\.clear\?\.eligible/, '不再画清除按钮');
+	assert.doesNotMatch(view, /defer: true/, 'defer 入口删除');
+	assert.doesNotMatch(view, /暂不决定/, '「暂不决定」按钮删除');
+	assert.doesNotMatch(view, /clear: true/, '不再向 /api/hub/decision 发 clear');
+});
+
+await ok('⑧b defaultOptionId 只作推荐展示；forward 入口带 note 与 defaultOptionId', async () => {
+	const view = read('web/src/components/HubView.tsx');
+	assert.match(view, /defaultOptionId/, 'defaultOptionId 推荐项要展示');
+	assert.match(view, /推荐默认项/, '推荐默认项有中文说明');
+	assert.match(view, /仅推荐，不会自动作答/, '推荐不自动生效要写清');
+	assert.match(view, /data-recommended=/, '推荐项有可核对标记');
+	assert.match(view, /forward: true/, 'forward 入口走 forward:true');
+	assert.match(view, /defaultOptionId: draft\.defaultOptionId/, 'forward 请求带上 defaultOptionId 推荐');
+	assert.match(view, /note: draft\.note\.trim\(\)/, 'forward 请求带上 note');
+	assert.match(view, /step\.note/, '转发 path.note 在卡片上展示');
+});
+
+/* ------------------------------ ⑨ 11 工具口径 ------------------------------ */
+
+await ok('⑨ 中枢工具面是 11 个；web 里不再出现已删工具名', async () => {
+	const tools = read('server/hub-tools.ts');
+	const names = [...tools.matchAll(/\bname:\s*'(hub_[a-z_]+)'/g)].map((match) => match[1]).sort();
+	const expected = [
+		'hub_spawn',
+		'hub_status',
+		'hub_send',
+		'hub_cancel',
+		'hub_pause',
+		'hub_report',
+		'hub_accept',
+		'hub_plan',
+		'hub_ask',
+		'hub_answer',
+		'hub_forward',
+	].sort();
+	assert.deepEqual(names, expected, 'HUB_TOOL_META 必须正好是 11 个工具（删 say/roster/budget/memory）');
+	const removed = ['hub_say', 'hub_roster', 'hub_budget', 'hub_memory', 'hub_reject'];
+	const sources = [];
+	const walk = (dir) => {
+		for (const name of readdirSync(dir)) {
+			const path = join(dir, name);
+			if (statSync(path).isDirectory()) walk(path);
+			else if (/\.(ts|tsx)$/.test(name)) sources.push([path.replace(`${root}/`, ''), readFileSync(path, 'utf8')]);
+		}
+	};
+	walk(join(root, 'web/src'));
+	for (const [file, source] of sources) {
+		for (const name of removed) {
+			assert.doesNotMatch(source, new RegExp(`\\b${name}\\b`), `${file} 不该再出现已删工具 ${name}`);
+		}
+	}
+	const statusSource = read('web/src/lib/hub-status.ts');
+	assert.match(statusSource, /hub_send/, '文案只引用 11 工具里的真实工具名（如 hub_send）');
 });
 
 /* ------------------------------ 收尾 ------------------------------ */

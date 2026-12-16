@@ -944,7 +944,7 @@ export interface AgentSharedSection {
 	usedBy: string[];
 }
 
-/** 岗位记忆：MEMORY.md 可编辑，journal 只读（收尾自述的历史）。 */
+/** 岗位记忆：MEMORY.md 可编辑，experience 账本只读（收尾自述的历史）。 */
 export interface AgentMemory {
 	id: string;
 	doc: string;
@@ -960,46 +960,6 @@ export interface AgentMemory {
 		pitfalls: string[];
 		tools: string[];
 	}[];
-}
-
-/** 岗位记忆的一版历史（`GET /api/agents/<id>/memory/history` 的行，**不含正文**）。 */
-export interface AgentMemoryVersion {
-	/** `<epochms>-<sha8>` */
-	id: string;
-	at: number;
-	hash: string;
-	chars: number;
-	bytes: number;
-	/** 上一版 id；第一版是 null。 */
-	parent: string | null;
-	/** 服务端枚举之外的值也要能显示（前端不许回落成「手动」）。 */
-	reason: string;
-	by: { agent: string | null; taskId: string | null };
-	/** 只在 reason='rollback' 时出现：回滚的目标版本 id。 */
-	rollbackOf?: string;
-	note?: string;
-	/** false = 正文已被保留策略清掉（index 行还在）：能看见，取不回，也不能回滚。 */
-	available: boolean;
-}
-
-export interface AgentMemoryHistory {
-	id: string;
-	versions: AgentMemoryVersion[];
-}
-
-export interface AgentMemoryVersionBody {
-	id: string;
-	versionId: string;
-	text: string;
-	bytes: number;
-}
-
-/** 回滚的响应：当前快照 + 这次追加的版本信息（历史永不改写）。 */
-export interface AgentMemoryRollback extends AgentMemory {
-	versionId: string;
-	rollbackOf: string;
-	/** true = 目标版已经等于当前文件，这次只是幂等追加。 */
-	idempotent?: boolean;
 }
 
 export interface AgentSkillRef {

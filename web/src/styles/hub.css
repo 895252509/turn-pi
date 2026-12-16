@@ -311,31 +311,6 @@
 .hub-decision-item:first-child { border-top: 0; }
 .hub-decision-item.is-locked { opacity: 0.68; }
 
-/* 清除入口：只画在「可清除」的卡上（过期 / 请求方任务已终态 / 请求方会话已不在）。 */
-.hub-decision-clear {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 10px;
-	font-size: 11px;
-}
-
-.hub-decision-clear .hub-muted {
-	min-width: 0;
-	overflow-wrap: anywhere;
-}
-
-/* 收起后的一行留痕：文字本身要能独立读懂（不靠颜色），长理由可断行。 */
-.hub-decision-item.is-cleared { padding: 10px 12px; }
-
-.hub-decision-cleared {
-	color: var(--muted);
-	font-size: 12px;
-	line-height: 1.55;
-	overflow-wrap: anywhere;
-	border-left: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
-	padding-left: 8px;
-}
 
 .hub-decision-q {
 	display: flex;
@@ -369,6 +344,56 @@
 	line-height: 1.55;
 	white-space: pre-wrap;
 }
+
+/* 转交说明 / 推荐默认项：文字本身可读（不靠颜色），长文本断行。 */
+.hub-decision-note,
+.hub-decision-default {
+	margin: 0;
+	font-size: 11.5px;
+	line-height: 1.55;
+	overflow-wrap: anywhere;
+}
+.hub-decision-note {
+	color: var(--muted);
+	border-left: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
+	padding-left: 8px;
+}
+.hub-decision-default {
+	color: var(--accent);
+}
+
+/* 推荐徽标：只叠 accent 令牌（深色/亮色由 theme.css 的变量给出）。 */
+.hub-recommend {
+	margin-left: 5px;
+	padding: 0 5px;
+	border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--line));
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--accent) 14%, transparent);
+	color: var(--accent);
+	font-size: 10px;
+	line-height: 1.5;
+}
+
+/* 转交入口：note + defaultOptionId 推荐，表单控件复用 .field-input。 */
+.hub-decision-forward {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 6px;
+}
+.hub-decision-forward-form {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+}
+.hub-decision-forward-form .field-input {
+	flex: 1 1 160px;
+	min-width: 0;
+	font-size: 12px;
+}
+.hub-decision-forward-submit { flex: none; }
 
 .hub-choices {
 	display: flex;

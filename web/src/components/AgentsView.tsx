@@ -17,7 +17,6 @@ import {
 	Trash2,
 	Wrench,
 } from 'lucide-react';
-import { MemoryHistoryTree } from '@/components/agents/MemoryHistoryTree';
 import { MobileModuleStrip } from '@/components/MobileModuleStrip';
 import { SharedSectionsDialog } from '@/components/SharedSectionsDialog';
 import { SkillDocDialog } from '@/components/SkillDocDialog';
@@ -167,14 +166,12 @@ export function AgentsView() {
 	const [sharedPreview, setSharedPreview] = useState<string | null>(null);
 	/** 共享段正文变了：预览缓存按服务端数据走，这里给一个重算信号 */
 	const [sharedRevision, setSharedRevision] = useState(0);
-	/** 岗位记忆：MEMORY.md 独立于 CARD 保存，journal 只读 */
+	/** 岗位记忆：MEMORY.md 独立于 CARD 保存；experience 账本只读（版本树 / 回滚入口已删）。 */
 	const [memory, setMemory] = useState<AgentMemory | null>(null);
 	const [memoryDoc, setMemoryDoc] = useState('');
 	const [memoryError, setMemoryError] = useState<string | null>(null);
 	const [memoryLoading, setMemoryLoading] = useState(false);
 	const [memorySaving, setMemorySaving] = useState(false);
-	/** 记忆被写过（保存 / 清空）就 +1：「自演进」历史树据此重拉版本列表，不用刷新页面。 */
-	const [memoryRevision, setMemoryRevision] = useState(0);
 	/** 正在新建的自定义段（name + 正文）；null = 没有在编辑 */
 	const [newSection, setNewSection] = useState<{ name: string; text: string } | null>(null);
 	const [previewError, setPreviewError] = useState<string | null>(null);
@@ -228,7 +225,6 @@ export function AgentsView() {
 	}, []);
 
 	// 记忆只对岗位（domain / variant）存在；换模板或换类型时重新读，编辑 CARD 不触发。
-	// 单独抽成回调：回滚之后要重读一次快照（版本树自己会重拉列表）。
 	const loadMemory = useCallback(async (id: string) => {
 		const seq = ++memorySeq.current;
 		setMemoryLoading(true);
@@ -533,20 +529,12 @@ export function AgentsView() {
 			setMemory(data);
 			setMemoryDoc(data.doc);
 			setMemoryError(null);
-			// 这次保存/清空也是一版历史：让版本树重拉，新那版当场出现。
-			setMemoryRevision((value) => value + 1);
 			showToast(data.doc ? `已保存 ${draft.id} 的岗位记忆` : `已清空 ${draft.id} 的岗位记忆`);
 		} catch (err) {
 			showToast(`记忆保存失败：${err instanceof Error ? err.message : String(err)}`);
 		} finally {
 			setMemorySaving(false);
 		}
-	}
-
-	async function clearMemory() {
-		if (!draft) return;
-		if (!window.confirm(`清空 ${draft.id} 的 MEMORY.md？旧版本会留一份 .bak。`)) return;
-		await saveMemory('');
 	}
 
 	async function save() {
@@ -962,15 +950,8 @@ export function AgentsView() {
 									{memoryError ? <p className="agents-error">{memoryError}</p> : null}
 									<div className="agents-memory-actions">
 										<span className="agents-hint">
-											MEMORY.md 在新会话开始时注入一次（上限 {memory?.max ?? 4096} 字符）；这里保存后，下一个班次生效。
+											MEMORY.md 在新会话开始时全文注入一次（上限 {memory?.max ?? 4096} 字符）；这里保存后，下一个班次生效。
 										</span>
-										<ActionButton
-											onClick={clearMemory}
-											disabled={!memory || memorySaving || (!memoryDoc && !memory.doc)}
-										>
-											<Trash2 aria-hidden="true" />
-											清空
-										</ActionButton>
 										<ActionButton
 											tone="primary"
 											onClick={() => saveMemory()}
@@ -980,16 +961,9 @@ export function AgentsView() {
 											{memorySaving ? '保存中…' : '保存记忆'}
 										</ActionButton>
 									</div>
-									{memoryKind && draft ? (
-										<MemoryHistoryTree
-											agentId={draft.id}
-											revision={memoryRevision}
-											onRolledBack={() => void loadMemory(draft.id)}
-										/>
-									) : null}
 									{memory?.entries.length ? (
 										<details className="agents-preview-block agents-memory-log">
-											<summary>最近任务 {memory.entries.length} 条（journal 只读）</summary>
+											<summary>最近经验 {memory.entries.length} 条（只读）</summary>
 											<ul>
 												{memory.entries.map((entry) => (
 													<li key={`${entry.taskId}:${entry.outcome}:${entry.ts}`}>
@@ -1007,7 +981,7 @@ export function AgentsView() {
 											</ul>
 										</details>
 									) : (
-										<p className="agents-hint">还没有任务记录：收尾（hub_report）后才会写 journal。</p>
+										<p className="agents-hint">还没有经验记录：收尾（hub_report）后才会写 experience。</p>
 									)}
 								</>
 							) : (

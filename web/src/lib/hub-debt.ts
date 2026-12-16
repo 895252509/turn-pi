@@ -79,7 +79,10 @@ function whoOf(by: string, action: string, interrupted: boolean): string | null 
 			return '等你';
 		case 'system':
 			return '等系统';
-		case 'executor':
+		case 'worker':
+			if (action === 'answer') return '等执行者答';
+			if (action === 'decide') return '等执行者决定';
+			if (action === 'fix') return '等执行者补齐';
 			return '等执行者';
 		default:
 			// 服务端加了新的 by：不猜，也不留白。
@@ -103,6 +106,9 @@ function nextOf(status: string, action: string | null, interrupted: boolean): st
 			return '给出决定后解挂';
 		case 'fix':
 			return '补齐材料后解挂';
+		case 'merge':
+		case 'cleanup':
+			return '等收尾流水线自动跑';
 		default:
 			return null;
 	}
@@ -140,7 +146,8 @@ export function debtLabel(input: HubDebtInput | null | undefined): HubDebtLabel 
 			action === 'send' ? '已暂停' :
 			action === 'answer' ? '等决策' :
 			action === 'decide' ? '等决定' :
-			action === 'fix' ? '等补齐' : '等待中';
+			action === 'fix' ? '等补齐' :
+			action === 'merge' || action === 'cleanup' ? '收尾中' : '等待中';
 		return { word, who: whoOf(by, action, false), next: nextOf(status, action || null, false) };
 	}
 	// done / failed / cancelled（没有 final 字段时的兜底，旧服务可能缺 final）。

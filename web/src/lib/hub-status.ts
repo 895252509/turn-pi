@@ -61,36 +61,55 @@ export interface HubWaitingFor {
 	since?: number | null;
 }
 
+/** `waitingFor.by` → 中文主语；不认识的 by 说不认识，不猜。 */
+function waitingBy(by: string): string {
+	switch (by) {
+		case 'main':
+			return '主脑';
+		case 'user':
+			return '你';
+		case 'system':
+			return '系统';
+		case 'worker':
+			return '执行者';
+		case '':
+			return '未知对象';
+		default:
+			return `未知对象（${by}）`;
+	}
+}
+
 /**
- * `waitingFor` 的一句中文（清单 #10）：口径照 `server/hub/decisions-flow.ts` 的 `waitingWho`，
- * 但未知 action 有兜底 —— 不能让「在等谁」这一格变成空白或生英文。
+ * `waitingFor` 的一句中文（清单 #10）：既说「等谁」也说「等什么」，
+ * 未知 action / by 都有兜底 —— 不能让这一格变成空白或生英文。
  *
- * 与 `hub-debt.ts` 的分工：`waitingLabel` 说「在等什么」（细节），
+ * 与 `hub-debt.ts` 的分工：`waitingLabel` 说「等谁 · 在等什么」（细节），
  * `debtLabel` 说「该谁动手」（归属 + 下一步）。两者都由服务端下发，不互相推导。
+ * `reason` 由组件的 `waitingLine` 拼进同一行；纯函数只负责 who + action。
  */
 export function waitingLabel(waiting: HubWaitingFor | null | undefined): string | null {
 	if (!waiting) return null;
 	const action = String(waiting.action ?? '');
-	const by = String(waiting.by ?? '');
+	const who = waitingBy(String(waiting.by ?? ''));
 	switch (action) {
 		case 'send':
-			return '等恢复（hub_send 一句就能续）';
+			return `等${who}恢复（hub_send 一句就能续）`;
 		case 'answer':
-			return by === 'user' ? '等你答题' : '等派活者答题';
+			return `等${who}答题`;
 		case 'decide':
-			return by === 'user' ? '等你决定' : '等派活者决定';
+			return `等${who}决定`;
 		case 'fix':
-			return '等补齐材料';
+			return `等${who}补齐材料`;
 		case 'resume':
 			return '等系统续跑';
+		case 'merge':
+			return '等收尾合并';
+		case 'cleanup':
+			return '等收尾清理';
 		default:
-			break;
+			if (action) return `未知等待原因（${action}）`;
+			return waiting.by ? `等${who}` : '等待中（未知原因）';
 	}
-	if (by === 'user') return '等你';
-	if (by === 'main') return '等派活者';
-	if (by === 'system') return '等系统';
-	if (by === 'executor') return '等执行者';
-	return action ? `未知等待原因（${action}）` : '未知等待原因';
 }
 
 /** 首屏三态（清单 #8）：`snapshot` 还没到 ≠ 没有数据。 */
@@ -151,15 +170,37 @@ export function decisionBatchPartialNote(counts: DecisionBatchCounts): string | 
 }
 
 /**
- * 有「续跑」入口吗：还没落地（`final` 为空）并且有会话可以唤醒。
- * 问服务端 fold 的投影，不再列状态字面量（等待中的任务都天然满足）。
+ * 有「续跑」入口吗：还没落地、有会话，并且当前确实停在可恢复的等待（`waitingFor.action !== 'answer'`）。
+ *
+ * 新模型（spec §B#3）：`waiting` 且 `action=answer` 的任务只能走 `hub_answer` /
+ * `hub_forward`，`hub_send` 会直接拒绝 `E_STATE`；running / reported / queued 也不需要
+ * 「续跑」按钮。旧服务没给 `status`（只有 final/sessionId）时不猜，不显示入口。
  */
 export function canResumeTask(task: {
+	status?: string | null;
+	waitingFor?: HubWaitingFor | null;
 	/** 服务端 fold 的落地结果（`TaskView.final`）；null = 还没落地。 */
 	final?: string | null;
 	sessionId?: string | null;
 }): boolean {
-	return !task.final && Boolean(task.sessionId);
+	if (task.final || !task.sessionId) return false;
+	if (task.status !== 'waiting') return false;
+	return task.waitingFor?.action !== 'answer';
+}
+
+/**
+ * 有「暂停」入口吗：只有 `running` 能暂停（`hub_pause` 立即 abort 当前轮并转
+ * `waiting{by:'main', action:'send'}`；收尾流水线在跑时不打断）。与服务端
+ * `server/hub/spawn.ts` 的 `pauseTask` 同口径。
+ */
+export function canPauseTask(task: {
+	status?: string | null;
+	closing?: boolean | null;
+	final?: string | null;
+}): boolean {
+	if (task.final) return false;
+	if (task.closing === true) return false;
+	return task.status === 'running';
 }
 
 /**

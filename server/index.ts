@@ -90,7 +90,7 @@ import {
 	rollbackMemoryDoc,
 	writeMemoryDoc,
 } from './hub/memory.ts';
-import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, spawnTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
+import { ageTasks, attachTaskLifecycle, cancelTask, pauseTask, sendToTask, spawnTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import {
 	buildIntegrationGoal,
 	createMemoryIntegrationJob,
@@ -1587,6 +1587,24 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				return json(res, 200, { ok: true, ...result });
 			} catch (error) {
 				return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/hub/pause') {
+			const body = await readBody(req);
+			const id = String(body.id ?? body.task ?? '').trim();
+			if (!id) return json(res, 400, { error: 'id required' });
+			const task = await getTask(id);
+			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
+			try {
+				const result = await pauseTask(
+					{ task: id, reason: typeof body.reason === 'string' ? body.reason : undefined },
+					{ sessionId: task.parent.sessionId },
+				);
+				return json(res, 200, { ok: true, ...result });
+			} catch (error) {
+				const status = Number((error as { status?: unknown })?.status) || 409;
+				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
 			}
 		}
 
