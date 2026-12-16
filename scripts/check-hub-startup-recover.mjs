@@ -40,7 +40,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,7 +53,7 @@ const sessionDir = join(dir, 'sessions');
 
 process.env.PI_RUNTIME_DIR = join(dir, 'runtime');
 process.env.PI_AGENT_DIR = join(dir, 'runtime', 'agents');
-process.env.PI_HUB_DIR = join(dir, 'hub');
+process.env.PI_HUB_DIR = join(dir, 'runtime', 'hub');
 process.env.PI_SESSION_DIR = sessionDir;
 process.env.PI_MCP = '0';
 for (const path of [process.env.PI_RUNTIME_DIR, sessionDir]) mkdirSync(path, { recursive: true });
@@ -63,6 +64,8 @@ delete process.env.PI_HUB_AUTO_RESUME;
 
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
+const hubClosing = await import(join(root, 'server/hub/closing.ts'));
+const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 
 /* --------------------- 假会话层（只记调用，不建真会话） --------------------- */
 
@@ -671,6 +674,318 @@ await ok('⑭ 残留 running + 已交卷 + 新鲜 → reported（先结掉在飞
 	assert.equal(after.turnStartedAt, null, '停机前的在飞一轮要结掉（否则会永远显示「计时中」）');
 	assert.equal(after.timerAttached, false, '丢了一段计时就不能再写「已量到」');
 	assert.equal((await hubStore.getTaskEvents(id)).filter((event) => event.kind === 'session_lost').length, 0, '只差记账不算会话丢失');
+});
+
+/* ------------------------- 迁移 → 真实启动顺序（P7） ------------------------- */
+
+/**
+ * 按 server/index.ts 的真实顺序跑一遍启动对账：
+ * recoverInterruptedTasks → autoResumeInterrupted → reconcileTasks → 收尾对账 runClosing。
+ * 收尾步骤在测试里注入成只记账的假步骤（验证副作用只执行一次、不会被恢复流程重复触发）。
+ */
+async function runStartupSequence() {
+	const recovered = await hubStore.recoverInterruptedTasks();
+	const auto = await hubStore.autoResumeInterrupted();
+	const reconciled = await hubStore.reconcileTasks(undefined, { except: auto.resumed });
+	for (const id of reconciled.closing) await hubClosing.runClosing(id);
+	return { recovered, auto, reconciled };
+}
+
+function writeLegacyTask(id, events) {
+	const tasksDir = join(process.env.PI_HUB_DIR, 'tasks');
+	mkdirSync(tasksDir, { recursive: true });
+	writeFileSync(join(tasksDir, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+}
+
+function legacyReport(at, did = '交卷') {
+	return { kind: 'reported', at, by: 'worker', outcome: 'done', did, how: 'h', pitfalls: [], tools: [], evidence: [] };
+}
+
+await ok('P7① 迁移 → 真实启动顺序：closing 新鲜/过期都不补报/不落 waiting；收尾对账接手且重复启动不重复副作用', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const now = Date.now();
+	const head = (id, at) => [
+		{ kind: 'created', at, by: 'system', ref: 'created', id, goal: '旧收尾夹具', agent: 'agent-recover', parentSessionId: 's-p7-parent', sessionId: `s-${id}` },
+		{ kind: 'started', at: at + 10, by: 'system', sessionId: `s-${id}` },
+	];
+	const freshId = 't-p7-closing-fresh';
+	const staleId = 't-p7-closing-stale';
+	// 新鲜：起步 150ms 前；过期：起步 60s 前。两者旧日志都是 reported→closing → 迁移后 running+closing。
+	writeLegacyTask(freshId, [
+		...head(freshId, now - 150),
+		legacyReport(now - 120),
+		{ kind: 'closing', at: now - 100, by: 'system', stage: 'merge' },
+	]);
+	writeLegacyTask(staleId, [
+		...head(staleId, now - 60_000),
+		legacyReport(now - 58_000),
+		{ kind: 'closing', at: now - 57_000, by: 'system', stage: 'merge' },
+	]);
+
+	const migration = spawnSync(
+		process.execPath,
+		[join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', process.env.PI_RUNTIME_DIR, '--yes'],
+		{
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				PI_RUNTIME_DIR: process.env.PI_RUNTIME_DIR,
+				PI_HUB_DIR: process.env.PI_HUB_DIR,
+			},
+		},
+	);
+	assert.equal(migration.status, 0, `${migration.stdout ?? ''}${migration.stderr ?? ''}`);
+	await hubStore.reloadTasks();
+	for (const id of [freshId, staleId]) {
+		const before = await hubStore.getTask(id);
+		assert.equal(before.status, 'running', `${id}：旧 closing 迁移后公开情形 running`);
+		assert.equal(before.closing, true, `${id}：closing 标记保留给收尾对账`);
+		assert.equal(before.resultFresh, true, `${id}：旧报告仍是本轮交卷事实`);
+	}
+
+	const sideEffects = [];
+	const fakeStep = {
+		name: 'effect',
+		async run({ task }) {
+			sideEffects.push(task.id);
+			return { kind: 'done' };
+		},
+	};
+	process.env.PI_HUB_STARTUP_RECOVER_STALE_MS = '1000';
+	hubClosing.setClosingSteps(() => [fakeStep]);
+	try {
+		const first = await runStartupSequence();
+		assert.equal(first.recovered.reported.includes(freshId), false, 'closing 新鲜也不许启动补报');
+		assert.equal(first.recovered.stale.includes(staleId), false, 'closing 过期也不许落 stale/session_lost');
+		assert.equal(first.auto.resumed.includes(freshId), false, 'closing 不归自动续跑');
+		assert.equal(first.auto.resumed.includes(staleId), false, '过期 closing 也不归自动续跑');
+		assert.ok(first.reconciled.closing.includes(freshId), '新鲜 closing 交给收尾对账');
+		assert.ok(first.reconciled.closing.includes(staleId), '过期 closing 也交给收尾对账');
+		for (const id of [freshId, staleId]) {
+			const after = await hubStore.getTask(id);
+			assert.equal(after.status, 'done', `${id}：收尾对账跑完落 done`);
+			assert.equal(after.staleAt ?? null, null, `${id}：不当成过期补记账处理`);
+			const events = await hubStore.getTaskEvents(id);
+			assert.equal(events.filter((event) => event.kind === 'session_lost').length, 0, `${id}：不得写 session_lost`);
+			assert.equal(events.filter((event) => event.kind === 'reported').length, 1, `${id}：不得再补一条 reported`);
+		}
+		assert.deepEqual(sideEffects.slice().sort(), [freshId, staleId].sort(), '每个 closing 的收尾副作用恰好执行一次');
+		assert.equal(opened.length, 0, 'closing 不唤醒会话');
+		assert.equal(prompted.length, 0, 'closing 不给会话发消息');
+
+		// 重复启动：已经 done 的收尾不再执行副作用，状态/事件不变。
+		const beforeEvents = Object.fromEntries(
+			await Promise.all([freshId, staleId].map(async (id) => [id, (await hubStore.getTaskEvents(id)).length])),
+		);
+		const second = await runStartupSequence();
+		assert.deepEqual(second.recovered.reported, []);
+		assert.deepEqual(second.recovered.stale, []);
+		assert.deepEqual(second.auto.resumed, []);
+		assert.deepEqual(second.reconciled.closing, []);
+		assert.deepEqual(sideEffects.slice().sort(), [freshId, staleId].sort(), '重复启动不重复执行收尾副作用');
+		for (const id of [freshId, staleId]) {
+			assert.equal((await hubStore.getTask(id)).status, 'done');
+			assert.equal((await hubStore.getTaskEvents(id)).length, beforeEvents[id], `${id}：重复启动不再写事件`);
+		}
+	} finally {
+		delete process.env.PI_HUB_STARTUP_RECOVER_STALE_MS;
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('P7①b 真正保留等待的 closing：启动序列不催收尾、不改 waitingFor、重复启动零动作', async () => {
+	await settleLeftovers();
+	resetCalls();
+	const task = await hubStore.createTask({ goal: '收尾等决策', agent: 'agent-recover', parent: { sessionId: 's-p7-parent' } });
+	await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: '稿子', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubStore.transition(task.id, 'closing', {});
+	await hubStore.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'answer', ref: 'batch-p7' } });
+	const before = await hubStore.getTask(task.id);
+	assert.equal(before.status, 'waiting');
+	assert.equal(before.closing, true, '收尾中的等待要保留 closing 标记');
+	const beforeEvents = (await hubStore.getTaskEvents(task.id)).length;
+	const sideEffects = [];
+	hubClosing.setClosingSteps(() => [
+		{
+			name: 'should-not-run',
+			async run({ task: current }) {
+				sideEffects.push(current.id);
+				return { kind: 'done' };
+			},
+		},
+	]);
+	try {
+		for (let index = 0; index < 2; index += 1) {
+			const out = await runStartupSequence();
+			assert.equal(out.reconciled.closing.includes(task.id), false, '在等答案的 closing 不该被收尾对账推着跑');
+			assert.equal(out.auto.resumed.includes(task.id), false, 'closing 的 waiting 不归自动续跑');
+			const after = await hubStore.getTask(task.id);
+			assert.equal(after.status, 'waiting');
+			assert.equal(after.closing, true);
+			assert.equal(after.waitingFor?.by, 'main');
+			assert.equal(after.waitingFor?.action, 'answer');
+			assert.equal(after.waitingFor?.ref, 'batch-p7');
+		}
+		assert.deepEqual(sideEffects, [], '等待中的收尾不执行任何步骤');
+		assert.equal((await hubStore.getTaskEvents(task.id)).length, beforeEvents, '重复启动不写事件');
+		assert.equal(opened.length, 0);
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('P7② 迁移/新任务的返工 running：旧报告不补报、不挡续跑；后续真交卷仍有效', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const now = Date.now();
+	const oldId = 't-p7-rework-old';
+	// 旧日志：已交卷 → 打回（started + patched rejects=1）；旧 fold 下仍是 running + 旧 result。
+	writeLegacyTask(oldId, [
+		{ kind: 'created', at: now - 10_000, by: 'system', ref: 'created', id: oldId, goal: '旧返工夹具', agent: 'agent-recover', parentSessionId: 's-p7-parent', sessionId: `s-${oldId}` },
+		{ kind: 'started', at: now - 9_000, by: 'system', sessionId: `s-${oldId}` },
+		legacyReport(now - 8_000, '旧报告'),
+		{ kind: 'started', at: now - 7_000, by: 'system' },
+		{ kind: 'patched', at: now - 7_000, by: 'system', fields: { rejects: 1 } },
+	]);
+	const migration = spawnSync(
+		process.execPath,
+		[join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', process.env.PI_RUNTIME_DIR, '--yes'],
+		{
+			encoding: 'utf8',
+			env: { ...process.env, PI_RUNTIME_DIR: process.env.PI_RUNTIME_DIR, PI_HUB_DIR: process.env.PI_HUB_DIR },
+		},
+	);
+	assert.equal(migration.status, 0, `${migration.stdout ?? ''}${migration.stderr ?? ''}`);
+	await hubStore.reloadTasks();
+
+	const before = await hubStore.getTask(oldId);
+	assert.equal(before.status, 'running', '返工任务是 running');
+	assert.equal(before.rejects, 1);
+	assert.equal(before.resultFresh, false, '打回后旧结果不再算本轮有效交卷（按事件先后判）');
+	// 旧日志迁移保留了 result 事实（回放要对得上），但不能被当成待验收。
+	assert.equal(before.result?.did, '旧报告');
+
+	// 只跑启动归一：两次都不该把旧报告补成 reported，也不新增事件。
+	const oldLines = (await hubStore.getTaskEvents(oldId)).length;
+	for (let index = 0; index < 2; index += 1) {
+		const recovered = await hubStore.recoverInterruptedTasks();
+		assert.equal(recovered.reported.includes(oldId), false, '旧报告不得恢复成待验收');
+		assert.equal(recovered.stale.includes(oldId), false);
+		assert.equal((await hubStore.getTask(oldId)).status, 'running');
+		assert.equal((await hubStore.getTaskEvents(oldId)).length, oldLines, '重复恢复不写事件');
+	}
+
+	// 再走完整启动：旧报告不挡自动续跑。
+	const startup = await runStartupSequence();
+	assert.ok(startup.auto.resumed.includes(oldId), '旧日志返工任务不能被旧报告挡住自动续跑');
+	assert.equal(opened.filter((call) => call.sessionId === `s-${oldId}`).length, 1, '按原会话重开一次');
+	assert.equal(prompted.filter((item) => item.sessionId === `s-${oldId}`).length, 1, '注入一句续跑');
+	assert.equal((await hubStore.getTask(oldId)).status, 'running');
+	assert.equal((await hubStore.getTaskEvents(oldId)).filter((event) => event.kind === 'reported').length, 1, '没有多补 reported');
+
+	// 后续真正交卷：本轮结果有效，不能再因 rejects>0 被判成旧报告。
+	const reported = await hubSpawn.reportTask(
+		{ outcome: 'done', did: '第二版', how: '按反馈修完', pitfalls: [], tools: [], evidence: [] },
+		{ sessionId: `s-${oldId}`, taskId: oldId },
+	);
+	assert.equal(reported.status, 'reported');
+	const afterReport = await hubStore.getTask(oldId);
+	assert.equal(afterReport.resultFresh, true, '最新真交卷有效（不是只看 rejects>0）');
+	assert.equal(afterReport.result?.did, '第二版');
+	assert.equal(afterReport.rejects, 1, '打回次数保留');
+	// 已 reported 后不再被启动归一/续跑改写。
+	const again = await hubStore.recoverInterruptedTasks();
+	const autoAgain = await hubStore.autoResumeInterrupted();
+	assert.equal(again.reported.includes(oldId), false);
+	assert.equal(autoAgain.resumed.includes(oldId), false);
+	assert.equal((await hubStore.getTask(oldId)).status, 'reported');
+
+	// 新任务同形（新代码 rejectTask 写 started + patched result:null/rejects）：同样不补报、不挡续跑。
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const newTask = await hubStore.createTask({ goal: '新返工夹具', agent: 'agent-recover', parent: { sessionId: 's-p7-parent' } });
+	await hubStore.transition(newTask.id, 'running', { sessionId: `s-${newTask.id}` });
+	await hubStore.transition(newTask.id, 'reported', {
+		result: { outcome: 'done', did: '旧报告', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubStore.transition(newTask.id, 'running', { error: null, result: null, rejects: 1 });
+	const newBefore = await hubStore.getTask(newTask.id);
+	assert.equal(newBefore.resultFresh, false, '新任务打回后旧结果无效');
+	const newRecover = await hubStore.recoverInterruptedTasks();
+	assert.equal(newRecover.reported.includes(newTask.id), false, '新任务旧报告不得恢复成待验收');
+	const newStartup = await runStartupSequence();
+	assert.ok(newStartup.auto.resumed.includes(newTask.id), '新任务返工不能被旧结果挡住自动续跑');
+	assert.equal(prompted.filter((item) => item.sessionId === `s-${newTask.id}`).length, 1);
+	assert.equal((await hubStore.getTaskEvents(newTask.id)).filter((event) => event.kind === 'reported').length, 1);
+});
+
+await ok('P7③ 迁移 → 启动：旧合法 reported→closing→blocked 落等待且保留责任/原因/错误，不自动继续收尾', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const now = Date.now();
+	const id = 't-p7-blocked-old';
+	writeLegacyTask(id, [
+		{ kind: 'created', at: now - 5_000, by: 'system', ref: 'created', id, goal: '旧阻塞夹具', agent: 'agent-recover', parentSessionId: 's-p7-parent', sessionId: `s-${id}` },
+		{ kind: 'started', at: now - 4_900, by: 'system', sessionId: `s-${id}` },
+		legacyReport(now - 4_000, '旧稿'),
+		{ kind: 'closing', at: now - 3_000, by: 'system', stage: 'merge' },
+		{ kind: 'blocked', at: now - 2_000, by: 'system', owedBy: 'main', reason: 'merge conflict' },
+	]);
+	const migration = spawnSync(
+		process.execPath,
+		[join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', process.env.PI_RUNTIME_DIR, '--yes'],
+		{
+			encoding: 'utf8',
+			env: { ...process.env, PI_RUNTIME_DIR: process.env.PI_RUNTIME_DIR, PI_HUB_DIR: process.env.PI_HUB_DIR },
+		},
+	);
+	assert.equal(migration.status, 0, `${migration.stdout ?? ''}${migration.stderr ?? ''}`);
+	await hubStore.reloadTasks();
+	const migrated = await hubStore.getTask(id);
+	assert.equal(migrated.status, 'waiting');
+	assert.equal(migrated.closing, false, '离开收尾流水线');
+	assert.equal(migrated.waitingFor?.by, 'main', '责任方保留');
+	assert.equal(migrated.waitingFor?.action, 'decide', '正确恢复动作');
+	assert.equal(migrated.waitingFor?.reason, 'merge conflict', '等待原因保留');
+	assert.equal(migrated.error, 'merge conflict', '错误保留');
+
+	const sideEffects = [];
+	hubClosing.setClosingSteps(() => [
+		{
+			name: 'must-not-run',
+			async run({ task }) {
+				sideEffects.push(task.id);
+				return { kind: 'done' };
+			},
+		},
+	]);
+	try {
+		for (let index = 0; index < 2; index += 1) {
+			const out = await runStartupSequence();
+			assert.equal(out.recovered.reported.includes(id), false, 'blocked 不补成 reported');
+			assert.equal(out.auto.resumed.includes(id), false, 'blocked 不自动唤醒');
+			assert.equal(out.reconciled.closing.includes(id), false, 'blocked 不自动继续收尾');
+			const after = await hubStore.getTask(id);
+			assert.equal(after.status, 'waiting');
+			assert.equal(after.closing, false);
+			assert.equal(after.waitingFor?.by, 'main');
+			assert.equal(after.waitingFor?.action, 'decide');
+			assert.equal(after.waitingFor?.reason, 'merge conflict');
+			assert.equal(after.error, 'merge conflict');
+		}
+		assert.deepEqual(sideEffects, [], '不自动执行任何收尾步骤');
+		assert.equal(opened.length, 0, '不唤醒会话');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
 });
 
 await ok('启动日志带可核对的计数行，且序列是「先恢复、后记丢失」', async () => {

@@ -28,7 +28,7 @@ import { deps } from './contracts.ts';
 import type { HubChat } from './contracts.ts';
 import { emitTask } from './task-view.ts';
 import { formatActiveMs, timerStateOf } from './timer.ts';
-import { foldTask, inClosing, isTaskSituation, isTerminal, occupiesSlot, owes } from './task-fold.ts';
+import { foldTask, hasFreshReport, inClosing, isTaskSituation, isTerminal, occupiesSlot, owes } from './task-fold.ts';
 import type {
 	CreatedEvent,
 	Task,
@@ -71,6 +71,7 @@ export {
 	deriveTitle,
 	isActive,
 	awaitsAcceptance,
+	hasFreshReport,
 	isFrozen,
 	inClosing,
 	canCancel,
@@ -744,7 +745,9 @@ export function transition(
 					);
 				}
 			} else if (view.status !== 'cancelled') {
-				await appendTaskExperience(view, now, view.status === 'failed' ? 'failed' : undefined).catch((error) =>
+				// 返工后旧报告可能还留在 view.result（审计事实）；它不属于这一轮终态的结果，不能落账。
+				const ledgerView = view.resultFresh ? view : { ...view, result: null };
+				await appendTaskExperience(ledgerView, now, view.status === 'failed' ? 'failed' : undefined).catch((error) =>
 					warnOnce('写入岗位经验账本失败', error),
 				);
 			}
@@ -917,6 +920,8 @@ export interface StartupRecovery {
  * 启动归一（**第一步**）：被重启打断、但其实已经交过卷的任务只补记账（→ reported）。
  *
  * 候选有两种：旧数据里已经是 `interrupted` 的，以及进程重启后还停在 `running` 的。
+ * 收尾中（`closing=true`）的任务不归这里：它们由 `reconcileTasks` 交给收尾对账，不能被补报或改 waiting。
+ * 有旧报告但之后已经 `started`（打回/重开）的也不算「只差记账」——`resultFresh` 由 fold 按事件先后现算。
  * 这里**绝不唤醒会话**：不起 turn、不 hub_send、不发消息，只改情形；所以只把「只差记账」的
  * 置成 `reported`。三条门槛（都在调用时现读，不缓存成模块级常量）：
  *   - `PI_HUB_STARTUP_RECOVER`：`off` 关掉；缺省开（它只改盘上的情形，代价最小）；
@@ -935,10 +940,12 @@ export async function recoverInterruptedTasks(now = Date.now()): Promise<Startup
 	const affected = [...index!.values()]
 		.map((stored) => stored.view)
 		// 被打断的任务现在是 `waiting + interrupted`；新流程里第一步跑在 `reconcileTasks` 之前，残留还是 running。
+		// 收尾中（closing=true）的任务不归启动归一 / 自动续跑碰：由 reconcileTasks 交给收尾对账。
+		.filter((task) => !inClosing(task))
 		.filter((task) => task.status === 'running' || (task.status === 'waiting' && task.interrupted))
 		.sort((a, b) => a.createdAt - b.createdAt);
 	for (const task of affected) {
-		if (!task.result?.did?.trim()) {
+		if (!hasFreshReport(task)) {
 			// 没交卷的归 `autoResumeInterrupted`（续跑），不在这里改情形。
 			outcome.skipped.push(task.id);
 			continue;
@@ -1025,10 +1032,14 @@ function autoResumeEnabled(): boolean {
  *    进程重启的残留还是 running——它就是「干到一半被打断」；
  *  - `waiting + interrupted` 且末条 history 的 `ref === 'process-restart'`：槽满后被对账落了
  *    `session_lost` 的那条。手动取消 / 迁移出来的等待不是「被打断」，不能自作主张拉起来。
- * 已交卷（`result.did` 有正文）的归 `recoverInterruptedTasks`（补成 `reported`），这里不碰。
+ * 本轮已交卷（`resultFresh` 且正文有内容）的归 `recoverInterruptedTasks`（补成 `reported`），这里不碰；
+ * 返工/重开前的旧报告（`resultFresh=false`）不算，不能挡住续跑。收尾中也不在这里拉会话。
  */
 function autoResumable(task: Task): boolean {
-	if (task.result?.did?.trim()) return false;
+	// 收尾中的任务由收尾对账接管，不在这里拉会话。
+	if (inClosing(task)) return false;
+	// 只有本轮有效交卷才归启动补记账；返工/重开前的旧报告不能挡住正常续跑。
+	if (hasFreshReport(task)) return false;
 	if (task.status === 'running') return true;
 	if (task.status !== 'waiting' || !task.interrupted) return false;
 	return task.history.at(-1)?.ref === 'process-restart';

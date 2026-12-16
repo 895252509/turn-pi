@@ -198,7 +198,8 @@ export async function rejectTask(taskId: string, caller: CanCaller, note?: strin
 		);
 	}
 	const rejects = (task.rejects ?? 0) + 1;
-	const running = await transition(task.id, 'running', { error: null, rejects });
+	// 打回即新一轮：旧稿子不再算本轮结论（旧日志的轮次有效性由 fold 按事件先后判）。
+	const running = await transition(task.id, 'running', { error: null, result: null, rejects });
 	emitTask(running, 'resumed');
 	const text = `验收未通过（第 ${rejects} 次打回）：${reason}\n按反馈改完再调用 hub_report，写清楚这次改了什么。`;
 	const chat = await openTaskChat(task);
