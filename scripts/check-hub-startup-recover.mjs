@@ -194,8 +194,6 @@ await ok('interrupted + 有 result + 新鲜 → reported（只记账）', async 
 	// P1 复审：session_lost → reported 后 interrupted 必须清（否则 plan-hints 归回
 	// interrupted 分组、canCancelTask 被错误置灰、hub_status 还说「等续跑」）。
 	assert.equal(after.interrupted, false, 'reported 后 interrupted 必须清');
-	const hints = await import(join(root, 'server/hub/plan-hints.ts'));
-	assert.equal(hints.hintSituationOf(after), 'accept', `reported 的出路是验收，不是等续跑：${hints.hintSituationOf(after)}`);
 
 	// 没有 report 正文的：状态不动，只列进 skipped。
 	assert.ok(out.skipped.includes(missing), '没有 result 的该列进 skipped');

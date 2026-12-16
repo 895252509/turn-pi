@@ -55,15 +55,8 @@ const hubStore = await import(join(serverDir, 'hub/task-store.ts'));
 const hubClosing = await import(join(serverDir, 'hub/closing.ts'));
 const hubPlans = await import(join(serverDir, 'hub/plan-store.ts'));
 
-/**
- * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
- * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
- */
-const revOf = async (id) => (await hubPlans.getPlan(id)).rev;
-const updatePlan = async (id, input) => hubPlans.updatePlan(id, { rev: await revOf(id), ...input });
-const closePlan = async (id, input) => hubPlans.closePlan(id, { rev: await revOf(id), ...input });
-
-const planDerive = await import(join(serverDir, 'hub/plan-derive.ts'));
+/** P3 显式清单：没有 rev 锁，单写者串行；夹具直接用 store 入口。 */
+const updatePlan = (id, input) => hubPlans.updatePlan(id, input);
 const { renderStatus } = await import(join(serverDir, 'hub/decisions-flow.ts'));
 const workspaces = await import(join(serverDir, 'workspaces.ts'));
 await workspaces.initWorkspaces();
@@ -348,7 +341,7 @@ await ok('共享 worktree：子任务收尾不删父任务还要用的树', asyn
 	assert.equal(existsSync(worktree.path), false, '没人再用了才删');
 });
 
-await ok('验证：默认跳过；配了命令就真跑，失败挂决策', async () => {
+await ok('验证：步骤没写 verify 就跳过；写了命令就真跑，失败挂决策（不读旧 env 兜底）', async () => {
 	const task = await hubStore.createTask({
 		goal: '验证',
 		agent: 'agent-wt',
@@ -360,29 +353,31 @@ await ok('验证：默认跳过；配了命令就真跑，失败挂决策', asyn
 		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
 	});
 	delete process.env.PI_HUB_VERIFY_CMD;
-	// 没配命令 → 直接跳过收尾（P1：verify 的 `skipped` 不落盘，断行为：走完流水线到 done）。
+	// 没绑定计划步骤（也没写 verify）→ 直接跳过收尾，走完流水线到 done。
 	const skipped = await hubClosing.runClosing(task.id, { steps: [hubClosing.verifyStep] });
 	assert.equal(skipped.status, 'done');
 
+	const plan = await hubPlans.createPlan({
+		goal: '验证失败夹具',
+		delivery: 'shared',
+		steps: [{ id: 'work', title: '干活', owner: 'worker', verify: 'exit 3' }],
+	});
 	const task2 = await hubStore.createTask({
 		goal: '验证失败',
 		agent: 'agent-wt',
 		parent: { sessionId: 'web-parent', taskId: null },
 		workspaceId: 'workspace',
+		planId: plan.id,
+		stepId: 'work',
 	});
 	await hubStore.transition(task2.id, 'running', { sessionId: 's-verify-2' });
 	await hubStore.transition(task2.id, 'reported', {
 		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
 	});
-	process.env.PI_HUB_VERIFY_CMD = 'exit 3';
-	try {
-		const waiting = await hubClosing.runClosing(task2.id, { steps: [hubClosing.verifyStep] });
-		// 验证失败 → 挂决策等回答（公开 waiting + waitingFor{action:answer}）。
-		assert.equal(waiting.status, 'waiting');
-		assert.equal(waiting.waitingFor?.action, 'answer');
-	} finally {
-		delete process.env.PI_HUB_VERIFY_CMD;
-	}
+	const waiting = await hubClosing.runClosing(task2.id, { steps: [hubClosing.verifyStep] });
+	// 验证失败 → 挂决策等回答（公开 waiting + waitingFor{action:answer}）。
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.waitingFor?.action, 'answer');
 });
 
 await ok('委派收尾：复用同一个 worktree，不新建树', async () => {
@@ -547,19 +542,10 @@ await ok('整条闭环：冲突 → 委托 → 子任务解冲突 → 父任务�
 	}
 });
 
-await ok('合并冲突回退：冲突任务挂回 develop 步（不改状态），步骤进度由投影决定', async () => {
-	const plan = await hubPlans.createPlan({ parentSessionId: 'web-parent', goal: '冲突回退', delivery: 'git' });
-	// P3 起步骤状态是**投影**（任务事实 + 判断），手写一律 E_PLAN_DERIVED。
-	let denied = null;
-	try {
-		await updatePlan(plan.id, { step: 'develop', status: 'running', note: '回退解冲突' });
-	} catch (error) {
-		denied = error;
-	}
-	assert.equal(denied?.code, 'E_PLAN_DERIVED', '「重开一步」不是改状态：手写必须被拒');
-	assert.match(denied.message, /acceptance=accepted\|rejected/, denied.message);
-	// dispatch 是 main 的步骤：判 accepted 即 done（用判断表达，不写 status）。
-	await updatePlan(plan.id, { step: 'dispatch', acceptance: 'accepted' });
+await ok('合并冲突回退：冲突任务显式挂回 develop 步，步骤终态只看显式 doneAt/cancelledAt', async () => {
+	const plan = await hubPlans.createPlan({ goal: '冲突回退', delivery: 'git' });
+	// P3 显式清单：步骤状态只看显式时间字段；spawn 不改计划结构（只写任务归属）。
+	await hubPlans.updatePlan(plan.id, { step: 'develop', note: '回退解冲突' });
 
 	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
 	// 这个用例需要 registry 把 intoWorktree 原样回显；上面的闭环用例为了模拟
@@ -611,23 +597,23 @@ await ok('合并冲突回退：冲突任务挂回 develop 步（不改状态）�
 	assert.equal(task.worktreeId, worktree.id, '冲突任务要落在原开发树');
 	assert.equal(task.stage, 'develop');
 	assert.equal(task.planId, plan.id);
-	assert.equal(task.stepId, 'develop', '挂回 develop 步：这就是「重开」的落地方式（改任务归属，不改状态）');
+	assert.equal(task.stepId, 'develop', '挂回 develop 步：改任务归属，不改计划状态');
 	assert.match(renderStatus([task]), new RegExp(`worktree=${worktree.id}`));
-	// spawn 只写任务，不写计划（计划只有一个写者）：状态不落盘，读的时候按任务事实现算。
+	// spawn 只写任务，不写计划（计划只有一个写者）：读的时候只投影任务归属，
+	// 步骤状态仍由显式 doneAt/cancelledAt 回答（pending）。
 	const reloaded = await hubPlans.getPlan(plan.id);
 	const step = reloaded.steps.find((item) => item.id === 'develop');
 	assert.deepEqual(step.taskIds, [result.taskId], '归属在任务侧，读时投影到这一步');
-	assert.equal(step.status, 'running', '任务在跑 → 这一步就是 running（没有记录值可写）');
-	assert.equal(reloaded.status, 'active', '有步骤在跑，计划是 active');
-	// merge 冲突只影响 merge 步：develop 在跑时计划不被一起冻住（recomputeStatus 的既有口径）。
-	const conflicted = await updatePlan(plan.id, { step: 'merge', acceptance: 'rejected', reason: 'PR 冲突' });
-	assert.equal(conflicted.steps.find((item) => item.id === 'merge').status, 'blocked');
-	assert.equal(conflicted.status, 'active', '有步骤在跑时 merge blocked 不把计划一起冻住');
-	// 事实比判断强：develop 的任务还在跑，判 rejected 也不能把这一步写成 blocked。
-	const judged = await updatePlan(plan.id, { step: 'develop', acceptance: 'rejected', reason: '回退解冲突' });
-	assert.equal(judged.steps.find((item) => item.id === 'develop').status, 'running', '任务在跑时判断不能把步骤改成 blocked');
-	assert.equal(judged.status, 'active');
-	await hubSpawn.cancelTask(result.taskId, { sessionId: 'web-parent' });
+	assert.equal(step.status, 'pending', '没写 doneAt/cancelledAt 就是 pending（不从任务派生）');
+	assert.equal(reloaded.status, 'active');
+	assert.equal(step.note, '回退解冲突');
+	// merge 冲突只记 note；develop 的显式动作仍可独立写 doneAt。
+	const noted = await updatePlan(plan.id, { step: 'merge', note: 'PR 冲突：重开 develop 解冲突' });
+	assert.equal(noted.steps.find((item) => item.id === 'merge').status, 'pending');
+	assert.match(noted.steps.find((item) => item.id === 'merge').note, /PR 冲突/);
+	const done = await hubPlans.cancelStep(plan.id, 'develop', { reason: '换方案' });
+	assert.equal(done.steps.find((item) => item.id === 'develop').status, 'cancelled');
+	await hubSpawn.cancelTask(result.taskId, { sessionId: 'web-parent' }).catch(() => undefined);
 });
 
 await ok('未知 worktree：直接报错', async () => {

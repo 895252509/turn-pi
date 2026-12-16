@@ -424,7 +424,7 @@ export async function updatePlan(id: string, input: UpdatePlanInput): Promise<Hu
 		id,
 		(stored) => {
 			if (stored.closed) {
-				throw hubError('E_PLAN_CLOSED', `计划 ${id} 已关闭；关闭后一律只读。要接着干请新开计划`);
+				throw hubError('E_PLAN_CLOSED', `计划 ${id} 已关闭；关闭后一律只读。要接着干请用 hub_plan create supersedes=${id} 新开计划`);
 			}
 			let next: PlanStructure = { ...stored };
 			if (input.goal !== undefined) {
@@ -499,7 +499,7 @@ export async function doneStep(planId: string, stepId: string, input: StepAction
 		planId,
 		async (stored) => {
 			if (stored.closed) {
-				throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读`);
+				throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读。要接着干请用 hub_plan create supersedes=${planId} 新开计划`);
 			}
 			const step = stored.steps.find((item) => item.id === stepId);
 			if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${planId} 没有步骤：${stepId}`);
@@ -518,7 +518,9 @@ export async function doneStep(planId: string, stepId: string, input: StepAction
 				}
 				throw hubError('E_PLAN_STEP_BUSY', `步骤 ${stepId} 还不能 done：${parts.join('；')}`);
 			}
-			const steps = stored.steps.map((item) => (item.id === stepId ? { ...item, doneAt: now } : item));
+			const steps = stored.steps.map((item) =>
+				item.id === stepId ? { ...item, doneAt: now, cancelledAt: null } : item,
+			);
 			return { ...stored, steps };
 		},
 		input.actor,
@@ -531,7 +533,7 @@ export async function reopenStep(planId: string, stepId: string, input: StepActi
 		planId,
 		(stored) => {
 			if (stored.closed) {
-				throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读`);
+				throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读。要接着干请用 hub_plan create supersedes=${planId} 新开计划`);
 			}
 			const step = stored.steps.find((item) => item.id === stepId);
 			if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${planId} 没有步骤：${stepId}`);
@@ -551,11 +553,13 @@ export async function cancelStep(planId: string, stepId: string, input: StepActi
 		planId,
 		(stored) => {
 			if (stored.closed) {
-				throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读`);
+				throw hubError('E_PLAN_CLOSED', `计划 ${planId} 已关闭；关闭后一律只读。要接着干请用 hub_plan create supersedes=${planId} 新开计划`);
 			}
 			const step = stored.steps.find((item) => item.id === stepId);
 			if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${planId} 没有步骤：${stepId}`);
-			const steps = stored.steps.map((item) => (item.id === stepId ? { ...item, cancelledAt: now } : item));
+			const steps = stored.steps.map((item) =>
+				item.id === stepId ? { ...item, doneAt: null, cancelledAt: now } : item,
+			);
 			return { ...stored, steps };
 		},
 		input.actor,

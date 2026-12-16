@@ -40,50 +40,53 @@ const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
 const plansDir = join(process.env.PI_HUB_DIR, 'plans');
 
-/** 直接写计划 json（绕过 createPlan：测试要造环、造已关闭的父计划）。 */
-/**
- * 写一份计划**结构**（`plans/<id>/plan.json`）：状态不落盘，所以漏斗只需要结构 + 父链；
- * 关闭状态靠 `judgments.jsonl` 里的 close 判断（metrics 的根计划解析不看它，但保持格式一致）。
- */
+/** 直接写计划 json（绕过 createPlan：测试要造环、造已关闭的父计划）。新格式：显式清单。 */
 function writePlan(id, extra = {}) {
 	const dir = join(plansDir, id);
 	mkdirSync(dir, { recursive: true });
-	const { close, ...rest } = extra;
+	const now = Date.now();
+	const { closed = null, ownerTaskId = null } = extra;
 	writeFileSync(
 		join(dir, 'plan.json'),
 		`${JSON.stringify(
 			{
-				v: 1,
 				id,
-				parentSessionId: 'web-main',
 				goal: `测试计划 ${id}`,
+				ownerTaskId,
 				delivery: 'git',
-				parentPlanId: null,
-				parentStepId: null,
+				steps: [
+					{
+						id: 'step-1',
+						title: '开发',
+						owner: 'worker',
+						verify: '',
+						dependsOn: [],
+						note: '',
+						doneAt: null,
+						cancelledAt: null,
+					},
+				],
+				closed,
 				supersedesPlanId: null,
-				createdAt: Date.now(),
-				updatedAt: Date.now(),
-				createdBy: null,
-				context: null,
-				template: 'git',
-				rootPlanId: id,
-				rev: 1,
-				nudgeAt: null,
-				steps: [{ id: 'step-1', title: '开发', kind: 'develop', owner: 'worker', dependsOn: [], criteria: [], verify: '', note: '' }],
-				...rest,
+				createdAt: now,
+				updatedAt: now,
 			},
 			null,
 			2,
 		)}\n`,
 		'utf8',
 	);
-	if (close) {
-		writeFileSync(
-			join(dir, 'judgments.jsonl'),
-			`${JSON.stringify({ kind: 'close', outcome: close.outcome, reason: close.reason, by: close.by, at: close.at, rev: 2 })}\n`,
-			'utf8',
-		);
-	}
+}
+
+/** 让 ownerTaskId → 任务所属计划 的链有依据：建一个直接落盘的任务（不跑状态机）。 */
+async function ownerTask(planId, goal = '计划归属任务') {
+	return hubStore.createTask({
+		goal,
+		agent: 'agent-owner',
+		parent,
+		planId,
+		stepId: 'step-1',
+	});
 }
 
 const failures = [];
@@ -362,39 +365,36 @@ await ok('5.2（P1 改口径）等待→取消：没有暂停计时了，elapsed
 
 /* ------------------------------ 根计划维度（E1） ------------------------------ */
 
-await ok('rootPlanIdFor：链长 3 解析到顶，父计划已关闭仍能解析', async () => {
-	writePlan('p-chain-root', { rootPlanId: 'p-chain-root' });
-	writePlan('p-chain-mid', {
-		parentPlanId: 'p-chain-root',
-		parentStepId: 'step-1',
-		rootPlanId: 'p-chain-root',
-		close: { outcome: 'done', reason: '做完关了', evidence: [], derivedAtClose: null, by: 'main', at: clock },
-	});
-	writePlan('p-chain-leaf', {
-		parentPlanId: 'p-chain-mid',
-		parentStepId: 'step-1',
-		rootPlanId: 'p-chain-root',
-	});
-	await hubPlans.loadPlans();
-	assert.equal(hubPlans.rootPlanIdFor('p-chain-leaf'), 'p-chain-root', 'hierarchical 三级要走到顶');
-	assert.equal(hubPlans.rootPlanIdFor('p-chain-mid'), 'p-chain-root');
-	assert.equal(hubPlans.rootPlanIdFor('p-chain-root'), 'p-chain-root', '顶层计划根 = 自己');
-	assert.equal(hubPlans.rootPlanIdFor('p-not-exist'), null, '不认识的计划：null，调用方退回自己');
-	// 关闭不改变父子关系：mid 已关闭（close.outcome 存在），leaf 仍能走到 root。
-	assert.ok((await hubPlans.getPlan('p-chain-mid')).close?.outcome === 'done', 'mid 确实是已关闭的父计划');
+await ok('rootPlanIdFor：沿 ownerTaskId→任务所属计划解析到顶（三级），父已关闭仍能解析', async () => {
+	const rootId = 'p-chain-root';
+	const midId = 'p-chain-mid';
+	const leafId = 'p-chain-leaf';
+	writePlan(rootId, { ownerTaskId: null });
+	const midTask = await ownerTask(rootId, 'mid 归属任务');
+	writePlan(midId, { ownerTaskId: midTask.id, closed: { outcome: 'done', reason: '做完关了', at: clock, by: 'main' } });
+	const leafTask = await ownerTask(midId, 'leaf 归属任务');
+	writePlan(leafId, { ownerTaskId: leafTask.id });
+	await hubPlans.reloadPlans();
+	assert.equal(await hubPlans.rootPlanIdFor(leafId), rootId, '三级要走到顶');
+	assert.equal(await hubPlans.rootPlanIdFor(midId), rootId);
+	assert.equal(await hubPlans.rootPlanIdFor(rootId), rootId, '顶层计划根 = 自己');
+	assert.equal(await hubPlans.rootPlanIdFor('p-not-exist'), null, '不认识的计划：null，调用方退回自己');
+	assert.ok((await hubPlans.getPlan(midId)).close?.outcome === 'done', 'mid 确实是已关闭的父计划');
 });
 
 await ok('rootPlanIdFor：环（A→B→A / 自己指自己）不抛、不死循环、重复解析稳定', async () => {
-	writePlan('p-cycle-a', { parentPlanId: 'p-cycle-b', parentStepId: 'step-1' });
-	writePlan('p-cycle-b', { parentPlanId: 'p-cycle-a', parentStepId: 'step-1' });
-	writePlan('p-cycle-self', { parentPlanId: 'p-cycle-self', parentStepId: 'step-1' });
-	await hubPlans.loadPlans();
-	// 环里无论停在哪，返回值必须是环成员之一，且重复调用一致。
-	const fromA = hubPlans.rootPlanIdFor('p-cycle-a');
+	const aTask = await ownerTask('p-cycle-b', 'A 归属任务');
+	const bTask = await ownerTask('p-cycle-a', 'B 归属任务');
+	const selfTask = await ownerTask('p-cycle-self', 'self 归属任务');
+	writePlan('p-cycle-a', { ownerTaskId: aTask.id });
+	writePlan('p-cycle-b', { ownerTaskId: bTask.id });
+	writePlan('p-cycle-self', { ownerTaskId: selfTask.id });
+	await hubPlans.reloadPlans();
+	const fromA = await hubPlans.rootPlanIdFor('p-cycle-a');
 	assert.ok(['p-cycle-a', 'p-cycle-b'].includes(fromA), `环里要停在环成员上：${fromA}`);
-	assert.equal(hubPlans.rootPlanIdFor('p-cycle-a'), fromA, '同一个起点重复解析结果稳定');
-	assert.equal(hubPlans.rootPlanIdFor('p-cycle-self'), 'p-cycle-self', '自己指自己：停在它自己');
-	assert.equal(hubPlans.rootPlanIdFor('p-cycle-b'), 'p-cycle-a', '反向起点也停住，不转圈');
+	assert.equal(await hubPlans.rootPlanIdFor('p-cycle-a'), fromA, '同一个起点重复解析结果稳定');
+	assert.equal(await hubPlans.rootPlanIdFor('p-cycle-self'), 'p-cycle-self', '自己指自己：停在它自己');
+	assert.equal(await hubPlans.rootPlanIdFor('p-cycle-b'), 'p-cycle-a', '反向起点也停住，不转圈');
 });
 
 await ok('旧行兼容：缺 rootPlanId 读作 planId（planId 也没就是 null）', async () => {
@@ -433,13 +433,10 @@ await ok('旧行兼容：缺 rootPlanId 读作 planId（planId 也没就是 null
 });
 
 await ok('根计划桶：子计划的 tokens 归到根（父子两行合并），planId 维度保持单列', async () => {
-	writePlan('p-root-tokens');
-	writePlan('p-child-tokens', {
-		parentPlanId: 'p-root-tokens',
-		parentStepId: 'step-1',
-		rootPlanId: 'p-root-tokens',
-	});
-	await hubPlans.loadPlans();
+	writePlan('p-root-tokens', { ownerTaskId: null });
+	const childOwner = await ownerTask('p-root-tokens', '子计划 owner 任务');
+	writePlan('p-child-tokens', { ownerTaskId: childOwner.id });
+	await hubPlans.reloadPlans();
 	const rootTask = await terminalTask({
 		goal: '根计划一单',
 		agent: 'agent-root',

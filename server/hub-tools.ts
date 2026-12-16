@@ -48,7 +48,7 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的 git 交付走五步：派活 → 开发（worktree + 测试 + commit）→ 验收 → 合并（push + PR + 合并执行者 + base 验证）→ 清理。非 git 交付走四步：派活 → 开发 → 验收 → 清理，没有合并/PR。',
 	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
-	'hub_spawn 必须带 planId + stepId：不带 planId 报 E_PLAN_REQUIRED（报文列最近 3 个 active 计划），带了 planId 缺 stepId 报 E_PLAN_STEP_REQUIRED（列该计划所有未终态步骤）。运行期不再自动建计划、也不默认绑第一个步骤——缺什么就按报文补齐，别猜。',
+	'hub_spawn 的 planId + stepId 是可选的显式归属：缺任意一个会自动建 ownerTaskId=caller.taskId（main 为 null）的最简计划（step id=work）并绑定；显式给了就校验计划存在 / 未关闭 / delivery 一致 / 步骤存在未终结且当前会话有权（main 全部；worker 只能自己拥有的计划或自己正在执行的步骤）。',
 	'hub_spawn 不再有「单卡恒 1」闸门：同一张卡可以并行多个班次；只有工作区写锁忙时自动排队（共享写任务 FIFO），不报错。并发额度由全局 maxLive 管。',
 	'hub_spawn 的 fork.from 可以是任意已有卡：非 base 的 fork 出**临时卡**（ephemeral，fork 深度限 1，最后一个任务收尾——done 或 cancelled 都算——自动把记忆 append 回父卡并 retired）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true，退役卡（retired）不能派活，去它的父卡。',
 ];
@@ -83,7 +83,7 @@ const SEND_GUIDELINES = [
 const CANCEL_GUIDELINES = [
 	'hub_cancel 取消是不可逆的：任务落 cancelled，班次会话保留可看，但不能再 hub_report。',
 	'hub_cancel 用于派错了（岗位不对、目标写错）：先取消再重派，不要用 hub_send 硬掰。',
-	'hub_cancel 会级联取消它派生出来的子计划里的活（未落地的活任务）；reported 不动，子计划也不自动 close。',
+	'hub_cancel 会级联取消未终态后代任务，并递归关闭后代任务名下的活跃计划为 cancelled；计划 step 保留不动。',
 ];
 
 const PAUSE_GUIDELINES = [
@@ -151,13 +151,13 @@ const hubSpawnMeta = {
 		planId: Type.Optional(
 			Type.String({
 				description:
-					'Plan id (p-...). Required: without it the spawn fails with E_PLAN_REQUIRED listing the last 3 active plans (no plan is created for you). Must be active and not closed.',
+					'Plan id (p-...). Optional: with stepId it binds explicitly; if either is omitted a minimal plan (ownerTaskId=caller.taskId, main null; step id=work) is created and bound.',
 			}),
 		),
 		stepId: Type.Optional(
 			Type.String({
 				description:
-					'Plan step id. Required together with planId: with planId but no stepId the spawn fails with E_PLAN_STEP_REQUIRED listing every non-terminal step. Nothing is auto-bound.',
+					'Plan step id. Optional: with planId it binds explicitly (plan must exist, be open, match delivery, and step must be non-terminal); if either is omitted a minimal plan is created and bound.',
 			}),
 		),
 		allowShared: Type.Optional(
@@ -174,13 +174,13 @@ const hubSpawnMeta = {
 
 const PLAN_GUIDELINES = [
 	'hub_plan 是计划的唯一写入口，op 只有 create / read / update / done / reopen / cancel / close；main 可管所有计划，worker 只能操作 ownerTaskId 属于自己会话任务的计划。',
-	'计划是显式清单：plan.json 只有 {id,goal,ownerTaskId,delivery,steps:[{id,title,owner,verify,dependsOn,note,doneAt,cancelledAt}],closed}；没有 judgments.jsonl、没有 rev、没有派生步骤状态。',
-	'步骤是否终结只看 doneAt / cancelledAt：hub_plan done 写 doneAt（该 step 上有非终态任务或活跃子计划时拒绝并列出）；reopen 清 doneAt 与 cancelledAt；cancel 写 cancelledAt 并级联取消该 step 未终态任务、递归关闭子计划为 cancelled。',
+	'hub_plan 的计划是显式清单：plan.json 只有 {id,goal,ownerTaskId,delivery,steps:[{id,title,owner,verify,dependsOn,note,doneAt,cancelledAt}],closed}；没有 judgments.jsonl、没有 rev、没有派生步骤状态。',
+	'hub_plan 步骤是否终结只看 doneAt / cancelledAt：done 写 doneAt（该 step 上有非终态任务或活跃子计划时拒绝并列出）；reopen 清 doneAt 与 cancelledAt；cancel 写 cancelledAt 并级联取消该 step 未终态任务、递归关闭子计划为 cancelled。',
 	'hub_plan cancel 只取消一个步骤（plan+step 必填），不是在关闭整个计划；要关整个计划用 close outcome=cancelled。',
 	'hub_plan close 写 closed={outcome,reason,at,by}：done 要求所有 step 已终结且无活跃子计划；blocked 不自动取消但会列出活跃子计划；cancelled 级联取消未终态任务并关闭子计划；已关闭只读，要接着干请新开计划并用 supersedes 指过去。',
-	'hub_spawn 的 planId+stepId 是可选的显式归属：缺任意一个会自动建 ownerTaskId=caller.taskId（main 为 null）的最简计划并绑定；给了就校验计划/步骤存在、未关闭、未终结且当前会话有权。',
-	'计划步骤写了 verify 时，hub_accept 收尾会在 worktree/base 跑它，非 0 挂决策卡；没写 verify 就不验证（不再读 PI_HUB_VERIFY_CMD）。',
-	'子计划关系由 ownerTaskId → 任务所属 (planId,stepId) 推导；任务拥有计划（ownerTaskId=task.id）时，accept 前必须先把这些计划 close，否则拒绝并列出。',
+	'hub_plan 的计划由 hub_spawn 显式绑定 planId+stepId 或自动建最简计划（ownerTaskId=caller.taskId，main 为 null；step id=work）产生；显式给时校验计划/步骤存在、未关闭、未终结且当前会话有权。',
+	'hub_plan 步骤写了 verify 时，hub_accept 收尾会在 worktree/base 跑它，非 0 挂决策卡；没写 verify 就不验证（不再读 PI_HUB_VERIFY_CMD）。',
+	'hub_plan 子计划关系由 ownerTaskId → 任务所属 (planId,stepId) 推导；任务拥有计划（ownerTaskId=task.id）时，accept 前必须先把这些计划 close，否则拒绝并列出。',
 ];
 
 const hubPlanMeta = {
@@ -924,7 +924,7 @@ export function createHubTools(host: HubToolHost) {
 			const extra =
 				cascade && (cascade.tasks > 0 || cascade.plans.length > 0)
 					? ` 级联取消 ${cascade.tasks} 个任务（${cascade.plans.length} 个计划）` +
-						(cascade.plans.length ? `：${cascade.plans.join('、')}；子计划未自动关闭，请判断是否 close。` : '。')
+						(cascade.plans.length ? `：${cascade.plans.join('、')}（子计划已级联关闭为 cancelled）。` : '。')
 					: '';
 			return text(`任务 ${task.id} 已取消（${task.status}）。${extra}`);
 		},

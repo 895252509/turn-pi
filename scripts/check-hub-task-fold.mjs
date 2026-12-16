@@ -1088,13 +1088,11 @@ await ok('D1 archive-guard：按公开状态 + waitingFor 判，不再引用 deb
 	assert.match(source, /action === 'send'/, '「可恢复的暂停」按 waitingFor 判');
 });
 
-await ok('D2 plan-hints：按 (status, waitingFor, 内部标记) 分支，不再引用三元组', () => {
-	const source = read('server/hub/plan-hints.ts');
-	assert.match(source, /hintSituationOf/, '情形从投影推出来');
-	assert.match(source, /waitingFor\?\.action/, '「等谁」按 waitingFor 判');
-	assert.match(source, /interrupted === true/, '「被打断」按内部标记判');
-	assert.doesNotMatch(source, /\.debt\b|\.exec\b|outcome === /, '不该再引用 debt / exec / outcome 投影');
-	assert.match(source, /switch \(situation\)/, '分支键是情形（由投影推出来）');
+await ok('D2 旧 plan-hints 已删：server/hub 不再有旧情形分支文件（status/waitingFor 直接由 fold 给）', () => {
+	assert.equal(existsSync(join(root, 'server/hub/plan-hints.ts')), false, '旧 plan-hints.ts 已删');
+	const reopening = read('server/hub/spawn.ts');
+	assert.match(reopening, /waitingFor\?\.action/, '恢复按 waitingFor 判');
+	assert.doesNotMatch(reopening, /\.debt\b|\.exec\b/, '不该引用 debt / exec');
 });
 
 await ok('D3 closing / accept / cascade 不再自己列「哪些状态能验收 / 能收尾 / 能取消」', () => {
