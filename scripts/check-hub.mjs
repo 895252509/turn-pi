@@ -31,6 +31,9 @@ process.env.PI_HUB_DIR = join(sandbox, 'hub');
 // 这组测试要连着起好几个班次；上限本身用显式 limits 单独测。
 process.env.PI_HUB_MAX_LIVE = '9';
 process.env.PI_HUB_MAX_CHILDREN = '9';
+// 收尾兜底回归：API 失败/中断自动续跑的退避/上限（真实默认是 1s 退避、最多 3 次）。
+process.env.PI_HUB_ERROR_RESUME_DELAY_MS = '20';
+process.env.PI_HUB_ERROR_RESUME_MAX = '2';
 
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubFlow = await import(join(root, 'server/hub/decisions-flow.ts'));
@@ -42,6 +45,7 @@ const hubAccept = await import(join(root, 'server/hub/accept.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubUtil = await import(join(root, 'server/hub/util.ts'));
 const chatBridge = await import(join(root, 'server/chat/bridge.ts'));
+const { createForwarder } = await import(join(root, 'server/engine/forward.ts'));
 
 const failures = [];
 let passed = 0;
@@ -1015,6 +1019,173 @@ await ok('收尾兜底：settled 没 report 先提醒一次，第二次标 block
 	task = await hubStore.getTask(result.taskId);
 	assert.equal(task.status, 'blocked');
 	assert.equal(task.error, 'worker 未调用 hub_report');
+});
+
+await ok('settled outcome：stopReason / agent_settled.aborted 翻译成 completed / error / aborted', () => {
+	const cases = [
+		{ label: '正常结束', events: [{ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } }], expect: 'completed' },
+		{ label: 'max_tokens 截断仍算正常答完', events: [{ type: 'message_end', message: { role: 'assistant', stopReason: 'length' } }], expect: 'completed' },
+		{ label: 'stopReason=error', events: [{ type: 'message_end', message: { role: 'assistant', stopReason: 'error' } }], expect: 'error' },
+		{ label: 'stopReason=aborted', events: [{ type: 'message_end', message: { role: 'assistant', stopReason: 'aborted' } }], expect: 'aborted' },
+		{
+			label: 'agent_settled.aborted 覆盖 stopReason',
+			events: [
+				{ type: 'message_end', message: { role: 'assistant', stopReason: 'error' } },
+				{ type: 'agent_settled', aborted: true },
+			],
+			expect: 'aborted',
+		},
+	];
+	for (const item of cases) {
+		// 用真接线覆盖 noteStopReason / markSettled：先喂 assistant message_end，再收尾。
+		const sessionSettled = [];
+		let outcome = 'completed';
+		const realForward = createForwarder({
+			ident: () => ({ sessionId: 's-outcome', chatId: 'hub:outcome' }),
+			emit: (event, payload) => {
+				if (event === 'settled') sessionSettled.push(payload);
+			},
+			emitStats: () => {},
+			queueUpdated: () => {},
+			clearRetry: () => {},
+			getLive: () => null,
+			getRetry: () => undefined,
+			setRetry: () => {},
+			touch: () => {},
+			takeIgnoredUserMessage: () => false,
+			noteFirstToken: () => {},
+			noteStopReason: (stopReason) => {
+				outcome = stopReason === 'aborted' ? 'aborted' : stopReason === 'error' ? 'error' : 'completed';
+			},
+			markSettled: (aborted) => {
+				if (aborted) outcome = 'aborted';
+				return outcome;
+			},
+		});
+		for (const event of item.events) realForward(event);
+		if (!item.events.some((event) => event.type === 'agent_settled')) realForward({ type: 'agent_settled' });
+		assert.equal(sessionSettled.length, 1, `${item.label}：收尾只发一次 settled`);
+		assert.equal(sessionSettled[0]?.outcome, item.expect, `${item.label}：outcome 应为 ${item.expect}`);
+	}
+});
+
+await ok('收尾兜底：API 失败/异常中断不催 hub_report，自动发继续工作续跑，超额转 blocked 留痕', async () => {
+	const listeners = [];
+	const prompts = [];
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: 's-resume',
+		busy: false,
+		async prompt(text) {
+			prompts.push(text);
+		},
+		async abort() {},
+		setHubLocked() {},
+		stats() {
+			return { usage: { total: 10 }, toolCalls: 0 };
+		},
+		on(event, fn) {
+			if (event === 'settled') listeners.push(fn);
+			return () => {};
+		},
+	};
+	hubContracts.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-resume', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const result = await hubSpawn.spawnTask({ direct: true }, { goal: '测试中断自动续跑', agent: 'agent-resume' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(listeners.length, 3, 'spawn 注册了三个 settled 监听（active + 用量 + 兜底）');
+	const nudges = () => prompts.filter((text) => text.includes('这个任务还没有收尾')).length;
+	const resumes = () => prompts.filter((text) => text.includes('继续工作')).length;
+	// API 超时/失败：outcome=error，不是「忘了收尾」→ 自动续跑，不催报
+	listeners[2]({ outcome: 'error' });
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	let task = await hubStore.getTask(result.taskId);
+	assert.equal(task.nudgedAt, null, 'API 失败不能记提醒');
+	assert.equal(task.status, 'running', 'API 失败不能因催办转 blocked');
+	assert.equal(nudges(), 0, 'API 失败不能发 hub_report 催办');
+	assert.equal(resumes(), 1, 'API 失败要自动向同一会话发继续工作');
+	const resumePrompt = prompts.find((text) => text.includes('继续工作')) ?? '';
+	assert.match(resumePrompt, /继续工作/);
+	assert.doesNotMatch(resumePrompt, /hub_report/, '续跑提示不能逼 worker 报完成');
+	// 异常中断：outcome=aborted，同样不催报、继续续跑（第二次失败带退避）
+	listeners[2]({ outcome: 'aborted' });
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	task = await hubStore.getTask(result.taskId);
+	assert.equal(task.nudgedAt, null, '异常中断不能记提醒');
+	assert.equal(task.status, 'running', '异常中断不能因催办转 blocked');
+	assert.equal(nudges(), 0, '异常中断不能发 hub_report 催办');
+	assert.equal(resumes(), 2, '异常中断也要继续续跑');
+	// 第三次连续失败超过上限 2：转 blocked 留痕，不再发继续工作、也不催 report
+	listeners[2]({ outcome: 'error' });
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	task = await hubStore.getTask(result.taskId);
+	assert.equal(task.status, 'blocked', '连续失败超上限要停下来等人/主脑决定');
+	assert.match(task.error ?? '', /API 失败|异常中断/, 'blocked 要留痕说明为什么停');
+	assert.match(task.error ?? '', /自动续跑/, 'blocked 要写清续跑已达上限');
+	assert.equal(task.nudgedAt, null, '超上限停下也不能记成 hub_report 提醒');
+	assert.equal(nudges(), 0, '超上限也不能催 hub_report');
+	assert.equal(resumes(), 2, '超上限后不再发继续工作');
+});
+
+await ok('收尾兜底：中断续跑后正常 completed 未 report 仍走原 hub_report 提醒', async () => {
+	const listeners = [];
+	const prompts = [];
+	const fakeChat = {
+		id: 'hub:x',
+		sessionId: 's-resume-ok',
+		busy: false,
+		async prompt(text) {
+			prompts.push(text);
+		},
+		async abort() {},
+		setHubLocked() {},
+		stats() {
+			return { usage: { total: 10 }, toolCalls: 0 };
+		},
+		on(event, fn) {
+			if (event === 'settled') listeners.push(fn);
+			return () => {};
+		},
+	};
+	hubContracts.initHub({
+		registry: { start: async () => fakeChat, open: async () => fakeChat, find: () => fakeChat },
+		wire() {},
+		readCard: async () => ({ id: 'agent-resume-ok', kind: 'domain', maxActive: 1, tools: ['read'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const result = await hubSpawn.spawnTask({ direct: true }, { goal: '测试正常结束仍催报', agent: 'agent-resume-ok' }, { sessionId: 'web-main', taskId: null, workspaceId: 'ws' });
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(listeners.length, 3);
+	const resumes = () => prompts.filter((text) => text.includes('继续工作')).length;
+	const nudges = () => prompts.filter((text) => text.includes('这个任务还没有收尾')).length;
+	listeners[2]({ outcome: 'error' });
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	let task = await hubStore.getTask(result.taskId);
+	assert.equal(resumes(), 1, 'API 失败先自动续跑');
+	assert.equal(task.nudgedAt, null);
+	listeners[2]({ outcome: 'completed' });
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	task = await hubStore.getTask(result.taskId);
+	assert.ok(task.nudgedAt, '正常 completed 未 report 要记提醒');
+	assert.equal(nudges(), 1, '正常 completed 未 report 要催一次 hub_report');
+	assert.ok(prompts.some((text) => text.includes('hub_report')), '提醒要明确要求 hub_report');
+	assert.equal(resumes(), 1, '正常 completed 不能再发继续工作');
 });
 
 /* ------------------- P0：隔离自证 / 串行队列 / 目标工作区 ------------------- */
