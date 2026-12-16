@@ -17,11 +17,14 @@
  *     不泄漏 verify 命令正文；旧版假绿与新版真红对照；另在临时副本上回放真实 runtime 语料。
  *  E. `hub-task-fold-replay.mjs`：新侧调用 minimal-tasks 迁移，旧 12 状态 → 新 7 状态 + waitingFor，
  *     夹具覆盖 paused/waiting/blocked/exhausted/interrupted/closing/done，全量回放 0 mustFix 且只读语料。
+ *  G. `preflight-hub-minimal-upgrade.mjs`：旧格式与 v2 的未绑定同树收尾父子歧义必须非零阻断并点名
+ *     父/子/worktree、只读不改源；合法绑定等待、完整 delegation、终态、无关任务不误报；旧树生成旧数据
+ *     与候选迁移后对照（旧/新 reconcile 都会自动选中父任务），且既有迁移 dry-run/回放不阻断。
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +39,7 @@ const plansScript = join(root, 'scripts/migrate-hub-minimal-plans.mjs');
 const tasksScript = join(root, 'scripts/migrate-hub-minimal-tasks.mjs');
 const replayScript = join(root, 'scripts/hub-plan-fold-replay.mjs');
 const taskReplayScript = join(root, 'scripts/hub-task-fold-replay.mjs');
+const preflightScript = join(root, 'scripts/preflight-hub-minimal-upgrade.mjs');
 
 const failures = [];
 let passed = 0;
@@ -1606,6 +1610,537 @@ await ok('F5 回放符号链接 --work：按实际路径拒绝与语料/旧树/�
 			}
 		}
 	}
+});
+
+/* ============================== G. 升级预检（旧格式 / v2 / 旧树对照） ============================== */
+
+function oldTreeDd() {
+	const dir = join(sandbox, 'old-tree-dd2835c');
+	return existsSync(dir) ? dir : buildOldTree('dd2835c', 'old-tree-dd2835c');
+}
+
+const seedOldScript = join(sandbox, 'seed-old-upgrade-scene.mjs');
+writeFileSync(
+	seedOldScript,
+	`import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [oldTree, scenario] = process.argv.slice(2);
+const store = await import(pathToFileURL(join(oldTree, 'server/hub/task-store.ts')).href);
+const at = 1_700_000_000_000;
+const worktreeId = 'wt_preflight_old';
+const result = { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] };
+async function parentClosing(tag, now) {
+	const parent = await store.createTask({
+		goal: '旧收尾父任务-' + tag,
+		agent: 'agent-dev',
+		parent: { sessionId: 'main-session', taskId: null },
+		delivery: 'git',
+		stage: 'merge',
+		worktreeId,
+		now,
+	});
+	await store.transition(parent.id, 'running', { sessionId: 's-parent-' + tag, worktreeId }, now + 1);
+	await store.transition(parent.id, 'reported', { result }, now + 2);
+	await store.transition(parent.id, 'closing', { closing: { step: 'merge', retries: 0 } }, now + 3, { ref: 'hub_accept' });
+	return parent.id;
+}
+async function childOf(parentId, goal, mode, now, wt = worktreeId) {
+	const child = await store.createTask({
+		goal,
+		agent: 'agent-dev',
+		parent: { sessionId: 'main-session', taskId: parentId },
+		delivery: 'git',
+		stage: 'develop',
+		worktreeId: wt,
+		now,
+	});
+	await store.transition(child.id, 'running', { sessionId: 's-child-' + goal, worktreeId: wt }, now + 1);
+	if (mode === 'reported') await store.transition(child.id, 'reported', { result }, now + 2);
+	if (mode === 'done') {
+		await store.transition(child.id, 'reported', { result }, now + 2);
+		await store.transition(child.id, 'closing', { closing: { step: 'freeze', retries: 0 } }, now + 3);
+		await store.transition(child.id, 'done', {}, now + 4);
+	}
+	return child.id;
+}
+let out = { worktreeId };
+if (scenario === 'ambiguous') {
+	out.parentId = await parentClosing('a', at);
+	out.activeChildId = await childOf(out.parentId, '活跃子', 'running', at + 10);
+	out.reportedChildId = await childOf(out.parentId, '待验收子', 'reported', at + 20);
+} else if (scenario === 'clean-bound') {
+	out.parentId = await parentClosing('b', at);
+	out.childId = await childOf(out.parentId, '绑定子', 'running', at + 10);
+	await store.patchTask(out.parentId, { waitingOn: { kind: 'worker', owner: 'worker', ref: out.childId, since: at + 30 } });
+} else if (scenario === 'bound-extra') {
+	out.parentId = await parentClosing('e', at);
+	out.boundChildId = await childOf(out.parentId, '已绑定子', 'running', at + 10);
+	out.extraChildId = await childOf(out.parentId, '多余未绑定子', 'reported', at + 20);
+	await store.patchTask(out.parentId, { waitingOn: { kind: 'worker', owner: 'worker', ref: out.boundChildId, since: at + 30 } });
+} else if (scenario === 'clean-terminal') {
+	out.parentId = await parentClosing('c', at);
+	out.doneChildId = await childOf(out.parentId, '终态子', 'done', at + 10);
+} else if (scenario === 'clean-unrelated') {
+	out.parentId = await parentClosing('d', at);
+	out.otherTreeChildId = await childOf(out.parentId, '异树子', 'running', at + 10, 'wt_other_tree');
+	out.otherParentChildId = await childOf('t-other-parent-0001', '异父子', 'running', at + 20);
+} else {
+	throw new Error('unknown scenario ' + scenario);
+}
+process.stdout.write(JSON.stringify(out) + '\\n');
+`,
+	'utf8',
+);
+
+const inspectTreeScript = join(sandbox, 'inspect-upgrade-scene.mjs');
+writeFileSync(
+	inspectTreeScript,
+	`import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [tree, idsJson] = process.argv.slice(2);
+const store = await import(pathToFileURL(join(tree, 'server/hub/task-store.ts')).href);
+const ids = JSON.parse(idsJson);
+const tasks = {};
+for (const id of ids) {
+	const task = await store.getTask(id);
+	tasks[id] = task
+		? {
+				id: task.id,
+				status: task.status,
+				closing: typeof task.closing === 'boolean' ? task.closing : Boolean(task.closing),
+				waiting: task.waitingFor ?? task.waitingOn ?? null,
+				closingPending: task.closingPending ?? null,
+				worktreeId: task.worktreeId ?? null,
+				parentTaskId: task.parent?.taskId ?? null,
+			}
+		: null;
+}
+const reconciled = await store.reconcileTasks(Date.now());
+process.stdout.write(JSON.stringify({ tasks, reconciled }) + '\\n');
+`,
+	'utf8',
+);
+
+function runNodeJson(script, cwd, runtime, args, extraEnv = {}) {
+	const result = spawnSync(process.execPath, [script, ...args], {
+		cwd,
+		encoding: 'utf8',
+		env: cleanEnv({
+			PI_RUNTIME_DIR: runtime,
+			PI_HUB_DIR: join(runtime, 'hub'),
+			PI_HUB_AUTO_RESUME: 'off',
+			PI_HUB_STARTUP_RECOVER: 'off',
+			...extraEnv,
+		}),
+	});
+	assert.equal(result.status, 0, `${script} 失败：${result.stderr || result.stdout}`);
+	const lines = String(result.stdout ?? '')
+		.trim()
+		.split('\n')
+		.filter(Boolean);
+	return JSON.parse(lines.at(-1));
+}
+
+function runOldSeed(oldTree, runtime, scenario) {
+	return runNodeJson(seedOldScript, oldTree, runtime, [oldTree, scenario]);
+}
+
+function runTreeInspect(tree, runtime, ids) {
+	return runNodeJson(inspectTreeScript, tree, runtime, [tree, JSON.stringify(ids)]);
+}
+
+await ok('G1 预检：旧树合成旧歧义现场——既有迁移 dry-run 与回放不阻断；预检非零点名父/子/树且源字节不变', () => {
+	const oldTree = oldTreeDd();
+	const runtime = join(sandbox, 'preflight-old-ambiguous');
+	const info = runOldSeed(oldTree, runtime, 'ambiguous');
+	const before = hashTree(runtime);
+	const quiet = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+
+	// 既有迁移 dry-run 与回放只看单份日志的 fold 对齐，不检查跨任务/同树歧义——实测都不阻断。
+	const dry = runCli(tasksScript, ['--runtime', runtime, '--dry-run'], quiet);
+	assert.equal(dry.status, 0, `既有迁移 dry-run 不阻断该歧义（证明没有等效前置）：${dry.stderr || dry.stdout}`);
+	assert.match(dry.stdout, /错误 0/);
+	const replay = runCli(
+		taskReplayScript,
+		['--runtime', runtime, '--old-tree', oldTree, '--work', join(sandbox, 'preflight-old-replay-work')],
+		quiet,
+	);
+	assert.equal(replay.status, 0, `既有任务回放不阻断该歧义（证明没有等效前置）：${replay.stderr || replay.stdout}`);
+	assert.deepEqual(hashTree(runtime), before, '既有 dry-run / 回放也不改源');
+
+	const pre = runCli(preflightScript, ['--runtime', runtime], quiet);
+	assert.notEqual(pre.status, 0, '既有旧格式歧义现场必须非零阻断');
+	const output = `${pre.stdout}${pre.stderr}`;
+	for (const token of [info.parentId, info.activeChildId, info.reportedChildId, info.worktreeId]) {
+		assert.ok(output.includes(token), `预检要点名 ${token}：${output}`);
+	}
+	assert.match(output, /阻断/);
+	assert.match(output, /禁止认领、重派、自动合并或删树/);
+	assert.match(output, /源文件未改动/);
+	assert.deepEqual(hashTree(runtime), before, '预检只读：源文件逐字节不变');
+	assert.deepEqual(backupDirs(runtime), [], '预检不建备份目录');
+});
+
+await ok('G2 预检：v2 迁移产物同样阻断；旧树与候选的启动对账都会自动选中父任务（旧树/候选对照）', () => {
+	const oldTree = oldTreeDd();
+	const oldRuntime = join(sandbox, 'preflight-v2-source');
+	const info = runOldSeed(oldTree, oldRuntime, 'ambiguous');
+	const migrated = join(sandbox, 'preflight-v2-migrated');
+	cpSync(oldRuntime, migrated, { recursive: true });
+	const quiet = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+	const mig = runCli(tasksScript, ['--runtime', migrated, '--yes'], quiet);
+	assert.equal(mig.status, 0, mig.stderr || mig.stdout);
+	const firstLine = JSON.parse(readFileSync(join(migrated, 'hub/tasks', `${info.parentId}.jsonl`), 'utf8').split('\n')[0]);
+	assert.equal(firstLine.v, 2, '迁移产物带 created.v=2');
+
+	const migratedBefore = hashTree(migrated);
+	const preV2 = runCli(preflightScript, ['--runtime', migrated], quiet);
+	assert.notEqual(preV2.status, 0, 'v2 歧义现场也必须非零阻断');
+	const v2Output = `${preV2.stdout}${preV2.stderr}`;
+	for (const token of [info.parentId, info.activeChildId, info.reportedChildId, info.worktreeId]) {
+		assert.ok(v2Output.includes(token), `v2 预检要点名 ${token}：${v2Output}`);
+	}
+	assert.match(v2Output, /v2/);
+	assert.deepEqual(hashTree(migrated), migratedBefore, 'v2 预检只读：源文件逐字节不变');
+
+	// 旧树：旧格式视图是 closing + waitingOn=null，reconcileTasks 自动把父放进收尾列表。
+	const oldCopy = join(sandbox, 'preflight-old-reconcile-copy');
+	cpSync(oldRuntime, oldCopy, { recursive: true });
+	const oldView = runTreeInspect(oldTree, oldCopy, [info.parentId, info.activeChildId, info.reportedChildId]);
+	assert.equal(oldView.tasks[info.parentId].status, 'closing');
+	assert.equal(oldView.tasks[info.parentId].waiting, null);
+	assert.equal(oldView.tasks[info.parentId].worktreeId, info.worktreeId);
+	assert.equal(oldView.tasks[info.activeChildId].status, 'running');
+	assert.equal(oldView.tasks[info.reportedChildId].status, 'reported');
+	assert.ok(oldView.reconciled.closing.includes(info.parentId), '旧树启动对账会自动选中该父任务');
+
+	// 候选：迁移后是 v2 running+closing、waitingFor=null、无 delegation，reconcileTasks 同样自动选中。
+	const newCopy = join(sandbox, 'preflight-v2-reconcile-copy');
+	cpSync(migrated, newCopy, { recursive: true });
+	const newView = runTreeInspect(root, newCopy, [info.parentId, info.activeChildId, info.reportedChildId]);
+	assert.equal(newView.tasks[info.parentId].status, 'running');
+	assert.equal(newView.tasks[info.parentId].closing, true);
+	assert.equal(newView.tasks[info.parentId].waiting, null);
+	assert.equal(newView.tasks[info.parentId].closingPending?.delegation, undefined, '旧数据迁移后没有可靠委托凭据');
+	assert.equal(newView.tasks[info.activeChildId].status, 'running');
+	assert.equal(newView.tasks[info.reportedChildId].status, 'reported');
+	assert.ok(newView.reconciled.closing.includes(info.parentId), '候选启动对账也会自动选中该父任务');
+});
+
+await ok('G3 预检反例：合法已绑定等待 / 完整 delegation / 终态 / 无关任务不误判；坏输入非零且只读', () => {
+	const oldTree = oldTreeDd();
+	const quiet = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+
+	const boundRuntime = join(sandbox, 'preflight-old-clean-bound');
+	runOldSeed(oldTree, boundRuntime, 'clean-bound');
+	let before = hashTree(boundRuntime);
+	let result = runCli(preflightScript, ['--runtime', boundRuntime], quiet);
+	assert.equal(result.status, 0, `旧格式完整绑定等待不该误报：${result.stderr || result.stdout}`);
+	assert.match(result.stdout, /歧义 0 组/);
+	assert.deepEqual(hashTree(boundRuntime), before, '预检只读');
+	// 合法旧等待迁移成 v2 waiting(worker,decide,ref=子任务) 后仍不误报。
+	const boundMigrated = join(sandbox, 'preflight-v2-clean-bound');
+	cpSync(boundRuntime, boundMigrated, { recursive: true });
+	const migBound = runCli(tasksScript, ['--runtime', boundMigrated, '--yes'], quiet);
+	assert.equal(migBound.status, 0, migBound.stderr || migBound.stdout);
+	result = runCli(preflightScript, ['--runtime', boundMigrated], quiet);
+	assert.equal(result.status, 0, `v2 完整绑定等待不该误报：${result.stderr || result.stdout}`);
+	assert.match(result.stdout, /v2 2/);
+
+	for (const scenario of ['clean-terminal', 'clean-unrelated']) {
+		const runtime = join(sandbox, `preflight-old-${scenario}`);
+		runOldSeed(oldTree, runtime, scenario);
+		const runtimeBefore = hashTree(runtime);
+		const checked = runCli(preflightScript, ['--runtime', runtime], quiet);
+		assert.equal(checked.status, 0, `${scenario} 不该误报：${checked.stderr || checked.stdout}`);
+		assert.match(checked.stdout, /歧义 0 组/);
+		assert.deepEqual(hashTree(runtime), runtimeBefore, `${scenario} 预检只读`);
+	}
+
+	// v2 完整 delegation / waitingFor 绑定、以及已终结父任务：不误判。
+	const v2Clean = join(sandbox, 'preflight-v2-clean-direct');
+	const v2Tasks = join(v2Clean, 'hub/tasks');
+	mkdirSync(v2Tasks, { recursive: true });
+	const at = 1_700_000_000_000;
+	const report = { kind: 'reported', at: at + 2, by: 'worker', outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] };
+	const writeEvents = (id, events) => writeFileSync(join(v2Tasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	const head = (id, extra) => [
+		{ kind: 'created', at, by: 'system', v: 2, id, goal: id, agent: 'agent-dev', parentSessionId: 'main-session', ...extra },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+	];
+	// 完整 delegation 绑定活跃子任务（父无 waitingFor，但委托可核对）。
+	writeEvents('t-v2-bound-parent', [
+		...head('t-v2-bound-parent', { delivery: 'git', stage: 'merge', worktreeId: 'wt_v2_bound' }),
+		{ ...report, at: at + 2 },
+		{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+		{
+			kind: 'patched',
+			at: at + 4,
+			by: 'system',
+			fields: { closingPending: { picks: {}, delegation: { step: 'merge', id: 'd-v2-1', childTaskId: 't-v2-bound-child' } } },
+		},
+	]);
+	writeEvents('t-v2-bound-child', [
+		...head('t-v2-bound-child', {
+			parent: { taskId: 't-v2-bound-parent', agent: null, domain: null },
+			delivery: 'git',
+			stage: 'develop',
+			worktreeId: 'wt_v2_bound',
+		}),
+	]);
+	// 完整 waitingFor(worker,decide,ref=子任务) 绑定。
+	writeEvents('t-v2-wait-parent', [
+		...head('t-v2-wait-parent', { delivery: 'git', stage: 'merge', worktreeId: 'wt_v2_wait' }),
+		{ ...report, at: at + 2 },
+		{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+		{
+			kind: 'waiting',
+			at: at + 4,
+			by: 'system',
+			waitingFor: { by: 'worker', action: 'decide', ref: 't-v2-wait-child', reason: 'closing:merge' },
+		},
+	]);
+	writeEvents('t-v2-wait-child', [
+		...head('t-v2-wait-child', {
+			parent: { taskId: 't-v2-wait-parent', agent: null, domain: null },
+			delivery: 'git',
+			stage: 'develop',
+			worktreeId: 'wt_v2_wait',
+		}),
+	]);
+	// 已终结父任务：即使同树还有活跃子任务也不自动收尾。
+	writeEvents('t-v2-done-parent', [
+		...head('t-v2-done-parent', { delivery: 'git', stage: 'merge', worktreeId: 'wt_v2_done' }),
+		{ ...report, at: at + 2 },
+		{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+		{ kind: 'closed', at: at + 4, by: 'system', outcome: 'done' },
+	]);
+	writeEvents('t-v2-done-child', [
+		...head('t-v2-done-child', {
+			parent: { taskId: 't-v2-done-parent', agent: null, domain: null },
+			delivery: 'git',
+			stage: 'develop',
+			worktreeId: 'wt_v2_done',
+		}),
+	]);
+	const v2Before = hashTree(v2Clean);
+	const v2Checked = runCli(preflightScript, ['--runtime', v2Clean], quiet);
+	assert.equal(v2Checked.status, 0, `v2 合法绑定 / 终态不该误报：${v2Checked.stderr || v2Checked.stdout}`);
+	assert.match(v2Checked.stdout, /v2 6/);
+	assert.match(v2Checked.stdout, /歧义 0 组/);
+	assert.deepEqual(hashTree(v2Clean), v2Before, 'v2 反例预检只读');
+
+	// 坏输入：解析失败必须非零并点名文件，源文件不变；缺少 --runtime 也拒绝。
+	const bad = join(sandbox, 'preflight-bad-input');
+	mkdirSync(join(bad, 'hub/tasks'), { recursive: true });
+	writeFileSync(join(bad, 'hub/tasks/t-bad-input-0001.jsonl'), '{坏 JSON\n', 'utf8');
+	const badBefore = hashTree(bad);
+	const badRun = runCli(preflightScript, ['--runtime', bad], quiet);
+	assert.notEqual(badRun.status, 0, '坏输入必须非零退出');
+	assert.match(`${badRun.stdout}${badRun.stderr}`, /t-bad-input-0001/);
+	assert.deepEqual(hashTree(bad), badBefore, '坏输入预检也不改源');
+	const noArg = runCli(preflightScript, [], quiet);
+	assert.notEqual(noArg.status, 0, '缺少 --runtime 必须失败');
+});
+
+await ok('G4 预检：错误快照/缺失 hub/tasks/无任务日志非零不假绿；父绑定一个子时同树多余未终态子仍阻断', () => {
+	const quiet = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+	const assertNotGreen = (result, label, pattern) => {
+		assert.notEqual(result.status, 0, `${label} 必须非零：${result.stdout}${result.stderr}`);
+		const output = `${result.stdout}${result.stderr}`;
+		assert.equal(output.includes('预检通过'), false, `${label} 不能打印预检通过：${output}`);
+		assert.match(output, pattern, `${label} 要有明确原因：${output}`);
+	};
+
+	// 显式 --runtime 指向不存在的目录。
+	assertNotGreen(
+		runCli(preflightScript, ['--runtime', join(sandbox, 'preflight-missing-root')], quiet),
+		'不存在的快照根',
+		/不存在|不可读/,
+	);
+	// 显式 --runtime 指向文件而非目录。
+	const fileRoot = join(sandbox, 'preflight-file-root');
+	writeFileSync(fileRoot, 'not-a-directory\n', 'utf8');
+	assertNotGreen(runCli(preflightScript, ['--runtime', fileRoot], quiet), '文件快照根', /不是目录/);
+	// 指错层级（<snapshot>/hub 而不是 <snapshot>）：缺 hub/tasks。
+	const wrongLayer = join(sandbox, 'preflight-wrong-layer');
+	mkdirSync(join(wrongLayer, 'hub'), { recursive: true });
+	assertNotGreen(
+		runCli(preflightScript, ['--runtime', wrongLayer], quiet),
+		'错误层级快照根',
+		/缺少任务目录|hub\/tasks/,
+	);
+	// 空任务目录 / 只有非任务文件：没有任何可识别任务日志也必须非零，且只读。
+	const empty = join(sandbox, 'preflight-empty-tasks');
+	mkdirSync(join(empty, 'hub/tasks'), { recursive: true });
+	writeFileSync(join(empty, 'hub/tasks/README.txt'), 'not a task log\n', 'utf8');
+	const emptyBefore = hashTree(empty);
+	const emptyRun = runCli(preflightScript, ['--runtime', empty], quiet);
+	assertNotGreen(emptyRun, '无任务日志的空库', /没有任何可识别的任务日志/);
+	assert.deepEqual(hashTree(empty), emptyBefore, '空库非零退出也不改源');
+
+	// 父只绑定一个子（waitingOn worker ref=boundChild），同树同父另有未终态子：多余子必须阻断。
+	const oldTree = oldTreeDd();
+	const extraRuntime = join(sandbox, 'preflight-bound-extra');
+	const info = runOldSeed(oldTree, extraRuntime, 'bound-extra');
+	const extraBefore = hashTree(extraRuntime);
+	const oldExtra = runCli(preflightScript, ['--runtime', extraRuntime], quiet);
+	assert.notEqual(oldExtra.status, 0, '旧格式绑定一个子但另有未绑定子必须非零');
+	const oldOut = `${oldExtra.stdout}${oldExtra.stderr}`;
+	for (const token of [info.parentId, info.extraChildId, info.worktreeId]) {
+		assert.ok(oldOut.includes(token), `旧格式多余子要点名 ${token}：${oldOut}`);
+	}
+	assert.match(oldOut, new RegExp(`↔ 未绑定子任务 ${info.extraChildId}`));
+	assert.equal(oldOut.includes(`↔ 未绑定子任务 ${info.boundChildId}`), false, '已绑定的那个子不该被点名');
+	assert.match(oldOut, new RegExp(`waitingOn=worker:${info.boundChildId}`));
+	assert.deepEqual(hashTree(extraRuntime), extraBefore, '旧格式多余子预检只读');
+
+	const extraV2 = join(sandbox, 'preflight-bound-extra-v2');
+	cpSync(extraRuntime, extraV2, { recursive: true });
+	const migExtra = runCli(tasksScript, ['--runtime', extraV2, '--yes'], quiet);
+	assert.equal(migExtra.status, 0, migExtra.stderr || migExtra.stdout);
+	const extraV2Before = hashTree(extraV2);
+	const v2Extra = runCli(preflightScript, ['--runtime', extraV2], quiet);
+	assert.notEqual(v2Extra.status, 0, 'v2 绑定一个子但另有未绑定子必须非零');
+	const v2Out = `${v2Extra.stdout}${v2Extra.stderr}`;
+	for (const token of [info.parentId, info.extraChildId, info.worktreeId]) {
+		assert.ok(v2Out.includes(token), `v2 多余子要点名 ${token}：${v2Out}`);
+	}
+	assert.match(v2Out, new RegExp(`↔ 未绑定子任务 ${info.extraChildId}`));
+	assert.equal(v2Out.includes(`↔ 未绑定子任务 ${info.boundChildId}`), false, 'v2 已绑定的那个子不该被点名');
+	assert.match(v2Out, new RegExp(`waitingFor=worker/decide:${info.boundChildId}`));
+	assert.deepEqual(hashTree(extraV2), extraV2Before, 'v2 多余子预检只读');
+
+	// 完整 delegation 只绑定一个子时，同树同父多余的活跃子同样不能放过。
+	const delExtra = join(sandbox, 'preflight-delegation-extra');
+	const delTasks = join(delExtra, 'hub/tasks');
+	mkdirSync(delTasks, { recursive: true });
+	const at = 1_700_000_000_000;
+	const report = { kind: 'reported', at: at + 2, by: 'worker', outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] };
+	const head = (id, extra) => [
+		{ kind: 'created', at, by: 'system', v: 2, id, goal: id, agent: 'agent-dev', parentSessionId: 'main-session', ...extra },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+	];
+	const writeEvents = (id, events) =>
+		writeFileSync(join(delTasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	writeEvents('t-v2-del-extra-parent', [
+		...head('t-v2-del-extra-parent', { delivery: 'git', stage: 'merge', worktreeId: 'wt_v2_del_extra' }),
+		{ ...report, at: at + 2 },
+		{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+		{
+			kind: 'patched',
+			at: at + 4,
+			by: 'system',
+			fields: { closingPending: { picks: {}, delegation: { step: 'merge', id: 'd-v2-extra', childTaskId: 't-v2-del-extra-bound' } } },
+		},
+	]);
+	writeEvents('t-v2-del-extra-bound', [
+		...head('t-v2-del-extra-bound', {
+			parent: { taskId: 't-v2-del-extra-parent', agent: null, domain: null },
+			delivery: 'git',
+			stage: 'develop',
+			worktreeId: 'wt_v2_del_extra',
+		}),
+	]);
+	writeEvents('t-v2-del-extra-other', [
+		...head('t-v2-del-extra-other', {
+			parent: { taskId: 't-v2-del-extra-parent', agent: null, domain: null },
+			delivery: 'git',
+			stage: 'develop',
+			worktreeId: 'wt_v2_del_extra',
+		}),
+	]);
+	const delBefore = hashTree(delExtra);
+	const delRun = runCli(preflightScript, ['--runtime', delExtra], quiet);
+	assert.notEqual(delRun.status, 0, 'delegation 绑一个子但另有未绑定子必须非零');
+	const delOut = `${delRun.stdout}${delRun.stderr}`;
+	assert.match(delOut, /↔ 未绑定子任务 t-v2-del-extra-other/);
+	assert.equal(delOut.includes('↔ 未绑定子任务 t-v2-del-extra-bound'), false, 'delegation 指定的子不该被点名');
+	assert.match(delOut, /delegation=merge:t-v2-del-extra-bound/);
+	assert.match(delOut, /worktree=wt_v2_del_extra/);
+	assert.deepEqual(hashTree(delExtra), delBefore, 'delegation 多余子预检只读');
+});
+
+await ok('G5 预检：v2 waitingFor.ref 与 delegation.childTaskId 矛盾指向 A/B 时非零点名；同指一子仍通过', () => {
+	const quiet = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+	const at = 1_700_000_000_000;
+	const report = { kind: 'reported', at: at + 2, by: 'worker', outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] };
+	const head = (id, extra) => [
+		{ kind: 'created', at, by: 'system', v: 2, id, goal: id, agent: 'agent-dev', parentSessionId: 'main-session', ...extra },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+	];
+	function seedConflict(name, { parentId, waitingRef, delegationChildId, children, worktreeId }) {
+		const runtime = join(sandbox, name);
+		const tasks = join(runtime, 'hub/tasks');
+		mkdirSync(tasks, { recursive: true });
+		const put = (id, events) =>
+			writeFileSync(join(tasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+		put(parentId, [
+			...head(parentId, { delivery: 'git', stage: 'merge', worktreeId }),
+			{ ...report, at: at + 2 },
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+			{
+				kind: 'waiting',
+				at: at + 4,
+				by: 'system',
+				waitingFor: { by: 'worker', action: 'decide', ref: waitingRef, reason: 'closing:merge' },
+			},
+			{
+				kind: 'patched',
+				at: at + 5,
+				by: 'system',
+				fields: { closingPending: { picks: {}, delegation: { step: 'merge', id: 'd-conflict', childTaskId: delegationChildId } } },
+			},
+		]);
+		for (const childId of children) {
+			put(childId, [
+				...head(childId, {
+					parent: { taskId: parentId, agent: null, domain: null },
+					delivery: 'git',
+					stage: 'develop',
+					worktreeId,
+				}),
+			]);
+		}
+		return { runtime, parentId, worktreeId };
+	}
+
+	// 矛盾：waitingFor 指 A、delegation 指 B，A/B 都未终态同树同父——不能并集放行。
+	const conflict = seedConflict('preflight-v2-bind-conflict', {
+		parentId: 't-v2-conflict-parent',
+		waitingRef: 't-v2-conflict-a',
+		delegationChildId: 't-v2-conflict-b',
+		children: ['t-v2-conflict-a', 't-v2-conflict-b'],
+		worktreeId: 'wt_v2_conflict',
+	});
+	const conflictBefore = hashTree(conflict.runtime);
+	const conflictRun = runCli(preflightScript, ['--runtime', conflict.runtime], quiet);
+	assert.notEqual(conflictRun.status, 0, `waiting/delegation 矛盾证据必须非零：${conflictRun.stdout}${conflictRun.stderr}`);
+	const conflictOut = `${conflictRun.stdout}${conflictRun.stderr}`;
+	assert.equal(conflictOut.includes('预检通过'), false, '矛盾现场不能打印预检通过');
+	for (const token of [conflict.parentId, 't-v2-conflict-a', 't-v2-conflict-b', conflict.worktreeId]) {
+		assert.ok(conflictOut.includes(token), `矛盾现场要点名 ${token}：${conflictOut}`);
+	}
+	assert.match(conflictOut, /矛盾证据|绑定冲突/, `要明确说明是绑定矛盾：${conflictOut}`);
+	assert.match(conflictOut, /绑定冲突 1 组/);
+	assert.deepEqual(hashTree(conflict.runtime), conflictBefore, '矛盾现场预检只读：源字节不变');
+
+	// 同指 A：waitingFor 与 delegation 都指 A，A 是唯一同树子任务——合法，保持通过。
+	const same = seedConflict('preflight-v2-bind-same', {
+		parentId: 't-v2-same-parent',
+		waitingRef: 't-v2-same-a',
+		delegationChildId: 't-v2-same-a',
+		children: ['t-v2-same-a'],
+		worktreeId: 'wt_v2_same',
+	});
+	const sameBefore = hashTree(same.runtime);
+	const sameRun = runCli(preflightScript, ['--runtime', same.runtime], quiet);
+	assert.equal(sameRun.status, 0, `两路同指 A 应保持通过：${sameRun.stderr || sameRun.stdout}`);
+	const sameOut = `${sameRun.stdout}${sameRun.stderr}`;
+	assert.match(sameOut, /绑定冲突 0 组/);
+	assert.match(sameOut, /同树收尾歧义 0 组/);
+	assert.match(sameOut, /预检通过/);
+	assert.deepEqual(hashTree(same.runtime), sameBefore, '同指一子正例预检只读：源字节不变');
 });
 
 rmSync(sandbox, { recursive: true, force: true });

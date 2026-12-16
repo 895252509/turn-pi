@@ -195,8 +195,12 @@
 - `journal.jsonl` → `experience.jsonl`：逐行映射 `{v:1,taskId,agent,at:ts,outcome,index,text:<did+how+pitfalls 摘要>}`；原样保留无法识别的行到 `experience.unmigrated.jsonl`。
 - 记忆版本 `memory/history/` 与 `.bak`、`index.jsonl` 永久删除并备份；三条旧决策 clear（§E）。
 - 迁移脚本命名：`scripts/migrate-hub-minimal-tasks.mjs`（复用 `migrate-hub-tasks.mjs` 的 dry-run/备份/幂等约定与 `scripts/lib/task-migrate-core.mjs`）、`migrate-hub-minimal-plans.mjs`、`migrate-hub-minimal-memory.mjs`、`migrate-hub-minimal-cards.mjs`、`migrate-hub-minimal-decisions.mjs`；统一 `--dry-run`（默认）/`--yes`/`--runtime`/`--backup`，写前备份、可重跑、失败停。
-- 当前实现归属偏差：`server/hub/decision-clear.ts` 仍是独立零依赖纯函数模块（`decisionClearCause` / `decisionClearSummary` / `decisionClearReason`），由 `server/hub/decisions-flow.ts` import，并未并入 `decisions.ts`；`package.json` 只登记总检查 `npm run check:hub-minimal-migrations`，五个迁移脚本没有各自的 npm 入口（按下面 node 命令逐个执行）。
+- 离线升级预检：`scripts/preflight-hub-minimal-upgrade.mjs --runtime <停写快照>`（只读、不加载 task-store/收尾/派工，不写盘）。显式 `--runtime` 必须是指向停写快照根目录的已存在目录且含 `hub/tasks`、至少有一份可识别的 `t-*.jsonl`；根路径不存在/非目录、层级指错、缺 `hub/tasks` 或没有可识别任务日志一律非零并说明原因，绝不打印“预检通过”造成假绿。它同时认旧格式与 `created.v=2` 任务日志；父任务已进入收尾（旧 `closing` / 新 `closing=true`）时，只把父日志明确指名的那个子任务算已绑定（旧 `waitingOn(kind=worker,ref=子)` / 新 `waitingFor(by=worker,action=decide,ref=子)` / 完整 `closingPending.delegation.childTaskId=子`），同一棵 worktree 上同父其余未终态子任务（活跃 / 待验收）仍属未绑定，连同无等待无可靠委托的现场一起非零退出并点名父任务、子任务与 worktree，阻断在迁移和启动自动接管之前——不许认领、重派、自动合并或删树。waiting 与完整 delegation 同时存在却指向不同子任务（矛盾证据）同样非零阻断并点名父任务、两端子任务与 worktree，不得用并集放过；合法单一明确绑定等待、完整 delegation 两者同指一子或仅一路指名、已终结任务、普通无关任务不报。
+- 切换步骤：**停写快照先检查再迁移**（预检 exit 0 才允许继续 dry-run/`--yes`；非零即停，不迁移也不切代码）；**在途不明确则保树核对**（预检点名的父子/树保留现场，人工核对后再处理，禁止自动推进）；**已绑定但尚无会话的子任务**（例如委托关联已落盘、子任务仍 `queued` 无 session）由直接派发会话用 `hub_send` **仅续原任务 ID**，不新派同树子任务、不换树；这类完整绑定不在预检阻断范围内。
+- 当前实现归属偏差：`server/hub/decision-clear.ts` 仍是独立零依赖纯函数模块（`decisionClearCause` / `decisionClearSummary` / `decisionClearReason`），由 `server/hub/decisions-flow.ts` import，并未并入 `decisions.ts`；`package.json` 只登记总检查 `npm run check:hub-minimal-migrations`，五个迁移脚本与升级预检没有各自的 npm 入口（按下面 node 命令逐个执行）。
 - 验收命令（对**未迁移 runtime 的隔离副本**执行；`node scripts/migrate-hub-minimal-*.mjs` 这种通配符会把多份脚本当参数塞给同一个 node，不能一次跑五份）：
+  0. 先对待迁移快照跑只读预检（非零必须阻断，不得进入迁移/切新代码；源文件字节不变）：
+     `node scripts/preflight-hub-minimal-upgrade.mjs --runtime <停写快照>`
   1. 五份迁移逐个 dry-run（每份报告 0 error；默认 dry-run 不写盘、不建备份）：
      `node scripts/migrate-hub-minimal-tasks.mjs --runtime <未迁移快照> --dry-run`
      `node scripts/migrate-hub-minimal-plans.mjs --runtime <未迁移快照> --dry-run`
@@ -224,7 +228,7 @@
 
 ## I. 风险与回滚
 
-- 停机点：P1–P6 的开发在分支上完成；上线为一次性大版本，先停服务、全量备份 `runtime/`（`runtime/hub/{tasks,plans,inbox,decisions}`、`runtime/agents/*/memory`、`runtime/hub/jobs`）、打回滚 tag（如 `pre-hub-minimal`），再跑迁移脚本 `--dry-run` → `--yes`，最后切新代码。
+- 停机点：P1–P6 的开发在分支上完成；上线为一次性大版本，先停服务形成停写快照、全量备份 `runtime/`（`runtime/hub/{tasks,plans,inbox,decisions}`、`runtime/agents/*/memory`、`runtime/hub/jobs`）、打回滚 tag（如 `pre-hub-minimal`），**先跑 `scripts/preflight-hub-minimal-upgrade.mjs --runtime <停写快照>`**（非零即阻断：保留 worktree 人工核对在途父子任务，不迁移不切新代码），通过后再跑迁移脚本 `--dry-run` → `--yes`，最后切新代码。
 - 最坏情况：迁移脚本中途失败 → 停写、按 `runtime/.migration-backup-<ts>/` 还原目录与旧二进制/tag 回滚；旧 `.jsonl` 原文件只保留备份不覆盖。
 - 历史数据风险：① 旧 12 状态里 `paused/blocked/exhausted/closing/interrupted` 全部有确定映射（§G.1），迁移后 `hub_status`/计划/归档保护口径统一按 7 状态；② 旧 `judgments.jsonl` 的 `rejected` 无法 1:1 表达为字段，按 §G.2 写 `note` 并保留备份；③ `.bak`/版本树/journal 已迁 `experience.jsonl`，`memory/history` 删除前备份；④ web 端历史数据/接口缓存需在 P5 同步替换，旧 `/api/hub/tree`、`/memory/history` 返回 404 前先在 UI 隐藏入口；⑤ `runtime/agents/.trash` 与 `incoming/` 迁移后清理，避免新代码再次读写。
 - 回滚后新版本已产生的数据（7 状态事件、experience.jsonl）不保证旧版本可读：一次性大版本不回滚数据格式，只回滚代码时必须同时恢复备份。
@@ -239,6 +243,6 @@
 | P4 卡片/记忆 | 删 CARD fork 生命周期与 `fork-merge`/`memory-history`/`memory-integration`；`experience.jsonl` + 水位线 + 压缩 job + internal 任务；`hub_report.lessons[]` 单写者 | `npm run check:agent-card`、`npm run check:agent-card-templates`、`npm run check:agent-spec`、`npm run check:hub-memory-compaction`（新增）、`npm run check:tools` |
 | P5 Web | `HubView` 7 状态/`waitingFor`/11 工具/决策 live pending；删 `MemoryHistoryTree` 与版本入口；`hub-status/hub-debt/hub-tone` 改口径；`build:web` | `npm run check:web`、`npm run check:web-hub-ui`、`npm run check:web-hub-debt`、`npm run check:session-archive-guard` |
 | P6 提示词/文档 | `prompts.ts`/`PLAN_GUIDELINES`/`REPORT_GUIDELINES`/`SAY/BUDGET/MEMORY/ROSTER` 清理；`docs/known-issues.md`、`docs/roadmap.md`、`docs/README.md`、本 spec 状态更新；删除旧 `plan_hub-*.md` 并归档 | `npm run check:markdown`、`npm run check:docs-index`、`npm run check:reference`、`npm run check:agent-card-templates` |
-| P7 全量验证 | 迁移脚本 dry-run/重跑/回放；门禁 REGISTRY 与 `package.json` 清理；全量门禁与端到端回归 | `node scripts/gate.mjs --all`、`npm run typecheck`、按 §G.3 逐条执行五份 `node scripts/migrate-hub-minimal-<kind>.mjs --runtime <未迁移快照> --dry-run`（kind = tasks / plans / memory / cards / decisions，逐条执行）（0 error）与 `--yes` 重跑 0 变更、`node scripts/hub-task-fold-replay.mjs --runtime <未迁移快照> --old-tree <旧模型 checkout> --work <独立空沙箱>`、`node scripts/hub-plan-fold-replay.mjs --runtime <未迁移快照> --old-tree <旧模型 checkout> --work <独立空沙箱>`、`npm run check:hub-minimal-migrations`、`npm run check:docs-index` |
+| P7 全量验证 | 停写快照升级预检、迁移脚本 dry-run/重跑/回放；门禁 REGISTRY 与 `package.json` 清理；全量门禁与端到端回归 | `node scripts/gate.mjs --all`、`npm run typecheck`、按 §G.3 逐条执行 `node scripts/preflight-hub-minimal-upgrade.mjs --runtime <停写快照>`（0 歧义 / 0 错误）与五份 `node scripts/migrate-hub-minimal-<kind>.mjs --runtime <未迁移快照> --dry-run`（kind = tasks / plans / memory / cards / decisions，逐条执行）（0 error）与 `--yes` 重跑 0 变更、`node scripts/hub-task-fold-replay.mjs --runtime <未迁移快照> --old-tree <旧模型 checkout> --work <独立空沙箱>`、`node scripts/hub-plan-fold-replay.mjs --runtime <未迁移快照> --old-tree <旧模型 checkout> --work <独立空沙箱>`、`npm run check:hub-minimal-migrations`、`npm run check:docs-index` |
 
 
