@@ -188,6 +188,8 @@ function resultOf(raw: unknown): TaskResult | undefined {
 		if (Number.isFinite(Number(cost.ms))) entry.ms = Number(cost.ms);
 		if (Object.keys(entry).length) result.cost = entry;
 	}
+	const lessons = strings(got.lessons, 2000).slice(0, 8);
+	if (lessons.length) result.lessons = lessons;
 	if (typeof got.warning === 'string' && got.warning.trim()) result.warning = clip(got.warning, 2000);
 	if (got.late === true) result.late = true;
 	return result;
@@ -271,6 +273,7 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 					agent: typeof parent.agent === 'string' ? parent.agent : null,
 					domain: typeof parent.domain === 'string' ? parent.domain : null,
 				},
+				...(got.internal === true ? { internal: true } : {}),
 				...(Number.isInteger(got.depth) ? { depth: Number(got.depth) } : {}),
 				...(got.delivery === 'git' || got.delivery === 'shared' ? { delivery: got.delivery } : {}),
 				...(got.stage === 'develop' || got.stage === 'merge' || got.stage === 'cleanup' ? { stage: got.stage } : {}),
@@ -307,6 +310,7 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 				pitfalls: result.pitfalls,
 				tools: result.tools,
 				evidence: result.evidence,
+				...(result.lessons?.length ? { lessons: result.lessons } : {}),
 				...(result.cost ? { cost: result.cost } : {}),
 				...(result.warning ? { warning: result.warning } : {}),
 				...(result.late ? { late: true } : {}),

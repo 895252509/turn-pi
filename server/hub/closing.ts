@@ -22,8 +22,6 @@ import { isAbsolute, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
-import { appendMemoryEntry, UNREPORTED_DID } from './memory.ts';
-import { reconcileForkCards, recordUnreportedAndMove } from './fork-merge.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, awaitsAcceptance, getTask, inClosing, patchTask, transition } from './task-store.ts';
@@ -78,30 +76,13 @@ export interface ClosingOptions {
 	delegate?: (input: { task: Task; step: string; goal: string; agent?: string }) => Promise<{ taskId: string }>;
 }
 
-/** 交卷那一版进岗位记忆；打回过的稿子不会走到这里。 */
+/**
+ * 经验账本是服务端单写者：只在 accept→done / failed 终态由 `transition` 从 `result.lessons` 落账
+ * （§D.2）；打回 / cancelled / 收尾中都不写。这里保留步骤名以维持收尾步骤表顺序。
+ */
 export const memoryStep: ClosingStep = {
 	name: 'memory',
-	async run({ task }) {
-		// 没交卷也要留条目（D10）：这一单卡在哪、耗在哪，比「交没交卷」更值得记。
-		// 以前这里 `if (!task.result) return` 早退：后果不是「少一条噪音」，而是卡 journal 里
-		// **压根没有这一单** —— 卡级搬家搬的就是 journal，没写就永远搬不到。
-		// 这一步只写卡自己的记忆；把记忆搬去父卡是调用点在 `transition` 之后做的事（见文件尾）。
-		const result = task.result;
-		await appendMemoryEntry({
-			v: 1,
-			ts: Date.now(),
-			taskId: task.id,
-			agent: task.agent,
-			workspaceId: task.workspaceId,
-			// `TaskOutcome` 里没有「没交卷」这一档：`partial` 是既有的「不完整交接」标签。
-			outcome: result?.outcome ?? 'partial',
-			did: result?.did?.trim() || UNREPORTED_DID,
-			how: result?.how ?? '',
-			pitfalls: result?.pitfalls ?? [],
-			tools: result?.tools ?? [],
-			evidence: result?.evidence ?? [],
-			...(result?.cost ? { cost: result.cost } : {}),
-		}).catch(() => undefined);
+	async run() {
 		return { kind: 'done' };
 	},
 };
@@ -620,8 +601,6 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			}
 			const failed = await transition(task.id, 'failed', { error: clip(outcome.error, 500) });
 			emitTask(failed, 'failed');
-			// 这一步失败 = 这一单没交卷就结束了：卡 journal 先留一条，再搬去父卡（D10）。
-			await recordUnreportedAndMove(failed, `（收尾没走完就失败了：步骤 ${step.name} —— ${clip(outcome.error, 200)}）`);
 			return failed;
 		}
 
@@ -669,7 +648,6 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		if (!(options.delegate ?? delegateProvider)) {
 			const failed = await transition(task.id, 'failed', { error: '收尾需要执行者，但没有可用的委托入口' });
 			emitTask(failed, 'failed');
-			await recordUnreportedAndMove(failed, '（收尾需要执行者，但没有可用的委托入口：这一单停在收尾这一步）');
 			return failed;
 		}
 		const delegate = options.delegate ?? delegateProvider;
@@ -684,8 +662,5 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 
 	const done = await transition(task.id, 'done', {}, undefined, history);
 	emitTask(done, 'done');
-	// 任务已经是终态了，才对这张卡做对账：先搬记忆，再（没有活任务时）finalize。
-	// 搬家可重放、不 gate；删除的前置条件是「记忆已搬完」，所以只能晚于搬家（D6）。
-	await reconcileForkCards(task.agent);
 	return done;
 }

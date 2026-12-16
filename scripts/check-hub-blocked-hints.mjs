@@ -36,8 +36,8 @@ const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const { createHubTools } = await import(join(root, 'server/hub-tools.ts'));
 
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 4, tools: ['read', 'bash', 'edit'] },
-	'agent-read': { id: 'agent-read', kind: 'domain', domain: 'docs', maxActive: 4, tools: ['read'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] },
+	'agent-read': { id: 'agent-read', kind: 'domain', domain: 'docs', tools: ['read'] },
 };
 const chats = [];
 hubContracts.initHub({

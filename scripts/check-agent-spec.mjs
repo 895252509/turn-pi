@@ -72,7 +72,6 @@ function card(overrides = {}) {
 		forkOffset: 0,
 		expiresAt: null,
 		external: false,
-		maxActive: 1,
 		status: 'active',
 		prompt: '  你负责薪酬分摊域。  ',
 		path: '/tmp/CARD.md',

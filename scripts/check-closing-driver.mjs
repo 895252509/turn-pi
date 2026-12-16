@@ -55,9 +55,9 @@ async function ok(name, fn) {
 hubContracts.initHub({
 	registry: { start: async () => undefined, open: async () => undefined, find: () => undefined },
 	wire() {},
-	readCard: async () => ({ id: 'agent-closing', kind: 'domain', maxActive: 1, tools: ['read'] }),
+	readCard: async () => ({ id: 'agent-closing', kind: 'domain', tools: ['read'] }),
 	listCards: async () => [],
-	forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+	forkCard: async () => ({ id: 'agent-x', kind: 'domain', tools: [] }),
 	countAgents: async () => 1,
 	workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false }),
 	isWriteTool: () => false,

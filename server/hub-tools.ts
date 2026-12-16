@@ -50,7 +50,7 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
 	'hub_spawn 的 planId + stepId 是可选的显式归属：缺任意一个会自动建 ownerTaskId=caller.taskId（main 为 null）的最简计划（step id=work）并绑定；显式给了就校验计划存在 / 未关闭 / delivery 一致 / 步骤存在未终结且当前会话有权（main 全部；worker 只能自己拥有的计划或自己正在执行的步骤）。',
 	'hub_spawn 不再有「单卡恒 1」闸门：同一张卡可以并行多个班次；只有工作区写锁忙时自动排队（共享写任务 FIFO），不报错。并发额度由全局 maxLive 管。',
-	'hub_spawn 的 fork.from 可以是任意已有卡：非 base 的 fork 出**临时卡**（ephemeral，fork 深度限 1，最后一个任务收尾——done 或 cancelled 都算——自动把记忆 append 回父卡并 retired）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true，退役卡（retired）不能派活，去它的父卡。',
+	'hub_spawn 的 fork.from 可以是任意已有卡：一次性复制父卡配置并快照父卡 MEMORY.md，生成普通新卡（无临时卡合并/退役生命周期）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true 看现有岗位。',
 ];
 
 const ASK_GUIDELINES = [
@@ -97,7 +97,7 @@ const hubSpawnMeta = {
 	name: 'hub_spawn',
 	label: 'Delegate a task to a worker agent',
 	description:
-		'Spawn a worker agent session for one task. fork creates a temporary card (from base or any existing card): it merges its memory back to the parent card and retires when its last task settles. Returns a taskId and sessionId immediately; the worker runs in the background.',
+		'Spawn a worker agent session for one task. fork creates a normal card (from base or any existing card) by copying the parent config once and snapshotting the parent MEMORY.md. Returns a taskId and sessionId immediately; the worker runs in the background.',
 	promptSnippet: 'spawn a worker agent session for one task',
 	promptGuidelines: SPAWN_GUIDELINES,
 	parameters: Type.Object({
@@ -109,14 +109,14 @@ const hubSpawnMeta = {
 				from: Type.Optional(
 					Type.String({
 						description:
-							"Any existing card id to fork from (default 'base'). Non-base forks create a temporary card: ephemeral, fork depth 1, memory merged back to the parent and retired after its last task settles.",
+							"Any existing card id to fork from (default 'base'). Fork copies the parent config once and snapshots its MEMORY.md into a normal new card.",
 					}),
 				),
 				name: Type.String({ description: 'Slug for the new agent id (agent-<name>).' }),
 				domain: Type.String({ description: 'Short domain label, e.g. ci, docs, frontend.' }),
 				description: Type.String({
 					description:
-						'Required. Why this fork exists and the one thing it does; it becomes the roster line and is carried into the parent card memory when it retires.',
+						'Required. Why this fork exists and the one thing it does; it becomes the roster line for the new card.',
 				}),
 				prompt: Type.String({ description: 'Role instructions appended to the new agent system prompt.' }),
 			}),
@@ -400,15 +400,14 @@ const STATUS_GUIDELINES = [
 	'hub_status 不用轮询：结果到了会进你的收件箱，下一次你运行时自动带上。',
 	'hub_status roster:true 派活前先看：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多（可用 query 过滤 id / domain / description）。',
 	'hub_status roster:true 里的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
-	'hub_status roster:true 里标 `临时（fork of <父卡>）` 的是一次性卡：最后一个任务收尾时记忆自动合并回父卡并 retired，不要拿它当长期岗位。',
-	'hub_status roster:true 里标 `retired · 已合并 → <父卡>` 的卡不能派活（会报 E_AGENT_RETIRED）：它的经验已经在父卡，去父卡派活。',
+	'hub_status roster:true 里不可派活的卡（status=inactive）要先把卡改回 active，或者换一张卡。',
 ];
 
 const hubStatusMeta = {
 	name: 'hub_status',
 	label: 'List task status or the agent roster',
 	description:
-		'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors; roster:true lists agent cards with domain, description, active task count, fork/retired markers and the last thing they learned (query filters id / domain / description).',
+		'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors; roster:true lists agent cards with domain, description, active task count and the last thing they learned (query filters id / domain / description).',
 	promptSnippet: 'list task status or the agent roster',
 	promptGuidelines: STATUS_GUIDELINES,
 	parameters: Type.Object({
@@ -423,18 +422,18 @@ const hubStatusMeta = {
 
 const REPORT_GUIDELINES = [
 	'hub_report 收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
-	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
-	'hub_report 是交卷，不是完成：状态落在 reported 等主脑验收；被 reject 会带着反馈回到 running。',
+	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合；lessons 写可复用经验的候选条目。',
+	'hub_report 是交卷，不是完成：状态落在 reported 等主脑验收；被 reject 会带着反馈回到 running。lessons 只在验收通过（任务 done）或 failed 终态由服务端写进 experience.jsonl；reject / cancelled 不写。',
 	'hub_report 里不确定的事实不要写成结论；证据给文件路径、命令或链接，验收的人会核对。',
 	'hub_report 的证据支持 kind=file + line + contains：声明「第 12 行应该有 X」后，收尾时会真的打开文件核；行号错了/条款变了会被拦下来，比事后人工逐条读便宜。',
 ];
 
 const hubReportMeta = {
 	name: 'hub_report',
-	label: 'Report the task result and write agent memory',
+	label: 'Report the task result and propose lessons',
 	description:
-		'Close the task this session was given: outcome, what you delivered, how you did it, pitfalls, tools. Writes one memory line for this agent and queues the result for the orchestrator.',
-	promptSnippet: 'report the task result and write it to agent memory',
+		'Close the task this session was given: outcome, what you delivered, how you did it, pitfalls, tools, lessons. Lessons are queued for the server-side experience ledger and written only when the task is accepted (done) or ends failed. Queues the result for the orchestrator.',
+	promptSnippet: 'report the task result and propose reusable lessons',
 	promptGuidelines: REPORT_GUIDELINES,
 	parameters: Type.Object({
 		outcome: Type.Union(
@@ -445,6 +444,9 @@ const hubReportMeta = {
 		how: Type.String({ description: 'The reusable approach: what worked, in what order.' }),
 		pitfalls: Type.Optional(Type.Array(Type.String(), { description: 'What went wrong or would trip the next run.' })),
 		tools: Type.Optional(Type.Array(Type.String(), { description: 'Tool names actually used (the combo worth reusing).' })),
+		lessons: Type.Optional(
+			Type.Array(Type.String(), { description: 'Reusable lessons for this agent. Saved to experience.jsonl only on accept (done) or failed terminal.' }),
+		),
 		evidence: Type.Optional(
 			Type.Array(
 				Type.Object({
@@ -967,13 +969,14 @@ export function createHubTools(host: HubToolHost) {
 					pitfalls: params?.pitfalls,
 					tools: params?.tools,
 					evidence: params?.evidence,
+					lessons: params?.lessons,
 				},
 				{ sessionId: host.sessionId, taskId: task.id, kind: hostKind(host), agent: host.agentId ?? null },
 			);
 			return text(
 				result.status === 'reported'
-					? `已交卷：${result.taskId}（reported）。主脑验收通过后才写记忆；被 reject 会收到反馈。`
-					: `已收尾：${result.taskId}（${result.status}）。记忆已写入本岗位。`,
+					? `已交卷：${result.taskId}（reported）。经验只在验收通过或 failed 终态由服务端落账；被 reject 会收到反馈。`
+					: `已收尾：${result.taskId}（${result.status}）。终态经验已落账本岗位。`,
 			);
 		},
 	};
@@ -993,7 +996,7 @@ export function createHubTools(host: HubToolHost) {
 			// 机检有出入但不拦收尾时，这里必须把它说出来：不然主脑只看到「已验收」，
 			// 把一条错证据当成核过的（以前失败直接进 blocked，现在改成警告）。
 			const warning = task.result?.warning ? `\n警告：${task.result.warning}` : '';
-			return text(`已验收：${task.id}（${task.status}）。记忆已写入本岗位。${warning}`);
+			return text(`已验收：${task.id}（${task.status}）。经验账本已落账本岗位。${warning}`);
 		},
 	};
 

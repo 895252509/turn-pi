@@ -28,7 +28,7 @@ const scriptsDir = join(root, 'scripts');
  */
 export const REGISTRY = {
 	'check-agent-card': {},
-	'check-agent-card-templates': { note: '记忆目录与点目录（含回收站 .trash）不算模板；缺 CARD.md 的坏模板仍红（反向用例）' },
+	'check-agent-card-templates': { note: '记忆目录与点目录不算模板；缺 CARD.md 的坏模板仍红（反向用例）' },
 	'check-agent-spec': {},
 	'check-architecture': {},
 	'check-assembly': { note: '装配只注册工具、不调模型；没有跳过这条路（模型名写错 → failed）' },
@@ -55,9 +55,6 @@ export const REGISTRY = {
 	'check-hub-blocked-hints': { note: 'blocked 计划能否派活（A）+ 读侧出路提示是否真可用（C）' },
 	'check-hub-can': { note: 'can(principal, action, resource) 权限矩阵：main 全部 / worker 自己派生任务·当前任务·拥有计划 / system 仅 internal' },
 	'check-hub-cancel-cascade': {},
-	'check-hub-card-lifecycle': {
-		note: '临时卡收尾之后去哪（⑮⑯⑰⑲⑳㉑㉒）：siblings 不删 / trashCard 抛错下次对账补上 / 零差异进回收站 / 有差异保留 + pendingConfigMerge / 孤儿只报告不删 / blocked 那条也搬 / frontmatter ⊆ mergeDiff ∪ 生命周期 / MEMORY.md 先送 incoming/',
-	},
 	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
 	'check-hub-delivery-async': {
 		note: '投递不许 await（await = 等对方跑完整轮，主脑 tool call 会被挂几分钟）：server/** 无 await chat.deliver(，server/hub/** 无 await chat.prompt(；带正反两条自检防假绿灯',
@@ -67,22 +64,16 @@ export const REGISTRY = {
 		note: '决策生命周期/自动清理：只有请求方任务仍在 waiting 等答案才算 pending；终态/丢失/会话不在/不再等答案由 sweep + 启动自动 clear；活着的 pending 不可清除',
 	},
 	'check-hub-evidence': {},
-	'check-hub-fork-merge': {
-		note: '临时卡生命周期（①–⑭⑱）：fork.from 任意已有卡 / description 必填 / 深度限 1 / 卡级搬家到父卡（done+cancelled+partial，重放是 no-op 且搬家不碰卡字段）/ 没交卷也留条目 / retired 拦截 / roster 标注 / 存活临时卡上限 5。收尾之后去哪见 check-hub-card-lifecycle',
-	},
 	'check-hub-evidence-roots': {},
-	'check-hub-gate-messages': { note: '闸门类错误要给下一步（步骤终态 / 计划已关闭 / 未知岗位 / maxActive=0），动作名必须是真实工具' },
+	'check-hub-gate-messages': { note: '闸门类错误要给下一步（步骤终态 / 计划已关闭 / 未知岗位 / status=inactive），动作名必须是真实工具' },
 	'check-hub-inbox': {},
 	'check-hub-list-totals': { note: '列表被截断要带总数与截断标记（#9）：计数是全体、分页仍是最近 N 条' },
 	'check-hub-metrics': {},
 	'check-hub-memory-merge': {
-		note: '卡记忆的 fork 复制 + 来源指纹（设计稿 §3.1 的 ①⑩）：子卡 MEMORY.md 与父卡逐字节相同（含无末行换行/CRLF）、memoryDocFrom/memoryDocHash 落盘且 hash == sha256(子卡内容)、父卡没有或只有空白 → 子卡不建空文件、字段写盘读回无损（null 读回 null）。差分过滤（§3.2）已落，整合会话见 check-hub-memory-integration',
+		note: 'fork 一次性复制父卡配置 + 快照父卡 MEMORY.md（逐字节、无 MEMORY 不建空文件、不复制经验账本 experience.jsonl、不写临时生命周期/指纹字段）；卡字段与序列化不再含 maxActive/ephemeral/forkOf/retired/mergedInto/pendingConfigMerge/memoryDoc*',
 	},
-	'check-hub-memory-integration': {
-		note: '记忆整合（S3c 简化版，设计稿 §5/§5.4/§6/§7）：单卡恒 1 → 「父卡此刻无活任务」是**唯一**并发判据（认领 / 并发锁 / 兜底标记已删）；门槛（≥3 份或最老 >24h，注入时钟）；一次 job 只起一张卡（FIFO 挑最老的）；job 默认 paused（注册后快照 enabled=false）；成功进 done/ 且版本树 reason=integration（reason 只认派活会话）；中断后原文仍在；防递归；drainIncomingDone >7 天才删；③b 同卡排着队的整合任务也算忙（occupiesSlot 不认 queued）。绝不真起会话',
-	},
-	'check-hub-memory-history': {
-		note: 'MEMORY.md 版本树（append-only）：写一次就留档（hash == sha256(内容) == sha256(MEMORY.md)）/ 连写三版旧版字节不变 / 回滚逐字节相同且只追加 / 回滚不改旧版 / 失败写不记账 / fork-copy 与 clear 留痕 / 并发写不互覆盖 / 老卡没有 history/ 也读得出来 / 保留策略只删内容文件不删 index 行（注入递增 at，同毫秒会退回 id 字典序）/ 三个 API 真的接在路由上 / ⑫ 先内容后 index 的顺序保护 / ⑬ fork 也先记账再落正文',
+	'check-hub-memory-compaction': {
+		note: 'P4b 记忆账本/压缩 job：MEMORY.md 全文注入 + experience.jsonl 只追加（不加 principal）+ state.json 水位线；未压缩 ≥20 或最老 >24h 且距上次 >6h；internal 班次（system 身份/默认不列/不占 maxLive/report 后自动 accept/不写 lessons）；只允许改 memory/MEMORY.md（其它文件 hash 校验），成功推进水位线、失败还原旧文件不推进；默认开启',
 	},
 	'check-hub-pause': {},
 	'check-hub-plan': {},
@@ -126,9 +117,6 @@ export const REGISTRY = {
 	},
 	'check-web-hub-ui': {
 		note: '中枢前端：状态标签（含 paused / 未知兜底）/ waitingOn 文案 / 收件箱徽标=列表行 / 决策批不伪造已答 / api 解析失败必须抛',
-	},
-	'check-web-memory-history': {
-		note: '「自演进」时间树的前端纯函数：未知 / 缺失 reason → known:false 且不回落「手动」/ 首版写「首版」不编 0 → N / diff 按 parent 找而不拿相邻行冒充 / available:false 不渲染回滚入口（TSX 源码级）/ 前端 reason 白名单 = 服务端 REASONS。注：`hub` suite 是按 `check-hub` 前缀算的，它不在这个名单里（与 check-web-hub-ui 同一档），`--all` 会跑到',
 	},
 	'check-workspace-tools': {},
 	'check-worktree-deps': {},

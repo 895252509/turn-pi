@@ -55,7 +55,7 @@ async function rejectionCode(fn, code) {
 }
 
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] },
 };
 hubContracts.initHub({
 	registry: {

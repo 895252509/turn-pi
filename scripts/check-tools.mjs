@@ -271,10 +271,10 @@ const unknownCaps = applyToolFacts(resolveToolSelection({ tools: ['ext_tool'], r
 ok('标签未知的发现段工具在只读工作区不装（只读承诺不能靠猜）', !unknownCaps.tools.includes('ext_tool') && unknownCaps.omitted.some((item) => item.name === 'ext_tool' && item.reason === 'readonly'), JSON.stringify(unknownCaps));
 
 // ── 6. 环境卡（合成 / 保留 id / 不可 fork 合并） ───────────────────────────
-const { ENV_AGENT_ID, environmentCard, forkAgent, listAgents, mergeDiff } = await import(join(root, 'server/agents.ts'));
+const { ENV_AGENT_ID, environmentCard, forkAgent, listAgents } = await import(join(root, 'server/agents.ts'));
 const env = await environmentCard();
 ok('环境卡 id/kind 固定', env.id === ENV_AGENT_ID && env.kind === 'environment', `${env.id}/${env.kind}`);
-ok('环境卡没有父模板、不可激活', env.parent === null && env.maxActive === 0);
+ok('环境卡没有父模板、默认启用（启停只看 status）', env.parent === null && env.status === 'active');
 ok('环境卡 model / thinking 为空 = 继承环境', env.model === '' && env.thinking === '', `${env.model}/${env.thinking}`);
 const envTools = new Set(env.tools);
 ok('环境卡工具 = PI_TOOLS + 默认自定义 + 固定出口', [...TOOLS, ...DEFAULT_CUSTOM_TOOLS, ...PINNED_TOOL_NAMES].every((name) => envTools.has(name)), env.tools.join(','));
@@ -283,9 +283,10 @@ ok('Agent 列表里环境卡排最前', listed[0]?.id === ENV_AGENT_ID, listed.m
 let forkRejected = false;
 try { await forkAgent(ENV_AGENT_ID); } catch { forkRejected = true; }
 ok('环境卡不可 fork', forkRejected);
-let mergeRejected = false;
-try { await mergeDiff(ENV_AGENT_ID); } catch { mergeRejected = true; }
-ok('环境卡不可合并', mergeRejected);
+const agentCards = await import(join(root, 'server/agent/cards.ts'));
+ok('临时卡生命周期入口已删（patchCardMeta / mergeDiff / mergeApply / trashCard / deliverIncomingMemory）',
+	['patchCardMeta', 'mergeDiff', 'mergeApply', 'trashCard', 'deliverIncomingMemory', 'memoryDocState'].every((name) => agentCards[name] === undefined),
+	['patchCardMeta', 'mergeDiff', 'mergeApply', 'trashCard', 'deliverIncomingMemory', 'memoryDocState'].filter((name) => agentCards[name] !== undefined).join(','));
 
 if (failures.length) {
 	console.error(`\n${failures.length} 个问题：`);

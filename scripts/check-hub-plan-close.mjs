@@ -36,7 +36,7 @@ const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const { createHubTools } = await import(join(root, 'server/hub-tools.ts'));
 
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash', 'edit'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', tools: ['read', 'bash', 'edit'] },
 };
 hubContracts.initHub({
 	registry: {

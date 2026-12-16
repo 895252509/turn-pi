@@ -14,7 +14,6 @@ forkedAt: null
 forkOffset: 0
 expiresAt: null
 external: false
-maxActive: 1
 status: active
 ---
 

@@ -28,7 +28,7 @@ export function createInjectionHooks(state: InjectionState) {
 		},
 
 		/**
-		 * 岗位记忆：一个会话只注入一次（会话开始时的快照）；中途 hub_memory 写的内容
+		 * 岗位记忆：一个会话只注入一次（会话开始时的快照）；运行期只读，服务端只在终态落账。
 		 * 靠工具结果本身进上下文，不再重复注入。重开后如果内容变了，会再注入一版。
 		 */
 		async memory() {

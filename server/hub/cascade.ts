@@ -12,8 +12,6 @@ import { listPlans, rawClosePlanCancelled } from './plan-store.ts';
 import type { PlanClosedBy } from './plan-store.ts';
 import { listTasks, transition } from './task-store.ts';
 import type { Task } from './task-store.ts';
-import { recordUnreportedAndMove } from './fork-merge.ts';
-import { CANCELLED_DID } from './memory.ts';
 import { isTerminal } from './task-store.ts';
 
 function warn(message: string): void {
@@ -121,7 +119,6 @@ export async function cascadeTasksAndPlans(
 							reason: reasonText,
 						},
 					);
-					await recordUnreportedAndMove(cancelled, CANCELLED_DID).catch(() => undefined);
 					result.tasks += 1;
 				} catch (error) {
 					warn(`级联取消 ${task.id} 失败（${task.status}）：${errorText(error)}`);

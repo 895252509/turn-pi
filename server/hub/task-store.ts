@@ -20,6 +20,8 @@ import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { TASKS_DIR } from '../paths.ts';
 import { recordMetric } from './metrics.ts';
+import { appendTaskExperience } from './memory.ts';
+import { abortMemoryCompaction } from './memory-compaction.ts';
 import { unknownUsage, usageSnapshotFromStats } from './usage.ts';
 import type { UsageSnapshot } from './usage.ts';
 import { deps } from './contracts.ts';
@@ -436,6 +438,7 @@ function stateEventFor(
 				pitfalls: result?.pitfalls ?? [],
 				tools: result?.tools ?? [],
 				evidence: result?.evidence ?? [],
+				...(result?.lessons?.length ? { lessons: result.lessons } : {}),
 				...(result?.cost ? { cost: result.cost } : {}),
 				...(result?.warning ? { warning: result.warning } : {}),
 				...(result?.late ? { late: true } : {}),
@@ -529,6 +532,8 @@ export interface CreateTaskInput {
 	title?: string;
 	agent: string;
 	parent: { sessionId: string; taskId?: string | null; agent?: string | null; domain?: string | null };
+	/** 系统内部班次（定时记忆压缩）：默认不列、不占 maxLive、report 后 system 自动 accept。 */
+	internal?: boolean;
 	depth?: number;
 	delivery?: Task['delivery'];
 	stage?: TaskStage;
@@ -575,6 +580,7 @@ export async function createTask(input: CreateTaskInput): Promise<Task> {
 			agent: input.parent.agent?.trim() || null,
 			domain: input.parent.domain?.trim() || null,
 		},
+		...(input.internal === true ? { internal: true } : {}),
 		depth: Number.isInteger(input.depth) ? Number(input.depth) : 1,
 		delivery: input.delivery ?? (input.worktreeId || input.isolation?.mode === 'worktree' ? 'git' : 'shared'),
 		stage: input.stage ?? 'develop',
@@ -598,6 +604,8 @@ export interface ListTasksOptions {
 	/** 跳过前多少条（清单 #9 后半的翻页）：缺省 0；负值 / 非数字按 0 读，不抛。 */
 	offset?: number;
 	status?: TaskStatus;
+	/** 默认不列系统内部班次；启动对账 / 压缩扫描要看见它们时才传 true。 */
+	includeInternal?: boolean;
 }
 
 /**
@@ -612,7 +620,7 @@ export async function listTasks(options: ListTasksOptions = {}): Promise<Task[]>
 	const offset = pageOffset(options.offset);
 	return [...index!.values()]
 		.map((stored) => stored.view)
-		.filter((task) => !options.status || task.status === options.status)
+		.filter((task) => (options.includeInternal || !task.internal) && (!options.status || task.status === options.status))
 		.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
 		.slice(offset, offset + limit);
 }
@@ -627,6 +635,7 @@ export async function countTasks(options: Omit<ListTasksOptions, 'limit' | 'offs
 	await ensureLoaded();
 	let count = 0;
 	for (const stored of index!.values()) {
+		if (!options.includeInternal && stored.view.internal) continue;
 		if (options.status && stored.view.status !== options.status) continue;
 		count += 1;
 	}
@@ -724,6 +733,21 @@ export function transition(
 			await recordMetric(view, now, { parentUsage: parentUsageOf(view, now) }).catch((error) =>
 				warnOnce('写入效率统计失败', error),
 			);
+			// 岗位经验账本的服务端单写者（§D.2）：只有 accept→done 或 failed 终态落账；
+			// cancelled 不写，internal（压缩）任务不写 lessons，reported 被打回/未验收也不写。
+			// 按 (taskId,index) 幂等，重试不会写两遍；写失败不挡状态机（记 warn 下次批量重试）。
+			if (view.internal) {
+				// internal 任务（记忆压缩）失败 / 取消：还原旧 MEMORY.md、清掉待校验快照（不推进水位线）。
+				if (view.status !== 'done') {
+					await abortMemoryCompaction(view, `内部任务终态 ${view.status}`).catch((error) =>
+						warnOnce('还原记忆压缩快照失败', error),
+					);
+				}
+			} else if (view.status !== 'cancelled') {
+				await appendTaskExperience(view, now, view.status === 'failed' ? 'failed' : undefined).catch((error) =>
+					warnOnce('写入岗位经验账本失败', error),
+				);
+			}
 		}
 		return view;
 	});

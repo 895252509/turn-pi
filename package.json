@@ -74,8 +74,6 @@
 		"check:hub-active-ms": "node scripts/check-hub-active-ms.mjs",
 		"check:hub-state-truth": "node scripts/check-hub-state-truth.mjs",
 		"check:hub-evidence": "node scripts/check-hub-evidence.mjs",
-		"check:hub-fork-merge": "node scripts/check-hub-fork-merge.mjs",
-		"check:hub-card-lifecycle": "node scripts/check-hub-card-lifecycle.mjs",
 		"check:hub-evidence-roots": "node scripts/check-hub-evidence-roots.mjs",
 		"check:hub-startup-recover": "node scripts/check-hub-startup-recover.mjs",
 		"check:hub-metrics": "node scripts/check-hub-metrics.mjs",
@@ -106,7 +104,8 @@
 		"check:credentials": "node scripts/check-credentials.mjs",
 		"check:credential-policy": "node scripts/check-credential-policy.mjs",
 		"check:worktree-guidance": "node scripts/check-worktree-guidance.mjs",
-		"check:hub-clean": "node scripts/check-hub-clean.mjs"
+		"check:hub-clean": "node scripts/check-hub-clean.mjs",
+		"check:hub-memory-compaction": "node scripts/check-hub-memory-compaction.mjs"
 	},
 	"dependencies": {
 		"@codemirror/language": "^6.13.1",

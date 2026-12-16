@@ -8,7 +8,7 @@
  *  ① 步骤已终态（done）再派活 → E_PLAN_STEP_STATE，报文点名步骤并给 `hub_plan reopen plan=… step=…` 出路；
  *  ② 计划已关闭再改（update/done/close）→ E_PLAN_CLOSED，报文给「新开计划 + supersedes」这条路；
  *  ③ 未知岗位 → 先 `hub_status roster:true`（真实注册工具名）；
- *  ④ `maxActive=0` → 说清这是卡的配置（CARD.md）、该找谁改，或 hub_status roster:true 换卡；
+ *  ④ `status=inactive` → 说清这是卡的配置（CARD.md）、该找谁改，或 hub_status roster:true 换卡；
  *  ⑤ 四条报文里出现的 `hub_*` 都是 hub-tools.ts 真实注册的工具名；⑥ 闸门本身没拆（错误码仍在）。
  */
 import assert from 'node:assert/strict';
@@ -33,8 +33,9 @@ const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const { createHubTools } = await import(join(root, 'server/hub-tools.ts'));
 
 const cards = {
-	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', maxActive: 2, tools: ['read', 'bash'] },
-	'agent-off': { id: 'agent-off', kind: 'domain', domain: 'docs', maxActive: 0, tools: ['read'] },
+	'agent-dev': { id: 'agent-dev', kind: 'domain', domain: 'ci', status: 'active', tools: ['read', 'bash'] },
+	// status=inactive = 停用：卡自己的配置，跟调用方参数无关。
+	'agent-off': { id: 'agent-off', kind: 'domain', domain: 'docs', status: 'inactive', tools: ['read'] },
 };
 hubContracts.initHub({
 	registry: {
@@ -147,12 +148,12 @@ await ok('③ 未知岗位 → 先 hub_status roster:true 看有哪些卡', asyn
 	assert.match(error.message, /hub_status roster:true/, `要给出「先看有哪些卡」这个动作：${error.message}`);
 });
 
-await ok('④ maxActive=0 → 说清这是 CARD 配置、该找谁改', async () => {
+await ok('④ status=inactive → 说清这是卡的配置（CARD.md）、该找谁改', async () => {
 	const error = await rejection(
-		() => hubSpawn.spawnTask({ auto: true }, { goal: '派给不可激活的卡', agent: 'agent-off' }, caller),
+		() => hubSpawn.spawnTask({ auto: true }, { goal: '派给已停用的卡', agent: 'agent-off' }, caller),
 		'E_CARD',
 	);
-	assert.match(error.message, /maxActive=0/, error.message);
+	assert.match(error.message, /status=inactive/, error.message);
 	assert.match(error.message, /CARD\.md/, `要指出配置在哪：${error.message}`);
 	assert.match(error.message, /hub_status roster:true/, `或者换一张卡：${error.message}`);
 });

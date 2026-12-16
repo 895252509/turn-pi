@@ -86,6 +86,8 @@ export interface TaskResult {
 	pitfalls: string[];
 	tools: string[];
 	evidence: TaskEvidence[];
+	/** 经验候选（§D.2）：只在 accept→done / failed 终态由服务端落进 experience.jsonl。 */
+	lessons?: string[];
 	cost?: { tokens?: number; ms?: number };
 	warning?: string;
 	late?: boolean;
@@ -164,6 +166,8 @@ export interface CreatedEvent extends EventBase {
 	agent: string;
 	parentSessionId: string;
 	parent?: { taskId?: string | null; agent?: string | null; domain?: string | null };
+	/** 系统内部班次（如定时记忆压缩）：默认不列出、不占 maxLive、report 后 system 自动 accept。 */
+	internal?: boolean;
 	depth?: number;
 	delivery?: TaskDelivery;
 	stage?: TaskStage;
@@ -219,6 +223,7 @@ export interface ReportedEvent extends EventBase {
 	tools: string[];
 	evidence: TaskEvidence[];
 	cost?: { tokens?: number; ms?: number };
+	lessons?: string[];
 	warning?: string;
 	late?: boolean;
 }
@@ -427,6 +432,8 @@ export interface TaskView {
 	agent: string;
 	sessionId: string | null;
 	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
+	/** 系统内部班次（定时记忆压缩）：默认 listTasks/hub_status 不列，不占 maxLive。 */
+	internal: boolean;
 	depth: number;
 	delivery: TaskDelivery;
 	stage: TaskStage;
@@ -479,7 +486,7 @@ export function deriveTitle(goal: string): string {
 }
 
 /** fold 视图里判据需要的最小事实（各处传整条 Task 即可）。 */
-type FactInput = Pick<TaskView, 'status' | 'waitingFor' | 'closing' | 'interrupted'>;
+type FactInput = Pick<TaskView, 'status' | 'waitingFor' | 'closing' | 'interrupted'> & { internal?: boolean };
 
 /** 落地了没有（终态）。**读这个，不要判 status 字面量清单。** */
 export function isTerminal(task: Pick<TaskView, 'status'>): boolean {
@@ -496,6 +503,7 @@ export function isFrozen(task: FactInput): boolean {
  * 与旧「running 或欠 answer」等价：暂停（send）/ 阻塞（decide）/ 续跑（resume）都不占。
  */
 export function occupiesSlot(task: FactInput): boolean {
+	if (task.internal) return false;
 	if (task.status === 'running') return true;
 	return task.status === 'waiting' && task.waitingFor?.action === 'answer';
 }
@@ -671,6 +679,7 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 				pitfalls: [...(event.pitfalls ?? [])],
 				tools: [...(event.tools ?? [])],
 				evidence: [...(event.evidence ?? [])],
+				...(event.lessons?.length ? { lessons: [...event.lessons] } : {}),
 				...(event.cost ? { cost: event.cost } : {}),
 				...(event.warning ? { warning: event.warning } : {}),
 				...(event.late ? { late: true } : {}),
@@ -843,6 +852,7 @@ export function foldTask(events: readonly TaskEvent[], options: FoldOptions = {}
 			agent: created.parent?.agent ?? null,
 			domain: created.parent?.domain ?? null,
 		},
+		internal: created.internal === true,
 		depth: Number.isInteger(created.depth) ? Number(created.depth) : 1,
 		delivery: created.delivery ?? (created.worktreeId || created.isolation?.mode === 'worktree' ? 'git' : 'shared'),
 		stage: created.stage ?? 'develop',
