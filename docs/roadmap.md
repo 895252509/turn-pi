@@ -6,6 +6,8 @@
 >
 > 状态：v0.2（2026-12-03）。代码基线 `public/main` @ `c186cbb`（代码与 v0.1 的 `4d49fc1` 相同，中间只有文档提交）。
 > 行号会漂：引用前用 `sed -n '<行>p'` 复核，定位以函数名 / 命令输出为准（复核命令见附录 B）。
+>
+> 文档收缩（2026-12 P6）：hub 已按 [`docs/plan_hub-minimal.md`](./plan_hub-minimal.md) 收敛为最小核心（7 公开状态 / 11 工具 / 显式清单计划 / 单层记忆）；下文涉及旧 12 状态、单卡恒 1、临时卡 fork/merge 生命周期、`judgments.jsonl` / `rev`、旧工具面的「现状」均为 2026-12-03 设计基线历史，当前实现口径以 `plan_hub-minimal.md` 与 `known-issues.md` 门禁对齐表为准。
 
 ## 【信任模型】（先读这一节；不占阶段编号）
 
@@ -666,7 +668,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
 - **没有 `retired`**：`grep -rn 'retired' server/` 只命中 `server/worktree-gc.ts`（`:38` / `:232`，都是树的状态，不是卡）。
 - **没有记忆回写**：`grep -rn 'mergeForkMemory' server/` 0 命中；今天写记忆只有 `memoryStep`
   （`server/hub/closing.ts:81`，调 `appendMemoryEntry` @ `:85`，实现 `server/hub/memory.ts:109`）。
-- 设计稿：`docs/plan_hub-card-fork-merge.md`（`:3` 写明「设计稿，未实现」；触发判据在 `:202`）。
+- 历史设计稿 `docs/plan_hub-card-fork-merge.md`（`:3` 写明「设计稿，未实现」；触发判据在 `:202`）已随 2026-12 P6 文档收缩删除（retired）；归档见本文末尾与 `docs/known-issues.md`。
 - **实测支撑（不只是理论）**：2026-12-02 01:58:09 主脑派第二个 develop 到同一张卡
   `agent-turn-pi-core`，`hub_spawn` 返回「已有 1 个班次在跑（单卡恒 1…）」，随后只能 `queue:true` 排队，
   等前一个收尾才起：
@@ -768,7 +770,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
     `来自 <fork 卡>（<taskId>，工作 N 分钟，<终态>）`；同 `taskId` 重跑不写第二行（`mergedAt` 幂等）；
   - 任务被 `cancelled` → 合并标 `partial: true`；
   - 父卡 `CARD.md` 字节不变（sha256 对比；设计规则明写「只 append，不改父卡 CARD.md」，
-    `docs/plan_hub-card-fork-merge.md:120`）；
+    历史设计稿 `docs/plan_hub-card-fork-merge.md:120`，已删）；
   - 断言：`check-hub-*` 新增一条「fork → done → 父卡 +1 行；再跑一次仍 +1 行」。
 - 【前置依赖】②-1（先有 fork 出来的卡）。
 
@@ -781,10 +783,10 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
   - 同一 plan 的两个 `develop` 步：一个跑在 base 派生的卡 A，一个跑在 A fork 出的卡 A'，两条
     `running` 区间**重叠 > 0**（脚本从任务 history 现算；0 例是改造前的对照基线）；
   - 两棵树 id 不同、`worktree.taskId` 各指各的任务；
-  - 计划收尾时两棵树的清账都能走 `--worktree` 单树模式（②-0b-2）。
+  - 计划收尾时两棵树的清账都能走 `--worktree` 单树模式（②-0b-2；该设计属旧 fork/merge 方案，已随 P6 retired）。
 - 【前置依赖】②-1、②-2、②-0b-1、②-0b-2、②-0a（两人并行后合并变成常态，要先有队列）。
-- 何时做：**第一次真需要在同一个 plan 里并行两个 `develop`**（设计稿 `docs/plan_hub-card-fork-merge.md:202`
-  的判据不变）。
+- 何时做：**第一次真需要在同一个 plan 里并行两个 `develop`**（历史设计稿 `docs/plan_hub-card-fork-merge.md:202`
+  的判据不变；该稿已随 P6 文档收缩删除，归档见本文末尾）。
 
 ## 4. 中期③ workdog（定时启动的 agent）
 
@@ -1001,7 +1003,7 @@ hub_plan update(plan B)        # 期望 E_FORBIDDEN
    （`server/hub/usage.ts:9-20`）；任务计时也是三态，`timerAttached` 的 `null` 渲染成「未知」，
    不是「未挂上」（`server/hub/task-store.ts:201`、`server/hub/decisions-flow.ts:610`）。
 3. **不要为了「并行」把工作区写锁拆掉。** 卡忙能靠 fork 解决，写锁忙是物理约束；两类排队必须分开
-   （`docs/plan_hub-card-fork-merge.md` 第 3 节，今天代码在 `server/hub/spawn.ts:126` / `:411`）。
+   （历史设计稿 `docs/plan_hub-card-fork-merge.md` 第 3 节，已删；当前并发口径见 `docs/plan_hub-minimal.md` §A.4 / §B）。
 4. **`file:line` 必须当场复核。** 本文件行号基线是 `c186cbb`（代码与 `4d49fc1` 相同）；改代码的班次顺手更新本文件对应行，
    别让下一个人拿旧行号去 `sed`。
 5. **不要把 ①A 的 `can()` 当成多用户门禁。** 它只回答「谁该被允许」；能不能开多用户看 ①B-4 的两条实测
@@ -1186,10 +1188,12 @@ grep -rn 'chat\.\(prompt\|on\|stats\)' server/ --include='*.ts' | wc -l  # 42
 ## 已完成设计与实施计划归档（原文档已删）
 
 > 文档整理（2026-12）后，已完成的实施计划/设计稿不再单独保留；仍有效的约束、坑与决策已并入 `docs/known-issues.md` 与对应 `plan_*.md`，这里保留完成记录与证据入口。
+>
+> **retired 文档（2026-12 P6 删）**：`docs/plan_hub-card-fork-merge.md`、`docs/plan_hub-card-teardown.md`、`docs/plan_hub-card-autofork.md`、`docs/plan_hub-card-memory-merge.md`、`docs/plan_agenthub-autonomy.md` —— 旧临时卡 fork/merge 生命周期、双层记忆与自主派活设计已被 `docs/plan_hub-minimal.md` 取代（卡片只做一次性配置复制 + 父卡 MEMORY.md 快照、记忆为 MEMORY.md + experience.jsonl、工具收敛为 11 个）；历史条目在 `docs/known-issues.md` 标 retired 保留。
 
 - **中枢决策 / 通信 · 落地计划**：P0 隔离自证 / P1 inbox + `hub_say` / P2 决策 / P3 预算 / P4 交卷·验收·收尾 / P5 UI + 提示词——六个阶段均已标「已实现」并附代码入口与断言脚本；原文唯一「仍待定」是 A/B/C 交付节奏，随 P0–P5 全部落地已失效；已定非 git 流程 = 主脑先 `hub_ask` 再派执行者建仓，平台不执行 `git init`（不设 job / 状态机）。两处文件名纠正：P3 不是「扩 check-hub.mjs」；P4 的 `check-hub-closing.mjs` 实际叫 `scripts/check-closing-driver.mjs`。设计语义摘要见 `docs/known-issues.md`「中枢语义 / 工具 / 状态机」。
 - **Agent 装配统一**：环境卡 + 工具三层（Tool Registry / Resolver / Catalog）+ 装配审计（Assembly Report）；live 与 preview 共用 `server/agent-assembly.ts`，工具集合只算一次、`facts` 只构造一次。回归：`npm run check:assembly`、`check:agent-spec`、`check:agent-card`、`check:architecture`。当前契约摘要见 `docs/known-issues.md`「Agent 装配 / 模板 / 预览 / UI 协议」。
-- **AgentHub 第一步 · 任务闭环**：任务闭环（派活 / 收尾自述 / 回音 / 面板），已合并（PR #84）；第二步未完成范围见 `docs/plan_agenthub-autonomy.md`。
+- **AgentHub 第一步 · 任务闭环**：任务闭环（派活 / 收尾自述 / 回音 / 面板），已合并（PR #84）；第二步（自主派活/双层记忆）已被 2026-12 最小核心反转，原 `docs/plan_agenthub-autonomy.md` 已 retired 删除（见下条）。
 - **HTML 预览 + 可交互 bridge + URL 代理**：第一步 PR #196、第二步 PR #197、加固 PR #198 已合并。落地要点：`html` kind 识别 + 路径式渲染端点 + 资源寻址、`HtmlPreview` 组件、preview-broker / bridge-client、`browser_*` 工具（`fill_secret` 密码不过模型）、`web-mark` 标定；URL 代理含目标任务管理、转发核心、bridge 注入、代理端口进设置、Cookie 只剥 Pi 自己的、sandbox 禁顶层导航、8MB 缓冲上限。回归：`web/scripts/preview-smoke.mjs` 等；遗留安全问题 K28（`browser_fill_secret` 不走 `cred_use` 审批）与 K29（`browser_click/fill/fill_secret` 缺 `write` 标签）仍在 `docs/known-issues.md` 未修。
 - **会话计划工具**：`todo` 工具（旧名 `plan`）+ session JSONL 落盘 + 【待办】tab（只读）；2026-12 全量改名 `plan`→`todo`（含持久化键 `session-plan`→`session-todo`，改前核对历史条目 0 条）。
 - **目标架构重构**：S0–S6 全部完成（2026-11-20，基线 `cf4cbd9`），七条硬规则由 `scripts/check-architecture.mjs` 钉死；S7 未完成范围见 `docs/plan_refactor-s7.md`；硬规则与关键约束摘要见 `docs/known-issues.md`。

@@ -21,7 +21,7 @@ Turn Pi 的领域词。**只放「这个词指什么」**，不放实现细节�
 `kind: base` 的卡，是没有人格声明的默认会话。**不写记忆**，也不接受派活。
 
 **变体（Variant）**
-从父卡 fork 出来的临时卡，有 `forkedAt` / `forkOffset` / `expiresAt`。
+从非 `base` 父卡 fork 出来的普通卡（一次性配置复制 + 父卡 `MEMORY.md` 快照，不复制 `experience.jsonl`）。
 
 ## 中枢
 
@@ -35,7 +35,7 @@ Turn Pi 的领域词。**只放「这个词指什么」**，不放实现细节�
 主脑创建任务并起一个会话去跑它。工具名 `hub_spawn`。
 
 **任务状态（Task status）**
-`queued` → `running` → 终态（`done` / `partial` / `blocked` / `failed` / `cancelled`），以及等待决策的 `waiting`。迁移由 `task-store.ts` 的迁移表裁定，非法迁移直接拒绝。
+公开状态只有 7 个：`queued` / `running` / `waiting` / `reported` / `done` / `failed` / `cancelled`（`closing` / `interrupted` 是内部标记）；等待语义由 `waitingFor{by,action,reason?,ref?}` 表达。迁移由 `task-store.ts` 的迁移表裁定，非法迁移直接拒绝。
 
 **隔离（Isolation）**
 任务在文件系统上的隔离方式：`shared`（共享工作区）或 `worktree`（独立 git worktree）。`hub_spawn` 会把判定结果连同理由一起返回，老任务没有记录时按 `shared` 只读处理。
@@ -46,8 +46,8 @@ Turn Pi 的领域词。**只放「这个词指什么」**，不放实现细节�
 **报告（Report）**
 班次收尾时写回主脑的那条收件箱消息。工具名 `hub_report`。写报告是**显式操作**，副作用分三阶段提交（见 ADR 0002）。
 
-**说（Say）**
-主脑给班次追加一条消息，不打断它当前这轮。工具名 `hub_say`。
+**发话（Send）**
+主脑给派出的班次追加一条消息（`hub_send`）；`hub_send` 也可恢复 `waiting{action:'send'}` 的暂停任务。
 
 **唤醒（Wake）**
 让主脑起一轮去处理收件箱。有前导节流与窗口计数，避免刷屏。

@@ -21,9 +21,7 @@
 
 | 状态 | 主题 | 文档 | 一句话 | 还没做的部分 |
 |---|---|---|---|---|
-| 🟡 | hub | [plan_hub-card-fork-merge.md](plan_hub-card-fork-merge.md) | 临时卡生命周期：fork 任意父卡 + 合并回父卡（A+B 已落地） | C「单卡恒 1 限流语义」未动；自动过期回收未做；回收泄漏路径见 teardown/autofork |
-| 🟡 | hub | [plan_hub-card-teardown.md](plan_hub-card-teardown.md) | 临时卡收尾：卡级搬 journal + 零配置差异进回收站（任务 0–4 已落地） | 泄漏 ④（blocked/exhausted 永不 finalize）、UI 标记、`MEMORY.md` 整合（归姊妹稿） |
-| 🟡 | hub | [plan_agenthub-autonomy.md](plan_agenthub-autonomy.md) | AgentHub 第二步：叫醒、排队与自主派活 | 叫醒/排队/记忆两层/roster 已落地；worker 互派、fan-out、定时记忆整理仍未做（目标 4 已被反转） |
+| 🟡 | hub | [plan_hub-minimal.md](plan_hub-minimal.md) | hub 最小核心目标 spec：7 状态 / 11 工具 / 显式清单计划 / 单层记忆 / can() 权限 | P1–P5 已落地；P6 文档收缩与本分支交付同步，P7 全量验证/迁移回放未做 |
 | 🟡 | 重构 | [plan_refactor-s7.md](plan_refactor-s7.md) | S7：session-engine 与两条边 | S7-0…S7-3 ✅、**S7-4 部分**、**S7-5 未开始**（收口：删兼容 re-export） |
 | 🟡 | worktree | [plan_workspace-worktree.md](plan_workspace-worktree.md) | Workspace v1 + Worktree v1（创建 / 绑定 / diff / 合并 / GC） | §5.5 收尸三层（闸门 / 工具 / 归档）未实施，讨论见 §11（未拍板） |
 | 🟡 | worktree | [plan_worktree-deps.md](plan_worktree-deps.md) | 依赖共享 P0：`node_modules` 符号链接 + 安装拦截 | P1 / P2（独立安装、只读挂载、多生态）未实现 |
@@ -38,9 +36,6 @@
 
 | 状态 | 主题 | 文档 | 一句话 | 备注 |
 |---|---|---|---|---|
-| ⬜ | hub | [plan_hub-minimal.md](plan_hub-minimal.md) | hub 最小核心目标 spec：7 状态 / 11 工具 / 清单化计划 / 卡记忆 experience.jsonl / can() 权限 | 待按 P1–P7 实施；迁移映射、删除清单与阶段验收见本文 §G–§J |
-| ⬜ | hub | [plan_hub-card-autofork.md](plan_hub-card-autofork.md) | 卡忙自动 fork（把 fork/merge 变成 card 的基本能力） | 前置是它自己 §3 的回收泄漏；顺序不能反 |
-| ⬜ | hub | [plan_hub-card-memory-merge.md](plan_hub-card-memory-merge.md) | fork 复制父卡 MEMORY.md + 差分归档 incoming + 空闲时起会话让模型自己整合 | 与「临时卡收尾」拆开的另一半；**不依赖它**，可独立上线；§9 五个未拍板（注意文内 §7.1/§11 已有早期落地记录，未完成项以文首与 §9/§10 为准） |
 | ⬜ | 工具 | [plan_tool-policy-gate.md](plan_tool-policy-gate.md) | 配置页 + 正则规则引擎控制工具调用 | 前置：先做 worktree 那三条硬规则（§6 的落地顺序） |
 
 ---
@@ -50,7 +45,7 @@
 | 状态 | 主题 | 文档 | 一句话 | 备注 |
 |---|---|---|---|---|
 | 📌 | 路线 | [roadmap.md](roadmap.md) | 四个阶段：去哪、什么顺序、谁阻塞谁（含已完成设计归档） | "哪里有问题"在 known-issues；未完成计划在 plan_*.md |
-| 📌 | hub | [known-issues.md](known-issues.md) | 已知问题清单（K11…）+ 门禁对齐表 + 原文档要点归档 + ADR 决策表 | **下次开工先看这里**；原 `docs/hub-known-issues.md` 改名 |
+| 📌 | hub | [known-issues.md](known-issues.md) | 已知问题清单（K11…）+ 门禁对齐表 + 原文档要点归档 + ADR 决策表 | **下次开工先看这里**；历史旧模型条目已标 retired，原 `docs/hub-known-issues.md` 改名 |
 | 📌 | 素材 | [brand/README.md](brand/README.md) | 图标构成（红 T + 上游 Pi 黑色 28%）与各 svg 变体用法 | `assets/` 下是截图与 `architecture-layers.svg` |
 
 ---
@@ -67,20 +62,16 @@
 - `docs/credential-manager.md` → [`plan_credential-manager.md`](plan_credential-manager.md)
 - `docs/turn-file-cards.md` → [`plan_turn-file-cards.md`](plan_turn-file-cards.md)
 - `docs/mcp.md` → [`plan_mcp.md`](plan_mcp.md)
-- `docs/hub-card-fork-merge.md` → [`plan_hub-card-fork-merge.md`](plan_hub-card-fork-merge.md)
-- `docs/hub-card-autofork.md` → [`plan_hub-card-autofork.md`](plan_hub-card-autofork.md)
-- `docs/superpowers/specs/2026-11-12-agenthub-autonomy-design.md` → [`plan_agenthub-autonomy.md`](plan_agenthub-autonomy.md)
-- `docs/superpowers/specs/2026-12-09-fork-merge-teardown-design.md` + `docs/superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md` → [`plan_hub-card-teardown.md`](plan_hub-card-teardown.md)（后者残留并入 §11）
-- `docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` → [`plan_hub-card-memory-merge.md`](plan_hub-card-memory-merge.md)
 - `docs/superpowers/specs/2026-12-08-tool-policy-gate-design.md` → [`plan_tool-policy-gate.md`](plan_tool-policy-gate.md)
 - `docs/architecture-layers.svg` → [`assets/architecture-layers.svg`](assets/architecture-layers.svg)
 
 ### 4.2 已删文档 → 摘录去向
 
+- `docs/plan_hub-card-fork-merge.md`、`docs/plan_hub-card-teardown.md`、`docs/plan_hub-card-autofork.md`、`docs/plan_hub-card-memory-merge.md`、`docs/plan_agenthub-autonomy.md`、以及更早的 `docs/hub-card-fork-merge.md`、`docs/hub-card-autofork.md`、`docs/superpowers/specs/2026-11-12-agenthub-autonomy-design.md`、`docs/superpowers/specs/2026-12-09-fork-merge-teardown-design.md`、`docs/superpowers/plans/2026-12-09-fork-merge-teardown-phase1.md`、`docs/superpowers/specs/2026-12-09-card-memory-merge-design.md` → **retired（2026-12 P6 文档收缩删除）**：旧临时卡 fork/merge 生命周期、双层记忆与自主派活设计已被 [`plan_hub-minimal.md`](plan_hub-minimal.md) 取代；历史结论保留在 [`known-issues.md`](known-issues.md)（已标 retired 的条目）与 [`roadmap.md`](roadmap.md)「已完成设计与实施计划归档」
 - `docs/adr/0001-hub-deps-injection.md`、`0002-commit-phases.md`、`0003-golden-behavior-freeze.md` → [`known-issues.md`](known-issues.md) 表 4（ADR-0001–0003）与「原 ADR 摘要」
 - `docs/gate.md` → [`known-issues.md`](known-issues.md)「门禁结果契约」
 - `docs/hub.md` → [`known-issues.md`](known-issues.md)「中枢语义 / 工具 / 状态机」+「门禁对齐表 · 步骤 kind ↔ 允许的 stage」
-- `docs/hub-task-storage.md` → [`known-issues.md`](known-issues.md)「门禁对齐表 · 任务情形 ↔ (debt, exec, outcome)」+ `resumed.lostMs` / `patched` 能力边界
+- `docs/hub-task-storage.md` → [`known-issues.md`](known-issues.md)「门禁对齐表 · 任务公开状态 ↔ (waitingFor, closing, interrupted, final)」+ `resumed.lostMs` / `patched` 能力边界
 - `docs/hub-ui-status.md` → [`known-issues.md`](known-issues.md)「门禁对齐表 · UI 状态口径」
 - `docs/hub-plan-storage.md`、`docs/hub-plan-status-model.md`、`docs/hub-plan-judgments.md`、`docs/hub-plan-tree.md` → [`known-issues.md`](known-issues.md)「计划存储 / 状态模型 / 判断 / 计划树」
 - `docs/hub-decisions.md`、`docs/hub-lead-model.md`、`docs/hub-workflow-playbook.md`、`docs/hub-clean.md`、`docs/hub-cancel-cascade.md`、`docs/hub-session-archive.md`、`docs/hub-pause-v1-matrix.md` → [`known-issues.md`](known-issues.md)「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」
