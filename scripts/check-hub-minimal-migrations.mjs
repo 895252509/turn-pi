@@ -1,0 +1,715 @@
+#!/usr/bin/env node
+/**
+ * 回归检查：P3/P4 三个旧数据迁移脚本 + P3 计划回放器。
+ *
+ *   node scripts/check-hub-minimal-migrations.mjs
+ *
+ * 覆盖：
+ *  A. `migrate-hub-minimal-memory.mjs`：dry-run 不写 / --yes 备份并迁移 / 二次 0 变更 /
+ *     混合失败整批不写；journal 逐行映射、未知行原样进 unmigrated、history/.bak/index 删前备份；
+ *  B. `migrate-hub-minimal-cards.mjs`：删旧 CARD 字段（ephemeral 卡保留为普通卡）、incoming/.trash
+ *     的 journal 迁入目标卡 experience 后清理、备份可回滚、幂等、混合失败不写半份；
+ *  C. `migrate-hub-minimal-decisions.mjs`：旧形状归一（删 expiresAt/defer/顶层 optionIds/retract，
+ *     deferred→cleared、旧 cleared cause 归一、三条旧 pending 自动 clear 写原因）、dry-run/备份/幂等/失败停；
+ *  D. `hub-plan-fold-replay.mjs`：调用 minimal 迁移、投影对齐 steps/doneAt/cancelledAt/closed/taskIds，
+ *     旧树对照按新口径解释且 0 未解释差异；未解释差异 / 解析失败必须 exit 非零；
+ *     另在临时副本上回放真实 runtime 语料（有则跑，不碰真实 runtime）。
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { reportGate } from './lib/gate.mjs';
+
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-minimal-migrations-'));
+const memoryScript = join(root, 'scripts/migrate-hub-minimal-memory.mjs');
+const cardsScript = join(root, 'scripts/migrate-hub-minimal-cards.mjs');
+const decisionsScript = join(root, 'scripts/migrate-hub-minimal-decisions.mjs');
+const replayScript = join(root, 'scripts/hub-plan-fold-replay.mjs');
+
+const failures = [];
+let passed = 0;
+async function ok(name, fn) {
+	try {
+		await fn();
+		passed += 1;
+		console.log('ok  :', name);
+	} catch (error) {
+		failures.push({ name, error });
+		console.error('FAIL:', name);
+		console.error('     ', error instanceof Error ? error.stack ?? error.message : String(error));
+	}
+}
+
+function runScript(script, args, env = {}) {
+	return spawnSync(process.execPath, [script, ...args], {
+		encoding: 'utf8',
+		env: { ...process.env, ...env },
+	});
+}
+
+function backupDirs(runtime) {
+	return readdirSync(runtime)
+		.filter((name) => name.startsWith('.migration-backup-'))
+		.sort();
+}
+
+function hashTree(dir, skipBackups = true) {
+	const out = {};
+	const walk = (rel) => {
+		for (const name of readdirSync(join(dir, rel), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+			const childRel = rel ? join(rel, name.name) : name.name;
+			if (skipBackups && !rel && name.name.startsWith('.migration-backup-')) continue;
+			const path = join(dir, childRel);
+			if (name.isDirectory()) walk(childRel);
+			else if (name.isFile()) {
+				out[childRel] = createHash('sha256').update(readFileSync(path)).digest('hex');
+			}
+		}
+	};
+	walk('');
+	return out;
+}
+
+/* ============================== A. memory ============================== */
+
+const memoryGoodJournal = [
+	JSON.stringify({ v: 1, ts: 1000, taskId: 't-mem-0001', agent: 'agent-a', outcome: 'done', did: '交付 A', how: '做法 A', pitfalls: ['坑 A'], tools: [], evidence: [] }),
+	'{坏 JSON 行原样保留',
+	JSON.stringify({ v: 1, ts: 1001, taskId: 't-mem-0001', agent: 'agent-a', outcome: 'partial', did: '交付 B', how: '', pitfalls: [], tools: [], evidence: [] }),
+	JSON.stringify({ v: 1, ts: 1002, taskId: 't-mem-0002', agent: 'agent-a', outcome: 'weird-outcome', did: '非法 outcome' }),
+].join('\n');
+
+function seedMemoryRuntime(runtime) {
+	const memA = join(runtime, 'agents/agent-a/memory');
+	mkdirSync(join(memA, 'history'), { recursive: true });
+	writeFileSync(join(memA, 'journal.jsonl'), `${memoryGoodJournal}\n`, 'utf8');
+	writeFileSync(join(memA, 'MEMORY.md'), '# 方法论 A\n', 'utf8');
+	writeFileSync(join(memA, 'MEMORY.md.bak'), '# 旧方法论 A\n', 'utf8');
+	writeFileSync(join(memA, 'index.jsonl'), '{"v":1,"id":"index-root"}\n', 'utf8');
+	writeFileSync(join(memA, 'history/index.jsonl'), '{"v":1,"id":"v1"}\n', 'utf8');
+	writeFileSync(join(memA, 'history/1000-aaaa.md'), '# v1\n', 'utf8');
+	const memB = join(runtime, 'agents/agent-b/memory');
+	mkdirSync(memB, { recursive: true });
+	writeFileSync(
+		join(memB, 'journal.jsonl'),
+		`${JSON.stringify({ v: 1, ts: 2000, taskId: 't-mem-0003', agent: 'agent-b', outcome: 'failed', did: '交付 C', how: '', pitfalls: [] })}\n`,
+		'utf8',
+	);
+}
+
+await ok('A1 memory：默认 dry-run 不写盘、不建备份', () => {
+	const runtime = join(sandbox, 'memory-dry');
+	seedMemoryRuntime(runtime);
+	const before = hashTree(runtime);
+	const result = runScript(memoryScript, ['--runtime', runtime], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /需要迁移 2/);
+	assert.match(result.stdout, /dry-run：没有写盘/);
+	assert.deepEqual(hashTree(runtime), before, 'dry-run 一个字节都不改');
+	assert.deepEqual(backupDirs(runtime), [], 'dry-run 不建备份目录');
+});
+
+await ok('A2 memory：--yes 备份并迁移 journal→experience、未知行→unmigrated、删 history/.bak/index', () => {
+	const runtime = join(sandbox, 'memory-write');
+	seedMemoryRuntime(runtime);
+	const result = runScript(memoryScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /已写 2 张卡/);
+	const memA = join(runtime, 'agents/agent-a/memory');
+	assert.equal(existsSync(join(memA, 'journal.jsonl')), false, 'journal.jsonl 迁移后删除');
+	assert.equal(existsSync(join(memA, 'history')), false, 'memory/history 删除');
+	assert.equal(existsSync(join(memA, 'MEMORY.md.bak')), false, '.bak 删除');
+	assert.equal(existsSync(join(memA, 'index.jsonl')), false, 'index.jsonl 删除');
+	assert.equal(readFileSync(join(memA, 'MEMORY.md'), 'utf8'), '# 方法论 A\n', 'MEMORY.md 原样保留');
+
+	const entries = readFileSync(join(memA, 'experience.jsonl'), 'utf8')
+		.trim()
+		.split('\n')
+		.map((line) => JSON.parse(line));
+	assert.equal(entries.length, 2);
+	assert.deepEqual(Object.keys(entries[0]), ['v', 'taskId', 'agent', 'at', 'outcome', 'index', 'text']);
+	assert.equal(entries[0].v, 1);
+	assert.equal(entries[0].taskId, 't-mem-0001');
+	assert.equal(entries[0].agent, 'agent-a');
+	assert.equal(entries[0].at, 1000);
+	assert.equal(entries[0].outcome, 'done');
+	assert.equal(entries[0].index, 0);
+	assert.match(entries[0].text, /^结论：交付 A ｜ 做法：做法 A ｜ 坑：坑 A$/);
+	assert.equal(entries[1].index, 1, '同 taskId 的第二条 index 递增');
+	assert.equal(entries[1].outcome, 'partial');
+	assert.equal('principal' in entries[0], false, '不加 principal');
+
+	const unmigrated = readFileSync(join(memA, 'experience.unmigrated.jsonl'), 'utf8').trim().split('\n');
+	assert.equal(unmigrated.length, 2, '坏 JSON 与非法 outcome 两行都原样保留');
+	assert.equal(unmigrated[0], '{坏 JSON 行原样保留');
+	assert.equal(JSON.parse(unmigrated[1]).outcome, 'weird-outcome');
+
+	const backups = backupDirs(runtime);
+	assert.equal(backups.length, 1);
+	const backup = join(runtime, backups[0]);
+	assert.equal(readFileSync(join(backup, 'agents/agent-a/memory/journal.jsonl'), 'utf8'), `${memoryGoodJournal}\n`);
+	assert.equal(readFileSync(join(backup, 'agents/agent-a/memory/history/index.jsonl'), 'utf8'), '{"v":1,"id":"v1"}\n');
+	assert.equal(readFileSync(join(backup, 'agents/agent-a/memory/MEMORY.md.bak'), 'utf8'), '# 旧方法论 A\n');
+	assert.equal(readFileSync(join(backup, 'agents/agent-a/memory/index.jsonl'), 'utf8'), '{"v":1,"id":"index-root"}\n');
+});
+
+await ok('A3 memory：二次 --yes 0 变更、不新建备份', () => {
+	const runtime = join(sandbox, 'memory-write');
+	const before = hashTree(runtime);
+	const backupsBefore = backupDirs(runtime).length;
+	const result = runScript(memoryScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /需要迁移 0/);
+	assert.deepEqual(hashTree(runtime), before, '内容哈希不变');
+	assert.equal(backupDirs(runtime).length, backupsBefore, '无改动不建新备份');
+});
+
+await ok('A4 memory：混合失败整批不写（合法卡不动、不建备份）', () => {
+	const runtime = join(sandbox, 'memory-mixed');
+	seedMemoryRuntime(runtime);
+	mkdirSync(join(runtime, 'agents/agent-bad/memory/journal.jsonl'), { recursive: true });
+	const before = hashTree(runtime);
+	const result = runScript(memoryScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.notEqual(result.status, 0, '有坏卡必须失败');
+	assert.match(result.stdout + result.stderr, /agent-bad/);
+	assert.deepEqual(hashTree(runtime), before, '整批不写半份');
+	assert.deepEqual(backupDirs(runtime), [], '失败不建备份目录');
+});
+
+/* ============================== B. cards ============================== */
+
+function legacyCardText(id, extraLines = []) {
+	return [
+		'---',
+		`id: ${id}`,
+		'kind: domain',
+		'domain: docs',
+		'appliesTo: []',
+		'tools: [read, bash]',
+		'mcp: []',
+		'skills: []',
+		'model: ""',
+		'thinking: high',
+		'description: "卡片夹具"',
+		'parent: null',
+		'forkedAt: null',
+		'forkOffset: 0',
+		'expiresAt: null',
+		'external: false',
+		...extraLines,
+		'status: active',
+		'---',
+		'',
+		`${id} 的岗位说明正文。`,
+		'',
+	].join('\n');
+}
+
+function seedCardsRuntime(runtime) {
+	const legacyDir = join(runtime, 'agents/agent-legacy');
+	mkdirSync(legacyDir, { recursive: true });
+	writeFileSync(
+		join(legacyDir, 'CARD.md'),
+		legacyCardText('agent-legacy', [
+			'maxActive: 0',
+			'ephemeral: false',
+			'forkOf: null',
+			'forkTaskId: null',
+			'mergedInto: null',
+			'mergedAt: null',
+			'mergedFrom: null',
+			'mergedPartial: false',
+			'retired: false',
+			'memoryDocFrom: null',
+			'memoryDocHash: null',
+		]),
+		'utf8',
+	);
+	const ephemeralDir = join(runtime, 'agents/agent-ephemeral');
+	mkdirSync(ephemeralDir, { recursive: true });
+	writeFileSync(
+		join(ephemeralDir, 'CARD.md'),
+		legacyCardText('agent-ephemeral', [
+			'maxActive: 1',
+			'ephemeral: true',
+			'forkOf: agent-legacy',
+			'forkTaskId: t-card-0001',
+			'mergedInto: agent-legacy',
+			'mergedAt: "2026-12-01T00:00:00.000Z"',
+			'mergedFrom: t-card-0001',
+			'mergedPartial: true',
+			'retired: true',
+			'pendingConfigMerge: [tools, prompt]',
+			'memoryDocFrom: agent-legacy',
+			'memoryDocHash: deadbeef',
+		]).replace('status: active', 'status: inactive'),
+		'utf8',
+	);
+	const incomingSlots = join(legacyDir, 'incoming/slot-1');
+	mkdirSync(incomingSlots, { recursive: true });
+	writeFileSync(
+		join(incomingSlots, 'journal.jsonl'),
+		`${JSON.stringify({ v: 1, ts: 3000, taskId: 't-in-0001', agent: 'agent-child', outcome: 'done', did: 'incoming 交付', how: 'incoming 做法', pitfalls: [] })}\n`,
+		'utf8',
+	);
+	writeFileSync(join(incomingSlots, 'MEMORY.md'), '# incoming 子卡记忆\n', 'utf8');
+	writeFileSync(join(incomingSlots, 'meta.json'), '{"v":1,"cardId":"agent-child"}\n', 'utf8');
+	const incomingEmpty = join(legacyDir, 'incoming/slot-2');
+	mkdirSync(incomingEmpty, { recursive: true });
+	writeFileSync(join(incomingEmpty, 'MEMORY.md'), '# 只有记忆，人工归档\n', 'utf8');
+	const trashChild = join(runtime, 'agents/.trash/agent-child-1796978548124');
+	mkdirSync(join(trashChild, 'memory'), { recursive: true });
+	writeFileSync(join(trashChild, 'CARD.md'), legacyCardText('agent-child', ['parent: agent-legacy', 'mergedInto: agent-legacy', 'ephemeral: true']), 'utf8');
+	writeFileSync(
+		join(trashChild, 'memory/journal.jsonl'),
+		`${JSON.stringify({ v: 1, ts: 4000, taskId: 't-trash-0001', agent: 'agent-child', outcome: 'failed', did: 'trash 交付', how: '', pitfalls: ['trash 坑'] })}\n`,
+		'utf8',
+	);
+	const trashOrphan = join(runtime, 'agents/.trash/web-orphan-1796971024718');
+	mkdirSync(join(trashOrphan, 'memory'), { recursive: true });
+	writeFileSync(join(trashOrphan, 'memory/MEMORY.md'), '# 孤儿回收站记忆\n', 'utf8');
+	mkdirSync(join(runtime, 'mainAgent'), { recursive: true });
+	writeFileSync(join(runtime, 'mainAgent/CARD.md'), legacyCardText('main', ['maxActive: 3', 'retired: false']), 'utf8');
+}
+
+await ok('B1 cards：dry-run 不写盘、不删 incoming/.trash、不建备份', () => {
+	const runtime = join(sandbox, 'cards-dry');
+	seedCardsRuntime(runtime);
+	const before = hashTree(runtime);
+	const result = runScript(cardsScript, ['--runtime', runtime], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /需要迁移 \d+ 项/);
+	assert.match(result.stdout, /dry-run：没有写盘/);
+	assert.deepEqual(hashTree(runtime), before);
+	assert.deepEqual(backupDirs(runtime), []);
+});
+
+await ok('B2 cards：--yes 删旧 CARD 字段、ephemeral 卡保留为普通卡、incoming/.trash 迁移并清理、写前备份', () => {
+	const runtime = join(sandbox, 'cards-write');
+	seedCardsRuntime(runtime);
+	const result = runScript(cardsScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	const legacyText = readFileSync(join(runtime, 'agents/agent-legacy/CARD.md'), 'utf8');
+	for (const field of [
+		'ephemeral',
+		'forkOf',
+		'forkTaskId',
+		'mergedInto',
+		'mergedAt',
+		'mergedFrom',
+		'mergedPartial',
+		'retired',
+		'pendingConfigMerge',
+		'memoryDocFrom',
+		'memoryDocHash',
+		'maxActive',
+	]) {
+		assert.equal(new RegExp(`^${field}:`, 'm').test(legacyText), false, `旧字段 ${field} 必须删除`);
+	}
+	assert.match(legacyText, /agent-legacy 的岗位说明正文。/, '正文保留');
+	assert.equal(existsSync(join(runtime, 'agents/agent-ephemeral/CARD.md')), true, '旧 ephemeral 卡保留为新卡（不退役/不删除）');
+	const ephemeralText = readFileSync(join(runtime, 'agents/agent-ephemeral/CARD.md'), 'utf8');
+	assert.match(ephemeralText, /^status: inactive$/m, 'status 原样保留，启停只看 status');
+	assert.equal(/^(ephemeral|forkOf|retired|maxActive):/m.test(ephemeralText), false);
+	assert.equal(/^maxActive:/m.test(readFileSync(join(runtime, 'mainAgent/CARD.md'), 'utf8')), false, 'mainAgent CARD 也清字段');
+
+	const experience = readFileSync(join(runtime, 'agents/agent-legacy/memory/experience.jsonl'), 'utf8')
+		.trim()
+		.split('\n')
+		.map((line) => JSON.parse(line));
+	assert.deepEqual(experience.map((entry) => entry.taskId).sort(), ['t-in-0001', 't-trash-0001']);
+	assert.equal(experience.every((entry) => entry.v === 1 && typeof entry.index === 'number' && entry.text.length > 0), true);
+	assert.equal(existsSync(join(runtime, 'agents/agent-legacy/incoming')), false, 'incoming/ 清理');
+	assert.equal(existsSync(join(runtime, 'agents/.trash')), false, '.trash/ 清理');
+
+	const backups = backupDirs(runtime);
+	assert.equal(backups.length, 1);
+	const backup = join(runtime, backups[0]);
+	assert.match(readFileSync(join(backup, 'agents/agent-legacy/CARD.md'), 'utf8'), /^maxActive: 0$/m, '备份是旧 CARD 原文');
+	assert.equal(existsSync(join(backup, 'agents/agent-legacy/incoming/slot-1/MEMORY.md')), true, 'incoming 非账本文件人工归档进备份');
+	assert.equal(existsSync(join(backup, 'agents/.trash/agent-child-1796978548124/memory/journal.jsonl')), true, '.trash 原文备份');
+});
+
+await ok('B3 cards：二次 --yes 0 变更、不新建备份', () => {
+	const runtime = join(sandbox, 'cards-write');
+	const before = hashTree(runtime);
+	const backupsBefore = backupDirs(runtime).length;
+	const result = runScript(cardsScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /需要迁移 0 项/);
+	assert.deepEqual(hashTree(runtime), before);
+	assert.equal(backupDirs(runtime).length, backupsBefore);
+});
+
+await ok('B4 cards：混合失败整批不写（坏 CARD 整批失败、合法卡/ incoming 不动、不建备份）', () => {
+	const runtime = join(sandbox, 'cards-mixed');
+	seedCardsRuntime(runtime);
+	mkdirSync(join(runtime, 'agents/agent-bad'), { recursive: true });
+	writeFileSync(join(runtime, 'agents/agent-bad/CARD.md'), '---\nid: agent-bad\nmaxActive: 1\n没有闭合 frontmatter\n', 'utf8');
+	const before = hashTree(runtime);
+	const result = runScript(cardsScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.notEqual(result.status, 0);
+	assert.match(result.stdout + result.stderr, /agent-bad/);
+	assert.deepEqual(hashTree(runtime), before, '合法卡与 incoming 都不能被写半份');
+	assert.deepEqual(backupDirs(runtime), []);
+});
+
+/* ============================== C. decisions ============================== */
+
+function seedDecisionsRuntime(runtime) {
+	const dir = join(runtime, 'hub/decisions');
+	mkdirSync(dir, { recursive: true });
+	const write = (id, obj) => writeFileSync(join(dir, `${id}.json`), `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+	write('req-mxid1vqu-d7e1', {
+		v: 1,
+		id: 'req-mxid1vqu-d7e1',
+		batchId: 'batch-old-0001',
+		from: { sessionId: 's-worker', taskId: 't-old-0001', agent: 'agent-a', depth: 1 },
+		to: 'parent',
+		toSessionId: 's-parent',
+		question: '旧 pending 问题',
+		options: [{ id: 'a', label: 'A' }],
+		multi: false,
+		status: 'pending',
+		path: [],
+		createdAt: 100,
+		updatedAt: 200,
+		expiresAt: 999999,
+		defer: { at: 150 },
+		retract: true,
+	});
+	write('req-old-defer-0001', {
+		v: 1,
+		id: 'req-old-defer-0001',
+		batchId: 'batch-old-0002',
+		from: { sessionId: 's-worker', taskId: 't-old-0002', agent: null, depth: 2 },
+		to: 'session:s-legacy',
+		toSessionId: 's-legacy',
+		question: '旧 deferred 已收回',
+		options: [],
+		multi: false,
+		status: 'deferred',
+		path: [{ sessionId: 'script:hub-retract-decisions', at: 250, note: '收回（不回答）：旧原因' }],
+		createdAt: 210,
+		updatedAt: 250,
+		cleared: {
+			at: 250,
+			cause: 'requester-retracted',
+			reason: '旧原因',
+			by: { kind: 'script', sessionId: 'script:hub-retract-decisions' },
+		},
+	});
+	write('req-old-answered-01', {
+		v: 1,
+		id: 'req-old-answered-01',
+		batchId: 'batch-old-0003',
+		from: { sessionId: 's-worker', taskId: 't-old-0003', agent: 'agent-a', depth: 1 },
+		to: 'user',
+		toSessionId: null,
+		question: '已答问题',
+		options: [{ id: 'a', label: 'A', hint: '推荐' }],
+		multi: false,
+		status: 'answered',
+		answer: { optionIds: ['a'], textBy: 'user' },
+		answeredBy: { kind: 'user', at: 320 },
+		path: [],
+		createdAt: 300,
+		updatedAt: 320,
+		expiresAt: 999999,
+		optionIds: ['a'],
+		retract: false,
+	});
+	write('req-old-pending-0002', {
+		v: 1,
+		id: 'req-old-pending-0002',
+		batchId: 'batch-old-0004',
+		from: { sessionId: 's-worker', taskId: 't-old-0004', agent: null, depth: 1 },
+		to: 'parent',
+		toSessionId: 's-parent',
+		question: '普通旧 pending（不在点名清单）',
+		options: [],
+		multi: false,
+		status: 'pending',
+		path: [],
+		createdAt: 400,
+		updatedAt: 400,
+		expiresAt: 999999,
+	});
+}
+
+await ok('C1 decisions：dry-run 不写、不建备份', () => {
+	const runtime = join(sandbox, 'dec-dry');
+	seedDecisionsRuntime(runtime);
+	const before = hashTree(runtime);
+	const result = runScript(decisionsScript, ['--runtime', runtime], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /需要迁移 4/);
+	assert.match(result.stdout, /dry-run：没有写盘/);
+	assert.deepEqual(hashTree(runtime), before);
+	assert.deepEqual(backupDirs(runtime), []);
+});
+
+await ok('C2 decisions：--yes 归一旧形状、三条旧 pending clear 写原因、写前备份', () => {
+	const runtime = join(sandbox, 'dec-write');
+	seedDecisionsRuntime(runtime);
+	const result = runScript(decisionsScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	const read = (id) => JSON.parse(readFileSync(join(runtime, 'hub/decisions', `${id}.json`), 'utf8'));
+	const special = read('req-mxid1vqu-d7e1');
+	assert.equal(special.status, 'cleared');
+	assert.equal(special.cleared.cause, 'stale');
+	assert.match(special.cleared.reason, /旧 pending 决策由 P3 迁移自动 clear/);
+	for (const field of ['expiresAt', 'defer', 'retract', 'optionIds']) assert.equal(field in special, false, `顶层 ${field} 已删`);
+
+	const deferred = read('req-old-defer-0001');
+	assert.equal(deferred.status, 'cleared');
+	assert.equal(deferred.cleared.cause, 'stale', '旧 requester-retracted → stale');
+	assert.equal(deferred.cleared.reason, '旧原因');
+	assert.equal(deferred.to, 'parent', '旧 session: 去向收敛为 parent');
+
+	const answered = read('req-old-answered-01');
+	assert.equal(answered.status, 'answered');
+	assert.deepEqual(answered.answer.optionIds, ['a'], 'answer.optionIds 保留');
+	assert.equal('expiresAt' in answered, false);
+	assert.equal('optionIds' in answered, false, '顶层 optionIds 收窄字段删除');
+	assert.equal('retract' in answered, false);
+	assert.equal(answered.defaultOptionId, undefined);
+
+	const pending = read('req-old-pending-0002');
+	assert.equal(pending.status, 'pending', '不在点名清单的 pending 保留');
+	assert.equal(pending.to, 'parent');
+	assert.equal('expiresAt' in pending, false, '旧 expiresAt 删掉但不自动过期');
+
+	const backups = backupDirs(runtime);
+	assert.equal(backups.length, 1);
+	const backup = join(runtime, backups[0]);
+	assert.equal(JSON.parse(readFileSync(join(backup, 'hub/decisions/req-mxid1vqu-d7e1.json'), 'utf8')).status, 'pending', '备份是旧原文');
+});
+
+await ok('C3 decisions：二次 --yes 0 变更、不新建备份', () => {
+	const runtime = join(sandbox, 'dec-write');
+	const before = hashTree(runtime);
+	const backupsBefore = backupDirs(runtime).length;
+	const result = runScript(decisionsScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /需要迁移 0/);
+	assert.deepEqual(hashTree(runtime), before);
+	assert.equal(backupDirs(runtime).length, backupsBefore);
+});
+
+await ok('C4 decisions：混合失败整批不写（坏 JSON 整批失败、合法文件不动、不建备份）', () => {
+	const runtime = join(sandbox, 'dec-mixed');
+	seedDecisionsRuntime(runtime);
+	writeFileSync(join(runtime, 'hub/decisions/req-bad-0001.json'), '{不是 JSON', 'utf8');
+	const before = hashTree(runtime);
+	const result = runScript(decisionsScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent' });
+	assert.notEqual(result.status, 0);
+	assert.match(result.stdout + result.stderr, /req-bad-0001/);
+	assert.deepEqual(hashTree(runtime), before);
+	assert.deepEqual(backupDirs(runtime), []);
+});
+
+/* ============================== D. plan fold replay ============================== */
+
+function buildOldTree() {
+	const oldTree = join(sandbox, 'old-tree');
+	mkdirSync(oldTree, { recursive: true });
+	const archive = spawnSync('git', ['archive', '9753478'], { cwd: root, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 });
+	assert.equal(archive.status, 0, `git archive 9753478 失败：${archive.stderr?.toString?.() ?? ''}`);
+	const extract = spawnSync('tar', ['-x', '-C', oldTree], { input: archive.stdout });
+	assert.equal(extract.status, 0, `解包旧树失败：${extract.stderr?.toString?.() ?? ''}`);
+	symlinkSync(join(root, 'node_modules'), join(oldTree, 'node_modules'), 'dir');
+	return oldTree;
+}
+
+function oldPlanFixture(id, { close = true } = {}) {
+	return {
+		v: 1,
+		id,
+		parentSessionId: 'web-main',
+		goal: `回放夹具 ${id}`,
+		delivery: 'shared',
+		parentPlanId: null,
+		parentStepId: null,
+		rootPlanId: id,
+		supersedesPlanId: null,
+		createdAt: 1000,
+		updatedAt: 5000,
+		createdBy: { sessionId: 'web-main', taskId: null, agent: 'main' },
+		context: {
+			workspaceId: 'ws',
+			delivery: 'shared',
+			baseRef: 'HEAD',
+			baseCommit: null,
+			isolation: 'shared',
+			allowedAgents: [],
+			depth: 0,
+			maxFanout: 2,
+			credentialScopes: [],
+		},
+		template: 'shared',
+		rev: 3,
+		nudgeAt: null,
+		steps: [
+			{ id: 'dispatch', kind: 'dispatch', title: '派活', owner: 'main', dependsOn: [], criteria: [], verify: '', note: '' },
+			{ id: 'develop', kind: 'develop', title: '开发', owner: 'worker', dependsOn: ['dispatch'], criteria: [], verify: '', note: '' },
+			{ id: 'accept', kind: 'accept', title: '验收', owner: 'main', dependsOn: ['develop'], criteria: [], verify: '', note: '' },
+			{ id: 'cleanup', kind: 'cleanup', title: '清理', owner: 'main', dependsOn: ['accept'], criteria: [], verify: '', note: '' },
+		],
+		...(close ? {} : {}),
+	};
+}
+
+function seedReplayRuntime(runtime, { close = true } = {}) {
+	const planDir = join(runtime, 'hub/plans/p-replay-0001');
+	mkdirSync(planDir, { recursive: true });
+	writeFileSync(join(planDir, 'plan.json'), `${JSON.stringify(oldPlanFixture('p-replay-0001', { close }), null, 2)}\n`, 'utf8');
+	const judgments = [
+		{ kind: 'acceptance', step: 'develop', value: 'accepted', reason: '通过', at: 2000, by: 'main', rev: 2 },
+		{ kind: 'acceptance', step: 'accept', value: 'waived', reason: '跳过验收', at: 3000, by: 'main', rev: 3 },
+		{ kind: 'cleanup', ledger: { baseHead: null, removed: [], skipped: [], blocked: [] }, at: 3500, by: 'main', rev: 4 },
+		...(close ? [{ kind: 'close', outcome: 'done', reason: '做完了', evidence: [], at: 4000, by: 'main', rev: 5 }] : []),
+	];
+	writeFileSync(join(planDir, 'judgments.jsonl'), `${judgments.map((row) => JSON.stringify(row)).join('\n')}\n`, 'utf8');
+	const tasksDir = join(runtime, 'hub/tasks');
+	mkdirSync(tasksDir, { recursive: true });
+	writeFileSync(
+		join(tasksDir, 't-replay-0001.jsonl'),
+		`${JSON.stringify({
+			kind: 'created',
+			at: 1500,
+			by: 'system',
+			ref: 'created',
+			id: 't-replay-0001',
+			goal: '回放任务',
+			title: '回放任务',
+			agent: 'agent-dev',
+			parentSessionId: 'web-main',
+			parent: { sessionId: 'web-main', taskId: null, agent: 'main' },
+			depth: 1,
+			delivery: 'shared',
+			stage: 'develop',
+			planId: 'p-replay-0001',
+			stepId: 'develop',
+			workspaceId: 'ws',
+			isolation: { mode: 'shared', reason: '夹具', write: false, blockedBy: null },
+			budget: { maxMs: 60_000, maxTokens: 100_000 },
+		})}\n`,
+		'utf8',
+	);
+}
+
+await ok('D1 replay：旧树对照按新口径解释，0 未解释差异 exit 0（回放旧语料夹具）', () => {
+	const oldTree = buildOldTree();
+	const runtime = join(sandbox, 'replay-ok');
+	seedReplayRuntime(runtime);
+	const before = hashTree(runtime);
+	const result = runScript(
+		replayScript,
+		['--runtime', runtime, '--old-tree', oldTree, '--work', join(sandbox, 'replay-work-ok')],
+		{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+	);
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /未解释差异 0 条/);
+	assert.match(result.stdout, /回放通过/);
+	assert.deepEqual(hashTree(runtime), before, '真实语料只读（沙箱内迁移）');
+});
+
+await ok('D2 replay：未解释差异必须 exit 非零（旧树投影 taskIds 对不上）', () => {
+	const runtime = join(sandbox, 'replay-bad');
+	seedReplayRuntime(runtime);
+	const stubTree = join(sandbox, 'replay-stub-old');
+	mkdirSync(join(stubTree, 'server/hub'), { recursive: true });
+	writeFileSync(
+		join(stubTree, 'server/hub/plan-store.ts'),
+		`import { readFileSync } from 'node:fs';
+export async function listPlanViews() {
+	return JSON.parse(readFileSync(process.env.PI_REPLAY_STUB_PROJECTION, 'utf8'));
+}
+`,
+		'utf8',
+	);
+	const projection = join(sandbox, 'replay-stub-projection.json');
+	writeFileSync(
+		projection,
+		JSON.stringify([
+			{
+				id: 'p-replay-0001',
+				status: 'done',
+				closed: true,
+				close: { outcome: 'done', reason: '做完了', at: 4000, by: 'main', cleanup: null },
+				steps: [
+					{ id: 'dispatch', status: 'pending', acceptance: 'pending', removed: false, doneAt: null, cancelledAt: null, taskIds: [] },
+					{ id: 'develop', status: 'done', acceptance: 'accepted', removed: false, doneAt: 2000, cancelledAt: null, taskIds: [] },
+					{ id: 'accept', status: 'skipped', acceptance: 'waived', removed: false, doneAt: null, cancelledAt: 3000, taskIds: [] },
+					{ id: 'cleanup', status: 'pending', acceptance: 'pending', removed: false, doneAt: null, cancelledAt: null, taskIds: [] },
+				],
+			},
+		]),
+		'utf8',
+	);
+	const result = runScript(
+		replayScript,
+		['--runtime', runtime, '--old-tree', stubTree, '--work', join(sandbox, 'replay-work-bad')],
+		{ PI_REPLAY_STUB_PROJECTION: projection, PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+	);
+	assert.notEqual(result.status, 0, '未解释差异必须非零退出');
+	assert.match(result.stdout + result.stderr, /未解释差异 [1-9]/);
+});
+
+await ok('D3 replay：计划解析失败必须 exit 非零', () => {
+	const oldTree = existsSync(join(sandbox, 'old-tree')) ? join(sandbox, 'old-tree') : buildOldTree();
+	const runtime = join(sandbox, 'replay-parse-bad');
+	seedReplayRuntime(runtime);
+	writeFileSync(join(runtime, 'hub/plans/p-replay-0001/plan.json'), '{坏 plan', 'utf8');
+	const result = runScript(
+		replayScript,
+		['--runtime', runtime, '--old-tree', oldTree, '--work', join(sandbox, 'replay-work-parsebad')],
+		{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+	);
+	assert.notEqual(result.status, 0, '解析失败必须非零退出');
+});
+
+await ok('D4 replay：临时副本回放真实 runtime 语料（存在则 0 未解释差异，不碰真实 runtime）', () => {
+	const candidates = ['/workspace/turn-pi/runtime', process.env.PI_RUNTIME_DIR].filter(Boolean);
+	const realRuntime = candidates.find((dir) => existsSync(join(dir, 'hub/plans')) && existsSync(join(dir, 'hub/tasks')));
+	if (!realRuntime) {
+		console.log('     （当前环境没有可用的真实 runtime 语料，跳过这一条实跑；夹具已在 D1 覆盖）');
+		return;
+	}
+	const copy = join(sandbox, 'replay-real-copy');
+	mkdirSync(join(copy, 'hub'), { recursive: true });
+	for (const sub of ['plans', 'tasks']) {
+		spawnSync('cp', ['-a', join(realRuntime, 'hub', sub), join(copy, 'hub', sub)]);
+		assert.equal(existsSync(join(copy, 'hub', sub)), true, `复制真实语料 ${sub} 失败`);
+	}
+	const oldTree = existsSync(join(sandbox, 'old-tree')) ? join(sandbox, 'old-tree') : buildOldTree();
+	const before = hashTree(copy);
+	const result = runScript(
+		replayScript,
+		['--runtime', copy, '--old-tree', oldTree, '--work', join(sandbox, 'replay-work-real')],
+		{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+	);
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /未解释差异 0 条/);
+	assert.deepEqual(hashTree(copy), before, '回放只读语料副本');
+});
+
+rmSync(sandbox, { recursive: true, force: true });
+if (failures.length) {
+	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);
+}
+
+await reportGate({
+	name: 'check-hub-minimal-migrations',
+	status: failures.length ? 'failed' : 'passed',
+	reason: failures.length ? `${failures.length} 项失败` : `${passed} 项通过`,
+	exitCode: failures.length ? 1 : 0,
+	details: { passed, failures: failures.map((item) => item.name) },
+	human: { stdout: failures.length ? '' : `\n${passed} 项通过` },
+});
