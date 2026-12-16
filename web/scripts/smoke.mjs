@@ -767,65 +767,6 @@ const queueCalls = [];
 let agentPreviewCalls = 0;
 const agentSaveCalls = [];
 const agentMemorySaveCalls = [];
-/** 记忆版本树：回滚请求体 / 拉了几次列表（验证「回滚后不用刷新页面」）。 */
-const memoryRollbackCalls = [];
-let memoryHistoryCalls = 0;
-/** 回滚刚追加出来的那一版 id（mock 生成，断言按它找行）。 */
-let memoryRollbackCreated = '';
-/** 刚保存出来的那一版（manual / clear）id。 */
-let memoryLastSavedVersion = '';
-/** 置 true = 这张卡还没有历史（老卡的空态）。 */
-let memoryHistoryEmpty = false;
-/**
- * 岗位记忆的版本树夹具：结构与 `server/memory-history.ts` 的 `MemoryVersionSummary` 一致
- * （`id/at/hash/chars/bytes/parent/reason/by/rollbackOf?/available`），**倒序**（新在前）。
- * 最老那版 `available:false` = 正文被保留策略清掉；`weird-reason` 是服务端枚举之外的值。
- */
-const memoryVersionTexts = new Map([
-	['1730000000000-abc00001', '初始方法论\n'],
-	['1730000001000-abc00002', '初始方法论\n- 先读再改\n'],
-	['1730000002000-abc00003', '初始方法论\n- 先读再改\n- 只认已记录口径\n'],
-	['1730000003000-abc00004', '初始方法论\n- 先读再改\n'],
-	['1730000004000-abc00005', '初始方法论\n- 先读再改\n- 整合：一单到底\n'],
-	['1730000005000-abc00006', '初始方法论\n- 先读再改\n- 整合：一单到底\n- 收尾要贴输出\n'],
-]);
-const memoryVersion = (id, at, chars, parent, reason, available, extra = {}) => ({
-	v: 1,
-	id,
-	at,
-	hash: id.split('-')[1],
-	chars,
-	bytes: chars,
-	parent,
-	reason,
-	by: { agent: 'agent-hr', taskId: null },
-	available,
-	...extra,
-});
-let memoryVersionsMock = [
-	memoryVersion('1730000005000-abc00006', 1730000005000, 32, '1730000004000-abc00005', 'weird-reason', true),
-	memoryVersion('1730000004000-abc00005', 1730000004000, 23, '1730000003000-abc00004', 'integration', true),
-	memoryVersion('1730000003000-abc00004', 1730000003000, 13, '1730000002000-abc00003', 'rollback', true, {
-		rollbackOf: '1730000001000-abc00002',
-	}),
-	memoryVersion('1730000002000-abc00003', 1730000002000, 23, '1730000001000-abc00002', 'manual', true),
-	memoryVersion('1730000001000-abc00002', 1730000001000, 13, '1730000000000-abc00001', 'clear', true),
-	memoryVersion('1730000000000-abc00001', 1730000000000, 6, null, 'fork-copy', false),
-];
-/** 保存 MEMORY.md 也是一版历史（服务端 manual），树据此重拉。 */
-let memoryVersionCounter = 0;
-const appendMemoryVersion = (doc, reason, extra = {}) => {
-	const id = `${1730100000000 + memoryVersionCounter}-${`rz${String(memoryVersionCounter).padStart(5, '0')}`}`;
-	memoryVersionCounter += 1;
-	const chars = doc.length;
-	memoryVersionTexts.set(id, doc);
-	memoryVersionsMock = [
-		memoryVersion(id, 1730100000000 + memoryVersionCounter, chars, memoryVersionsMock[0]?.id ?? null, reason, true, extra),
-		...memoryVersionsMock,
-	];
-	memoryLastSavedVersion = id;
-	return id;
-};
 const agentsMock = [
 	{
 		id: 'base',
@@ -1012,50 +953,29 @@ globalThis.fetch = async (url, options = {}) => {
 			max: 4096,
 			entries: [
 				{
-					ts: 1730000000000,
+					v: 1,
 					taskId: 't-mem0001',
 					agent: 'agent-hr',
+					at: 1730000000000,
 					outcome: 'done',
-					did: '改完薪酬分摊口径',
-					how: '先读再改',
-					pitfalls: ['口径只认已记录'],
-					tools: ['read'],
+					index: 0,
+					text: '改完薪酬分摊口径',
 				},
 			],
+			state: { v: 1, compactedThrough: 0, lastCompactedAt: null },
 		});
 	}
 	if (path === '/api/agents/memory' && method === 'POST') {
 		agentMemorySaveCalls.push(body);
 		const doc = String(body?.doc ?? '');
-		memoryLastSavedVersion = appendMemoryVersion(doc, doc.trim() ? 'manual' : 'clear');
-		return json({ id: body?.id ?? 'agent-hr', doc, chars: doc.length, max: 4096, entries: [] });
-	}
-	// 记忆版本树：列表 / 单版正文 / 回滚（回滚 = 追加一版 + 换正文，历史永不改写）
-	const memoryBodyMatch = path.match(/^\/api\/agents\/([^/]+)\/memory\/history\/([^/]+)$/);
-	const memoryRollbackMatch = path.match(/^\/api\/agents\/([^/]+)\/memory\/rollback$/);
-	if (path === '/api/agents/agent-hr/memory/history' && method === 'GET') {
-		memoryHistoryCalls += 1;
-		return json({ id: 'agent-hr', versions: memoryHistoryEmpty ? [] : memoryVersionsMock });
-	}
-	if (memoryBodyMatch && method === 'GET') {
-		const versionId = decodeURIComponent(memoryBodyMatch[2]);
-		const version = memoryVersionsMock.find((item) => item.id === versionId);
-		if (!version) return json({ error: `版本不存在：${versionId}`, code: 'E_VERSION' }, 404);
-		if (!version.available) {
-			return json({ error: `${versionId} 的内容已被保留策略清理（历史行仍在，取不回正文）`, code: 'E_VERSION_PRUNED' }, 410);
-		}
-		const text = memoryVersionTexts.get(versionId) ?? '';
-		return json({ id: memoryBodyMatch[1], versionId, text, bytes: text.length });
-	}
-	if (memoryRollbackMatch && method === 'POST') {
-		memoryRollbackCalls.push(body);
-		const target = memoryVersionsMock.find((item) => item.id === String(body?.versionId ?? ''));
-		if (!target) return json({ error: '版本不存在' }, 404);
-		if (!target.available) return json({ error: '内容已被保留策略清理，回不去', code: 'E_VERSION_PRUNED' }, 410);
-		const doc = memoryVersionTexts.get(target.id) ?? '';
-		const versionId = appendMemoryVersion(doc, 'rollback', { rollbackOf: target.id });
-		memoryRollbackCreated = versionId;
-		return json({ id: 'agent-hr', doc, chars: doc.length, max: 4096, entries: [], versionId, rollbackOf: target.id, idempotent: false });
+		return json({
+			id: body?.id ?? 'agent-hr',
+			doc,
+			chars: doc.length,
+			max: 4096,
+			entries: [],
+			state: { v: 1, compactedThrough: 0, lastCompactedAt: null },
+		});
 	}
 	if (path === '/api/agents/preview') {
 		agentPreviewCalls += 1;
@@ -3735,7 +3655,7 @@ assert($('.agents-pick.on') !== null, '默认选中第一个可编辑模板');
 await waitFor('dry-run 预览返回', () => $('.agents-budget p') !== null, 4000);
 assert(agentPreviewCalls > 0, '打开 Agent 页就会请求 dry-run 预览');
 await waitFor('岗位记忆加载', () => $('#agent-memory')?.value.includes('可复用做法'), 4000);
-assert($('.agents-memory-log') !== null, '岗位记忆卡列出 journal 历史（只读）');
+assert($('.agents-memory-log') !== null, '岗位记忆卡列出 experience.jsonl 经验（只读）');
 assert($('.agents-add-section') !== null, '提示词段可以新增自定义段');
 // 共享段只读：能在列表里勾选和预览，但不能就地编辑
 assert($('.agents-shared-section') !== null, '共享段出现在提示词段列表里');
@@ -3792,101 +3712,6 @@ $('.agents-memory-actions .ui-action-primary').click();
 await waitFor('保存岗位记忆', () => agentMemorySaveCalls.length > 0, 3000);
 assert(agentMemorySaveCalls.at(-1).doc === '新的方法论', '记忆保存把 MEMORY.md 正文发给后端');
 
-// ---------- 岗位记忆：「自演进」历史时间树 ----------
-const versionRow = (id) => $(`.agents-memory-version[data-version-id="${id}"]`);
-const versionHeadText = (id, selector) => versionRow(id)?.querySelector(selector)?.textContent ?? '';
-// ① 保存之后树里立刻多一条「手动」：不用刷新页面（保存把 revision +1，树自己重拉）
-await waitFor('历史时间树加载', () => $$('.agents-memory-version').length > 0, 4000);
-await waitFor('保存后树重拉到新版本', () => versionRow(memoryLastSavedVersion) !== null, 4000);
-assert($$('.agents-memory-version').length === memoryVersionsMock.length, `树的行数与服务端列表一致（${$$('.agents-memory-version').length}/${memoryVersionsMock.length}）`);
-assert(versionHeadText(memoryLastSavedVersion, '.agents-memory-version-badge') === '手动', '保存 MEMORY.md 后树顶多一条「手动」');
-// ② 徽章文案与 reason 一一对应；未知 reason 不许静默显示成「手动」
-const REASON_LABEL = { manual: '手动', integration: '整合', rollback: '回滚', clear: '清空', 'fork-copy': 'fork 复制' };
-for (const version of memoryVersionsMock) {
-	const badge = versionRow(version.id)?.querySelector('.agents-memory-version-badge');
-	const expected = REASON_LABEL[version.reason] ?? `未知来源（${version.reason}）`;
-	assert(badge?.textContent === expected, `reason=${version.reason} 的徽章是「${expected}」（实际 ${badge?.textContent}）`);
-}
-assert(versionHeadText('1730000005000-abc00006', '.agents-memory-version-badge') === '未知来源（weird-reason）', '未知 reason 显示原值，不猜成「手动」');
-assert(versionRow('1730000005000-abc00006')?.querySelector('.agents-memory-version-badge')?.getAttribute('data-badge-known') === '0', '未知来源标成 known=false');
-// ③ 字符数变化：第一版写「首版」，全树不许出现 `0 → N` 这种假变化
-assert(versionHeadText('1730000000000-abc00001', '.agents-memory-version-chars') === '首版', '最老那版写「首版」而不是 0 → 6');
-assert(versionHeadText('1730000002000-abc00003', '.agents-memory-version-chars') === '13 → 23（+10）', '字符变化写成 上一版 → 这一版（增量）');
-assert(!$$('.agents-memory-version-chars').some((el) => /^0 → \d/.test(el.textContent ?? '')), '没有任何一行显示 0 → N 的假变化');
-// ④ diff 行数：行上的 +/− 与展开后画出来的红绿行同源
-assert(versionHeadText('1730000002000-abc00003', '.agents-memory-version-diff') === '+1 −0', 'diff 行数按行级算（+1 −0）');
-assert(versionHeadText('1730000003000-abc00004', '.agents-memory-version-diff') === '+0 −1', '回滚那一版的 diff 是删了一行');
-assert(versionRow('1730000000000-abc00001')?.querySelector('.agents-memory-version-diff')?.getAttribute('data-diff-kind') === 'pruned', '正文被清掉的那版标成 pruned');
-versionRow('1730000002000-abc00003').querySelector('.agents-memory-version-head').click();
-await waitFor('展开一版看 diff', () => versionRow('1730000002000-abc00003').querySelector('.diff-patch') !== null);
-const diffBox = versionRow('1730000002000-abc00003').querySelector('.agents-memory-version-diffview');
-assert(diffBox.getAttribute('data-diff-additions') === '1' && diffBox.getAttribute('data-diff-deletions') === '0', '展开区带的增删数与行上一致');
-assert(
-	[...diffBox.querySelectorAll('.diff-line.add')].map((el) => el.textContent).join('').includes('只认已记录口径'),
-	'diff 里能看到新增的那一行',
-);
-assert(diffBox.querySelector('.diff-file-name')?.textContent === 'MEMORY.md', 'diff 复用既有 DiffPatch 渲染（文件名 MEMORY.md）');
-versionRow('1730000002000-abc00003').querySelector('.agents-memory-version-head').click();
-// ⑤ available:false：能点开、说清「已被清理」，且回滚被明确挡住
-assert(versionRow('1730000000000-abc00001')?.getAttribute('data-available') === '0', '被清理的那版 available=0');
-versionRow('1730000000000-abc00001').querySelector('.agents-memory-version-head').click();
-await waitFor('展开被清理的那版', () => versionRow('1730000000000-abc00001').querySelector('[data-pruned]') !== null);
-assert(
-	text('.agents-memory-version[data-version-id="1730000000000-abc00001"] [data-pruned]').includes('内容已被清理（保留最近 500 版）'),
-	'被清理的版本说明「内容已被清理（保留最近 500 版）」',
-);
-assert(versionRow('1730000000000-abc00001').querySelector('.agents-memory-version-rollback') === null, '被清理的版本不给回滚按钮');
-assert(versionRow('1730000000000-abc00001').querySelector('[data-rollback-blocked]') !== null, '被清理的版本明说为什么不能回滚');
-// ⑥ 二次确认不可省：第一次点只出确认框，不发请求；确认文案写清「会追加一版」
-const target = '1730000004000-abc00005';
-versionRow(target).querySelector('.agents-memory-version-head').click();
-await waitFor('展开整合那一版', () => versionRow(target).querySelector('.agents-memory-version-rollback') !== null);
-const historyCallsBeforeRollback = memoryHistoryCalls;
-versionRow(target).querySelector('.agents-memory-version-rollback').click();
-await waitFor('出现二次确认', () => versionRow(target).querySelector('.agents-memory-version-confirm') !== null);
-assert(memoryRollbackCalls.length === 0, '点「回滚到此版本」只弹确认，没有立刻发写请求');
-assert(
-	text(`.agents-memory-version[data-version-id="${target}"] .agents-memory-version-confirm`).includes('回滚会追加一版新的历史，旧版本不会消失'),
-	'确认文案写明：回滚会追加一版新的历史，旧版本不会消失',
-);
-versionRow(target).querySelector('.agents-mem-confirm-no').click();
-await waitFor('取消二次确认', () => versionRow(target).querySelector('.agents-memory-version-confirm') === null);
-assert(memoryRollbackCalls.length === 0, '取消之后仍然没有发写请求');
-versionRow(target).querySelector('.agents-memory-version-rollback').click();
-await waitFor('再次出现二次确认', () => versionRow(target).querySelector('.agents-mem-confirm-yes') !== null);
-versionRow(target).querySelector('.agents-mem-confirm-yes').click();
-await waitFor('回滚请求发出', () => memoryRollbackCalls.length === 1, 4000);
-assert(memoryRollbackCalls[0].versionId === target, `回滚提交的是目标版本 id（${memoryRollbackCalls[0].versionId}）`);
-// ⑦ 回滚后树里立即多一条（标记回滚、指向目标版），不需要刷新页面
-await waitFor('树里多出回滚那一版', () => versionRow(memoryRollbackCreated) !== null, 4000);
-assert(memoryHistoryCalls > historyCallsBeforeRollback, '回滚后自动重拉了一次历史列表（不用人刷新）');
-assert(versionRow(memoryRollbackCreated)?.getAttribute('data-reason') === 'rollback', '新出现的那一版标成 rollback');
-assert(versionHeadText(memoryRollbackCreated, '.agents-memory-version-badge') === '回滚', '新版本的徽章是「回滚」');
-assert(
-	versionRow(memoryRollbackCreated)?.querySelector('.agents-memory-version-meta')?.textContent.includes(target),
-	'新版本写明回滚目标是谁',
-);
-assert($$('.agents-memory-version').length === memoryVersionsMock.length, '回滚后树重拉，行数跟服务端一致');
-// ⑧ 只看自演进：只剩整合 / 回滚
-const selfRowsBefore = $$('.agents-memory-version[data-self-evolving="1"]').length;
-$('.agents-mem-filter').click();
-await waitFor('切到只看自演进', () => $('.agents-mem-filter').getAttribute('aria-pressed') === 'true');
-assert($$('.agents-memory-version').length === selfRowsBefore, `只看自演进时只剩整合/回滚（${$$('.agents-memory-version').length}/${selfRowsBefore}）`);
-assert($$('.agents-memory-version').every((el) => el.getAttribute('data-self-evolving') === '1'), '筛出来的每一行都是自演进来源');
-$('.agents-mem-filter').click();
-await waitFor('切回全部', () => $('.agents-mem-filter').getAttribute('aria-pressed') === 'false');
-// ⑨ 空态：这张卡一次都没写过 → 一行说明，不是空白
-memoryHistoryEmpty = true;
-setInput('#agent-memory', '再写一版验证空态');
-await waitFor('保存按钮可点', () => $('.agents-memory-actions .ui-action-primary') && !$('.agents-memory-actions .ui-action-primary').disabled, 4000);
-$('.agents-memory-actions .ui-action-primary').click();
-await waitFor('历史空态说明出现', () => $('[data-history-empty]') !== null, 4000);
-assert(text('[data-history-empty]').includes('还没有历史'), '没有历史时给一行说明，不是空白');
-memoryHistoryEmpty = false;
-setInput('#agent-memory', '再写一版恢复列表');
-await waitFor('保存按钮可点', () => $('.agents-memory-actions .ui-action-primary') && !$('.agents-memory-actions .ui-action-primary').disabled, 4000);
-$('.agents-memory-actions .ui-action-primary').click();
-await waitFor('历史列表恢复', () => $$('.agents-memory-version').length > 0, 4000);
 assert(text('.agents-budget p').includes('tokens'), '预览给出首轮 token 预算');
 assert($$('.agents-preview-block').length >= 3, '预览分块展示工具/技能/提示词');
 // 技能只列名字（不再铺 description），一行一个、右侧「查看」打开原文 + 中文对照
