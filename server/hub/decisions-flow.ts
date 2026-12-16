@@ -21,6 +21,8 @@ import { SESSION_DIR } from '../paths.ts';
 // 计时四态 / 活动时长走纯函数入口（清单 #2/#3），不在渲染里各拼一套。
 import { TIMER_STATE_LABELS, activeMsOf, formatActiveMs, timerStateOf } from './timer.ts';
 import { clip, hubError } from './util.ts';
+import { can, principalOf } from './can.ts';
+import type { PrincipalKind } from './can.ts';
 // 计量统一入口（K20）：`hub_status` 不再自己读 `task.usage.tokens`。
 import { renderUsage, renderUsageGroup, usageSnapshot } from './usage.ts';
 import { deps } from './contracts.ts';
@@ -416,19 +418,23 @@ export interface AskInput {
  */
 export async function askDecisions(
 	input: AskInput,
-	caller: { sessionId: string; taskId: string | null },
+	caller: { sessionId: string; taskId: string | null; role?: PrincipalKind; agent?: string | null },
 ): Promise<{ batchId: string; ids: string[]; to: string }> {
 	const { registry } = deps();
 	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
 	if (caller.taskId && !task) throw hubError('E_NOT_FOUND', `任务不存在：${caller.taskId}`);
-	if (task && task.sessionId && task.sessionId !== caller.sessionId) {
+	const principal = principalOf(
+		{ sessionId: caller.sessionId, kind: caller.role, taskId: caller.taskId, agent: caller.agent ?? task?.agent ?? null },
+		task ? 'worker' : 'main',
+	);
+	if (task && task.sessionId && !can(principal, 'ask', { task })) {
 		throw hubError('E_FORBIDDEN', '只能替自己的班次提问');
 	}
 	if (task && task.status !== 'running') {
 		throw hubError('E_STATE', `任务在 ${task.status}，现在不能提问（只有 running 能交棒）`);
 	}
-	// 决策路由：worker 只能问派活者（parent）；只有没有任务的会话（主脑）能直接问用户。
-	if (task && input.to === 'user') {
+	// 决策路由：worker 只能问派活者（parent）；只有主脑（或没有任务的会话）能直接问用户。
+	if (task && input.to === 'user' && !can(principal, 'ask', { task, to: 'user' })) {
 		throw hubError('E_FORBIDDEN', 'worker 的 hub_ask 只能 to=parent，不能直接问用户；需要用户拍板请交给主脑 hub_forward');
 	}
 	if (!task && input.to === 'parent') {
@@ -493,7 +499,7 @@ export interface AnswerInput {
 /** 回答：逐题 ACLL 校验 → 落定 → 一批全落定才投递回 origin。 */
 export async function answerDecisions(
 	input: AnswerInput,
-	caller: { sessionId: string; kind?: 'user' | 'agent' },
+	caller: { sessionId: string; kind?: 'user' | 'agent'; role?: PrincipalKind },
 ): Promise<{ ids: string[]; batches: string[] }> {
 	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要回答的决策 id');
 	const kind = caller.kind ?? 'agent';
@@ -503,7 +509,7 @@ export async function answerDecisions(
 			await answerRequest(
 				id,
 				{ optionIds: input.optionIds, text: input.text },
-				{ sessionId: caller.sessionId, kind },
+				{ sessionId: caller.sessionId, kind, role: caller.role },
 			),
 		);
 	}
@@ -567,11 +573,15 @@ export async function clearDecisions(
 /** 转发：原样上浮（不换 id、记 path、可带 note / defaultOptionId 推荐）；worker 只能给 parent，main 可 to:user。 */
 export async function forwardDecisions(
 	input: { ids: string[]; to?: 'parent' | 'user'; note?: string; defaultOptionId?: string },
-	caller: { sessionId: string; taskId: string | null; agent?: string | null },
+	caller: { sessionId: string; taskId: string | null; agent?: string | null; role?: PrincipalKind },
 ): Promise<{ ids: string[]; to: string }> {
 	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要转发的决策 id');
 	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
-	if (task && input.to === 'user') {
+	const principal = principalOf(
+		{ sessionId: caller.sessionId, kind: caller.role, taskId: caller.taskId, agent: caller.agent ?? null },
+		task ? 'worker' : 'main',
+	);
+	if (task && input.to === 'user' && !can(principal, 'forward', { task, to: 'user' })) {
 		throw hubError('E_FORBIDDEN', 'worker 的 hub_forward 只能上浮给 parent，不能直接给用户');
 	}
 	const parentSessionId = task?.parent.sessionId ?? null;
@@ -582,7 +592,13 @@ export async function forwardDecisions(
 			await forwardRequest(
 				id,
 				{ to, note: input.note, defaultOptionId: input.defaultOptionId },
-				{ sessionId: caller.sessionId, kind: 'agent', agent: caller.agent ?? null, parentSessionId },
+				{
+					sessionId: caller.sessionId,
+					kind: 'agent',
+					agent: caller.agent ?? null,
+					parentSessionId,
+					role: caller.role,
+				},
 			),
 		);
 	}

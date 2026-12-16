@@ -102,6 +102,7 @@ check:
 	@node scripts/check-wakeme.mjs
 	@node --experimental-strip-types --no-warnings scripts/check-session-todo.mjs
 	@node scripts/check-hub-aging.mjs
+	@node scripts/check-hub-can.mjs
 	@node scripts/check-hub-accept.mjs
 	@node scripts/check-closing-driver.mjs
 	@node scripts/check-worktree-merge.mjs

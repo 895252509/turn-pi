@@ -22,6 +22,8 @@ import type { HubPlan, PlanClosedBy, PlanView } from './hub/plan-store.ts';
 import { planDivergence } from './hub/reconcile.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
 import { hubError } from './hub/util.ts';
+import { can, principalOf } from './hub/can.ts';
+import type { CanAction, CanResource, Principal, PrincipalKind } from './hub/can.ts';
 import type { Task } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
@@ -623,8 +625,30 @@ export const HUB_TOOL_META: ToolMeta[] = [
 
 export const HUB_TOOL_NAMES: string[] = HUB_TOOL_META.map((tool) => tool.name);
 
-function assertOrchestrator(host: HubToolHost): void {
-	if (host.cardKind !== 'orchestrator') {
+function hostKind(host: HubToolHost): PrincipalKind {
+	return host.cardKind === 'orchestrator' ? 'main' : 'worker';
+}
+
+function hostPrincipal(host: HubToolHost, taskId?: string | null): Principal {
+	return principalOf({
+		sessionId: host.sessionId,
+		kind: hostKind(host),
+		taskId: taskId ?? host.taskId ?? null,
+		agent: host.agentId ?? null,
+	});
+}
+
+function hostCaller(host: HubToolHost, taskId?: string | null) {
+	return {
+		sessionId: host.sessionId,
+		kind: hostKind(host),
+		taskId: taskId ?? host.taskId ?? null,
+		agent: host.agentId ?? null,
+	};
+}
+
+function assertCanHost(host: HubToolHost, action: CanAction, resource: CanResource = {}, taskId?: string | null): void {
+	if (!can(hostPrincipal(host, taskId), action, resource)) {
 		throw new Error('只有主脑（kind=orchestrator）能派活；执行岗位请把结果交给主脑');
 	}
 }
@@ -817,9 +841,9 @@ export function createHubTools(host: HubToolHost) {
 	const spawn = {
 		...hubSpawnMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
 			const caller = {
 				sessionId: host.sessionId,
+				kind: hostKind(host),
 				taskId: claimed()?.id ?? null,
 				workspaceId: host.workspaceId ?? null,
 				agent: host.agentId ?? null,
@@ -887,7 +911,7 @@ export function createHubTools(host: HubToolHost) {
 			const op = params?.op;
 			// close 是唯一允许活着的班次（worker）调的 op：它只能关自己的子计划，
 			// 能不能关由 closePlan 判（父计划 / 别人的计划一律 E_PLAN_FORBIDDEN）。
-			if (op !== 'close') assertOrchestrator(host);
+			if (op !== 'close') assertCanHost(host, 'plan', {}, claimed()?.id ?? null);
 			if (op === 'close') {
 				const planId = String(params?.plan ?? '').trim();
 				if (!planId) throw new Error('close 需要 plan id');
@@ -954,7 +978,7 @@ export function createHubTools(host: HubToolHost) {
 				const planId = String(params?.plan ?? '').trim();
 				if (!planId) throw new Error('update 需要 plan id');
 				const existing = await getPlan(planId);
-				if (!existing || existing.parentSessionId !== host.sessionId) {
+				if (!existing || !can(hostPrincipal(host, claimed()?.id ?? null), 'plan', { plan: existing })) {
 					throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
 				}
 				const before = new Set((existing.steps ?? []).map((step) => step.id));
@@ -1000,7 +1024,7 @@ export function createHubTools(host: HubToolHost) {
 				const planId = typeof params?.plan === 'string' ? params.plan.trim() : '';
 				if (planId) {
 					const found = await getPlan(planId);
-					if (!found || found.parentSessionId !== host.sessionId) {
+					if (!found || !can(hostPrincipal(host, claimed()?.id ?? null), 'plan', { plan: found })) {
 						throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
 					}
 					return text(await renderPlanWithReality(found));
@@ -1024,7 +1048,12 @@ export function createHubTools(host: HubToolHost) {
 					questions: Array.isArray(params?.questions) ? params.questions : [],
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null },
+				{
+					sessionId: host.sessionId,
+					taskId: claimed()?.id ?? null,
+					role: hostKind(host),
+					agent: host.agentId ?? null,
+				},
 			);
 			return text(
 				[
@@ -1045,7 +1074,7 @@ export function createHubTools(host: HubToolHost) {
 					optionIds: Array.isArray(params?.optionIds) ? params.optionIds.map(String) : undefined,
 					text: typeof params?.text === 'string' ? params.text : undefined,
 				},
-				{ sessionId: host.sessionId, kind: 'agent' },
+				{ sessionId: host.sessionId, kind: 'agent', role: hostKind(host) },
 			);
 			return text(`已记录回答：${result.ids.join('、')}。对应的班次会收到答复。`);
 		},
@@ -1062,7 +1091,12 @@ export function createHubTools(host: HubToolHost) {
 					defaultOptionId:
 						typeof params?.defaultOptionId === 'string' ? params.defaultOptionId : undefined,
 				},
-				{ sessionId: host.sessionId, taskId: claimed()?.id ?? null, agent: host.agentId ?? null },
+				{
+					sessionId: host.sessionId,
+					taskId: claimed()?.id ?? null,
+					agent: host.agentId ?? null,
+					role: hostKind(host),
+				},
 			);
 			return text(`已转发：${result.ids.join('、')} → ${result.to === 'user' ? '用户' : '派活者'}。`);
 		},
@@ -1071,7 +1105,6 @@ export function createHubTools(host: HubToolHost) {
 	const send = {
 		...hubSendMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
 			const result = await sendToTask(
 				{
 					task: String(params?.task ?? '').trim(),
@@ -1081,7 +1114,7 @@ export function createHubTools(host: HubToolHost) {
 							? params.mode
 							: undefined,
 				},
-				{ sessionId: host.sessionId },
+				hostCaller(host, claimed()?.id ?? null),
 			);
 			return text(`已发送到 ${result.taskId}（${result.mode}）。`);
 		},
@@ -1090,8 +1123,10 @@ export function createHubTools(host: HubToolHost) {
 	const cancel = {
 		...hubCancelMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
-			const task = await cancelTask(String(params?.task ?? '').trim(), { sessionId: host.sessionId });
+			const task = await cancelTask(
+				String(params?.task ?? '').trim(),
+				hostCaller(host, claimed()?.id ?? null),
+			);
 			const cascade = task.cascade;
 			// 让人看见「顺带停了几个」：主脑取消根任务时，派生出来的活一起停了（P2d2）。
 			const extra =
@@ -1106,13 +1141,12 @@ export function createHubTools(host: HubToolHost) {
 	const pause = {
 		...hubPauseMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
 			const result = await pauseTask(
 				{
 					task: String(params?.task ?? '').trim(),
 					reason: typeof params?.reason === 'string' ? params.reason : undefined,
 				},
-				{ sessionId: host.sessionId },
+				hostCaller(host, claimed()?.id ?? null),
 			);
 			const cascadeLine = result.cascade?.tasks
 				? `；级联暂停 ${result.cascade.tasks} 个后代（不自动恢复）`
@@ -1142,7 +1176,7 @@ export function createHubTools(host: HubToolHost) {
 					tools: params?.tools,
 					evidence: params?.evidence,
 				},
-				{ sessionId: host.sessionId, taskId: task.id },
+				{ sessionId: host.sessionId, taskId: task.id, kind: hostKind(host), agent: host.agentId ?? null },
 			);
 			return text(
 				result.status === 'reported'
@@ -1155,7 +1189,7 @@ export function createHubTools(host: HubToolHost) {
 	const accept = {
 		...hubAcceptMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
+			assertCanHost(host, 'accept', {}, claimed()?.id ?? null);
 			const taskId = String(params?.task ?? '').trim();
 			if (!taskId) throw new Error('要给出任务 id');
 			const note = typeof params?.note === 'string' ? params.note : undefined;
@@ -1174,7 +1208,7 @@ export function createHubTools(host: HubToolHost) {
 	const status = {
 		...hubStatusMeta,
 		async execute(_toolCallId: string, params: any) {
-			const isOrchestrator = host.cardKind === 'orchestrator';
+			const principal = hostPrincipal(host, claimed()?.id ?? null);
 			// 岗位表只读查询：任意会话可用；query 过滤 id / domain / description。
 			if (params?.roster === true) {
 				const query = typeof params?.query === 'string' ? params.query : '';
@@ -1184,15 +1218,15 @@ export function createHubTools(host: HubToolHost) {
 			if (id) {
 				const task = await getTask(id);
 				if (!task) throw new Error(`任务不存在：${id}`);
-				// 非主脑只能看到自己领的任务或自己会话派生的任务。
-				if (!isOrchestrator && task.sessionId !== host.sessionId && task.parent?.sessionId !== host.sessionId) {
+				// worker 只能看到自己领的任务或自己会话派生的任务；主脑全部可见。
+				if (!can(principal, 'status', { task })) {
 					throw hubError('E_FORBIDDEN', `任务不在当前会话可见范围：${id}`);
 				}
 				return text(renderStatus([task], { detail: true }));
 			}
-			if (isOrchestrator) return text(renderStatus(await listTasks({ limit: 20 })));
+			if (can(principal, 'status', {})) return text(renderStatus(await listTasks({ limit: 20 })));
 			const visible = (await listTasks({ limit: 1000 }))
-				.filter((task) => task.sessionId === host.sessionId || task.parent?.sessionId === host.sessionId)
+				.filter((task) => can(principal, 'status', { task }))
 				.slice(0, 20);
 			return text(renderStatus(visible));
 		},

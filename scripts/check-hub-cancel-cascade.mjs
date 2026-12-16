@@ -223,6 +223,8 @@ async function reloadPlans() {
 }
 
 const caller = { sessionId: 'web-main' };
+// 主脑身份：can() 里 main 全部允许（替代旧 orphanOf 特例）。
+const mainCaller = { sessionId: 'web-main', kind: 'main' };
 
 async function inboxEntries(sessionId) {
 	try {
@@ -574,14 +576,14 @@ await ok('K11 ①A 派 B、A 进 done（会话也结束）→ 主脑能取消 B�
 		'sendToTask 不跟着放宽（孤儿只是能收尸，不是能接手指挥）',
 	);
 
-	const cancelled = await hubSpawn.cancelTask(childB.id, caller);
-	assert.equal(cancelled.status, 'cancelled', '父任务已终态 → 主脑能取消孤儿');
+	const cancelled = await hubSpawn.cancelTask(childB.id, mainCaller);
+	assert.equal(cancelled.status, 'cancelled', '父任务已终态 → 主脑能取消任何班次（can main 全部）');
 	assert.equal((await hubStore.getTask(grandChildB.id)).status, 'cancelled', 'B 的子计划照既有 cascadeCancel 语义级联');
 	assert.deepEqual(cancelled.cascade.plans, [PB]);
 	assert.equal(cancelled.cascade.tasks, 1);
 });
 
-await ok('K11 ②对照组：父任务还没结束（running / reported）→ 主脑取消 B 仍是 E_FORBIDDEN', async () => {
+await ok('K11 ②对照组：非派活 worker 取消别人的班次（父任务 running / reported）→ E_FORBIDDEN', async () => {
 	parentA2 = await makeTask({ goal: 'A2（还在跑）', workspaceId: 'ws-1', sessionId: 's-parent-a2' });
 	childB2 = await makeTask({
 		goal: 'B2（父任务还在跑的孙任务）',
@@ -594,7 +596,7 @@ await ok('K11 ②对照组：父任务还没结束（running / reported）→ �
 		() => null,
 		(error) => error,
 	);
-	assert.equal(denied?.code, 'E_FORBIDDEN', `父任务还在跑就不该放行，实际 ${denied ? denied.code : '成功了'}`);
+	assert.equal(denied?.code, 'E_FORBIDDEN', `worker 不是派活者就不该放行，实际 ${denied ? denied.code : '成功了'}`);
 	assert.match(denied.message, /不归你管|不是自己派出的/, '错误文案要说清为什么不能取消');
 	assert.equal((await hubStore.getTask(childB2.id)).status, 'running', '被拒时不能动状态');
 
@@ -623,8 +625,8 @@ await ok('K11 ③真实形态：B 是等待中（旧 paused）、父已终态 �
 	await hubStore.transition(parentA3.id, 'closing', {});
 	await hubStore.transition(parentA3.id, 'done');
 
-	const cancelled = await hubSpawn.cancelTask(childB3.id, caller);
-	assert.equal(cancelled.status, 'cancelled', '现场形态（t-mwyt6gmc-3c2a 这类等待孤儿）要能收尸');
+	const cancelled = await hubSpawn.cancelTask(childB3.id, mainCaller);
+	assert.equal(cancelled.status, 'cancelled', '现场形态（t-mwyt6gmc-3c2a 这类等待孤儿）主脑能收尸');
 	// P1：pausedMs / pausedAt 已随暂停计时模型删除——收尸只看终态与 activeMs 的既有口径。
 	assert.equal('pausedMs' in cancelled, false, '取消结算不再有 pausedMs');
 	const rows = readFileSync(join(process.env.PI_HUB_DIR, 'metrics.jsonl'), 'utf8')
@@ -637,13 +639,10 @@ await ok('K11 ③真实形态：B 是等待中（旧 paused）、父已终态 �
 	assert.equal('pausedMs' in row, false, 'metrics 行不再带 pausedMs');
 });
 
-await ok('K11 ④parent.taskId === null（顶层会话直派）不算孤儿，守卫行为不变', async () => {
-	// 主脑自己直派的：本来就能取消，孤儿判定不该让它变形。
+await ok('K11 ④parent.taskId === null：自己会话派生的能取消，别人的 worker 拒绝、main 全部允许', async () => {
 	const top = await makeTask({ goal: '主脑直派的顶任务', workspaceId: 'ws-1', sessionId: 's-top' });
 	assert.equal(top.parent.taskId, null);
-	assert.equal(await hubSpawn.orphanOf(top, caller), null, 'parent.taskId 为 null 不算孤儿');
 	assert.equal((await hubSpawn.cancelTask(top.id, caller)).status, 'cancelled');
-	// 别人会话直派、但盘上没有父任务的：没有「父任务已终态」这条依据，照样 E_FORBIDDEN。
 	const foreign = await makeTask({
 		goal: '另一个会话直派的班次',
 		parentSessionId: 's-other-main',
@@ -651,12 +650,13 @@ await ok('K11 ④parent.taskId === null（顶层会话直派）不算孤儿，�
 		sessionId: 's-foreign-top',
 	});
 	assert.equal(foreign.parent.taskId, null);
-	assert.equal(await hubSpawn.orphanOf(foreign, caller), null);
 	await assert.rejects(
 		() => hubSpawn.cancelTask(foreign.id, caller),
 		(error) => error?.code === 'E_FORBIDDEN',
+		'worker 不能取消别的会话派生的班次',
 	);
 	assert.equal((await hubStore.getTask(foreign.id)).status, 'running');
+	assert.equal((await hubSpawn.cancelTask(foreign.id, mainCaller)).status, 'cancelled', 'main 全部允许');
 });
 
 await ok('K11 ⑤父任务已不存在 → 算孤儿；hub_status 不再渲染孤儿提示（P2a 删 notes）', async () => {
@@ -667,10 +667,11 @@ await ok('K11 ⑤父任务已不存在 → 算孤儿；hub_status 不再渲染�
 		workspaceId: 'ws-1',
 		sessionId: 's-gone-child',
 	});
-	const facts = await hubSpawn.orphanOf(vanished, caller);
-	assert.ok(facts, '父任务查不到也算孤儿');
-	assert.equal(facts.parentTaskId, 't-gone-parent');
-	assert.equal(facts.parentStatus, null);
+	await assert.rejects(
+		() => hubSpawn.cancelTask(vanished.id, caller),
+		(error) => error?.code === 'E_FORBIDDEN',
+		'worker 不是派活者仍然拒绝',
+	);
 
 	const tools = hubTools.createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator' });
 	const statusTool = tools.find((tool) => tool.name === 'hub_status');
@@ -681,6 +682,7 @@ await ok('K11 ⑤父任务已不存在 → 算孤儿；hub_status 不再渲染�
 	assert.ok(goneOut.includes(vanished.id), `仍要能查到任务本身：${goneOut}`);
 	assert.ok(!goneOut.includes('孤儿：'), `P2a：hub_status 已删 orphanNote/notes，不该再渲染孤儿提示：${goneOut}`);
 	assert.equal((await hubStore.getTask(vanished.id)).status, 'running', '查询只展示，不改状态');
+	assert.equal((await hubSpawn.cancelTask(vanished.id, mainCaller)).status, 'cancelled', 'main 全部允许');
 
 	// 父任务在终态 / 非孤儿：同样不再多渲染孤儿行。
 	const doneOut = await render(childB.id);
@@ -704,8 +706,7 @@ await ok('K11 ⑥父任务被进程重启打断（interrupted）→ 仍算孤儿
 	assert.equal(crashedView.status, 'waiting');
 	assert.equal(crashedView.interrupted, true, 'interrupted 是内部标记，不再是公开情形');
 	assert.equal(hubStore.isTerminal('waiting'), false, 'waiting 不在 isTerminal 里，判据不能只认终态');
-	assert.equal((await hubSpawn.orphanOf(childOfCrashed, caller))?.parentStatus, 'waiting', '被打断（waiting+interrupted）的父任务「不会再被推进」= 孤儿');
-	assert.equal((await hubSpawn.cancelTask(childOfCrashed.id, caller)).status, 'cancelled');
+	assert.equal((await hubSpawn.cancelTask(childOfCrashed.id, mainCaller)).status, 'cancelled', 'main 全部允许');
 
 	// 等人决定的父任务**不算**孤儿：责任链没断（旧模型里 exhausted 靠 hub_budget 加时，P1 已删；
 	// 同款语义现在是 waiting{action:'decide'}——人在看着，主脑不该替人收尸）。
@@ -718,11 +719,10 @@ await ok('K11 ⑥父任务被进程重启打断（interrupted）→ 仍算孤儿
 		sessionId: 's-child-budget',
 	});
 	await hubStore.transition(budget.id, 'waiting', { waitingFor: { by: 'user', action: 'decide', reason: '等加时决定' } });
-	assert.equal(await hubSpawn.orphanOf(childOfBudget, caller), null, 'waiting(decide) 不算孤儿（责任链没断）');
 	await assert.rejects(
 		() => hubSpawn.cancelTask(childOfBudget.id, caller),
 		(error) => error?.code === 'E_FORBIDDEN',
-		'父任务只是等人决定，不归主脑取消',
+		'worker 不是派活者，父任务只是等人决定也不归它取消',
 	);
 	assert.equal((await hubStore.getTask(childOfBudget.id)).status, 'running');
 });
@@ -741,13 +741,7 @@ await ok('K11 ⑦第三种形态：parent.taskId === null + agent=main + 别的�
 	});
 	assert.equal(orphan.parent.taskId, null);
 	assert.equal(orphan.parent.agent, 'main');
-	const facts = await hubSpawn.orphanOf(orphan, caller);
-	assert.ok(facts, '同角色另一个会话派的任务要判成孤儿');
-	assert.equal(facts.cause, 'session-only', '成因要和「父任务已停」分开');
-	assert.equal(facts.parentTaskId, null);
-	assert.equal(facts.parentStatus, null);
-
-	// P2a：hub_status 单任务查询只展示任务本身，不再附带孤儿提示（orphanOf 归 P2c 清理）。
+	// P2a：hub_status 单任务查询只展示任务本身，不再附带孤儿提示。
 	const tools = hubTools.createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator' });
 	const statusTool = tools.find((tool) => tool.name === 'hub_status');
 	const rendered = (await statusTool.execute('call-session-orphan', { task: orphan.id })).content
@@ -763,12 +757,11 @@ await ok('K11 ⑦第三种形态：parent.taskId === null + agent=main + 别的�
 		(error) => error?.code === 'E_FORBIDDEN',
 		'sendToTask 不跟着放宽（能收尸 ≠ 能接手指挥）',
 	);
-	const cancelled = await hubSpawn.cancelTask(orphan.id, caller);
-	assert.equal(cancelled.status, 'cancelled', '主脑能对同角色另一个会话派的活收尸');
+	const cancelled = await hubSpawn.cancelTask(orphan.id, mainCaller);
+	assert.equal(cancelled.status, 'cancelled', 'main 能取消任何班次（包括同角色另一个会话派的活）');
 });
 
-await ok('K11 ⑧对照：parent.agent 不是 main（agent-docs）→ 仍 E_FORBIDDEN；同会话直派不受影响', async () => {
-	// 执行岗位自己的会话派的活：不跨人，守卫照旧，别把别的岗位的会话也判成孤儿。
+await ok('K11 ⑧对照：worker 跨会话取消 → E_FORBIDDEN；同会话直派能取消；main 全部允许', async () => {
 	const foreign = await makeTask({
 		goal: 'agent-docs 会话派的活',
 		parentSessionId: 's-docs-session',
@@ -777,15 +770,14 @@ await ok('K11 ⑧对照：parent.agent 不是 main（agent-docs）→ 仍 E_FORB
 		sessionId: 's-docs-child',
 	});
 	assert.equal(foreign.parent.taskId, null);
-	assert.equal(await hubSpawn.orphanOf(foreign, caller), null, '非编排角色的跨会话派活不算孤儿');
 	await assert.rejects(
 		() => hubSpawn.cancelTask(foreign.id, caller),
 		(error) => error?.code === 'E_FORBIDDEN',
-		'agent-docs 派的任务仍不归主脑取消',
+		'worker 跨会话取消仍 E_FORBIDDEN',
 	);
 	assert.equal((await hubStore.getTask(foreign.id)).status, 'running');
+	assert.equal((await hubSpawn.cancelTask(foreign.id, mainCaller)).status, 'cancelled', 'main 全部允许');
 
-	// 同会话（就是自己）直派：本来就能取消，孤儿判定不该把它变形。
 	const own = await makeTask({
 		goal: '本会话直派的活',
 		parentSessionId: 'web-main',
@@ -793,12 +785,10 @@ await ok('K11 ⑧对照：parent.agent 不是 main（agent-docs）→ 仍 E_FORB
 		workspaceId: 'ws-1',
 		sessionId: 's-own-main',
 	});
-	assert.equal(await hubSpawn.orphanOf(own, caller), null, '同会话没有「会话不是本会话」这回事');
 	assert.equal((await hubSpawn.cancelTask(own.id, caller)).status, 'cancelled');
 });
 
-await ok('K11 ⑨PARENT_STOPPED 四种状态逐一锁定：done / failed / cancelled / interrupted 都算孤儿', async () => {
-	// 既有判据不许退化：四种「父任务不会再被推进」的状态都要认。
+await ok('K11 ⑨主脑取消权不再依赖父任务状态：done / failed / cancelled / interrupted 都能取消', async () => {
 	for (const status of ['done', 'failed', 'cancelled', 'interrupted']) {
 		const parent = await makeTask({ goal: `A（${status}）`, workspaceId: 'ws-1', sessionId: `s-p-${status}` });
 		const child = await makeTask({
@@ -813,11 +803,7 @@ await ok('K11 ⑨PARENT_STOPPED 四种状态逐一锁定：done / failed / cance
 		await hubStore.transition(parent.id, status === 'interrupted' ? 'session_lost' : status, { error: 'process-restart' });
 		const expected = status === 'interrupted' ? 'waiting' : status;
 		assert.equal((await hubStore.getTask(parent.id)).status, expected);
-		assert.equal(
-			(await hubSpawn.orphanOf(child, caller))?.parentStatus,
-			expected,
-			`父任务 ${status} 属于 PARENT_STOPPED`,
-		);
+		assert.equal((await hubSpawn.cancelTask(child.id, mainCaller)).status, 'cancelled');
 	}
 });
 

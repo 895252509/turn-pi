@@ -19,6 +19,8 @@ import { SECRET_RE } from '../secrets.ts';
 export { DECISIONS_DIR } from '../paths.ts';
 import { DECISIONS_DIR } from '../paths.ts';
 import { serialQueue } from './util.ts';
+import { can, principalOf } from './can.ts';
+import type { PrincipalKind } from './can.ts';
 
 export type DecisionTo = 'parent' | 'user';
 export type DecisionStatus = 'pending' | 'answered' | 'cleared';
@@ -426,15 +428,16 @@ function assertPending(request: DecisionRequest, action: string): void {
 /** ACL：只有 `to` 指向的会话（或用户通道）能答/转发。 */
 export function assertCanAnswer(
 	request: DecisionRequest,
-	caller: { sessionId: string; kind?: 'user' | 'agent' | 'auto' },
+	caller: { sessionId: string; kind?: 'user' | 'agent' | 'auto'; role?: PrincipalKind },
+	action: 'answer' | 'forward' = 'answer',
 ): void {
 	if (caller.kind === 'user' || caller.kind === 'auto') return;
-	if (request.to === 'user' && caller.kind !== 'user') {
+	const principal = principalOf({ sessionId: caller.sessionId, kind: caller.role ?? 'worker' });
+	if (can(principal, action, { decision: request })) return;
+	if (request.to === 'user') {
 		throw fail('E_FORBIDDEN', '这条决策是问用户的，agent 只能 hub_forward，不能代答');
 	}
-	if (request.toSessionId && request.toSessionId !== caller.sessionId) {
-		throw fail('E_FORBIDDEN', '这条决策不是问你的：只能答 to 指向的那个会话');
-	}
+	throw fail('E_FORBIDDEN', '这条决策不是问你的：只能答 to 指向的那个会话');
 }
 
 export function normalizeAnswer(
@@ -465,11 +468,11 @@ export async function markRequestNudged(id: string, at = Date.now()): Promise<De
 export async function answerRequest(
 	id: string,
 	input: { optionIds?: unknown; text?: unknown },
-	by: { sessionId: string; kind: 'user' | 'agent' | 'auto'; agent?: string | null },
+	by: { sessionId: string; kind: 'user' | 'agent' | 'auto'; agent?: string | null; role?: PrincipalKind },
 ): Promise<DecisionRequest> {
 	const request = await getRequest(id);
 	if (!request) throw fail('E_NOT_FOUND', `决策不存在：${id}`);
-	assertCanAnswer(request, by);
+	assertCanAnswer(request, by, 'answer');
 	assertPending(request, 'answer');
 
 	const answer = normalizeAnswer(request, input);
@@ -511,11 +514,17 @@ export async function clearRequest(
 export async function forwardRequest(
 	id: string,
 	input: { to?: DecisionTo; note?: string; defaultOptionId?: string },
-	by: { sessionId: string; kind: 'user' | 'agent'; agent?: string | null; parentSessionId?: string | null },
+	by: {
+		sessionId: string;
+		kind: 'user' | 'agent';
+		agent?: string | null;
+		parentSessionId?: string | null;
+		role?: PrincipalKind;
+	},
 ): Promise<DecisionRequest> {
 	const request = await getRequest(id);
 	if (!request) throw fail('E_NOT_FOUND', `决策不存在：${id}`);
-	assertCanAnswer(request, by);
+	assertCanAnswer(request, by, 'forward');
 	assertPending(request, 'forward');
 
 	const to: DecisionTo = input.to === 'user' ? 'user' : 'parent';

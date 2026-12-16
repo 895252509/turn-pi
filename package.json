@@ -74,6 +74,7 @@
 		"check:wakeme": "node scripts/check-wakeme.mjs",
 		"check:hub-aging": "node scripts/check-hub-aging.mjs",
 		"check:hub-pause": "node scripts/check-hub-pause.mjs",
+		"check:hub-can": "node scripts/check-hub-can.mjs",
 		"check:hub-cancel-cascade": "node scripts/check-hub-cancel-cascade.mjs",
 		"check:hub-accept": "node scripts/check-hub-accept.mjs",
 		"check:hub-active-ms": "node scripts/check-hub-active-ms.mjs",

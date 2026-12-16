@@ -53,6 +53,7 @@ export const REGISTRY = {
 	'check-hub-aging': {},
 	'check-hub-auto-sync': {},
 	'check-hub-blocked-hints': { note: 'blocked 计划能否派活（A）+ 读侧出路提示是否真可用（C）' },
+	'check-hub-can': { note: 'can(principal, action, resource) 权限矩阵：main 全部 / worker 自己派生任务·当前任务·拥有计划 / system 仅 internal' },
 	'check-hub-cancel-cascade': {},
 	'check-hub-card-lifecycle': {
 		note: '临时卡收尾之后去哪（⑮⑯⑰⑲⑳㉑㉒）：siblings 不删 / trashCard 抛错下次对账补上 / 零差异进回收站 / 有差异保留 + pendingConfigMerge / 孤儿只报告不删 / blocked 那条也搬 / frontmatter ⊆ mergeDiff ∪ 生命周期 / MEMORY.md 先送 incoming/',
