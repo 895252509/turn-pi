@@ -776,29 +776,30 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 			{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'user', reason: '等决定' },
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'closed', at: at + 4, by: 'system', outcome: 'done' }],
-			{ status: 'done', kinds: ['created', 'started', 'waiting', 'resumed', 'closing', 'closed'] }],
+			{ status: 'done', kinds: ['created', 'started', 'waiting', 'patched', 'resumed', 'closing', 'closed'] }],
 		['t-legacy-0004', [...head('t-legacy-0004'),
 			{ kind: 'budget_exhausted', at: at + 2, by: 'system' },
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'closed', at: at + 4, by: 'system', outcome: 'done' }],
 			{ status: 'done', kinds: ['created', 'started', 'waiting', 'resumed', 'closing', 'closed'] }],
-		// 归宿②-a：reported→closing 后在收尾里 blocked、解掉、再交卷（复审点名的真旧合法边）。
-		// 新 fold 的 reported 不认 waiting——收尾内部的 blocked/unblocked 整段丢，两次 reported 合成重复交卷。
+		// 归宿②-a：reported→closing 后 blocked 再 unblocked、再交卷：blocked 必须落 waiting（原因/错误保留），
+		// unblocked 后继续可交卷；旧模型里的责任/恢复链不丢（不是把 blocked/unblocked 整段丢掉）。
 		['t-legacy-0006', [...head('t-legacy-0006'),
 			REPORT,
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: '收尾卡住' },
 			{ kind: 'unblocked', at: at + 5, by: 'system' },
 			{ kind: 'reported', at: at + 6, by: 'worker', outcome: 'done', did: '再交' }],
-			{ status: 'reported', kinds: ['created', 'started', 'reported', 'reported'] }],
-		// 归宿②-b：blocked→closing→blocked→unblocked→reported（第二次 blocked 在 waiting 情形下不合法 → 丢）。
+			{ status: 'reported', kinds: ['created', 'started', 'reported', 'started', 'waiting', 'patched', 'resumed', 'patched', 'reported'] }],
+		// 归宿②-b：blocked→closing→blocked→unblocked→reported：第二次 blocked 更新等待责任/原因（resumed→waiting），
+		// 随后 unblocked 清 error、reported 再交卷。
 		['t-legacy-0007', [...head('t-legacy-0007'),
 			{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'main', reason: 'r' },
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: '卡住' },
 			{ kind: 'unblocked', at: at + 5, by: 'system' },
 			REPORT],
-			{ status: 'reported', kinds: ['created', 'started', 'waiting', 'resumed', 'reported'] }],
+			{ status: 'reported', kinds: ['created', 'started', 'waiting', 'patched', 'resumed', 'waiting', 'patched', 'resumed', 'patched', 'reported'] }],
 		// 归宿②-c：exhausted→closing→blocked→unblocked→reported（同 ②-b）。
 		['t-legacy-0008', [...head('t-legacy-0008'),
 			{ kind: 'budget_exhausted', at: at + 2, by: 'system' },
@@ -806,14 +807,14 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: 'x' },
 			{ kind: 'unblocked', at: at + 5, by: 'system' },
 			REPORT],
-			{ status: 'reported', kinds: ['created', 'started', 'waiting', 'resumed', 'reported'] }],
-		// 归宿②-d：blocked→closing→blocked→closed(failed)（第二次 blocked 丢，waiting 认 failed）。
+			{ status: 'reported', kinds: ['created', 'started', 'waiting', 'resumed', 'waiting', 'patched', 'resumed', 'patched', 'reported'] }],
+		// 归宿②-d：blocked→closing→blocked→closed(failed)：第二次 blocked 的责任/原因保留，waiting 认 failed。
 		['t-legacy-0009', [...head('t-legacy-0009'),
 			{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'user', reason: 'x' },
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: 'y' },
 			{ kind: 'closed', at: at + 5, by: 'system', outcome: 'failed' }],
-			{ status: 'failed', kinds: ['created', 'started', 'waiting', 'closed'] }],
+			{ status: 'failed', kinds: ['created', 'started', 'waiting', 'patched', 'resumed', 'waiting', 'patched', 'closed'] }],
 		// 归宿②-e / ②-f：closing 里 session_lost（旧合法）→ reported / resumed→reported。
 		['t-legacy-0010', [...head('t-legacy-0010'),
 			REPORT,
@@ -827,7 +828,7 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 			{ kind: 'session_lost', at: at + 4, by: 'system', ref: 'process-restart' },
 			{ kind: 'resumed', at: at + 5, by: 'system', ref: 'auto-resume' },
 			REPORT],
-			{ status: 'reported', kinds: ['created', 'started', 'reported', 'session_lost', 'resumed', 'reported'] }],
+			{ status: 'reported', kinds: ['created', 'started', 'reported', 'session_lost', 'resumed', 'patched', 'reported'] }],
 		// 复审四①：末尾补 closing 前，waitingOpen 必须已被 reported 清零（基线合法的 7 事件序列）。
 		// 旧实现会给已离开 waiting 的日志多补一条 resumed，新 fold 的 reported 情形不认 → 整批 exit 1。
 		['t-legacy-0014', [...head('t-legacy-0014'),
@@ -836,16 +837,23 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 			{ kind: 'session_lost', at: at + 4, by: 'system', ref: 'process-restart' },
 			REPORT,
 			{ kind: 'closing', at: at + 10, by: 'system' }],
-			{ status: 'running', closing: true, kinds: ['created', 'started', 'waiting', 'session_lost', 'reported', 'closing'] }],
+			{ status: 'running', closing: true, kinds: ['created', 'started', 'waiting', 'patched', 'session_lost', 'reported', 'closing'] }],
 		// 复审四②：只用新模型也认识的 kind 的旧日志——没有 v:2 标记，必须走旧翻译、不被 identity 跳过；
-		// 收尾里的 blocked/unblocked 整段丢（新 fold 的 reported 不认 waiting），两次 reported 合成重复交卷。
+		// 收尾里的 blocked 落 waiting（保留责任/原因/错误），unblocked 后续交卷。
 		['t-legacy-0015', [...head('t-legacy-0015'),
 			REPORT,
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'user', reason: '收尾卡住' },
 			{ kind: 'unblocked', at: at + 5, by: 'system' },
 			{ kind: 'reported', at: at + 6, by: 'worker', outcome: 'done', did: '再交' }],
-			{ status: 'reported', closing: false, kinds: ['created', 'started', 'reported', 'reported'] }],
+			{ status: 'reported', closing: false, kinds: ['created', 'started', 'reported', 'started', 'waiting', 'patched', 'resumed', 'patched', 'reported'] }],
+		// P7 复现 3：旧合法 reported→closing→blocked（结尾就是 blocked）必须落 waiting，
+		// 保留责任（owedBy=main）、原因/错误（merge conflict）和恢复动作（decide）；closing=false，不自动继续收尾。
+		['t-legacy-0018', [...head('t-legacy-0018'),
+			REPORT,
+			{ kind: 'closing', at: at + 3, by: 'system' },
+			{ kind: 'blocked', at: at + 4, by: 'system', owedBy: 'main', reason: 'merge conflict' }],
+			{ status: 'waiting', closing: false, kinds: ['created', 'started', 'reported', 'started', 'waiting', 'patched'] }],
 		// 复审四②的实锤夹具：identity 路径真漏网的那种旧日志——kind 全是新模型也认识的，
 		// 恒等翻译能过 fold（末尾不是 reported，躲得开 A12），旧实现（7ab3973）拿它跑
 		// 「已是新格式」exit 0 跳过 → closing 残留 true；而旧语义里 session_lost 离开过收尾流水线，
@@ -855,7 +863,7 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 			{ kind: 'closing', at: at + 3, by: 'system' },
 			{ kind: 'session_lost', at: at + 4, by: 'system', ref: 'process-restart' },
 			{ kind: 'resumed', at: at + 5, by: 'system', ref: 'auto-resume' }],
-			{ status: 'running', closing: false, kinds: ['created', 'started', 'reported', 'session_lost', 'resumed'] }],
+			{ status: 'running', closing: false, kinds: ['created', 'started', 'reported', 'session_lost', 'resumed', 'patched'] }],
 	];
 	// 带 v:2 标记的新格式文件（新代码建的 / 迁移重写过的）：一律 skip，一个字节不改。
 	const freshSource = [
@@ -883,8 +891,8 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 	const dry = runMigrate(['--dry-run']);
 	assert.equal(dry.code, 0, `旧合法序列必须 0 error：${dry.out}`);
 	assert.match(dry.out, /错误 0/, dry.out);
-	// 11 条旧格式夹具都要迁移；C2 已迁的 2 条（带 v:2）+ 新格式夹具共 3 条 skip。
-	assert.match(dry.out, /需要迁移 11/, dry.out);
+	// 12 条旧格式夹具都要迁移；C2 已迁的 2 条（带 v:2）+ 新格式夹具共 3 条 skip。
+	assert.match(dry.out, /需要迁移 12/, dry.out);
 	assert.match(dry.out, /已是新格式 3/, dry.out);
 
 	const wrote = runMigrate(['--yes']);
@@ -915,6 +923,14 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 		if (id === 't-legacy-0015') {
 			assert.equal(kinds.includes('blocked'), false, 't-legacy-0015：旧 blocked 不该原样留在产物里');
 		}
+		if (id === 't-legacy-0018') {
+			assert.equal(view.waitingFor?.by, 'main', 'reported→closing→blocked 要保留责任（owedBy=main）');
+			assert.equal(view.waitingFor?.action, 'decide', '恢复动作是等决定');
+			assert.equal(view.waitingFor?.reason, 'merge conflict', '原因保留在 waitingFor.reason');
+			assert.equal(view.error, 'merge conflict', '错误保留在 error（旧 blocked 把 reason 写进 error）');
+			assert.equal(view.closing, false, '离开收尾流水线后不能再挂着 closing');
+			assert.equal(view.result?.did, '交卷', '旧报告正文仍是事实，不被丢掉');
+		}
 	}
 	// 日志末尾还停在收尾里的（reported→closing，基线合法）：补发标记（UI 要显示「收尾中」）。
 	const tail = [...head('t-legacy-0012'), REPORT, { kind: 'closing', at: at + 3, by: 'system' }];
@@ -925,7 +941,7 @@ await ok('C4 旧合法边（closing 的进出）全部能翻：基线 9753478 �
 	const tailView = fold.foldTask(format.parseTaskEvents(readFileSync(join(legacyTasks, 't-legacy-0012.jsonl'), 'utf8')).events);
 	assert.equal(tailView.status, 'running', '还停在收尾里的任务公开状态是 running（closing 把情形推回 running）');
 	assert.equal(tailView.closing, true, '日志末尾要补发 closing 标记');
-	for (const id of ['t-legacy-0003', 't-legacy-0004', 't-legacy-0006', 't-legacy-0007', 't-legacy-0008', 't-legacy-0009', 't-legacy-0010', 't-legacy-0011', 't-legacy-0012', 't-legacy-0014', 't-legacy-0015', 't-legacy-0017', 't-newfmt-0001']) {
+	for (const id of ['t-legacy-0003', 't-legacy-0004', 't-legacy-0006', 't-legacy-0007', 't-legacy-0008', 't-legacy-0009', 't-legacy-0010', 't-legacy-0011', 't-legacy-0012', 't-legacy-0014', 't-legacy-0015', 't-legacy-0017', 't-legacy-0018', 't-newfmt-0001']) {
 		rmSync(fileOf(id), { force: true });
 	}
 });
@@ -1048,22 +1064,13 @@ await ok('C6 BFS 穷举回放：基线全部旧合法情形路径（created 后 
 			assert.equal(view.status, 'running', `${id}：收尾中公开状态是 running`);
 			assert.equal(view.interrupted, false, `${id}：末尾停在收尾 → interrupted 必须 false`);
 		} else {
-			// status 有一个**有边界的例外**（返修三的跳边）：reported→closing 之后旧模型允许的那段往返
-			// （blocked/unblocked/froze/thawed/asked/… 在新 fold 的 reported 情形下都不合法）整段丢，
-			// 保留的是 closing 之前的 reported——结尾无论旧模型落在哪种等待类情形，新视图都可能停在 reported。
-			// 「丢不丢」取决于翻译器的情形跟踪，在测试里复刻那套跟踪就成了实现的镜子——所以这里的断言是集合：
-			// {该旧情形应有的状态} ∪ {跳边时的 reported，要求路径真走过 reported+closing}。
-			// 不受例外影响的维度仍逐维严判：终态保留、收尾中 = running+closing、interrupted 只在旧 interrupted 结尾、
-			// 旧情形不是收尾时 closing=false——不只比 status。
+			// P7：reported→closing→blocked 现在落 waiting（不再靠「跳边后停在 reported」的例外放行），
+			// 所以旧情形 → 新公开状态必须逐条严判（不允许再把 blocked/exhausted 等落成 reported）。
 			const expected = STATUS_OF[sit];
-			const skipEdgeReported =
-				view.status === 'reported' &&
-				sit !== 'interrupted' &&
-				entry.trail.some((step) => step.kind === 'reported') &&
-				entry.trail.some((step) => step.kind === 'closing');
-			assert.ok(
-				view.status === expected || skipEdgeReported,
-				`${id}：旧情形 ${sit} 的新视图 status=${view.status}（期望 ${expected}，或跳边后的 reported）`,
+			assert.equal(
+				view.status,
+				expected,
+				`${id}：旧情形 ${sit} 的新视图 status=${view.status}（期望 ${expected}）`,
 			);
 			assert.equal(view.closing, false, `${id}：旧情形不是收尾 → closing 必须 false（不只比 status）`);
 			assert.equal(view.interrupted, sit === 'interrupted', `${id}：interrupted 只在旧情形是 interrupted 时为 true`);

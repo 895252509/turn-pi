@@ -461,6 +461,8 @@ export interface TaskView {
 	usage: TaskUsage;
 	rejects: number;
 	result: TaskResult | null;
+	/** `result` 是不是本轮（最近一次 `started` 之后）的交卷；返工后旧报告保留为事实，但不算待验收。 */
+	resultFresh: boolean;
 	inboxedAt: number | null;
 	nudgedAt: number | null;
 	error: string | null;
@@ -556,6 +558,11 @@ export function awaitsAcceptance(task: FactInput): boolean {
 	return task.status === 'reported' || owes(task, 'budget');
 }
 
+/** 手上有没有本轮有效的交卷正文：返工/重开前的旧 `result` 不算（启动补记账、自动续跑、落账都问它）。 */
+export function hasFreshReport(task: Pick<TaskView, 'result' | 'resultFresh'>): boolean {
+	return task.resultFresh === true && Boolean(task.result?.did?.trim());
+}
+
 /** 收尾流水线在跑（内部标记）：验收已经发生，推进它的是服务端，不是会话自己。 */
 export function inClosing(task: Pick<TaskView, 'closing'>): boolean {
 	return task.closing === true;
@@ -640,6 +647,8 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 			draft.closing = false;
 			draft.interrupted = false;
 			draft.error = null;
+			// 返工 / 重开：旧报告仍留在 result 里当事实，但不再是本轮待验收的结果。
+			draft.resultFresh = false;
 			if (typeof event.sessionId === 'string') draft.sessionId = event.sessionId;
 			if (draft.startedAt === null) draft.startedAt = event.at;
 			break;
@@ -685,6 +694,7 @@ function applyEvent(draft: Draft, event: TaskEvent, line: number, facts: TaskFac
 				...(event.late ? { late: true } : {}),
 			};
 			draft.result = result;
+			draft.resultFresh = true;
 			if (draft.status === 'done' || draft.status === 'failed' || draft.status === 'cancelled') {
 				// 终态之后到的交卷：只记账，不改结果（`late` 标出来）。
 				draft.result = { ...result, late: true };
@@ -802,7 +812,10 @@ function applyPatch(draft: Draft, fields: TaskPatch): void {
 	if (fields.isolation) draft.isolation = { ...fields.isolation };
 	if (fields.worktreeId !== undefined) draft.worktreeId = fields.worktreeId ?? null;
 	if (fields.waitingFor !== undefined) draft.waitingFor = fields.waitingFor;
-	if (fields.result !== undefined) draft.result = fields.result;
+	if (fields.result !== undefined) {
+		draft.result = fields.result;
+		draft.resultFresh = fields.result !== null;
+	}
 	if (fields.activeMs !== undefined) draft.activeMs = Math.max(0, Number(fields.activeMs) || 0);
 	if (fields.startedAt !== undefined) draft.startedAt = fields.startedAt === null ? null : Number(fields.startedAt) || null;
 }
@@ -876,6 +889,7 @@ export function foldTask(events: readonly TaskEvent[], options: FoldOptions = {}
 		usage: { tokens: null, calls: 0, input: null, output: null, cacheRead: null, cacheWrite: null },
 		rejects: 0,
 		result: null,
+		resultFresh: false,
 		inboxedAt: null,
 		nudgedAt: null,
 		error: null,

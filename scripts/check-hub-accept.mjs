@@ -200,6 +200,8 @@ await ok('reject：回 running、rejects++、反馈投递给 worker', async () =
 	const rejected = await hubAccept.rejectTask(task.id, { sessionId: 'web-accept-parent' }, '测试没跑，补上再交');
 	assert.equal(rejected.status, 'running');
 	assert.equal(rejected.rejects, 1);
+	assert.equal(rejected.resultFresh, false, '打回后旧报告不再是本轮有效交卷');
+	assert.equal(rejected.result, null, '打回清掉上一版稿子');
 	assert.equal(await memoryCount(task.id), 0, 'reject 打回的稿子不进经验账本');
 	const feedback = delivered.filter((item) => item.sessionId === 's-accept-4').at(-1);
 	assert.ok(feedback, '反馈要发出去');
@@ -252,6 +254,47 @@ await ok('打回续跑：回 running，feedback 回原班次会话（会话不�
 	const rejected2 = await hubAccept.rejectTask(cold.id, { sessionId: 'web-accept-parent' }, '还差一点');
 	assert.equal(rejected2.status, 'running');
 	assert.equal(rejected2.rejects, 2, 'rejects 累加（上限才拦）');
+});
+
+await ok('返工轮次：旧报告不得误落账；打回后真交卷仍按最新结果落账', async () => {
+	// 旧日志/旧代码形状：reported（带旧 lessons）→ started（rejects=1，未清 result）→ failed。
+	// 旧 result 还在（审计事实），但它不属于这一轮；failed 终态不能把旧报告落进经验账本。
+	const stale = await runningTask('旧报告不能误落账', 's-accept-stale');
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '旧结论', lessons: ['旧经验不该落账'] },
+		{ sessionId: 's-accept-stale', taskId: stale.id },
+	);
+	await hubStore.transition(stale.id, 'running', { error: null, rejects: 1 });
+	const rework = await hubStore.getTask(stale.id);
+	assert.equal(rework.status, 'running');
+	assert.equal(rework.result?.did, '旧结论', '旧报告仍作为事实保留（供回放/审计）');
+	assert.equal(rework.resultFresh, false, '但按事件先后已不是本轮有效交卷');
+	await hubStore.transition(stale.id, 'failed', { error: '返工失败' });
+	assert.equal(await memoryCount(stale.id), 0, '返工旧报告不得在 failed 终态误落账');
+
+	// 新任务走真实 reject：旧稿清空；后续真交卷（rejects 仍为 1）有效，只落新经验。
+	const live = await runningTask('打回后真交卷', 's-accept-reject-fresh');
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '第一版', lessons: ['旧经验不该落账'] },
+		{ sessionId: 's-accept-reject-fresh', taskId: live.id },
+	);
+	const rejected = await hubAccept.rejectTask(live.id, { sessionId: 'web-accept-parent' }, '重做一版');
+	assert.equal(rejected.rejects, 1);
+	assert.equal(rejected.result, null);
+	assert.equal(rejected.resultFresh, false);
+	const again = await hubSpawn.reportTask(
+		{ outcome: 'done', did: '第二版', lessons: ['新经验'] },
+		{ sessionId: 's-accept-reject-fresh', taskId: live.id },
+	);
+	assert.equal(again.status, 'reported');
+	const fresh = await hubStore.getTask(live.id);
+	assert.equal(fresh.resultFresh, true, '后续真交卷有效（不能只看 rejects>0）');
+	assert.equal(fresh.result?.did, '第二版');
+	assert.equal(fresh.rejects, 1, '打回计数保留');
+	const accepted = await hubAccept.acceptTask(live.id, { sessionId: 'web-accept-parent' });
+	assert.equal(accepted.status, 'done');
+	const entries = (await hubMemory.readMemoryEntries('agent-accept')).filter((entry) => entry.taskId === live.id);
+	assert.deepEqual(entries.map((entry) => entry.text), ['新经验'], '只落最新一轮真报告的 lessons');
 });
 
 await ok('投递不拖住主脑：deliver 永不 resolve 时 rejectTask 立即返回，任务已在 running', async () => {

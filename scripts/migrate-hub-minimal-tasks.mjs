@@ -15,24 +15,27 @@
  *   asked            → waiting{by:旧 owedBy||'main', action:'answer', ref:requestId}
  *   answered         → resumed{ref:'answer:<requestId>'}
  *   blocked          → waiting{by:旧 owedBy||'user', action:'decide', reason:旧 reason}
- *   unblocked        → resumed{ref:'unblocked'}
+ *                      旧 blocked 把 reason 写进 error：新 waiting 不写 error，补一条
+ *                      patched{error:旧 reason}（无 reason 则保留已有 error）。
+ *   unblocked        → resumed{ref:'unblocked'}（旧 unblocked 清 error，补 patched{error:null}）
  *   （补边）旧 closing 事件**不原样翻译**（新 fold 的 closing 是内部标记，置位后
  *            reported 被拒——旧模型却没有这条约束）。旧 closing 的两种归宿分开处理：
  *            ① 之后 closed(done)（或日志末尾还停在收尾里）→ 在 closed(done) 前 / 末尾
  *               合成 closing 标记（若此前翻出了 waiting，先补合成
  *               resumed{ref:'migrated-resume-for-closing'}）；
  *            ② 之后 blocked / session_lost / reported（旧 ALLOWED.closing 含
- *               blocked/session_lost = 离开收尾流水线）→ 标记直接丢弃；丢弃后的事件
+ *               blocked/session_lost = 离开收尾流水线）→ 标记直接丢弃；事件本身
  *               还要过**跳边**判定：只有新 fold 读得动的位置才发（见下）。
- *            这样旧合法边 reported→closing→blocked→unblocked→reported、
+ *            旧合法边 reported→closing→blocked 必须原样落成 waiting（保留责任 / reason /
+ *            error，closing=false，不自动继续收尾）：新 fold 的 reported 不认 waiting，
+ *            因此先补合成 started{ref:'migrated-leave-closing'} 离开待验收位再 waiting；
+ *            waiting→closing→blocked（如 blocked→closing→blocked）则补合成
+ *            resumed{ref:'migrated-rewait'} 再落新的 waiting，保留最新责任与原因。
+ *            这样旧合法边 reported→closing→blocked[→unblocked→reported]、
  *            blocked→closing→blocked→unblocked→reported、
  *            closing→session_lost→[resumed→]reported 都能翻成新 fold 认识的序列。
  *   （跳边）翻译器维护一个「已翻出的公开情形」（与新 fold 的 7 态同名），
- *            waiting / resumed / session_lost 只在新 fold 会接受的情形下发出，
- *            否则跳过并记 note。典型：旧 reported→closing→blocked 里，旧 blocked
- *            翻出的 waiting 在新 fold 的 reported 情形下不合法——这种「收尾流水线
- *            内部被 block 又解掉」的往返整段丢掉（信息量最低、且新模型里收尾
- *            是服务端推进的，不该再出现 worker 侧 blocked），最终的 reported 保留。
+ *            只在新 fold 会接受的情形下发出事件，否则跳过并记 note。
  *   budget_exhausted → waiting{by:'main', action:'decide', reason:'legacy-exhausted'}
  *   budget_granted   → resumed{ref:'budget-granted'}
  *   interrupted(=session_lost) / 终态 → 原样（session_lost 由 fold 翻成 waiting+interrupted；
@@ -144,12 +147,18 @@ function translateEvents(source) {
 	 */
 	let waitingOpen = false;
 	/**
-	 * 已翻出事件之后的公开情形（与新 fold 的 7 态同名）。跳边判定用：waiting / resumed /
-	 * session_lost 只在新 fold 会接受的情形下发出，否则跳过并记 note（见头注释「跳边」）。
-	 * 典型：旧 reported→closing→blocked→unblocked→reported（基线 ALLOWED 的 closing 含
-	 * blocked）——旧 blocked 翻出的 waiting 在新 fold 的 reported 情形下不合法，整段丢。
+	 * 已翻出事件之后的公开情形（与新 fold 的 7 态同名）。跳边判定用：事件只在新 fold
+	 * 会接受的情形下发出，否则跳过并记 note（见头注释「跳边」）。reported→closing→blocked
+	 * 这种旧合法边不再跳过，而是补合成 started / resumed 后保留 waiting 语义。
 	 */
 	let situation = 'queued';
+	/** 当前翻译后视图里的 error（新 fold 只有 patched / session_lost / reported 会改它）；按旧 fold 口径同步。 */
+	let errorNow = null;
+	const pushError = (at, value) => {
+		const next = value === null || value === undefined || value === '' ? null : String(value);
+		events.push({ kind: 'patched', at: Number(at) || 0, by: 'migrated', fields: { error: next } });
+		errorNow = next;
+	};
 	const skip = (why) => notes.push(`${why} → 跳过（新 fold 的 ${situation} 情形不认这条）`);
 	for (const event of source) {
 		switch (event.kind) {
@@ -178,6 +187,7 @@ function translateEvents(source) {
 				notes.push('thawed → resumed');
 				situation = 'running';
 				waitingOpen = false;
+				// 旧 fold 的 thawed 不清 error（冻结前的错还要给人看），新 resumed 也不清，保持。
 				break;
 			case 'asked': {
 				if (situation !== 'running') {
@@ -206,27 +216,53 @@ function translateEvents(source) {
 				notes.push(`answered → resumed（${event.requestId ?? '?'}）`);
 				situation = 'running';
 				waitingOpen = false;
+				if (errorNow !== null) pushError(event.at, null);
 				break;
 			case 'blocked': {
 				// 旧合法边：closing 状态里也能 blocked（旧 ALLOWED.closing 含 blocked）——
 				// 那是离开收尾流水线：新模型里没有要清的标记（closing 延迟到真正需要时才合成）。
 				if (closingSeen) leftClosing = true;
+				const by = event.owedBy === 'main' ? 'main' : 'user';
+				const reason = event.reason ? String(event.reason) : '';
+				const previousError = errorNow;
+				let startedCleared = false;
+				if (situation === 'reported') {
+					// 旧 reported→closing→blocked：新 fold 的 reported 不认 waiting。先补一条合成 started
+					// 离开待验收（旧模型里 blocked 已经不在验收位 / 收尾流水线里），再落到 waiting。
+					events.push({ kind: 'started', at: event.at, by: 'migrated', ref: 'migrated-leave-closing' });
+					notes.push('reported→blocked：补合成 started（离开待验收位）后再落 waiting');
+					situation = 'running';
+					waitingOpen = false;
+					errorNow = null;
+					startedCleared = true;
+				} else if (situation === 'waiting') {
+					// 旧 waiting→closing→blocked（如 blocked→closing→blocked）：新 fold 的 waiting 不认等待叠加；
+					// 先 resumed 回 running 再落新的 waiting，保留最新责任 / 原因。
+					events.push({ kind: 'resumed', at: event.at, by: 'migrated', ref: 'migrated-rewait' });
+					notes.push('waiting→blocked：补合成 resumed 后更新 waiting（保留最新责任与原因）');
+					situation = 'running';
+					waitingOpen = false;
+				}
 				if (situation !== 'running') {
-					// 跳边：旧 reported/exhausted→closing→blocked 里，这条 waiting 翻不出来
-					// （新 fold 的 reported/waiting 情形都不认 waiting）——整段丢，见头注释。
 					skip('blocked → waiting(decide)');
 					break;
 				}
-				const by = event.owedBy === 'main' ? 'main' : 'user';
 				events.push({
 					kind: 'waiting',
 					at: event.at,
 					by: 'migrated',
-					waitingFor: { by, action: 'decide', ...(event.reason ? { reason: String(event.reason) } : {}) },
+					waitingFor: { by, action: 'decide', ...(reason ? { reason } : {}) },
 				});
-				notes.push(`blocked → waiting(decide)${event.reason ? `（原因：${event.reason}）` : ''}`);
+				notes.push(`blocked → waiting(decide)${reason ? `（原因：${reason}）` : ''}`);
 				situation = 'waiting';
 				waitingOpen = true;
+				// 旧 fold 的 blocked 把 reason 写进 error（没 reason 则保留原 error）；新 waiting 不写 error，补 patched。
+				const desiredError = reason || previousError;
+				if (startedCleared) {
+					if (desiredError !== null) pushError(event.at, desiredError);
+				} else if (reason && reason !== errorNow) {
+					pushError(event.at, reason);
+				}
 				break;
 			}
 			case 'unblocked':
@@ -238,6 +274,7 @@ function translateEvents(source) {
 				notes.push('unblocked → resumed');
 				situation = 'running';
 				waitingOpen = false;
+				if (errorNow !== null) pushError(event.at, null);
 				break;
 			case 'budget_exhausted':
 				if (situation !== 'running') {
@@ -263,6 +300,7 @@ function translateEvents(source) {
 				notes.push('budget_granted → resumed');
 				situation = 'running';
 				waitingOpen = false;
+				if (errorNow !== null) pushError(event.at, null);
 				break;
 			case 'created': {
 				const next = { ...event, v: FORMAT_VERSION };
@@ -280,6 +318,7 @@ function translateEvents(source) {
 				closingSeen = false;
 				leftClosing = false;
 				waitingOpen = false;
+				errorNow = null;
 				break;
 			}
 			case 'patched': {
@@ -291,6 +330,7 @@ function translateEvents(source) {
 					break;
 				}
 				if (removed.length) notes.push(`patched：去掉 ${removed.join('、')}`);
+				if (Object.hasOwn(kept, 'error')) errorNow = kept.error === null || kept.error === undefined ? null : String(kept.error);
 				events.push({ ...event, fields: kept });
 				break;
 			}
@@ -333,6 +373,9 @@ function translateEvents(source) {
 					events.push(event);
 					situation = 'running';
 					waitingOpen = false;
+					// 旧 fold 的 started 只在 ref=auto-resume 时清 error；新 started 一律清，非 auto-resume 时补回。
+					if (event.ref === 'auto-resume') errorNow = null;
+					else if (errorNow !== null) pushError(event.at, errorNow);
 					break;
 				}
 				if (event.kind === 'resumed') {
@@ -343,6 +386,7 @@ function translateEvents(source) {
 					events.push(event);
 					situation = 'running';
 					waitingOpen = false;
+					if (errorNow !== null) pushError(event.at, null);
 					break;
 				}
 				if (event.kind === 'session_lost') {
@@ -352,6 +396,7 @@ function translateEvents(source) {
 						break;
 					}
 					events.push(event);
+					if (event.ref) errorNow = String(event.ref);
 					// session_lost 翻成 waiting+interrupted（fold 内部）。
 					situation = 'waiting';
 					waitingOpen = true;
@@ -361,6 +406,7 @@ function translateEvents(source) {
 				events.push(event);
 				if (event.kind === 'reported' && !['done', 'failed', 'cancelled'].includes(situation)) {
 					situation = 'reported';
+					if (event.ref !== 'process-restart') errorNow = null;
 					// reported 离开了 waiting 类情形：waitingOpen 立即清零——否则末尾补 closing 时
 					// 会给已不在 waiting 的日志多补一条 resumed，新 fold 的 reported 情形不认它
 					//（复审四：created,started,blocked,closing,session_lost,reported,closing 曾因此翻不动）。
