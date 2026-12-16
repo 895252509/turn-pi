@@ -234,6 +234,11 @@ export interface PlanStepChecklistInput {
 	doneAt?: number | null;
 	cancelledAt?: number | null;
 	taskIds?: readonly string[];
+	/**
+	 * 服务端计划投影给出的完整步骤活动事实（全量任务算，不受任务分页影响）；
+	 * 缺省（旧后端）时才回落到当前页的 `linkedTasks`。
+	 */
+	activeTaskIds?: readonly string[];
 }
 
 /** 步骤上任务事实的最小形状（TaskView 的两栏：公开状态 + fold 落地结果）。 */
@@ -244,10 +249,18 @@ export interface PlanStepTaskFact {
 
 const TERMINAL_STEP_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
 
+function isActiveTaskFact(task: PlanStepTaskFact | null | undefined): boolean {
+	if (!task) return false;
+	if (task.final) return false;
+	if (task.status && TERMINAL_STEP_TASK_STATUSES.has(task.status)) return false;
+	return Boolean(task.status);
+}
+
 /**
- * 步骤展示状态：`doneAt` → 完成，`cancelledAt` → 已取消；否则看这一步绑定的任务事实
- * （`task.planId` + `task.stepId` 投影出的 taskIds）—— 只要还有未落地任务，这一步就是「进行中」，
- * 没有绑定/已经全是终态但还没显式 done 的就是「未开始」。不再读旧的派生状态或判断日志。
+ * 步骤展示状态：`doneAt` → 完成，`cancelledAt` → 已取消（显式终态永远优先）；
+ * 否则看这一步是否有仍在活动（未落地）的任务——服务端投影的 `activeTaskIds` 是全量事实，
+ * 不依赖当前已加载的任务页；旧后端缺这个字段时才回落到 `linkedTasks`。
+ * 没有绑定 / 已经全是终态但还没显式 done 的就是「未开始」。不再读旧的派生状态或判断日志。
  */
 export function planStepStatus(
 	step: PlanStepChecklistInput | null | undefined,
@@ -256,12 +269,9 @@ export function planStepStatus(
 	if (!step) return 'todo';
 	if (step.doneAt) return 'done';
 	if (step.cancelledAt) return 'cancelled';
-	const active = linkedTasks.some((task) => {
-		if (!task) return false;
-		if (task.final) return false;
-		if (task.status && TERMINAL_STEP_TASK_STATUSES.has(task.status)) return false;
-		return Boolean(task.status);
-	});
+	const active = Array.isArray(step.activeTaskIds)
+		? step.activeTaskIds.length > 0
+		: linkedTasks.some(isActiveTaskFact);
 	return active ? 'doing' : 'todo';
 }
 

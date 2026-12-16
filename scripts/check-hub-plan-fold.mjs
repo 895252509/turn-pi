@@ -69,6 +69,8 @@ const structureOf = (overrides = {}) => ({
 await ok('A1 无 doneAt/cancelledAt：每步 pending、计划 active、progress 0/3、needsClose=false', () => {
 	const view = fold.foldPlan({ structure: structureOf(), tasks: [] });
 	assert.deepEqual(view.steps.map((step) => step.status), ['pending', 'pending', 'pending']);
+	assert.deepEqual(view.steps.map((step) => step.taskIds), [[], [], []]);
+	assert.deepEqual(view.steps.map((step) => step.activeTaskIds), [[], [], []], '空步骤没有活动任务事实');
 	assert.equal(view.status, 'active');
 	assert.equal(view.closed, null);
 	assert.equal(view.isClosed, false);
@@ -77,13 +79,13 @@ await ok('A1 无 doneAt/cancelledAt：每步 pending、计划 active、progress 
 	assert.deepEqual(view.children, []);
 });
 
-await ok('A2 doneAt / cancelledAt 显式终态 + 任务侧 taskIds 投影 + needsClose', () => {
+await ok('A2 doneAt / cancelledAt 显式终态 + 任务侧 taskIds / activeTaskIds 投影 + needsClose', () => {
 	const structure = structureOf();
 	structure.steps[0].doneAt = 2_000;
 	structure.steps[1].cancelledAt = 2_100;
 	structure.steps[2].doneAt = 2_200;
 	const tasks = [
-		{ id: 't-1', status: 'done', planId: 'p-fold-0001', stepId: 'dispatch' },
+		{ id: 't-1', status: 'done', final: 'done', planId: 'p-fold-0001', stepId: 'dispatch' },
 		{ id: 't-2', status: 'running', planId: 'p-fold-0001', stepId: 'develop' },
 		{ id: 't-3', status: 'running', planId: 'p-other-0001', stepId: 'develop' },
 		{ id: 't-4', status: 'running', planId: 'p-fold-0001', stepId: 'nope' },
@@ -91,11 +93,38 @@ await ok('A2 doneAt / cancelledAt 显式终态 + 任务侧 taskIds 投影 + need
 	const view = fold.foldPlan({ structure, tasks, children: [{ planId: 'p-child-0001', ownerTaskId: 't-9', stepId: 'develop', closed: false }] });
 	assert.deepEqual(view.steps.map((step) => step.status), ['done', 'cancelled', 'done']);
 	assert.deepEqual(view.steps.map((step) => step.taskIds), [['t-1'], ['t-2'], []]);
+	assert.deepEqual(view.steps.map((step) => step.activeTaskIds), [[], ['t-2'], []], '活动事实是 taskIds 的子集（只看未落地任务）');
 	assert.deepEqual(view.progress, { done: 2, total: 3 });
 	assert.equal(view.needsClose, true, '全部终态但还没 close → 提示待关闭，不自动关');
 	assert.equal(view.status, 'active');
 	assert.equal(view.children.length, 1);
 	assert.equal(view.close, null, '未关闭时 close 与 closed 同值 null');
+});
+
+await ok('A2b 步骤活动事实：跨页唯一活跃 / 仅终态 / 空步骤 / 显式终态优先', () => {
+	const structure = structureOf();
+	structure.steps[0].doneAt = 5_000;
+	structure.steps[1].cancelledAt = 5_100;
+	const tasks = [
+		// 唯一活跃任务：服务端投影必须给出它，不依赖读侧当前拿了哪一页任务。
+		{ id: 't-active', status: 'running', final: null, planId: 'p-fold-0001', stepId: 'dispatch' },
+		{ id: 't-queued', status: 'queued', planId: 'p-fold-0001', stepId: 'dispatch' },
+		// 仅终态：done / failed / cancelled 都算已落地。
+		{ id: 't-done', status: 'done', final: 'done', planId: 'p-fold-0001', stepId: 'develop' },
+		{ id: 't-failed', status: 'failed', final: 'failed', planId: 'p-fold-0001', stepId: 'develop' },
+		{ id: 't-cancelled', status: 'cancelled', final: 'cancelled', planId: 'p-fold-0001', stepId: 'develop' },
+	];
+	const view = fold.foldPlan({ structure, tasks });
+	const [dispatch, develop, accept] = view.steps;
+	assert.deepEqual(dispatch.taskIds, ['t-active', 't-queued']);
+	assert.deepEqual(dispatch.activeTaskIds, ['t-active', 't-queued'], '未落地任务都算活动事实');
+	assert.equal(dispatch.status, 'done', '显式 doneAt 优先于活动事实');
+	assert.deepEqual(develop.taskIds, ['t-cancelled', 't-done', 't-failed']);
+	assert.deepEqual(develop.activeTaskIds, [], '仅终态任务不算活动');
+	assert.equal(develop.status, 'cancelled', '显式 cancelledAt 优先于任务事实');
+	assert.deepEqual(accept.taskIds, [], '空步骤没有绑定任务');
+	assert.deepEqual(accept.activeTaskIds, [], '空步骤没有活动事实');
+	assert.equal(accept.status, 'pending');
 });
 
 await ok('A3 closed 决定 status/isClosed/close；cancelled 也算终态；stepStatus 只认显式字段', () => {

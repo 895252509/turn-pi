@@ -1226,8 +1226,7 @@ globalThis.fetch = async (url, options = {}) => {
 	if (path === '/api/providers') return json(providerCardsMock());
 	if (path === '/api/hub') {
 		// 中枢首屏三态（清单 #7 / #8）：hang = 请求挂着不回；bad = 200 但不是 JSON。
-		const body = {
-			tasks: [
+		const baseTasks = [
 				{
 					id: 't-mock-1',
 					title: '修凭据前缀',
@@ -1333,7 +1332,203 @@ globalThis.fetch = async (url, options = {}) => {
 					busy: false,
 					approvalPending: false,
 				},
-			],
+		];
+		const fillerTasks = Array.from({ length: 45 }, (_, index) => ({
+			id: `t-mock-fill-${index}`,
+			title: `分页占位任务 ${index}`,
+			status: 'running',
+			agent: 'agent-ci',
+			sessionId: null,
+			parent: { sessionId: 'web-main', taskId: null },
+			depth: 1,
+			createdAt: now - 10_000 - index,
+			startedAt: now - 10_000 - index,
+			endedAt: null,
+			usage: { tokens: 0, calls: 0 },
+			outcome: null,
+			final: null,
+			waitingFor: null,
+			closing: false,
+			interrupted: false,
+			error: null,
+			busy: false,
+			approvalPending: false,
+		}));
+		const offpageTask = {
+			// 第 51 条任务：唯一绑定分页计划的活动任务，默认第一页看不到它。
+			id: 't-mock-offpage',
+			title: '跨页活跃任务',
+			status: 'running',
+			agent: 'agent-ci',
+			sessionId: 'sess-offpage',
+			parent: { sessionId: 'web-main', taskId: null },
+			depth: 1,
+			createdAt: now - 1_000,
+			startedAt: now - 1_000,
+			endedAt: null,
+			usage: { tokens: 5, calls: 1 },
+			outcome: null,
+			final: null,
+			waitingFor: null,
+			closing: false,
+			interrupted: false,
+			error: null,
+			busy: false,
+			approvalPending: false,
+		};
+		const allTasks = [...baseTasks, ...fillerTasks, offpageTask];
+		const allPlans = [
+				{
+					// P3 显式清单：steps 只有 doneAt/cancelledAt + verify/note/owner/dependsOn/taskIds。
+					// 页面按「doneAt/cancelledAt + 步骤上任务事实」展示 todo/doing/done/cancelled 四态。
+					id: 'p-mock-1',
+					goal: '显式清单计划',
+					ownerTaskId: null,
+					delivery: 'git',
+					status: 'active',
+					createdAt: now - 600_000,
+					updatedAt: now - 60_000,
+					progress: { done: 1, total: 4 },
+					closed: null,
+					supersedesPlanId: null,
+					needsClose: false,
+					children: [],
+					steps: [
+						{
+							id: 'dispatch',
+							title: '派活',
+							owner: 'main',
+							verify: '',
+							dependsOn: [],
+							note: '主脑派活',
+							doneAt: now - 500_000,
+							cancelledAt: null,
+							status: 'done',
+							taskIds: [],
+							activeTaskIds: [],
+						},
+						{
+							id: 'develop',
+							title: '开发',
+							owner: 'worker',
+							verify: 'npm test',
+							dependsOn: ['dispatch'],
+							note: '写代码',
+							doneAt: null,
+							cancelledAt: null,
+							status: 'pending',
+							// 任务侧归属（planId+stepId 投影）：t-mock-1 还在跑 → 步骤显示「进行中」。
+							taskIds: ['t-mock-1', 't-missing'],
+							activeTaskIds: ['t-mock-1'],
+						},
+						{
+							id: 'accept',
+							title: '验收',
+							owner: 'main',
+							verify: '',
+							dependsOn: ['develop'],
+							note: '',
+							doneAt: null,
+							cancelledAt: now - 120_000,
+							status: 'cancelled',
+							taskIds: ['t-mock-3'],
+							activeTaskIds: [],
+						},
+						{
+							id: 'merge',
+							title: '合并',
+							owner: 'worker',
+							verify: 'git status',
+							dependsOn: ['accept'],
+							note: '待合并',
+							doneAt: null,
+							cancelledAt: null,
+							status: 'pending',
+							taskIds: [],
+							activeTaskIds: [],
+						},
+					],
+				},
+			{
+				// 服务端投影给出完整活动事实：activeTaskIds 不受任务分页影响。
+				id: 'p-mock-paged',
+				goal: '分页活动事实计划',
+				ownerTaskId: null,
+				delivery: 'shared',
+				status: 'active',
+				createdAt: now - 500_000,
+				updatedAt: now - 30_000,
+				progress: { done: 0, total: 3 },
+				closed: null,
+				supersedesPlanId: null,
+				needsClose: false,
+				children: [],
+				steps: [
+					{
+						id: 'active',
+						title: '跨页活跃',
+						owner: 'worker',
+						verify: '',
+						dependsOn: [],
+						note: '',
+						doneAt: null,
+						cancelledAt: null,
+						status: 'pending',
+						taskIds: ['t-mock-offpage'],
+						activeTaskIds: ['t-mock-offpage'],
+					},
+					{
+						id: 'terminal',
+						title: '仅终态',
+						owner: 'worker',
+						verify: '',
+						dependsOn: [],
+						note: '',
+						doneAt: null,
+						cancelledAt: null,
+						status: 'pending',
+						taskIds: ['t-mock-3'],
+						activeTaskIds: [],
+					},
+					{
+						id: 'empty',
+						title: '空步骤',
+						owner: 'worker',
+						verify: '',
+						dependsOn: [],
+						note: '',
+						doneAt: null,
+						cancelledAt: null,
+						status: 'pending',
+						taskIds: [],
+						activeTaskIds: [],
+					},
+				],
+			},
+		];
+		const requestUrl = new URL(raw, 'http://localhost');
+		const taskLimit = Number(requestUrl.searchParams.get('taskLimit') ?? 50) || 50;
+		const taskOffset = Number(requestUrl.searchParams.get('taskOffset') ?? 0) || 0;
+		const planLimit = Number(requestUrl.searchParams.get('planLimit') ?? 20) || 20;
+		const planOffset = Number(requestUrl.searchParams.get('planOffset') ?? 0) || 0;
+		const tasks = allTasks.slice(taskOffset, taskOffset + taskLimit);
+		const plans = allPlans.slice(planOffset, planOffset + planLimit);
+		const totals = {
+			tasks: {
+				listed: tasks.length,
+				total: allTasks.length,
+				truncated: taskOffset + tasks.length < allTasks.length,
+				offset: taskOffset,
+			},
+			plans: {
+				listed: plans.length,
+				total: allPlans.length,
+				truncated: planOffset + plans.length < allPlans.length,
+				offset: planOffset,
+			},
+		};
+		const body = {
+			tasks,
 			decisions: [
 				...[1, 2, 3].map((index) => ({
 					// 同一批 3 题全 pending（清单 #14）：页面只能诚实地说「全部待答」。
@@ -1368,75 +1563,8 @@ globalThis.fetch = async (url, options = {}) => {
 					waitedMs: 4 * 86_400_000,
 				},
 			],
-			plans: [
-				{
-					// P3 显式清单：steps 只有 doneAt/cancelledAt + verify/note/owner/dependsOn/taskIds。
-					// 页面按「doneAt/cancelledAt + 步骤上任务事实」展示 todo/doing/done/cancelled 四态。
-					id: 'p-mock-1',
-					goal: '显式清单计划',
-					ownerTaskId: null,
-					delivery: 'git',
-					status: 'active',
-					createdAt: now - 600_000,
-					updatedAt: now - 60_000,
-					progress: { done: 1, total: 4 },
-					closed: null,
-					supersedesPlanId: null,
-					needsClose: false,
-					children: [],
-					steps: [
-						{
-							id: 'dispatch',
-							title: '派活',
-							owner: 'main',
-							verify: '',
-							dependsOn: [],
-							note: '主脑派活',
-							doneAt: now - 500_000,
-							cancelledAt: null,
-							status: 'done',
-							taskIds: [],
-						},
-						{
-							id: 'develop',
-							title: '开发',
-							owner: 'worker',
-							verify: 'npm test',
-							dependsOn: ['dispatch'],
-							note: '写代码',
-							doneAt: null,
-							cancelledAt: null,
-							status: 'pending',
-							// 任务侧归属（planId+stepId 投影）：t-mock-1 还在跑 → 步骤显示「进行中」。
-							taskIds: ['t-mock-1', 't-missing'],
-						},
-						{
-							id: 'accept',
-							title: '验收',
-							owner: 'main',
-							verify: '',
-							dependsOn: ['develop'],
-							note: '',
-							doneAt: null,
-							cancelledAt: now - 120_000,
-							status: 'cancelled',
-							taskIds: ['t-mock-3'],
-						},
-						{
-							id: 'merge',
-							title: '合并',
-							owner: 'worker',
-							verify: 'git status',
-							dependsOn: ['accept'],
-							note: '待合并',
-							doneAt: null,
-							cancelledAt: null,
-							status: 'pending',
-							taskIds: [],
-						},
-					],
-				},
-			],
+			plans,
+			totals,
 			agents: [
 				{
 					id: 'agent-ci',
@@ -3481,6 +3609,30 @@ assert(!text('#module-hub').includes('待判断'), '旧判断层「待判断」�
 // 7 状态 + waitingFor{by,action,reason}：状态词说停在哪，waiting 行说等谁 / 等什么 / 原因 / 等了多久。
 const taskRow = (title) =>
 	[...document.querySelectorAll('#module-hub .hub-task')].find((row) => row.textContent.includes(title));
+// 跨页唯一活跃任务：服务端计划投影的 activeTaskIds 必须让步骤在「加载更多」前后都显示进行中。
+const planCard = (goal) =>
+	[...document.querySelectorAll('#module-hub .hub-plan')].find((card) => card.textContent.includes(goal));
+const planStep = (card, title) =>
+	[...card.querySelectorAll('.hub-plan-step')].find((step) => step.textContent.includes(title));
+const pagedCardBefore = planCard('分页活动事实计划');
+assert(pagedCardBefore !== undefined, '分页活动事实计划卡存在');
+const crossBefore = planStep(pagedCardBefore, '跨页活跃');
+assert(crossBefore?.classList.contains('status-doing'), '跨页唯一活跃任务不在当前任务页也显示进行中');
+assert(!crossBefore.textContent.includes('在跑'), '加载更多前该活跃任务尚未加载（步骤只渲染任务 id）');
+assert(planStep(pagedCardBefore, '仅终态')?.classList.contains('status-todo'), '仅终态任务 → 未开始');
+assert(planStep(pagedCardBefore, '仅终态')?.textContent.includes('未开始'), '仅终态步骤显示未开始');
+assert(planStep(pagedCardBefore, '空步骤')?.classList.contains('status-todo'), '空步骤 → 未开始');
+assert(taskRow('跨页活跃任务') === undefined, '夹具：跨页活跃任务不在默认第一页任务里');
+const loadMoreTasks = [...document.querySelectorAll('#module-hub button')].find((button) =>
+	button.textContent.includes('加载更多任务'),
+);
+assert(loadMoreTasks !== undefined, '任务被分页截断时显示加载更多任务');
+loadMoreTasks.click();
+await waitFor('加载更多任务完成', () => taskRow('跨页活跃任务') !== undefined, 4000);
+const pagedCardAfter = planCard('分页活动事实计划');
+const crossAfter = planStep(pagedCardAfter, '跨页活跃');
+assert(crossAfter?.classList.contains('status-doing'), '加载更多后跨页步骤仍显示进行中');
+assert(crossAfter.textContent.includes('在跑'), '加载更多后步骤任务事实显示在跑');
 const pausedRow = taskRow('暂停中的班次');
 assert(pausedRow !== undefined, 'waiting 的班次单独一行');
 assert(pausedRow.classList.contains('status-waiting'), 'waiting 状态用新 7 状态类名（不再有 status-paused）');

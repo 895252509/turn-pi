@@ -75,6 +75,12 @@ export interface PlanViewStep extends PlanStep {
 	status: PlanStepStatus;
 	/** 任务侧归属（`task.planId` + `task.stepId`），排好序。 */
 	taskIds: string[];
+	/**
+	 * 这一步上仍在活动（未落地：非 done/failed/cancelled）的任务 id，完整投影自全部任务，
+	 * 不受任务列表分页影响；是 `taskIds` 的子集。页面展示状态以 `doneAt`/`cancelledAt` 优先，
+	 * 未显式终结时看这里是否有活动任务。
+	 */
+	activeTaskIds: string[];
 }
 
 export interface PlanView extends PlanStructure {
@@ -105,9 +111,19 @@ export function isStepTerminal(step: Pick<PlanStep, 'doneAt' | 'cancelledAt'>): 
 export interface PlanTaskFact {
 	id: string;
 	status: string;
+	/** fold 的落地结果；有值即终态（正常与 status 的三种终态同步）。 */
+	final?: string | null;
 	planId?: string | null;
 	stepId?: string | null;
 	history?: readonly TaskHistoryEntry[];
+}
+
+const TERMINAL_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
+
+function isActiveTaskFact(task: PlanTaskFact): boolean {
+	if (!task || !task.status) return false;
+	if (task.final) return false;
+	return !TERMINAL_TASK_STATUSES.has(task.status);
 }
 
 export interface FoldInput {
@@ -120,18 +136,26 @@ export interface FoldInput {
 export function foldPlan(input: FoldInput): PlanView {
 	const { structure, tasks } = input;
 	const byStep = new Map<string, string[]>();
-	for (const step of structure.steps) byStep.set(step.id, []);
+	const activeByStep = new Map<string, string[]>();
+	for (const step of structure.steps) {
+		byStep.set(step.id, []);
+		activeByStep.set(step.id, []);
+	}
 	for (const task of tasks) {
 		if (task.planId !== structure.id || !task.stepId) continue;
 		const bucket = byStep.get(task.stepId);
-		if (bucket) bucket.push(task.id);
+		if (!bucket) continue;
+		bucket.push(task.id);
+		if (isActiveTaskFact(task)) activeByStep.get(task.stepId)!.push(task.id);
 	}
 	for (const bucket of byStep.values()) bucket.sort();
+	for (const bucket of activeByStep.values()) bucket.sort();
 	const steps: PlanViewStep[] = structure.steps.map((step) => ({
 		...step,
 		dependsOn: [...step.dependsOn],
 		status: planStepStatus(step),
 		taskIds: byStep.get(step.id) ?? [],
+		activeTaskIds: activeByStep.get(step.id) ?? [],
 	}));
 	const live = steps.length;
 	const done = steps.filter((step) => step.status === 'done').length;

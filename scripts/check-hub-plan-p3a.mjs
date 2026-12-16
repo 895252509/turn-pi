@@ -464,6 +464,49 @@ await ok('⑨ 显式 planId+stepId 绑定（含权限）；hub_cancel 递归关�
 	assert.equal(pv.steps[0].cancelledAt, null, 'hub_cancel 不动 step');
 });
 
+await ok('⑩ 计划投影提供完整步骤活动事实：跨页唯一活跃 / 仅终态 / 空步骤 / 显式完成取消', async () => {
+	const plan = await planStore.createPlan({
+		goal: '步骤活动事实跨页回归',
+		delivery: 'shared',
+		steps: [
+			{ id: 'active', title: '跨页活跃', owner: 'worker' },
+			{ id: 'terminal', title: '仅终态', owner: 'worker' },
+			{ id: 'empty', title: '空步骤', owner: 'worker' },
+			{ id: 'done-step', title: '显式完成', owner: 'main' },
+			{ id: 'cancel-step', title: '显式取消', owner: 'main' },
+		],
+	});
+	const active = await makeTask({ goal: '跨页唯一活跃任务', planId: plan.id, stepId: 'active' });
+	const terminal = [];
+	for (const goal of ['终态完成', '终态失败', '终态取消']) {
+		const task = await makeTask({ goal, planId: plan.id, stepId: 'terminal' });
+		await taskStore.transition(task.id, 'cancelled', {});
+		terminal.push(task.id);
+	}
+	// 之后建 60 条无关的新任务，把唯一活跃任务挤出默认 50 条任务页（任务与计划独立分页）。
+	for (let index = 0; index < 60; index += 1) {
+		await taskStore.createTask({ goal: `分页占位 ${index}`, agent: 'agent-read', parent: { sessionId: 'web-main' } });
+	}
+	const firstPage = await taskStore.listTasks({ limit: 50 });
+	assert.equal(firstPage.some((task) => task.id === active.id), false, '夹具：唯一活跃任务不在当前任务页');
+	await planStore.doneStep(plan.id, 'done-step');
+	await planStore.cancelStep(plan.id, 'cancel-step', { reason: '不做这一步' });
+	const view = await planStore.getPlan(plan.id);
+	const byId = new Map(view.steps.map((step) => [step.id, step]));
+	assert.deepEqual(byId.get('active').taskIds, [active.id]);
+	assert.deepEqual(byId.get('active').activeTaskIds, [active.id], '跨页唯一活跃任务仍投影为活动');
+	assert.deepEqual([...byId.get('terminal').taskIds].sort(), [...terminal].sort());
+	assert.deepEqual(byId.get('terminal').activeTaskIds, [], '仅终态任务不算活动');
+	assert.deepEqual(byId.get('empty').taskIds, []);
+	assert.deepEqual(byId.get('empty').activeTaskIds, [], '空步骤没有活动事实');
+	assert.equal(byId.get('done-step').status, 'done');
+	assert.ok(byId.get('done-step').doneAt > 0, '显式 doneAt 保留');
+	assert.deepEqual(byId.get('done-step').activeTaskIds, [], '显式完成步骤无活动任务');
+	assert.equal(byId.get('cancel-step').status, 'cancelled');
+	assert.ok(byId.get('cancel-step').cancelledAt > 0, '显式 cancelledAt 保留');
+	assert.deepEqual(byId.get('cancel-step').activeTaskIds, [], '显式取消步骤无活动任务');
+});
+
 
 rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) console.error(`hub-plan-p3a check: ${failures.length} 项失败`);

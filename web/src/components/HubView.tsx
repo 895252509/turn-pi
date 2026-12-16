@@ -101,6 +101,8 @@ interface HubPlanStep {
 	status?: 'pending' | 'done' | 'cancelled';
 	/** 任务侧归属：`task.planId + task.stepId` 投影出的任务 id（排好序）。 */
 	taskIds?: string[];
+	/** 服务端投影的完整步骤活动事实（未落地任务 id，不受任务分页影响）。 */
+	activeTaskIds?: string[];
 }
 
 /** 子计划引用：由 ownerTaskId → 任务所属 (planId, stepId) 推导，不落盘。 */
@@ -904,6 +906,7 @@ export function HubView() {
 													const linkedTasks = taskIds
 														.map((id) => taskById.get(id))
 														.filter((task): task is HubTask => Boolean(task));
+													// 状态以服务端全量活动事实为准（doneAt/cancelledAt 优先），不拿当前页任务猜。
 													const stepStatus: PlanChecklistStatus = planStepStatus(step, linkedTasks);
 													const finishedAt = step.doneAt ?? step.cancelledAt ?? null;
 													const ownerLabel = PLAN_OWNER_LABELS[step.owner ?? ''] ?? step.owner ?? '';

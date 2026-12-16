@@ -345,10 +345,17 @@ await ok('⑦b 计划步骤显式清单 → 四态（todo/doing/done/cancelled�
 	assert.equal(tone.planStepTone('done'), 'ok');
 	assert.equal(tone.planStepTone('cancelled'), 'warn');
 	assert.equal(tone.planStepTone('unknown'), 'none');
-	// 四态来自 doneAt / cancelledAt + 步骤上任务事实；不再有 judgments / acceptance / 派生 status。
+	// 四态来自 doneAt / cancelledAt + 服务端活动事实；不再有 judgments / acceptance / 派生 status。
 	assert.equal(hub.planStepStatus({ doneAt: 123, cancelledAt: null }), 'done');
 	assert.equal(hub.planStepStatus({ doneAt: null, cancelledAt: 123 }), 'cancelled');
-	assert.equal(hub.planStepStatus({}, [{ status: 'running', final: null }]), 'doing');
+	assert.equal(hub.planStepStatus({ doneAt: 123, cancelledAt: null, activeTaskIds: ['t-active'] }), 'done', '显式 doneAt 优先于活动事实');
+	assert.equal(hub.planStepStatus({ doneAt: null, cancelledAt: 123, activeTaskIds: ['t-active'] }), 'cancelled', '显式 cancelledAt 优先于活动事实');
+	// 跨页唯一活跃任务：服务端投影的 activeTaskIds 是完整事实，当前页 linkedTasks 为空也照样进行中。
+	assert.equal(hub.planStepStatus({ activeTaskIds: ['t-offpage'] }, []), 'doing', '跨页唯一活跃任务不因任务页缺失误判未开始');
+	assert.equal(hub.planStepStatus({ activeTaskIds: ['t-offpage'] }, [{ status: 'done', final: 'done' }]), 'doing', '服务端活动事实不被当前页任务覆盖');
+	assert.equal(hub.planStepStatus({ activeTaskIds: [] }, [{ status: 'running', final: null }]), 'todo', '服务端明确无活动任务时不以当前页任务猜测');
+	assert.equal(hub.planStepStatus({ activeTaskIds: [] }, []), 'todo', '空步骤 → 未开始');
+	assert.equal(hub.planStepStatus({}, [{ status: 'running', final: null }]), 'doing', '旧后端缺 activeTaskIds 时才回落当前页任务事实');
 	assert.equal(hub.planStepStatus({}, [{ status: 'waiting', final: null }]), 'doing');
 	assert.equal(hub.planStepStatus({}, [{ status: 'done', final: 'done' }]), 'todo', '任务全终态但步骤没显式 done → 未开始');
 	assert.equal(hub.planStepStatus({}, []), 'todo');
@@ -384,7 +391,8 @@ await ok('⑦c 类别只认令牌：不写死十六进制，两套主题都有�
 await ok('⑦d 计划页只画显式清单：verify/note/owner/dependsOn/doneAt/cancelledAt + 任务事实；旧判断层整层删掉', async () => {
 	const view = read('web/src/components/HubView.tsx');
 	// 显式清单字段与四态真的消费了。
-	assert.match(view, /planStepStatus\(step, linkedTasks\)/, '步骤状态由 doneAt/cancelledAt + 任务事实推出');
+	assert.match(view, /activeTaskIds\?: string\[\]/, 'HubView 类型接收服务端完整步骤活动事实');
+	assert.match(view, /planStepStatus\(step, linkedTasks\)/, '步骤状态由 doneAt/cancelledAt + 服务端活动事实推出（linkedTasks 仅作旧后端回落）');
 	assert.match(view, /PLAN_STEP_STATUS_LABELS\[stepStatus\]/, '四态状态词来自统一表');
 	assert.match(view, /校验命令：\{step\.verify\}/, '显示 verify 命令');
 	assert.match(view, /依赖：\{step\.dependsOn\.join/, '显示 dependsOn');
