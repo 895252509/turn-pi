@@ -9,12 +9,13 @@
  *   - 只读技能库索引与磁盘快照：不调用 `listSkills()`（它会刷新并回写索引）、不自动审计、
  *     不改全局组合 / 卡 / 策略、不执行技能里的脚本；
  *   - 注入前逐项核对：存在、可用、trust=audited、未 blocked、当前实际内容与 `treeHash`
- *     一致、`disable-model-invocation` 未开。任何一项不满足都返回可区分的状态，不注入正文。
+ *     一致、`disable-model-invocation` 未开、frontmatter 可解析。任何一项不满足都返回可区分的状态，不注入正文；
+ *     frontmatter 用 Pi 同源解析器读取同一份已校验正文，手动限定（含行尾注释）或解析异常都不自动注入。
  */
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readSkillIndexReadonly, type SkillEntry } from './skills.ts';
+import { parseSkillFrontmatter, readSkillIndexReadonly, type SkillEntry } from './skills.ts';
 
 /** 新 fork 卡写入的卡级引用；同时也是技能库里的技能名。 */
 export const PR_DELIVERY_SKILL = 'pr-delivery';
@@ -78,24 +79,6 @@ async function readSkillSnapshot(dir: string): Promise<{ treeHash: string; skill
 	return { treeHash, skillText: skill.content.toString('utf8') };
 }
 
-function parseSkillFrontmatter(text: string): { name?: string; description?: string; disableModelInvocation?: boolean } {
-	const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-	if (!match) return {};
-	const fields: { name?: string; description?: string; disableModelInvocation?: boolean } = {};
-	for (const line of match[1].split(/\r?\n/)) {
-		const pair = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
-		if (!pair) continue;
-		const key = pair[1].toLowerCase();
-		const value = pair[2].trim().replace(/^(['"])(.*)\1$/, '$2');
-		if (key === 'name') fields.name = value;
-		else if (key === 'description') fields.description = value;
-		else if (key === 'disable-model-invocation' || key === 'disable_model_invocation') {
-			fields.disableModelInvocation = /^(true|yes|1)$/i.test(value);
-		}
-	}
-	return fields;
-}
-
 function parseRef(ref: string): { name: string; hash?: string } {
 	const trimmed = ref.trim();
 	const at = trimmed.lastIndexOf('@');
@@ -149,6 +132,13 @@ export async function resolveApprovedSkill(ref: string): Promise<DeliverySkillRe
 			reason: `技能未审核（trust=${entry.trust}${policy?.unreviewed === 'manual-only' ? '，当前策略为手动限定' : ''}）`,
 		};
 	}
+	if (entry.specFields?.frontmatterError) {
+		return {
+			status: 'unavailable',
+			name,
+			reason: `frontmatter 解析失败（${entry.specFields.frontmatterError}）`,
+		};
+	}
 	if (entry.specFields?.disableModelInvocation === true) {
 		return { status: 'manual-only', name, reason: '技能设置为仅手动调用（disable-model-invocation）' };
 	}
@@ -185,7 +175,15 @@ export async function resolveApprovedSkill(ref: string): Promise<DeliverySkillRe
 	}
 
 	const parsed = parseSkillFrontmatter(onDisk.skillText);
-	if (entry.specFields?.disableModelInvocation === true || parsed.disableModelInvocation === true) {
+	if (!parsed.ok) {
+		return {
+			status: 'unavailable',
+			name,
+			reason: `frontmatter 解析失败（${parsed.error ?? '未知错误'}）`,
+			treeHash: onDisk.treeHash,
+		};
+	}
+	if (entry.specFields?.disableModelInvocation === true || parsed.fields.disableModelInvocation === true) {
 		return { status: 'manual-only', name, reason: '技能设置为仅手动调用（disable-model-invocation）' };
 	}
 	if (parsed.name && parsed.name !== name) {

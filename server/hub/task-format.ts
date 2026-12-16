@@ -276,6 +276,7 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 				...(got.internal === true ? { internal: true } : {}),
 				...(Number.isInteger(got.depth) ? { depth: Number(got.depth) } : {}),
 				...(got.delivery === 'git' || got.delivery === 'shared' ? { delivery: got.delivery } : {}),
+				...(got.deliveryExplicit === true ? { deliveryExplicit: true } : {}),
 				...(got.stage === 'develop' || got.stage === 'merge' || got.stage === 'cleanup' ? { stage: got.stage } : {}),
 				...(typeof got.planId === 'string' ? { planId: got.planId } : {}),
 				...(typeof got.stepId === 'string' ? { stepId: clip(got.stepId, 40) } : {}),

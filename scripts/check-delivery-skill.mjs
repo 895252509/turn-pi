@@ -13,9 +13,13 @@
  *   ④ 缺失 / 内容变化后未重审 / unreviewed / blocked / 手动限定（disable-model-invocation）
  *      都不注入正文，并给出可区分提示；既有手动机制（技能组合路径）不变；
  *   ⑤ 仅认本仓 auditSkill 正常流程的 owner+treeHash 记录：无记录/空数组/错版本/非 owner 不注入；
- *      真实沙箱审核→开工→内容修改后停止的闭环；
+ *      真实沙箱安装→审核→开工→内容修改后停止的闭环；
+ *      索引与装配统一用 Pi 同源 frontmatter 解析：行尾注释手动限定、错误 YAML 不注入，正常放行；
  *   ⑥ 普通 save/create 不能在旧卡/主脑/普通新建卡上写 deliverySkill，仅 fork 写入；保存已 fork 卡保留标识；
- *   ⑦ 注入路径只读：不写 skills.json、不自动批准/改 trust、不改卡/全局策略、不执行技能脚本。
+ *   ⑦ 注入路径只读：不写 skills.json、不自动批准/改 trust、不改卡/全局策略、不执行技能脚本；
+ *   ⑧ 仅明确派单交付信号才按代码交付注入：默认推断（Git 工作区有写工具）仍走原工作流但不自动注入；
+ *      显式 git / 复用 / 二次 fork / 排队场景保留；不按 goal 文本关键词猜；
+ *   ⑨ 用仓库真实 pr-delivery 正文与实际 develop/merge 阶段提示联合回归分阶段口径。
  *
  * 全程 mkdtemp 沙箱（PI_RUNTIME_DIR / PI_SKILLS_FILE / PI_SKILL_STORE），不碰运行态/凭据。
  */
@@ -25,6 +29,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadSkillsFromDir } from '@earendil-works/pi-coding-agent';
 import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -201,6 +206,7 @@ const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const cards = await import(join(root, 'server/agent/cards.ts'));
 const { taskPrompt } = await import(join(root, 'server/hub/prompts.ts'));
 const { resolveApprovedSkill } = await import(join(root, 'server/delivery-skill.ts'));
+const skillsLib = await import(join(root, 'server/skills.ts'));
 
 /* ------------------------------ 假会话 / deps ------------------------------ */
 
@@ -258,7 +264,17 @@ hubContracts.initHub({
 
 const caller = { sessionId: 'web-main', taskId: null, workspaceId: 'ws' };
 
-async function spawnAndPrompt({ agent, fork, goal = '实现交付流程修复', stage = 'develop', delivery = 'git', internal = false }) {
+async function spawnAndPrompt({
+	agent,
+	fork,
+	goal = '实现交付流程修复',
+	stage = 'develop',
+	delivery = 'git',
+	internal = false,
+	omitDelivery = false,
+	omitStage = false,
+	allowShared = false,
+}) {
 	const before = readFileSync(indexFile, 'utf8');
 	const result = await hubSpawn.spawnTask(
 		{ auto: true },
@@ -266,9 +282,10 @@ async function spawnAndPrompt({ agent, fork, goal = '实现交付流程修复', 
 			goal,
 			agent,
 			fork,
-			delivery,
-			stage,
+			...(omitDelivery ? {} : { delivery }),
+			...(omitStage ? {} : { stage }),
 			...(internal ? { internal: true } : {}),
+			...(allowShared ? { allowShared: true } : {}),
 		},
 		caller,
 	);
@@ -533,6 +550,215 @@ await ok('只读与不执行：索引字节未变、审核记录未被自动改�
 	// 历史卡与 base 卡不被注入修改。
 	assert.ok(!/deliverySkill:/.test(readFileSync(join(agentsDir, 'agent-legacy', 'CARD.md'), 'utf8')));
 	assert.ok(!/deliverySkill:/.test(readFileSync(join(agentsDir, 'base', 'CARD.md'), 'utf8')));
+});
+
+/* ------------------------------ ⑤ 真实沙箱安装→审核：Pi 同源 frontmatter ------------------------------ */
+
+const COMMENT_MANUAL_TEXT = [
+	'---',
+	'name: pr-delivery',
+	'description: 夹具：行尾注释手动限定',
+	'disable-model-invocation: true # explicit only',
+	'---',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'COMMENT_MANUAL_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
+const INVALID_YAML_TEXT = [
+	'---',
+	'name: pr-delivery',
+	'description: 夹具：错误 YAML',
+	'broken: [unclosed',
+	'---',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'INVALID_YAML_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
+const NORMAL_LOCAL_TEXT = [
+	'---',
+	'name: pr-delivery',
+	'description: 夹具：正常沙箱安装放行',
+	'---',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'正常放行正文',
+	'',
+].join('\n');
+
+async function installAndAuditLocal(caseName, text) {
+	const dir = join(runtimeDir, 'local-cases', caseName, 'pr-delivery');
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, 'SKILL.md'), text, 'utf8');
+	writeIndex({ include: false });
+	const installed = await skillsLib.installSkill({ source: { kind: 'local', path: dir } });
+	const installedEntry = installed.installed[0];
+	assert.ok(installedEntry, '真实 installSkill 应返回安装条目');
+	assert.equal(installedEntry.name, 'pr-delivery');
+	assert.equal(installedEntry.treeHash, treeHashOf(dir));
+	await skillsLib.auditSkill({ name: 'pr-delivery', treeHash: installedEntry.treeHash, trust: 'audited', note: 'install regression sandbox' });
+	const snapshot = JSON.parse(readFileSync(indexFile, 'utf8'));
+	const entry = snapshot.entries.find((item) => item.name === 'pr-delivery' && item.treeHash === installedEntry.treeHash);
+	assert.ok(entry, '审核后索引里应有对应 treeHash 的条目');
+	assert.equal(entry.trust, 'audited');
+	assert.ok(entry.audits?.some((audit) => audit.by === 'owner' && audit.treeHash === installedEntry.treeHash));
+	return { dir, entry };
+}
+
+await ok('真实沙箱安装→审核：行尾注释 disable-model-invocation 索引与装配同源识别，不自动注入', async () => {
+	const { dir, entry } = await installAndAuditLocal('comment-manual', COMMENT_MANUAL_TEXT);
+	const sdkSkill = loadSkillsFromDir({ dir, source: 'user' }).skills[0];
+	assert.equal(sdkSkill?.disableModelInvocation, true, 'Pi 同源解析应识别行尾注释手动限定');
+	assert.equal(entry.specFields.disableModelInvocation, true, '索引必须与 Pi 同源识别为手动限定');
+	const resolved = await resolveApprovedSkill('pr-delivery');
+	assert.equal(resolved.status, 'manual-only');
+	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '行尾注释手动限定回归' });
+	assert.ok(!prompt.includes('COMMENT_MANUAL_BODY_SHOULD_NOT_INJECT'));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.match(prompt, /交付技能提示：.*手动限定/);
+});
+
+await ok('真实沙箱安装→审核：错误 YAML 解析异常不得自动注入', async () => {
+	const { dir, entry } = await installAndAuditLocal('bad-yaml', INVALID_YAML_TEXT);
+	assert.equal(loadSkillsFromDir({ dir, source: 'user' }).skills.length, 0, 'Pi 对错误 YAML 不加载');
+	assert.ok(entry.specFields.frontmatterError, '索引保守记录 frontmatter 解析失败');
+	assert.equal(skillsLib.parseSkillFrontmatter(INVALID_YAML_TEXT).ok, false);
+	const resolved = await resolveApprovedSkill('pr-delivery');
+	assert.equal(resolved.status, 'unavailable');
+	assert.match(resolved.reason, /frontmatter 解析失败/);
+	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '错误 YAML 回归' });
+	assert.ok(!prompt.includes('INVALID_YAML_BODY_SHOULD_NOT_INJECT'));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.match(prompt, /交付技能提示：.*解析失败/);
+});
+
+await ok('真实沙箱安装→审核：正常 frontmatter 放行并注入首条消息', async () => {
+	const { dir, entry } = await installAndAuditLocal('normal-local', NORMAL_LOCAL_TEXT);
+	assert.equal(loadSkillsFromDir({ dir, source: 'user' }).skills[0]?.disableModelInvocation, false);
+	assert.equal(entry.specFields.disableModelInvocation, undefined);
+	assert.equal(entry.specFields.frontmatterError, undefined);
+	const resolved = await resolveApprovedSkill('pr-delivery');
+	assert.equal(resolved.status, 'ready');
+	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '正常放行回归' });
+	assert.ok(prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.ok(prompt.includes('已审核交付技能'));
+});
+
+/* ------------------------------ ⑧ 明确派单交付信号与默认推断 ------------------------------ */
+
+await ok('仅 Git 工作区 + 写工具、省略 delivery：保留默认推断但不把非交付任务自动注入交付技能', async () => {
+	writeIndex();
+	const { result, prompt } = await spawnAndPrompt({
+		agent: newForkCard.id,
+		goal: '仅汇总文字，不改代码（不要修改任何文件）',
+		omitDelivery: true,
+		omitStage: true,
+	});
+	assert.equal(result.delivery, 'git', '默认推断保持旧行为：git 工作区 + 写工具仍走 git');
+	assert.equal(result.stage, 'develop');
+	assert.equal(result.isolation.mode, 'worktree');
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'), '仅默认推断不自动注入交付技能');
+	assert.ok(!prompt.includes('已审核交付技能'));
+	const task = await hubStore.getTask(result.taskId);
+	assert.equal(task?.deliveryExplicit, false, '默认推断不记为明确交付信号');
+});
+
+await ok('明确派单反例：显式 git 即使 goal 说只汇总文字也注入；显式 shared 即使 goal 说改代码也不注入', async () => {
+	writeIndex();
+	const git = await spawnAndPrompt({ agent: newForkCard.id, goal: '仅汇总文字，不改代码', delivery: 'git', stage: 'develop' });
+	assert.ok(git.prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'), '按明确派单信号注入，不靠 goal 文本关键词猜');
+	const shared = await spawnAndPrompt({
+		agent: newForkCard.id,
+		goal: '改代码修 bug 并提 PR',
+		delivery: 'shared',
+		stage: 'cleanup',
+		allowShared: true,
+	});
+	assert.ok(!shared.prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'), '显式 shared 不注入');
+	const sharedTask = await hubStore.getTask(shared.result.taskId);
+	assert.equal(sharedTask?.deliveryExplicit, false);
+});
+
+await ok('明确 git 交付排队场景保留：排队期不读正文，提升开工后首条消息注入', async () => {
+	writeIndex();
+	const active = await hubStore.listTasks({ limit: 1000 });
+	for (const task of active) {
+		if (
+			['queued', 'running', 'waiting'].includes(task.status) &&
+			task.isolation?.write &&
+			task.isolation?.mode === 'shared'
+		) {
+			await hubSpawn.cancelTask(task.id, { sessionId: 'web-main', kind: 'main' }).catch(() => undefined);
+		}
+	}
+	const holder = await hubSpawn.spawnTask(
+		{ auto: true },
+		{ goal: '占住共享写槽', agent: newForkCard.id, delivery: 'shared', stage: 'cleanup' },
+		caller,
+	);
+	assert.equal(holder.status, 'running');
+	const chatsBefore = chats.size;
+	const queued = await hubSpawn.spawnTask(
+		{ auto: true },
+		{ goal: '显式 git 清理排队', agent: newForkCard.id, delivery: 'git', stage: 'cleanup' },
+		caller,
+	);
+	assert.equal(queued.queued, true);
+	assert.equal(queued.status, 'queued');
+	assert.equal(queued.sessionId, '');
+	assert.equal(chats.size, chatsBefore, '排队期间不起会话也不装配正文');
+	const queuedTask = await hubStore.getTask(queued.taskId);
+	assert.equal(queuedTask?.delivery, 'git');
+	assert.equal(queuedTask?.deliveryExplicit, true);
+	await hubStore.transition(holder.taskId, 'cancelled', { error: null });
+	await hubSpawn.pumpSerialWorkspace('ws');
+	const launched = await hubStore.getTask(queued.taskId);
+	assert.ok(launched?.sessionId, '队列提升后应有会话');
+	const launchedChat = chats.get(launched.sessionId);
+	assert.ok(launchedChat?.last?.includes('APPROVED_DELIVERY_BODY_MARKER_v1'), '提升开工后首条消息注入正文');
+	await hubSpawn.cancelTask(queued.taskId, { sessionId: 'web-main', kind: 'main' }).catch(() => undefined);
+});
+
+/* ------------------------------ ⑨ 真实正文 + 实际阶段提示联合回归 ------------------------------ */
+
+await ok('真实 pr-delivery 正文与实际 develop/merge 阶段提示一致（分阶段、不矛盾）', async () => {
+	const realSkillText = readFileSync(join(root, 'skills/pr-delivery/SKILL.md'), 'utf8');
+	const { entry } = await installAndAuditLocal('real-skill', realSkillText);
+	assert.notEqual(entry.specFields.disableModelInvocation, true);
+	assert.doesNotMatch(realSkillText, /开发提 PR/);
+	assert.doesNotMatch(realSkillText, /开发完 → 推分支 → 提 PR/);
+	assert.match(realSkillText, /开发不自行开 PR，合并角色负责推送与 PR/);
+	assert.match(realSkillText, /授权的合并步骤执行者负责 push 已有开发分支/);
+	assert.match(realSkillText, /无树普通 git\/merge 冲突：立即停，不动 base/);
+	assert.match(realSkillText, /仅确实带树执行 mergeStep 的已有自动委派才等待，不重复派/);
+	assert.match(realSkillText, /manual/);
+	assert.match(realSkillText, /merge=abandon/);
+	assert.equal((await resolveApprovedSkill('pr-delivery')).status, 'ready');
+
+	const dev = await spawnAndPrompt({ agent: newForkCard.id, goal: '开发阶段联合回归', delivery: 'git', stage: 'develop' });
+	assert.ok(dev.prompt.includes('已审核交付技能（pr-delivery'));
+	assert.ok(dev.prompt.includes('这是 git 开发步骤'));
+	assert.match(dev.prompt, /不要自己 push \/ 提 PR \/ 合并/);
+	assert.match(dev.prompt, /不 push、不自行开 PR、不合并/);
+	assert.doesNotMatch(dev.prompt, /开发完 → 推分支 → 提 PR/);
+
+	const merge = await spawnAndPrompt({
+		agent: newForkCard.id,
+		goal: '合并阶段联合回归',
+		delivery: 'git',
+		stage: 'merge',
+		allowShared: true,
+	});
+	assert.ok(merge.prompt.includes('已审核交付技能（pr-delivery'));
+	assert.ok(merge.prompt.includes('这是合并步骤'));
+	assert.match(merge.prompt, /授权的合并步骤执行者负责 push 已有开发分支、提\/更新 PR/);
+	assert.match(merge.prompt, /复审通过并取得合并授权后再合/);
+	assert.match(merge.prompt, /审核通过不等于合并授权/);
+	assert.match(merge.prompt, /交直接派发会话协调原开发步骤/);
+	assert.match(merge.prompt, /无树普通 git\/merge 冲突：立即停，不动 base/);
+	assert.match(merge.prompt, /仅确实带树执行 mergeStep 的已有自动委派才等待，不重复派/);
+	assert.match(merge.prompt, /技术冲突不要直接问用户/);
 });
 
 rmSync(sandbox, { recursive: true, force: true });

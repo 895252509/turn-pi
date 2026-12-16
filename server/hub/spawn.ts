@@ -558,10 +558,14 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
  *  - 现场快照（`handoff.ts`，base / worktree / 上游的真实状态）。
  * 全部 best-effort：读不到就不注入，不能因为快照读不出来就派不出活。
  */
-/** 只在真正属于代码交付的 Hub 任务上按需读取交付技能：普通聊天 / internal 压缩 / shared / 无关任务都不算。 */
+/**
+ * 只在真正属于代码交付的 Hub 任务上按需读取交付技能：普通聊天 / internal 压缩 / shared / 无关任务都不算。
+ * 还要求派单时有明确的 git 交付信号（`deliveryExplicit`）：仅因 Git 工作区 + 写工具默认推断出的
+ * git/develop 仍走原工作流，但不把纯文字等非交付任务自动当代码交付；不靠 goal 文本关键词猜。
+ */
 function isCodeDeliveryTask(task: Task): boolean {
 	if (task.internal === true) return false;
-	if (task.delivery !== 'git') return false;
+	if (task.delivery !== 'git' || task.deliveryExplicit !== true) return false;
 	return task.stage === 'develop' || task.stage === 'merge' || task.stage === 'cleanup';
 }
 
@@ -912,10 +916,19 @@ export async function spawnTask(
 	}
 
 	// 归属：显式 pair 校验后用；缺失（auto / 旧 direct）自动建最简单计划并绑定。
-	const boundPair =
-		'planId' in binding && binding.planId && 'stepId' in binding && binding.stepId
-			? binding
-			: await createAutoPlan({ goal: input.goal, title: input.title, delivery }, caller);
+	const explicitBinding =
+		'planId' in binding && binding.planId && 'stepId' in binding && binding.stepId ? binding : null;
+	// 明确派单信号（已有参数/计划上下文）优先：不靠 goal 文本关键词猜。
+	const explicitGitDelivery =
+		delivery === 'git' &&
+		(input.delivery === 'git' ||
+			input.stage !== undefined ||
+			input.worktree === true ||
+			Boolean(input.intoWorktree) ||
+			(explicitBinding
+				? (await getPlan(explicitBinding.planId).catch(() => undefined))?.delivery === 'git'
+				: false));
+	const boundPair = explicitBinding ?? (await createAutoPlan({ goal: input.goal, title: input.title, delivery }, caller));
 	const bound = await validateSpawnBinding(boundPair, caller, { delivery, stage });
 	// 开发任务在 worktree；合并/清理在 base 共享目录；shared 交付永远不开树。
 	const mode: IsolationMode = input.intoWorktree
@@ -956,6 +969,7 @@ export async function spawnTask(
 			},
 			depth,
 			delivery,
+			deliveryExplicit: explicitGitDelivery,
 			stage,
 			planId: bound.planId,
 			stepId: bound.stepId,
