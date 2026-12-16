@@ -892,20 +892,18 @@ async function refreshCustomProviderModels(record: CustomProviderRecord): Promis
 			target.useBuiltinModels = false;
 			target.updatedAt = Date.now();
 			await writeConfig(records);
-			if (target.enabled !== false) {
-				try {
-					await registerRecord(target);
-				} catch (error) {
-					return {
-						ok: false,
-						providerId,
-						kind: 'custom',
-						added,
-						total: target.models.length,
-						endpoint: discovered.endpoint,
-						error: `新模型已保存但注册到运行时失败：${describeError(error)}`,
-					};
-				}
+			try {
+				await registerRecord(target);
+			} catch (error) {
+				return {
+					ok: false,
+					providerId,
+					kind: 'custom',
+					added,
+					total: target.models.length,
+					endpoint: discovered.endpoint,
+					error: `新模型已保存但注册到运行时失败：${describeError(error)}`,
+				};
 			}
 			return {
 				ok: true,
