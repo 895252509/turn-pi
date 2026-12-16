@@ -90,7 +90,7 @@ function writeCard(runtimeDir, { id, tools, kind = 'domain', model = 'probe/mode
 function writeMemoryDir(runtimeDir, agentId) {
 	const dir = join(runtimeDir, 'agents', agentId, 'memory');
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(join(dir, 'journal.jsonl'), `${JSON.stringify({ taskId: 't-x', did: '记忆' })}\n`, 'utf8');
+	writeFileSync(join(dir, 'experience.jsonl'), `${JSON.stringify({ v: 1, taskId: 't-x', agent: agentId, at: Date.now(), outcome: 'done', index: 0, text: '记忆' })}\n`, 'utf8');
 	return join(runtimeDir, 'agents', agentId);
 }
 

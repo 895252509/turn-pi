@@ -7,7 +7,7 @@
  * 守住的边界：
  *  ① fork 复制父卡配置（tools / skills / sections / sectionTexts / model / thinking / prompt），
  *     父卡有非空 `MEMORY.md` 就**逐字节**快照到子卡（含无末行换行 / CRLF，不许 trim 重写）；
- *  ② 不复制经验账本（`journal.jsonl`），子卡经验从空开始；
+ *  ② 不复制经验账本（`experience.jsonl`），子卡经验从空开始；
  *  ③ 父卡没有 / 只有空白 `MEMORY.md` → 子卡不建空文件；
  *  ④ 新卡是普通卡：没有临时生命周期字段、没有 fork 深度 1 / 存活上限 5；
  *     `base → domain` 与再 fork 都按普通新卡生成；
@@ -50,6 +50,7 @@ for (const removed of [
 	'scanOrphanCardDirs',
 	'drainTrash',
 	'TRASH_DIR',
+	'TRASH_RETENTION_DAYS',
 ]) {
 	assert.equal(agentCards[removed], undefined, `${removed} 属于已删除的临时卡生命周期，不该再导出`);
 }
@@ -122,12 +123,12 @@ function writeMemory(id, bytes) {
 	writeFileSync(join(dir, 'MEMORY.md'), bytes);
 }
 const memoryDocOf = (id) => join(paths.AGENTS_DIR, id, 'memory', 'MEMORY.md');
-const journalOf = (id) => join(paths.AGENTS_DIR, id, 'memory', 'journal.jsonl');
+const experienceOf = (id) => join(paths.AGENTS_DIR, id, 'memory', 'experience.jsonl');
 
-function writeJournal(id, lines) {
+function writeExperience(id, lines) {
 	const dir = join(paths.AGENTS_DIR, id, 'memory');
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(journalOf(id), lines.map((line) => `${JSON.stringify(line)}\n`).join(''), 'utf8');
+	writeFileSync(experienceOf(id), lines.map((line) => `${JSON.stringify(line)}\n`).join(''), 'utf8');
 }
 
 writeCard('base', { kind: 'base', domain: 'general', tools: ['read'], body: 'base 原型：只读。' });
@@ -173,21 +174,22 @@ await ok('① fork 复制配置 + 父卡 MEMORY.md 逐字节快照（不 trim / 
 
 	assert.ok(existsSync(memoryDocOf(child.id)), '子卡该复制父卡 MEMORY.md');
 	assert.deepEqual(readFileSync(memoryDocOf(child.id)), oddBytes, '子卡 MEMORY.md 必须与父卡逐字节相同');
-	assert.equal(existsSync(journalOf(child.id)), false, '不复制父卡经验账本 journal.jsonl');
+	assert.equal(existsSync(experienceOf(child.id)), false, '不复制父卡经验账本 experience.jsonl');
 
 	const reloaded = await agentCards.cardById(child.id);
 	assert.equal(reloaded?.model, 'probe/parent-model');
 	assert.equal(reloaded?.description, '快照子卡');
 });
 
-await ok('② 不复制 journal.jsonl：父卡有经验，子卡经验仍从空开始', async () => {
+await ok('② 不复制 experience.jsonl：父卡有经验，子卡经验仍从空开始', async () => {
 	writeMemory('agent-parent', PARENT_DOC);
-	writeJournal('agent-parent', [
-		{ taskId: 't-parent-1', outcome: 'done', did: '父卡攒的经验' },
-		{ taskId: 't-parent-2', outcome: 'partial', did: '父卡另一条' },
+	writeExperience('agent-parent', [
+		{ v: 1, taskId: 't-parent-1', agent: 'agent-parent', at: Date.now(), outcome: 'done', index: 0, text: '父卡攒的经验' },
+		{ v: 1, taskId: 't-parent-2', agent: 'agent-parent', at: Date.now(), outcome: 'partial', index: 0, text: '父卡另一条' },
 	]);
 	const child = await agentCards.forkAgent('agent-parent', { name: 'no-expr', domain: 'docs' });
-	assert.equal(existsSync(journalOf(child.id)), false, '子卡不许带父卡 journal 副本');
+	assert.equal(existsSync(experienceOf(child.id)), false, '子卡不许带父卡 experience 副本');
+	assert.equal(existsSync(join(paths.AGENTS_DIR, child.id, 'memory', 'journal.jsonl')), false, '旧 journal.jsonl 不再作为记忆');
 	assert.equal(existsSync(memoryDocOf(child.id)), true, 'MEMORY.md 快照仍要有');
 	assert.deepEqual(readFileSync(memoryDocOf(child.id)), Buffer.from(PARENT_DOC, 'utf8'));
 });

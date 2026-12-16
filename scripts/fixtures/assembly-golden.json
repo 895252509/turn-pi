@@ -144,6 +144,19 @@
 					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]"
 				}
 			]
+		},
+		{
+			"at": "2026-12-16T06:03:07.300Z",
+			"baseCommit": "c6b3a01",
+			"reason": "P4b：hub_report 增加 lessons 参数与说明（经验账本候选，只在 accept/failed 终态落账）",
+			"changed": [
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50\"",
+					"to": "\"0258b9547bae654c5a4b740e556737687c08608655e16d94db2a954549c462f2\""
+				}
+			]
 		}
 	],
 	"cases": {
@@ -218,7 +231,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50",
+			"systemSha": "0258b9547bae654c5a4b740e556737687c08608655e16d94db2a954549c462f2",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"hub_memory:unknown",

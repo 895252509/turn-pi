@@ -161,15 +161,23 @@ await ok('重复交卷：最后一次为准', async () => {
 	assert.equal(after.result.did, '第二版', '最后一次为准');
 });
 
-await ok('accept：closing → done，写一份记忆，重复验收幂等', async () => {
+await ok('accept→done：服务端单写者把 lessons 落进 experience.jsonl，重复验收幂等', async () => {
 	const task = await runningTask('验收', 's-accept-3');
-	await hubSpawn.reportTask({ outcome: 'done', did: '做完了', how: '按计划' }, { sessionId: 's-accept-3', taskId: task.id });
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '做完了', how: '按计划', lessons: ['经验 A', '经验 B'] },
+		{ sessionId: 's-accept-3', taskId: task.id },
+	);
 	const accepted = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' });
 	assert.equal(accepted.status, 'done');
-	assert.equal(await memoryCount(task.id), 1, '验收写记忆');
+	const entries = (await hubMemory.readMemoryEntries('agent-accept')).filter((entry) => entry.taskId === task.id);
+	assert.equal(entries.length, 2, '验收通过后按 lessons 落账两条');
+	assert.deepEqual(entries.map((entry) => entry.index).sort(), [0, 1], 'index 0..n-1');
+	assert.deepEqual(entries.map((entry) => entry.text).sort(), ['经验 A', '经验 B'].sort());
+	assert.equal(entries.every((entry) => entry.outcome === 'done'), true);
+	assert.equal(entries.every((entry) => !Object.hasOwn(entry, 'principal')), true, '账本不加 principal');
 	const again = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' });
 	assert.equal(again.status, 'done');
-	assert.equal(await memoryCount(task.id), 1, '重复验收不写第二份');
+	assert.equal(await memoryCount(task.id), 2, '重复验收不写第二份');
 });
 
 await ok('accept：legacy-exhausted（迁移别名）也能直接验收并跑完收尾', async () => {
@@ -191,11 +199,11 @@ await ok('accept：legacy-exhausted（迁移别名）也能直接验收并跑完
 
 await ok('reject：回 running、rejects++、反馈投递给 worker', async () => {
 	const task = await runningTask('打回', 's-accept-4');
-	await hubSpawn.reportTask({ outcome: 'done', did: '第一版' }, { sessionId: 's-accept-4', taskId: task.id });
+	await hubSpawn.reportTask({ outcome: 'done', did: '第一版', lessons: ['不该落账'] }, { sessionId: 's-accept-4', taskId: task.id });
 	const rejected = await hubAccept.rejectTask(task.id, { sessionId: 'web-accept-parent' }, '测试没跑，补上再交');
 	assert.equal(rejected.status, 'running');
 	assert.equal(rejected.rejects, 1);
-	assert.equal(await memoryCount(task.id), 0, '打回的稿子不进记忆');
+	assert.equal(await memoryCount(task.id), 0, 'reject 打回的稿子不进经验账本');
 	const feedback = delivered.filter((item) => item.sessionId === 's-accept-4').at(-1);
 	assert.ok(feedback, '反馈要发出去');
 	assert.match(feedback.text, /测试没跑/);
@@ -308,6 +316,38 @@ await ok('子任务交卷被验收后，父任务从「等执行者」里放出�
 	assert.equal(child.id, child.id);
 	assert.equal(parentAfter.status, 'done', '父任务应该接着跑完收尾');
 	assert.equal(parentAfter.waitingFor, null);
+});
+
+await ok('lessons 落账：failed 终态写、blocked/cancelled 不写', async () => {
+	const failed = await runningTask('失败收尾', 's-accept-failed');
+	const failedResult = await hubSpawn.reportTask(
+		{ outcome: 'failed', did: '没做成', how: '试了 A', lessons: ['失败经验'] },
+		{ sessionId: 's-accept-failed', taskId: failed.id },
+	);
+	assert.equal(failedResult.status, 'failed');
+	const failedEntries = (await hubMemory.readMemoryEntries('agent-accept')).filter((entry) => entry.taskId === failed.id);
+	assert.equal(failedEntries.length, 1, 'failed 终态要落账 lessons');
+	assert.equal(failedEntries[0].outcome, 'failed');
+	assert.equal(failedEntries[0].text, '失败经验');
+
+	const blocked = await runningTask('阻塞等决定', 's-accept-blocked');
+	const blockedResult = await hubSpawn.reportTask(
+		{ outcome: 'blocked', did: '等决定', lessons: ['阻塞不是终态'] },
+		{ sessionId: 's-accept-blocked', taskId: blocked.id },
+	);
+	assert.equal(blockedResult.status, 'waiting');
+	assert.equal(await memoryCount(blocked.id), 0, 'blocked 不是终态不写');
+	// 后续直接取消也不写。
+	await hubSpawn.cancelTask(blocked.id, { sessionId: 'web-accept-parent' });
+	assert.equal(await memoryCount(blocked.id), 0, 'cancelled 不写 lessons');
+
+	const cancelled = await runningTask('取消', 's-accept-cancelled');
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '交卷后取消', lessons: ['取消不写'] },
+		{ sessionId: 's-accept-cancelled', taskId: cancelled.id },
+	);
+	await hubSpawn.cancelTask(cancelled.id, { sessionId: 'web-accept-parent' });
+	assert.equal(await memoryCount(cancelled.id), 0, 'reported 后取消也不写');
 });
 
 await ok('非派活者不能验收', async () => {

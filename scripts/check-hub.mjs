@@ -400,105 +400,78 @@ await ok('叫醒节流默认值：chat 的兜底与 HUB_LIMITS 同源（防漂�
 	});
 });
 
-await ok('记忆：写入、按 taskId 去重、只取尾部、密钥拒绝、超长截断', async () => {
+await ok('经验账本：experience.jsonl 只追加、(taskId,index) 幂等、密钥拒绝、超长截断', async () => {
 	const agent = 'agent-mem';
-	const base = {
-		v: 1,
-		ts: Date.now(),
-		agent,
-		workspaceId: 'ws',
-		outcome: 'done',
-		did: '做了 A',
-		how: '先 B 再 C',
-		pitfalls: ['坑 D'],
-		tools: ['bash'],
-		evidence: [{ kind: 'file', ref: 'a.ts:1' }],
-	};
-	assert.equal(await hubMemory.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), true);
-	assert.equal(await hubMemory.appendMemoryEntry({ ...base, taskId: 't-mem-0001' }), false, '同一任务同一结论只写一行');
+	const base = { outcome: 'done', at: Date.now(), text: '做了 A' };
+	assert.equal(await hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: 't-mem-0001', index: 0 }]), 1);
+	assert.equal(await hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: 't-mem-0001', index: 0 }]), 0, '同一 (taskId,index) 只写一行');
 	assert.equal(
-		await hubMemory.appendMemoryEntry({ ...base, taskId: 't-mem-0001', outcome: 'blocked', did: '停在这里' }),
-		true,
-		'同一任务的新结论要追加',
+		await hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: 't-mem-0001', index: 1, text: '第二条 lesson' }]),
+		1,
+		'同一任务的新 index 要追加',
 	);
 	for (let index = 2; index <= 8; index += 1) {
-		await hubMemory.appendMemoryEntry({ ...base, taskId: `t-mem-000${index}`, did: `第 ${index} 件` });
+		await hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: `t-mem-000${index}`, index: 0, text: `第 ${index} 件` }]);
 	}
+	const entries = await hubMemory.readMemoryEntries(agent);
+	assert.equal(entries.length, 9);
+	assert.equal(entries[0].agent, agent);
+	assert.equal(Object.hasOwn(entries[0], 'principal'), false, '账本条目不加 principal');
+	assert.equal(existsSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'experience.jsonl')), true, '落在 experience.jsonl');
+	assert.equal(existsSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'journal.jsonl')), false, '不再写 journal.jsonl');
 	const digest = await hubMemory.readMemoryDigest(agent);
 	assert.ok(digest.startsWith('<agent-memory>') && digest.includes('第 8 件'), digest);
-	assert.ok(!digest.includes('做了 A'), '摘要只取最近 6 条');
-	assert.equal((await hubMemory.readMemoryEntries(agent)).length, 9);
+	assert.ok(digest.includes('未压缩经验'), '没有 MEMORY.md 时也注入未压缩经验尾部');
 	await rejectionCode(
-		() => hubMemory.appendMemoryEntry({ ...base, taskId: 't-secret-1', did: 'key sk-abcdefghijklmnop1234' }),
+		() => hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: 't-secret-1', index: 0, text: 'key sk-abcdefghijklmnop1234' }]),
 		'E_SECRET',
 	);
-	await rejectionCode(
-		() => hubMemory.appendMemoryEntry({ ...base, taskId: 't-secret-2', pitfalls: ['token ghp_abcdefghijklmnopqrstuvwx'] }),
-		'E_SECRET',
-	);
-	await rejectionCode(
-		() => hubMemory.appendMemoryEntry({ ...base, taskId: 't-secret-3', evidence: [{ kind: 'cmd', ref: 'Bearer abcdefghijklmnopqrstuvwx' }] }),
-		'E_SECRET',
-	);
-	await hubMemory.appendMemoryEntry({ ...base, taskId: 't-long-1', did: 'x'.repeat(5000) });
-	const entries = await hubMemory.readMemoryEntries(agent);
-	assert.equal(entries.at(-1).did.length, 2000, '超长截断');
+	await hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: 't-long-1', index: 0, text: 'x'.repeat(5000) }]);
+	const all = await hubMemory.readMemoryEntries(agent);
+	assert.equal(all.at(-1).text.length, 2000, '超长截断');
+	// 水位线之后才进运行期快照：已压缩的前 N 条不再重复注入。
+	const state = await hubMemory.readMemoryState(agent);
+	assert.equal(state.compactedThrough, 0);
+	await hubMemory.writeMemoryState(agent, { compactedThrough: 8, lastCompactedAt: Date.now() });
+	const tailDigest = await hubMemory.readMemoryDigest(agent);
+	assert.ok(!tailDigest.includes('第 7 件'), '已压缩的条目不再出现在未压缩尾部');
+	assert.ok(tailDigest.includes('t-mem-0008'), '水位线之后的条目仍在');
+	assert.ok(tailDigest.includes('x'.repeat(20)), '最后一条仍在未压缩尾部');
 });
 
-await ok('MEMORY.md：写读、覆盖留 .bak、空/超长/密钥拒绝', async () => {
+await ok('MEMORY.md：写读全文注入、覆盖不留 .bak、空/超长/密钥拒绝', async () => {
 	const agent = 'agent-memdoc';
 	assert.equal(await hubMemory.readMemoryDoc(agent), undefined, '还没写');
 	const first = '## 方法论\n- 改前端先跑 typecheck';
 	const r1 = await hubMemory.writeMemoryDoc(agent, first);
 	assert.equal(r1.chars, first.length);
 	assert.equal(await hubMemory.readMemoryDoc(agent), first);
-	assert.equal(existsSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak')), false, '第一版没有 .bak');
 	const second = '## 方法论\n- 改前端先跑 typecheck\n- EADDRINUSE 先用 ss 找 PID';
 	await hubMemory.writeMemoryDoc(agent, second);
 	assert.equal(await hubMemory.readMemoryDoc(agent), second);
-	assert.equal(
-		readFileSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak'), 'utf8').trim(),
-		first,
-		'上一版留 .bak',
-	);
+	assert.equal(existsSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'MEMORY.md.bak')), false, '不再留 .bak');
+	assert.equal(existsSync(join(hubPaths.AGENTS_DIR, agent, 'memory', 'history')), false, '不再有版本树目录');
 	await rejectionCode(() => hubMemory.writeMemoryDoc(agent, '   '), 'E_EMPTY');
 	await rejectionCode(() => hubMemory.writeMemoryDoc(agent, 'x'.repeat(hubMemory.MEMORY_DOC_MAX + 1)), 'E_MEMORY_LONG');
 	await rejectionCode(() => hubMemory.writeMemoryDoc(agent, 'token ghp_abcdefghijklmnopqrstuvwx'), 'E_SECRET');
 	assert.equal(await hubMemory.readMemoryDoc(agent), second, '被拒绝的写入不改文件');
 });
 
-await ok('记忆摘要：方法论在前、最近任务在后；没有 MEMORY.md 时退回旧格式', async () => {
+await ok('运行期只读快照：MEMORY.md 全文 + 未压缩 experience 尾部', async () => {
 	const agent = 'agent-memdoc';
-	const base = {
-		v: 1,
-		ts: Date.now(),
-		agent,
-		workspaceId: null,
-		outcome: 'done',
-		did: '结论',
-		how: '做法',
-		pitfalls: [],
-		tools: [],
-		evidence: [],
-	};
-	await hubMemory.appendMemoryEntry({ ...base, taskId: 't-md-1' });
-	await hubMemory.appendMemoryEntry({ ...base, taskId: 't-md-2', did: '第二条' });
+	const base = { outcome: 'done', at: Date.now(), text: '结论' };
+	await hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: 't-md-1', index: 0 }]);
+	await hubMemory.appendExperienceEntries(agent, [{ ...base, taskId: 't-md-2', index: 0, text: '第二条' }]);
 	const digest = await hubMemory.readMemoryDigest(agent);
 	assert.ok(digest.startsWith('<agent-memory>'));
 	const docAt = digest.indexOf('## 方法论');
-	const recentAt = digest.indexOf('## 最近任务');
-	assert.ok(docAt > 0 && recentAt > docAt, '方法论在前、最近任务在后');
-	assert.ok(digest.includes('EADDRINUSE'), '带 MEMORY.md 内容');
-	assert.ok(digest.includes('t-md-2') && digest.includes('第二条'), '带最近任务');
+	const tailAt = digest.indexOf('## 未压缩经验');
+	assert.ok(docAt > 0 && tailAt > docAt, 'METHODOLOGY 在前、未压缩经验在后');
+	assert.ok(digest.includes('EADDRINUSE'), '全文注入 MEMORY.md');
+	assert.ok(digest.includes('t-md-2') && digest.includes('第二条'), '带未压缩经验');
 
 	const brief = await hubMemory.readMemoryBrief(agent);
-	assert.ok(brief.includes('MEMORY.md（') && brief.includes('最近任务'), brief);
-
-	const onlyJournal = 'agent-memdoc-journal';
-	await hubMemory.appendMemoryEntry({ ...base, agent: onlyJournal, taskId: 't-md-3' });
-	const fallback = await hubMemory.readMemoryDigest(onlyJournal);
-	assert.ok(!fallback.includes('## 方法论'), '没有 MEMORY.md 时不造方法论段');
-	assert.ok(fallback.includes('t-md-3'));
+	assert.ok(brief.includes('MEMORY.md（') && brief.includes('未压缩经验'), brief);
 	assert.equal(await hubMemory.readMemoryDigest('agent-no-memory'), undefined);
 });
 
@@ -773,7 +746,7 @@ await ok('目录：卡 + 最近记忆 + 在岗数，可过滤，不可派活的�
 	assert.equal(all.find((entry) => entry.id === 'main').spawnable, false, '主脑不可派活');
 	assert.deepEqual((await hubFlow.roster('agent-docs')).map((entry) => entry.id), ['agent-docs']);
 	const reported = all.find((entry) => entry.id === 'agent-report');
-	assert.equal(reported?.lastMemory?.did, '写完了', '目录带最近一条记忆');
+	assert.ok(reported?.lastMemory?.did.includes('写完了'), '目录带最近一条记忆');
 	assert.ok(hubFlow.renderRoster(all).includes('agent-ci'));
 });
 
