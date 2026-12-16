@@ -614,6 +614,48 @@ async function renderPlanWithReality(plan: HubPlan): Promise<string> {
 		: text;
 }
 
+/** 等待语义的一句话：回执必须照实说在等谁、做什么，不能一律说「已收尾」。 */
+export function waitingForLine(waitingFor: Task['waitingFor']): string {
+	if (!waitingFor) return '等待后续处理';
+	const reason = waitingFor.reason ? `（${waitingFor.reason}）` : '';
+	return `等 ${waitingFor.by} 的 ${waitingFor.action}${reason}`;
+}
+
+/**
+ * `hub_accept` 的工具回执：只依据真实返回的 Task 状态说事。
+ * - done：验收通过、收尾流水线完成、终态经验按规则落账；
+ * - waiting：验收后停下等某方动作（main answer / worker decide / user decide…），尚未归档、尚未落账；
+ * - failed：收尾失败，尚未归档，不写成已落账。
+ */
+export function renderAcceptReceipt(task: Task): string {
+	const warning = task.result?.warning ? `\n警告：${task.result.warning}` : '';
+	if (task.status === 'done') {
+		return `已验收：${task.id}（done）。收尾流水线已完成，经验已按终态落账本岗位。${warning}`;
+	}
+	if (task.status === 'waiting') {
+		return `已验收，但收尾未完成：${task.id}（waiting，${waitingForLine(task.waitingFor)}）。尚未归档，经验尚未落账；按等待事项处理后再继续。${warning}`;
+	}
+	if (task.status === 'failed') {
+		const detail = task.error ? `：${task.error}` : '';
+		return `验收后收尾失败：${task.id}（failed${detail}）。尚未归档，收尾未完成。${warning}`;
+	}
+	return `已验收：${task.id}（${task.status}）。${warning}`;
+}
+
+/** `hub_report` 的工具回执：reported / waiting(blocked) / failed / done 各自如实说，不能一律「已收尾」。 */
+export function renderReportReceipt(result: { taskId: string; status: string }, task?: Task): string {
+	if (result.status === 'reported') {
+		return `已交卷：${result.taskId}（reported）。经验只在验收通过或 failed 终态由服务端落账；被 reject 会收到反馈。`;
+	}
+	if (result.status === 'waiting') {
+		return `已交卷，但未完成：${result.taskId}（waiting，${waitingForLine(task?.waitingFor ?? null)}）。任务未落地，经验尚未落账；按等待事项处理后再继续。`;
+	}
+	if (result.status === 'failed') {
+		return `已交卷：${result.taskId}（failed）。worker 自报失败，任务落 failed；未进入验收收尾。`;
+	}
+	return `已收尾：${result.taskId}（${result.status}）。`;
+}
+
 /** 派活结果里的计划归属行。 */
 function spawnPlanLine(result: SpawnResult): string[] {
 	if (!result.planId || !result.stepId) return [];
@@ -974,11 +1016,8 @@ export function createHubTools(host: HubToolHost) {
 				},
 				{ sessionId: host.sessionId, taskId: task.id, kind: hostKind(host), agent: host.agentId ?? null },
 			);
-			return text(
-				result.status === 'reported'
-					? `已交卷：${result.taskId}（reported）。经验只在验收通过或 failed 终态由服务端落账；被 reject 会收到反馈。`
-					: `已收尾：${result.taskId}（${result.status}）。终态经验已落账本岗位。`,
-			);
+			const view = await getTask(result.taskId).catch(() => undefined);
+			return text(renderReportReceipt(result, view));
 		},
 	};
 
@@ -991,13 +1030,10 @@ export function createHubTools(host: HubToolHost) {
 			const caller = hostCaller(host, claimed()?.id ?? null);
 			if (params?.decision === 'reject') {
 				const task = await rejectTask(taskId, caller, note);
-				return text(`已打回：${task.id}（第 ${task.rejects} 次），反馈已投递给 worker。`);
+				return text(`已打回：${task.id}（第 ${task.rejects} 次），任务回到 running，反馈会发给 worker。`);
 			}
 			const task = await acceptTask(taskId, caller);
-			// 机检有出入但不拦收尾时，这里必须把它说出来：不然主脑只看到「已验收」，
-			// 把一条错证据当成核过的（以前失败直接进 blocked，现在改成警告）。
-			const warning = task.result?.warning ? `\n警告：${task.result.warning}` : '';
-			return text(`已验收：${task.id}（${task.status}）。经验账本已落账本岗位。${warning}`);
+			return text(renderAcceptReceipt(task));
 		},
 	};
 

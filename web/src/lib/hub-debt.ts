@@ -95,7 +95,7 @@ function nextOf(status: string, action: string | null, interrupted: boolean): st
 	if (status === 'done' || status === 'failed' || status === 'cancelled') return null;
 	if (status === 'queued') return '系统会自动起会话，不用催';
 	if (status === 'running') return '等这一轮跑完';
-	if (status === 'reported') return '主脑验收通过后进收尾';
+	if (status === 'reported') return '验收通过后进收尾';
 	if (interrupted) return '重启后自动续跑或补记账';
 	switch (action) {
 		case 'send':
@@ -137,7 +137,7 @@ export function debtLabel(input: HubDebtInput | null | undefined): HubDebtLabel 
 		if (closing) return { word: '收尾中', who: '系统在收尾', next: '合并与清理自动跑，不用催' };
 		return { word: '在跑', who: '执行中', next: nextOf(status, null, interrupted) };
 	}
-	if (status === 'reported') return { word: '待验收', who: '等主脑验收', next: nextOf(status, null, interrupted) };
+	if (status === 'reported') return { word: '待验收', who: '等直接派发会话验收', next: nextOf(status, null, interrupted) };
 	if (status === 'waiting') {
 		if (interrupted) return { word: '已中断', who: '等系统续跑', next: nextOf(status, null, true) };
 		const action = typeof input.waitingFor?.action === 'string' ? String(input.waitingFor.action) : '';

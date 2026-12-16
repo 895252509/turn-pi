@@ -86,7 +86,7 @@ const CASES = [
 	{ name: 'waiting+decide(main,legacy-exhausted)', input: { status: 'waiting', waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } }, expect: { word: '等决定', who: '等主脑决定', next: '给出决定后解挂' } },
 	{ name: 'waiting+fix', input: { status: 'waiting', waitingFor: { by: 'user', action: 'fix' } }, expect: { word: '等补齐', who: '等你补齐', next: '补齐材料后解挂' } },
 	{ name: 'waiting+interrupted', input: { status: 'waiting', waitingFor: { by: 'system', action: 'resume' }, interrupted: true }, expect: { word: '已中断', who: '等系统续跑', next: '重启后自动续跑或补记账' } },
-	{ name: 'reported', input: { status: 'reported' }, expect: { word: '待验收', who: '等主脑验收', next: '主脑验收通过后进收尾' } },
+	{ name: 'reported', input: { status: 'reported' }, expect: { word: '待验收', who: '等直接派发会话验收', next: '验收通过后进收尾' } },
 	{ name: 'done', input: { status: 'done' }, expect: { word: '完成', who: null, next: null } },
 	{ name: 'failed', input: { status: 'failed' }, expect: { word: '失败', who: null, next: null } },
 	{ name: 'cancelled', input: { status: 'cancelled' }, expect: { word: '已取消', who: null, next: null } },
@@ -101,6 +101,29 @@ await ok('① 公开状态 + waitingFor 细分 → word / who / next 逐行对�
 	// 公开状态只有 7 个：期望表里的 status 值不许超出这份清单（加情形必须同时加一行文案）。
 	const allowed = new Set(fold.TASK_STATUSES ?? ['queued', 'running', 'waiting', 'reported', 'done', 'failed', 'cancelled']);
 	for (const { name, input } of CASES) assert.ok(allowed.has(input.status), `情形 ${name} 用了不在 7 状态里的 ${input.status}`);
+});
+
+await ok('①a reported 归直接派发会话：A 主脑派 B、B 派 C 同一文案，不写成等主脑', () => {
+	// A（主脑）派 B、B（worker）派 C：两个任务都是 reported，展示只认直接派发会话，
+	// 不按派发者身份猜「等主脑」。
+	for (const label of [debt.debtLabel({ status: 'reported' }), debt.debtLabel({ status: 'reported', closing: false })]) {
+		assert.equal(label.word, '待验收');
+		assert.equal(label.who, '等直接派发会话验收');
+		assert.equal(label.next, '验收通过后进收尾');
+		assert.doesNotMatch(label.who, /主脑/, 'reported 的「等谁」不能写等主脑（worker 派的子任务也一样）');
+		assert.doesNotMatch(label.next ?? '', /主脑/, 'reported 的下一步不能写主脑验收');
+	}
+	// 两个 wait 状态各自的真实责任也逐条锁定。
+	assert.deepEqual(debt.debtLabel({ status: 'waiting', waitingFor: { by: 'main', action: 'answer' } }), {
+		word: '等决策',
+		who: '等主脑答',
+		next: '答完自动续跑',
+	});
+	assert.deepEqual(debt.debtLabel({ status: 'waiting', waitingFor: { by: 'worker', action: 'decide' } }), {
+		word: '等决定',
+		who: '等执行者决定',
+		next: '给出决定后解挂',
+	});
 });
 
 await ok('①b 「等谁」跟着 waitingFor.by 走：同一个 waiting，by 不同 who 就不同', () => {
@@ -176,6 +199,11 @@ await ok('③b HubView 把 fold 的字段原样传给 debtLabel（含 final）�
 	assert.match(view, /label\.who/, '徽标要把 who 渲染出来（只有列表行才允许省，且 title 里必须有）');
 	assert.match(view, /debtTooltip\(label\)/, 'title / tooltip 必须带全（word · who · next）');
 	assert.match(view, /withTone\('hub-status', taskTone\(task\)\)/, '徽标颜色来自 taskTone(task)');
+	assert.match(
+		view,
+		/task\.closing && !task\.waitingFor/,
+		'收尾中「合并与清理自动跑」的提示不能在等待真实责任时继续显示（waitingFor 优先）',
+	);
 });
 
 /* ------------------------------ ④ 颜色语义分档 ------------------------------ */
@@ -226,6 +254,8 @@ await ok('⑤b docs/known-issues.md「门禁对齐表 · UI 状态口径」：�
 		assert.match(section, new RegExp(`\\b${status}\\b`), `UI 状态口径要写清 ${status} 显示什么`);
 	}
 	assert.match(section, /未知（无状态依据）/, 'UI 状态口径要写清未知规则');
+	assert.match(section, /\|\s*`reported`\s*\|\s*待验收 · 等直接派发会话验收\s*\|\s*验收通过后进收尾\s*\|/, 'UI 状态口径的 reported 行要与实现一致（直接派发会话验收）');
+	assert.doesNotMatch(section, /等主脑验收|主脑验收通过后/, 'UI 状态口径不能再写 reported 等主脑验收');
 	const lines = section.split('\n').length;
 	assert.ok(lines <= 60, `UI 状态口径小节要 ≤60 行，实际 ${lines} 行`);
 });

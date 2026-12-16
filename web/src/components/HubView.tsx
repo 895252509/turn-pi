@@ -1053,7 +1053,7 @@ export function HubView() {
 										</span>
 										{/* 清单 #10：服务端下发的「在等谁、为什么停」得真的出现在这一行上。 */}
 										{waiting ? <span className="hub-muted">{waiting}</span> : null}
-										{task.closing ? (
+										{task.closing && !task.waitingFor ? (
 											<span className="hub-muted">收尾中（合并与清理自动跑）</span>
 										) : null}
 										{task.status === 'queued' && task.isolation?.blockedBy ? (
