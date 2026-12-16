@@ -31,6 +31,7 @@ import type {
 	ProviderCard,
 	ProviderConnectionResult,
 	ProviderModelOption,
+	ProviderModelsRefreshResult,
 	ProviderModelsResult,
 	ProviderQuota,
 	ProviderQuotaWindow,
@@ -215,6 +216,12 @@ function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** 卡片内联失败提示只给一句话，别把整段探测细节糊到 toast 上。 */
+function shortErrorText(error: unknown): string {
+	const text = errorText(error).replace(/\s+/g, ' ').trim();
+	return text.length > 100 ? `${text.slice(0, 99)}…` : text;
+}
+
 function makeProviderId(name: string): string {
 	const slug = name
 		.toLowerCase()
@@ -356,39 +363,69 @@ export function ProviderSettings() {
 		await Promise.allSettled([reloadProviderCards(), loadModels()]);
 	}, [loadModels, reloadProviderCards]);
 
+	const storeQuotaError = useCallback((providerId: string, error: unknown) => {
+		setQuotas((current) => ({
+			...current,
+			[providerId]: {
+				providerId,
+				status: 'error',
+				reachable: false,
+				checkedAt: Date.now(),
+				balances: [],
+				windows: [],
+				sources: [],
+				warnings: [],
+				error: errorText(error),
+			},
+		}));
+	}, []);
+
+	/** 自动加载只读额度 GET，不带 refresh=1，也不碰模型刷新接口。 */
 	const loadQuota = useCallback(
-		async (providerId: string, force = false) => {
+		async (providerId: string) => {
 			setQuotaBusy((current) => ({ ...current, [providerId]: true }));
 			try {
 				const quota = await api<ProviderQuota>(
-					`/api/providers/quota?id=${encodeURIComponent(providerId)}${force ? '&refresh=1' : ''}`,
+					`/api/providers/quota?id=${encodeURIComponent(providerId)}`,
 				);
 				setQuotas((current) => ({ ...current, [providerId]: quota }));
-				if (force && quota.modelsRefresh && !quota.modelsRefresh.ok) {
-					showToast(`模型刷新失败：${quota.modelsRefresh.error ?? '未知错误'}`);
-				}
 			} catch (error) {
-				setQuotas((current) => ({
-					...current,
-					[providerId]: {
-						providerId,
-						status: 'error',
-						reachable: false,
-						checkedAt: Date.now(),
-						balances: [],
-						windows: [],
-						sources: [],
-						warnings: [],
-						error: errorText(error),
-					},
-				}));
+				storeQuotaError(providerId, error);
 			} finally {
-				// 手动刷新额外联动更新卡片计数与聊天模型选择器；不是自动加载。
-				if (force) await reloadProviderData();
 				setQuotaBusy((current) => ({ ...current, [providerId]: false }));
 			}
 		},
-		[reloadProviderData, showToast],
+		[storeQuotaError],
+	);
+
+	/** 手动点「刷新额度」：额度 GET 与模型刷新 POST 并行发出，一边失败不拦另一边。 */
+	const refreshProvider = useCallback(
+		async (providerId: string) => {
+			setQuotaBusy((current) => ({ ...current, [providerId]: true }));
+			const [quotaOutcome, modelsOutcome] = await Promise.allSettled([
+				api<ProviderQuota>(`/api/providers/quota?id=${encodeURIComponent(providerId)}&refresh=1`),
+				api<ProviderModelsRefreshResult>('/api/providers/models/refresh', { id: providerId }),
+			]);
+			if (quotaOutcome.status === 'fulfilled') {
+				setQuotas((current) => ({ ...current, [providerId]: quotaOutcome.value }));
+			} else {
+				storeQuotaError(providerId, quotaOutcome.reason);
+				showToast(`额度刷新失败：${shortErrorText(quotaOutcome.reason)}`);
+			}
+			if (modelsOutcome.status === 'fulfilled') {
+				const result = modelsOutcome.value;
+				if (!result?.ok) showToast(`模型刷新失败：${shortErrorText(result?.error ?? '未知错误')}`);
+			} else {
+				showToast(`模型刷新失败：${shortErrorText(modelsOutcome.reason)}`);
+			}
+			try {
+				// 两个接口互不阻断，完成后统一重载卡片计数与聊天模型选择器；失败也保留旧列表。
+				await reloadProviderData();
+			} finally {
+				setQuotaBusy((current) => ({ ...current, [providerId]: false }));
+			}
+		},
+		[reloadProviderData, showToast, storeQuotaError],
 	);
 
 	useEffect(() => {
@@ -1194,7 +1231,7 @@ export function ProviderSettings() {
 											loading={quotaLoading}
 											configured={provider.auth.configured}
 											enabled={!disabled}
-											onRefresh={() => void loadQuota(provider.id, true)}
+											onRefresh={() => void refreshProvider(provider.id)}
 										/>
 
 										{custom ? (
