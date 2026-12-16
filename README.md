@@ -205,11 +205,7 @@ npm run check:server-undefined # server 里用了但没导入的标识符（tsc 
 | [`docs/plan_turn-file-cards.md`](docs/plan_turn-file-cards.md) | 轮末文件卡片（P0 已落地，P1/P2 设计） |
 | [`docs/plan_mcp.md`](docs/plan_mcp.md) | MCP 接入与管理面 |
 | [`docs/plan_refactor-s7.md`](docs/plan_refactor-s7.md) | S7：session-engine 与两条边 |
-| [`docs/plan_agenthub-autonomy.md`](docs/plan_agenthub-autonomy.md) | AgentHub 第二步未完成项 |
-| [`docs/plan_hub-card-fork-merge.md`](docs/plan_hub-card-fork-merge.md) | 临时卡 fork / 合并 |
-| [`docs/plan_hub-card-autofork.md`](docs/plan_hub-card-autofork.md) | 卡忙自动 fork（未着手） |
-| [`docs/plan_hub-card-teardown.md`](docs/plan_hub-card-teardown.md) | 临时卡收尾与有条件删除 |
-| [`docs/plan_hub-card-memory-merge.md`](docs/plan_hub-card-memory-merge.md) | 卡记忆双向传递（未着手） |
+| [`docs/plan_hub-minimal.md`](docs/plan_hub-minimal.md) | hub 最小核心目标 spec（7 状态 / 11 工具 / 显式清单计划 / 单层记忆） |
 | [`docs/plan_tool-policy-gate.md`](docs/plan_tool-policy-gate.md) | 工具调用拦截策略（未着手） |
 | [`docs/brand/`](docs/brand/) | 图标与品牌资源 |
 
