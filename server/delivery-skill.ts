@@ -173,11 +173,13 @@ export async function resolveApprovedSkill(ref: string): Promise<DeliverySkillRe
 		};
 	}
 	const audits = Array.isArray(entry.audits) ? entry.audits : [];
-	if (audits.length && !audits.some((audit) => audit?.treeHash === onDisk.treeHash)) {
+	// 只认本仓 auditSkill 正常流程写出的 `{ by: 'owner', treeHash }` 记录；
+	// 记录丢失 / 空数组 / 错版本 / 非 owner 都不能只凭 trust 字段放行。
+	if (!audits.some((audit) => audit?.by === 'owner' && audit?.treeHash === onDisk.treeHash)) {
 		return {
-			status: 'modified',
+			status: 'unreviewed',
 			name,
-			reason: '当前内容没有对应的审核记录（审核哈希不一致）',
+			reason: '缺少 owner 对该 treeHash 的审核记录（记录丢失/空数组/错版本均不自动读取）',
 			treeHash: onDisk.treeHash,
 		};
 	}

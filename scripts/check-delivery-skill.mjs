@@ -12,7 +12,10 @@
  *   ③ 非交付不注入：普通聊天/无任务、internal 压缩、shared 交付；
  *   ④ 缺失 / 内容变化后未重审 / unreviewed / blocked / 手动限定（disable-model-invocation）
  *      都不注入正文，并给出可区分提示；既有手动机制（技能组合路径）不变；
- *   ⑤ 注入路径只读：不写 skills.json、不自动批准/改 trust、不改卡/全局策略、不执行技能脚本。
+ *   ⑤ 仅认本仓 auditSkill 正常流程的 owner+treeHash 记录：无记录/空数组/错版本/非 owner 不注入；
+ *      真实沙箱审核→开工→内容修改后停止的闭环；
+ *   ⑥ 普通 save/create 不能在旧卡/主脑/普通新建卡上写 deliverySkill，仅 fork 写入；保存已 fork 卡保留标识；
+ *   ⑦ 注入路径只读：不写 skills.json、不自动批准/改 trust、不改卡/全局策略、不执行技能脚本。
  *
  * 全程 mkdtemp 沙箱（PI_RUNTIME_DIR / PI_SKILLS_FILE / PI_SKILL_STORE），不碰运行态/凭据。
  */
@@ -30,9 +33,11 @@ const runtimeDir = join(sandbox, 'runtime');
 const agentsDir = join(sandbox, 'agents');
 const skillStore = join(sandbox, 'skillstore');
 const indexFile = join(runtimeDir, 'skills.json');
+const mainAgentDir = join(sandbox, 'mainAgent');
 
 process.env.PI_RUNTIME_DIR = runtimeDir;
 process.env.PI_AGENTS_DIR = agentsDir;
+process.env.PI_MAIN_AGENT_DIR = mainAgentDir;
 process.env.PI_SKILLS_FILE = indexFile;
 process.env.PI_SKILL_STORE = skillStore;
 process.env.PI_HUB_DIR = join(sandbox, 'hub');
@@ -42,6 +47,7 @@ process.env.PI_HUB_MAX_LIVE = '99';
 process.env.PI_HUB_MAX_CHILDREN = '99';
 mkdirSync(runtimeDir, { recursive: true });
 mkdirSync(agentsDir, { recursive: true });
+mkdirSync(mainAgentDir, { recursive: true });
 mkdirSync(skillStore, { recursive: true });
 mkdirSync(join(sandbox, 'hub'), { recursive: true });
 mkdirSync(join(sandbox, 'sessions'), { recursive: true });
@@ -153,6 +159,33 @@ function writeIndex({ trust = 'audited', treeHash = baseTreeHash, disable = fals
 
 writeIndex();
 writeCard('base', { kind: 'base', skills: ['web-research', 'pr-delivery'], body: 'base 原型' });
+writeFileSync(
+	join(mainAgentDir, 'CARD.md'),
+	[
+		'---',
+		'id: main',
+		'kind: orchestrator',
+		'domain: general',
+		'appliesTo: []',
+		'tools: [read, hub_spawn, hub_accept]',
+		'mcp: []',
+		'skills: []',
+		'model: probe/model',
+		'thinking: high',
+		'description: "主脑夹具"',
+		'parent: null',
+		'forkedAt: null',
+		'forkOffset: 0',
+		'expiresAt: null',
+		'external: false',
+		'status: active',
+		'---',
+		'',
+		'主脑夹具正文。',
+		'',
+	].join('\n'),
+	'utf8',
+);
 // 历史卡：故意带上 parent/forkedAt，证明不能靠这些猜新 fork。
 writeCard('agent-legacy', {
 	parent: 'base',
@@ -303,6 +336,48 @@ await ok('从已 fork 岗位再 fork：仍带新标识并自动读取；原卡�
 	assert.equal(reuse.prompt.split('APPROVED_DELIVERY_BODY_MARKER_v1').length - 1, 1, '一次提示只注入一份正文');
 });
 
+await ok('普通 save/create 不能写 deliverySkill：仅 fork 写入；保存既有 fork 卡保留标识', async () => {
+	// 旧卡：保存时试图加字段被忽略。
+	const legacy = await cards.cardById('agent-legacy');
+	const legacySaved = await cards.saveAgent({ ...legacy, description: '旧卡普通保存', deliverySkill: 'pr-delivery' });
+	assert.equal(legacySaved.deliverySkill, null);
+	assert.equal((await cards.cardById('agent-legacy'))?.deliverySkill, null);
+	assert.ok(!/deliverySkill:/.test(readFileSync(join(agentsDir, 'agent-legacy', 'CARD.md'), 'utf8')));
+
+	// 普通新建卡：不能带标识。
+	const ordinary = await cards.saveAgent({
+		id: 'agent-ordinary-new',
+		kind: 'domain',
+		domain: 'docs',
+		tools: ['read'],
+		skills: [],
+		model: 'probe/model',
+		thinking: 'high',
+		description: '普通新建卡',
+		prompt: '普通正文',
+		deliverySkill: 'pr-delivery',
+	});
+	assert.equal(ordinary.deliverySkill, null);
+	assert.equal((await cards.cardById('agent-ordinary-new'))?.deliverySkill, null);
+	assert.ok(!/deliverySkill:/.test(readFileSync(join(agentsDir, 'agent-ordinary-new', 'CARD.md'), 'utf8')));
+
+	// 主脑卡：不能通过 save 注入。
+	const mainCard = await cards.cardById('main');
+	const mainSaved = await cards.saveAgent({ ...mainCard, description: '主脑普通保存', deliverySkill: 'pr-delivery' });
+	assert.equal(mainSaved.deliverySkill, null);
+	assert.equal((await cards.cardById('main'))?.deliverySkill, null);
+	assert.ok(!/deliverySkill:/.test(readFileSync(join(mainAgentDir, 'CARD.md'), 'utf8')));
+
+	// 已 fork 的新卡：输入试图改/清都被忽略，保留原标识。
+	const forkCard = await cards.cardById(newForkCard.id);
+	const changed = await cards.saveAgent({ ...forkCard, description: 'fork 保存测试', deliverySkill: 'other' });
+	assert.equal(changed.deliverySkill, 'pr-delivery');
+	const cleared = await cards.saveAgent({ ...changed, deliverySkill: null });
+	assert.equal(cleared.deliverySkill, 'pr-delivery');
+	assert.equal((await cards.cardById(newForkCard.id))?.deliverySkill, 'pr-delivery');
+	assert.match(readFileSync(join(agentsDir, newForkCard.id, 'CARD.md'), 'utf8'), /^deliverySkill: pr-delivery$/m);
+});
+
 await ok('自动重复/去重：goal 已带同一份正文时不再重复追加', () => {
 	const text = taskPrompt(
 		{ id: 't-x', title: '去重', goal: BASE_SKILL_TEXT.trim(), delivery: 'git', stage: 'develop' },
@@ -377,6 +452,62 @@ await ok('手动限定（disable-model-invocation）：不注入正文，给出�
 	const res = await resolveApprovedSkill('pr-delivery');
 	assert.equal(res.status, 'manual-only');
 	writeFileSync(join(skillDir, 'SKILL.md'), BASE_SKILL_TEXT, 'utf8');
+});
+
+await ok('审核记录缺失/空数组/错版本/非 owner：都不自动读取', async () => {
+	// 空数组
+	writeIndex({ audits: [] });
+	let res = await resolveApprovedSkill('pr-delivery');
+	assert.equal(res.status, 'unreviewed');
+	let { prompt } = await spawnAndPrompt({ agent: newForkCard.id });
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.match(prompt, /审核记录/);
+
+	// 字段整体丢失
+	writeIndex();
+	const missing = JSON.parse(readFileSync(indexFile, 'utf8'));
+	delete missing.entries[0].audits;
+	writeFileSync(indexFile, JSON.stringify(missing, null, 2) + '\n', 'utf8');
+	res = await resolveApprovedSkill('pr-delivery');
+	assert.equal(res.status, 'unreviewed');
+	({ prompt } = await spawnAndPrompt({ agent: newForkCard.id }));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+
+	// 错版本
+	writeIndex({ audits: [{ by: 'owner', at: Date.now(), treeHash: '0'.repeat(64) }] });
+	res = await resolveApprovedSkill('pr-delivery');
+	assert.equal(res.status, 'unreviewed');
+	({ prompt } = await spawnAndPrompt({ agent: newForkCard.id }));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+
+	// 非 owner
+	writeIndex({ audits: [{ by: 'not-owner', at: Date.now(), treeHash: baseTreeHash }] });
+	res = await resolveApprovedSkill('pr-delivery');
+	assert.equal(res.status, 'unreviewed');
+	({ prompt } = await spawnAndPrompt({ agent: newForkCard.id }));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+});
+
+await ok('真实沙箱审核闭环：auditSkill 审核 → 开工注入 → 内容修改后停止', async () => {
+	const { auditSkill } = await import(join(root, 'server/skills.ts'));
+	writeIndex({ trust: 'unreviewed', audits: [] });
+	const before = await spawnAndPrompt({ agent: newForkCard.id });
+	assert.ok(!before.prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'), '未审核前不注入');
+	await auditSkill({ name: 'pr-delivery', treeHash: baseTreeHash, trust: 'audited', note: 'check-delivery-skill sandbox' });
+	const index = JSON.parse(readFileSync(indexFile, 'utf8'));
+	const entry = index.entries.find((item) => item.name === 'pr-delivery');
+	assert.equal(entry?.trust, 'audited');
+	assert.ok(entry?.audits?.some((audit) => audit.by === 'owner' && audit.treeHash === baseTreeHash), 'auditSkill 正常流程写出 owner+treeHash');
+	const audited = await spawnAndPrompt({ agent: newForkCard.id });
+	assert.ok(audited.prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'), '审核后开工注入正文');
+	// 内容修改后（未重新审核）立即停止注入。
+	writeFileSync(join(skillDir, 'SKILL.md'), BASE_SKILL_TEXT + '\n审核后被修改\n', 'utf8');
+	const changed = await spawnAndPrompt({ agent: newForkCard.id });
+	assert.ok(!changed.prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.ok(!changed.prompt.includes('审核后被修改'));
+	assert.match(changed.prompt, /审核哈希不一致/);
+	writeFileSync(join(skillDir, 'SKILL.md'), BASE_SKILL_TEXT, 'utf8');
+	writeIndex();
 });
 
 await ok('既有的手动机制/技能组合不被改动：卡的 skills 原样可组合', async () => {

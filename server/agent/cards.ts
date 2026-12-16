@@ -303,9 +303,8 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		tools,
 		mcp,
 		skills: [...new Set(asStringList(input.skills))],
-		deliverySkill: 'deliverySkill' in input
-			? asString(input.deliverySkill) || null
-			: (existing?.deliverySkill ?? null),
+		// 只由 forkAgent 写入；普通保存/新建忽略输入里的 deliverySkill，已存在的（新 fork 卡）原样保留。
+		deliverySkill: existing?.deliverySkill ?? null,
 		sections: [...new Set(asStringList(input.sections))],
 		sectionTexts: asTextMap(input.sectionTexts ?? existing?.sectionTexts),
 		model,
