@@ -257,12 +257,14 @@ export function buildCompactionGoal(
  */
 export async function runMemoryCompactionScan(
 	deps: MemoryCompactionDeps,
-	options: MemoryCompactionScanOptions = {
-		minEntries: DEFAULT_COMPACT_MIN_ENTRIES,
-		maxAgeHours: DEFAULT_COMPACT_MAX_AGE_HOURS,
-		cooldownHours: DEFAULT_COMPACT_COOLDOWN_HOURS,
-	},
+	options: Partial<MemoryCompactionScanOptions> = {},
 ): Promise<MemoryCompactionScanResult> {
+	const defaults = defaultCompactionThresholds();
+	const thresholds = {
+		minEntries: options.minEntries ?? defaults.minEntries,
+		maxAgeHours: options.maxAgeHours ?? defaults.maxAgeHours,
+		cooldownHours: options.cooldownHours ?? defaults.cooldownHours,
+	};
 	const now = (deps.now ?? Date.now)();
 	const log = deps.log ?? (() => undefined);
 	const details: { agent: string; reason: string }[] = [];
@@ -280,13 +282,13 @@ export async function runMemoryCompactionScan(
 			details.push({ agent, reason: '没有未压缩经验' });
 			continue;
 		}
-		const cooldownMs = Math.max(0, options.cooldownHours) * 3_600_000;
+		const cooldownMs = Math.max(0, thresholds.cooldownHours) * 3_600_000;
 		if (state.lastCompactedAt != null && now - state.lastCompactedAt <= cooldownMs) {
 			const hours = Math.floor((now - state.lastCompactedAt) / 3_600_000);
-			details.push({ agent, reason: `距上次压缩才 ${hours}h（≤ ${options.cooldownHours}h 冷却期）` });
+			details.push({ agent, reason: `距上次压缩才 ${hours}h（≤ ${thresholds.cooldownHours}h 冷却期）` });
 			continue;
 		}
-		const due = compactionDue(uncompacted, now, { minEntries: options.minEntries, maxAgeHours: options.maxAgeHours });
+		const due = compactionDue(uncompacted, now, { minEntries: thresholds.minEntries, maxAgeHours: thresholds.maxAgeHours });
 		if (!due.pass) {
 			details.push({ agent, reason: due.reason });
 			continue;
