@@ -9,8 +9,9 @@
  *   - 只读技能库索引与磁盘快照：不调用 `listSkills()`（它会刷新并回写索引）、不自动审计、
  *     不改全局组合 / 卡 / 策略、不执行技能里的脚本；
  *   - 注入前逐项核对：存在、可用、trust=audited、未 blocked、当前实际内容与 `treeHash`
- *     一致、`disable-model-invocation` 未开、frontmatter 可解析。任何一项不满足都返回可区分的状态，不注入正文；
- *     frontmatter 用 Pi 同源解析器读取同一份已校验正文，手动限定（含行尾注释）或解析异常都不自动注入。
+ *     一致、`disable-model-invocation` 未开、frontmatter 完整可解析且 name/description 有效。
+ *     任何一项不满足都返回可区分的状态，不注入正文；frontmatter 用 Pi 同源解析器读取同一份已校验正文，
+ *     缺失起始/结束 `---`、解析异常、缺名/缺描述（不靠目录名或旧索引补缺）、手动限定（含行尾注释）都不自动注入。
  */
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -86,6 +87,19 @@ function parseRef(ref: string): { name: string; hash?: string } {
 	const hashPart = trimmed.slice(at + 1).replace(/^sha256:/, '');
 	if (!/^[a-f0-9]{8,64}$/i.test(hashPart)) return { name: trimmed };
 	return { name: trimmed.slice(0, at), hash: hashPart.toLowerCase() };
+}
+
+const MAX_SKILL_DESCRIPTION_LENGTH = 1024;
+
+/** 完整 frontmatter 必须由起始/结束 `---` 各自独占一行；SDK 对缺结束标记会返回空对象。 */
+function frontmatterDelimiterError(text: string): string | null {
+	const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+	const lines = normalized.split('\n');
+	if ((lines[0] ?? '').trimEnd() !== '---') return '缺少起始 --- 标记';
+	for (let index = 1; index < lines.length; index += 1) {
+		if (lines[index].trimEnd() === '---') return null;
+	}
+	return '缺少结束 --- 标记';
 }
 
 function pickEntry(entries: SkillEntry[], ref: string): SkillEntry | undefined {
@@ -174,6 +188,15 @@ export async function resolveApprovedSkill(ref: string): Promise<DeliverySkillRe
 		};
 	}
 
+	const delimiterError = frontmatterDelimiterError(onDisk.skillText);
+	if (delimiterError) {
+		return {
+			status: 'unavailable',
+			name,
+			reason: `frontmatter 不完整（${delimiterError}）`,
+			treeHash: onDisk.treeHash,
+		};
+	}
 	const parsed = parseSkillFrontmatter(onDisk.skillText);
 	if (!parsed.ok) {
 		return {
@@ -186,8 +209,40 @@ export async function resolveApprovedSkill(ref: string): Promise<DeliverySkillRe
 	if (parsed.fields.disableModelInvocation === true) {
 		return { status: 'manual-only', name, reason: '技能设置为仅手动调用（disable-model-invocation）' };
 	}
-	if (parsed.name && parsed.name !== name) {
+	if (!parsed.name) {
+		return {
+			status: 'unavailable',
+			name,
+			reason: 'frontmatter 缺少 name（不能用目录名或旧索引补缺）',
+			treeHash: onDisk.treeHash,
+		};
+	}
+	if (parsed.name !== name) {
 		return { status: 'modified', name, reason: `技能 frontmatter.name=${parsed.name} 与引用名不一致` };
+	}
+	if (!/^[a-z0-9-]+$/.test(parsed.name) || parsed.name.length > 64 || parsed.name.startsWith('-') || parsed.name.endsWith('-') || parsed.name.includes('--')) {
+		return {
+			status: 'unavailable',
+			name,
+			reason: `frontmatter.name=${parsed.name} 不符合命名规则`,
+			treeHash: onDisk.treeHash,
+		};
+	}
+	if (!parsed.description) {
+		return {
+			status: 'unavailable',
+			name,
+			reason: 'frontmatter 缺少非空有效 description（不能用目录名或旧索引补缺）',
+			treeHash: onDisk.treeHash,
+		};
+	}
+	if (parsed.description.length > MAX_SKILL_DESCRIPTION_LENGTH) {
+		return {
+			status: 'unavailable',
+			name,
+			reason: `frontmatter.description 超过 ${MAX_SKILL_DESCRIPTION_LENGTH} 字符`,
+			treeHash: onDisk.treeHash,
+		};
 	}
 	return {
 		status: 'ready',
@@ -195,6 +250,6 @@ export async function resolveApprovedSkill(ref: string): Promise<DeliverySkillRe
 		reason: '已审核且内容与哈希一致',
 		treeHash: onDisk.treeHash,
 		content: onDisk.skillText,
-		description: parsed.description ?? entry.specFields?.description,
+		description: parsed.description,
 	};
 }

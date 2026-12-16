@@ -15,6 +15,8 @@
  *   ⑤ 仅认本仓 auditSkill 正常流程的 owner+treeHash 记录：无记录/空数组/错版本/非 owner 不注入；
  *      真实沙箱安装→审核→开工→内容修改后停止的闭环；
  *      索引与装配统一用 Pi 同源 frontmatter 解析：行尾注释手动限定、错误 YAML 不注入，正常放行；
+ *      交付装配另要求完整闭合的 frontmatter、匹配的 name 与非空有效 description：
+ *      缺结束/起始标记、缺 name/description（不靠目录名/旧索引补缺）即使用残缺文件本身生成 owner 审核记录也不注入；
  *   ⑥ 普通 save/create 不能在旧卡/主脑/普通新建卡上写 deliverySkill，仅 fork 写入；保存已 fork 卡保留标识；
  *   ⑦ 注入路径只读：不写 skills.json、不自动批准/改 trust、不改卡/全局策略、不执行技能脚本；
  *   ⑧ 仅明确派单交付信号才按代码交付注入：默认推断（Git 工作区有写工具）仍走原工作流但不自动注入；
@@ -586,6 +588,62 @@ const NORMAL_LOCAL_TEXT = [
 	'正常放行正文',
 	'',
 ].join('\n');
+const UNCLOSED_MANUAL_TEXT = [
+	'---',
+	'name: pr-delivery',
+	'description: 夹具：未闭合且手动限定',
+	'disable-model-invocation: true # explicit only',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'UNCLOSED_MANUAL_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
+const UNCLOSED_BAD_YAML_TEXT = [
+	'---',
+	'name: pr-delivery',
+	'description: 夹具：未闭合且坏 YAML',
+	'metadata: [broken',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'UNCLOSED_BAD_YAML_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
+const MISSING_HEADER_TEXT = [
+	'name: pr-delivery',
+	'description: 夹具：缺起始标记',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'MISSING_HEADER_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
+const MISSING_NAME_TEXT = [
+	'---',
+	'description: 夹具：缺 name 不得靠目录名补缺',
+	'---',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'MISSING_NAME_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
+const MISSING_DESCRIPTION_TEXT = [
+	'---',
+	'name: pr-delivery',
+	'---',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'MISSING_DESCRIPTION_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
+const BLANK_DESCRIPTION_TEXT = [
+	'---',
+	'name: pr-delivery',
+	'description: "   "',
+	'---',
+	'',
+	'APPROVED_DELIVERY_BODY_MARKER_v1',
+	'BLANK_DESCRIPTION_BODY_SHOULD_NOT_INJECT',
+	'',
+].join('\n');
 
 async function installAndAuditLocal(caseName, text) {
 	const dir = join(runtimeDir, 'local-cases', caseName, 'pr-delivery');
@@ -633,7 +691,7 @@ await ok('真实沙箱安装→审核：错误 YAML 解析异常不得自动注�
 	assert.match(prompt, /交付技能提示：.*解析失败/);
 });
 
-await ok('真实沙箱安装→审核：正常 frontmatter 放行并注入首条消息', async () => {
+await ok('真实沙箱安装→审核：正常 frontmatter 放行并只注入一次首条消息', async () => {
 	const { dir, entry } = await installAndAuditLocal('normal-local', NORMAL_LOCAL_TEXT);
 	assert.equal(loadSkillsFromDir({ dir, source: 'user' }).skills[0]?.disableModelInvocation, false);
 	assert.equal(entry.specFields.disableModelInvocation, undefined);
@@ -641,8 +699,89 @@ await ok('真实沙箱安装→审核：正常 frontmatter 放行并注入首条
 	const resolved = await resolveApprovedSkill('pr-delivery');
 	assert.equal(resolved.status, 'ready');
 	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '正常放行回归' });
-	assert.ok(prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
-	assert.ok(prompt.includes('已审核交付技能'));
+	assert.equal(prompt.split('APPROVED_DELIVERY_BODY_MARKER_v1').length - 1, 1, '有效版本只注入一份正文');
+	assert.ok(prompt.includes(`已审核交付技能（pr-delivery @ ${entry.treeHash.slice(0, 12)}）`));
+});
+
+await ok('真实沙箱安装→审核：未闭合 frontmatter 带行尾注释手动限定也不注入（对照 SDK 0 项）', async () => {
+	const { dir, entry } = await installAndAuditLocal('unclosed-manual', UNCLOSED_MANUAL_TEXT);
+	const sdk = loadSkillsFromDir({ dir, source: 'user' });
+	assert.equal(sdk.skills.length, 0, 'Pi SDK 对未闭合 frontmatter 不加载');
+	assert.ok(sdk.diagnostics.some((item) => /description is required/.test(item.message)));
+	assert.ok(entry.audits?.some((audit) => audit.by === 'owner' && audit.treeHash === entry.treeHash), '残缺文件本身有匹配 owner 审核记录');
+	const resolved = await resolveApprovedSkill('pr-delivery');
+	assert.equal(resolved.status, 'unavailable');
+	assert.match(resolved.reason, /frontmatter 不完整/);
+	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '未闭合手动限定回归' });
+	assert.ok(!prompt.includes('UNCLOSED_MANUAL_BODY_SHOULD_NOT_INJECT'));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.match(prompt, /交付技能提示：.*frontmatter 不完整/);
+	assert.match(prompt, /手动调用机制/);
+});
+
+await ok('真实沙箱安装→审核：未闭合且坏 YAML 也不注入（对照 SDK 0 项）', async () => {
+	const { dir, entry } = await installAndAuditLocal('unclosed-bad-yaml', UNCLOSED_BAD_YAML_TEXT);
+	const sdk = loadSkillsFromDir({ dir, source: 'user' });
+	assert.equal(sdk.skills.length, 0, 'Pi SDK 对未闭合 frontmatter 不加载');
+	assert.ok(sdk.diagnostics.some((item) => /description is required/.test(item.message)));
+	assert.ok(entry.audits?.some((audit) => audit.by === 'owner' && audit.treeHash === entry.treeHash));
+	const resolved = await resolveApprovedSkill('pr-delivery');
+	assert.equal(resolved.status, 'unavailable');
+	assert.match(resolved.reason, /frontmatter 不完整/);
+	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '未闭合坏 YAML 回归' });
+	assert.ok(!prompt.includes('UNCLOSED_BAD_YAML_BODY_SHOULD_NOT_INJECT'));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.match(prompt, /交付技能提示：.*frontmatter 不完整/);
+});
+
+await ok('真实沙箱安装→审核：缺起始 frontmatter 标记不注入（对照 SDK 0 项）', async () => {
+	const { dir, entry } = await installAndAuditLocal('missing-header', MISSING_HEADER_TEXT);
+	const sdk = loadSkillsFromDir({ dir, source: 'user' });
+	assert.equal(sdk.skills.length, 0, 'Pi SDK 对无 frontmatter 不加载');
+	assert.ok(sdk.diagnostics.some((item) => /description is required/.test(item.message)));
+	assert.ok(entry.audits?.some((audit) => audit.by === 'owner' && audit.treeHash === entry.treeHash));
+	const resolved = await resolveApprovedSkill('pr-delivery');
+	assert.equal(resolved.status, 'unavailable');
+	assert.match(resolved.reason, /frontmatter 不完整/);
+	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '缺起始标记回归' });
+	assert.ok(!prompt.includes('MISSING_HEADER_BODY_SHOULD_NOT_INJECT'));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.match(prompt, /交付技能提示：.*frontmatter 不完整/);
+});
+
+await ok('真实沙箱安装→审核：缺 frontmatter.name 不靠目录名补缺（SDK 会回退目录名，交付自动装配仍拒载）', async () => {
+	const { dir, entry } = await installAndAuditLocal('missing-name', MISSING_NAME_TEXT);
+	const sdk = loadSkillsFromDir({ dir, source: 'user' });
+	assert.equal(sdk.skills[0]?.name, 'pr-delivery', 'Pi SDK 允许用父目录名补 name');
+	assert.equal(entry.name, 'pr-delivery', '安装索引沿用了目录名');
+	assert.ok(entry.audits?.some((audit) => audit.by === 'owner' && audit.treeHash === entry.treeHash));
+	const resolved = await resolveApprovedSkill('pr-delivery');
+	assert.equal(resolved.status, 'unavailable');
+	assert.match(resolved.reason, /缺少 name/);
+	const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal: '缺 name 回归' });
+	assert.ok(!prompt.includes('MISSING_NAME_BODY_SHOULD_NOT_INJECT'));
+	assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+	assert.match(prompt, /交付技能提示：.*缺少 name/);
+});
+
+await ok('真实沙箱安装→审核：缺 description 或空白 description 不注入（对照 SDK 0 项）', async () => {
+	for (const [caseName, text, marker, goal] of [
+		['missing-description', MISSING_DESCRIPTION_TEXT, 'MISSING_DESCRIPTION_BODY_SHOULD_NOT_INJECT', '缺 description 回归'],
+		['blank-description', BLANK_DESCRIPTION_TEXT, 'BLANK_DESCRIPTION_BODY_SHOULD_NOT_INJECT', '空白 description 回归'],
+	]) {
+		const { dir, entry } = await installAndAuditLocal(caseName, text);
+		const sdk = loadSkillsFromDir({ dir, source: 'user' });
+		assert.equal(sdk.skills.length, 0, 'Pi SDK 对缺/空 description 不加载');
+		assert.ok(sdk.diagnostics.some((item) => /description is required/.test(item.message)));
+		assert.ok(entry.audits?.some((audit) => audit.by === 'owner' && audit.treeHash === entry.treeHash));
+		const resolved = await resolveApprovedSkill('pr-delivery');
+		assert.equal(resolved.status, 'unavailable');
+		assert.match(resolved.reason, /缺少非空有效 description/);
+		const { prompt } = await spawnAndPrompt({ agent: newForkCard.id, goal });
+		assert.ok(!prompt.includes(marker));
+		assert.ok(!prompt.includes('APPROVED_DELIVERY_BODY_MARKER_v1'));
+		assert.match(prompt, /交付技能提示：.*缺少非空有效 description/);
+	}
 });
 
 /* ------------------------------ ⑧ 明确派单交付信号与默认推断 ------------------------------ */
