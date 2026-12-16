@@ -21,7 +21,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deps } from './contracts.ts';
-import { askBatch } from './decisions.ts';
+import { askBatch, batchRequests } from './decisions.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, awaitsAcceptance, getTask, getTaskEvents, inClosing, patchTask, transition } from './task-store.ts';
@@ -68,6 +68,8 @@ export interface ClosingOptions {
 	steps: ClosingStep[];
 	/** 决策答完后的重跑：把答案带进来，让步骤知道人选了什么。 */
 	answer?: { optionIds: string[]; text?: string };
+	/** 答案所属的决策批次；必须与任务当前等待的批次一致才解除，不能凭选项名猜。 */
+	answerBatchId?: string;
 	/** 谁在推进这次收尾（写进事实层 history）：hub_accept 按调用方身份传 main / worker，其余默认 system。 */
 	historyBy?: 'main' | 'worker' | 'system';
 	/** 事实层的 reason：主脑/人推进时必须给（见 `transition` 的 meta）。 */
@@ -529,22 +531,88 @@ function nextStepName(steps: readonly ClosingStep[], current: string): string {
 }
 
 /**
+ * 当前这次「收尾等待」允许解除的证据（没有就保持等待，绝不跑步骤）。
+ *
+ * 等待分三种，只有前两种有可核对的解除事实：
+ *  - 等决策：`waitingFor{by:'main',action:'answer',ref:批次}` 必须对应**已全部答完**的同一批次，
+ *    且实际发问步骤能从任务事件日志里确认（上一条 `closing` 事件的 stage——迁移旧任务同样保留），
+ *    答案只交给这一步；
+ *  - 等子任务：`waitingFor{by:'worker',action:'decide',ref:子任务,reason:'closing:<步骤>'}` 要求
+ *    指定子任务本身已经验收完成（done）且确实挂在当前任务名下，步骤有效；
+ *  - 其它（人工核对 / blocked / 缺批次或步骤）：不是自动解除，保持原等待。
+ */
+type ClosingRelease =
+	| { kind: 'decision'; step: string; answer: { optionIds: string[]; text?: string }; batchId: string }
+	| { kind: 'worker'; step: string };
+
+async function lastClosingStep(taskId: string): Promise<string | null> {
+	const events = await getTaskEvents(taskId);
+	for (let index = events.length - 1; index >= 0; index -= 1) {
+		const event = events[index];
+		if (event.kind !== 'closing') continue;
+		const stage = typeof event.stage === 'string' ? event.stage.trim() : '';
+		if (!stage || stage === 'undefined') return null;
+		return stage;
+	}
+	return null;
+}
+
+async function resolveClosingRelease(
+	task: Task,
+	steps: readonly ClosingStep[],
+	options: Partial<ClosingOptions>,
+): Promise<ClosingRelease | null> {
+	if (!(inClosing(task) && task.status === 'waiting')) return null;
+	const waiting = task.waitingFor;
+	if (!waiting) return null;
+	if (waiting.by === 'main' && waiting.action === 'answer' && waiting.ref) {
+		const batchId = waiting.ref;
+		// 答案带了批次就核批次；没带批次但调用方硬塞答案（没有已答事实支撑）不解除。
+		if ((options.answer || options.answerBatchId) && options.answerBatchId !== batchId) return null;
+		const requests = await batchRequests(batchId);
+		if (!requests.length) return null;
+		if (!requests.every((request) => request.status === 'answered')) return null;
+		const step = await lastClosingStep(task.id);
+		if (!step || !steps.some((candidate) => candidate.name === step)) return null;
+		const answer = options.answer ?? requests.find((request) => request.answer)?.answer;
+		if (!answer) return null;
+		return { kind: 'decision', step, answer, batchId };
+	}
+	if (waiting.by === 'worker' && waiting.action === 'decide' && waiting.ref) {
+		const reason = String(waiting.reason ?? '');
+		if (!reason.startsWith('closing:')) return null;
+		const step = reason.slice('closing:'.length).trim();
+		if (!step || !steps.some((candidate) => candidate.name === step)) return null;
+		const child = await getTask(waiting.ref);
+		if (!child || child.status !== 'done' || child.parent.taskId !== task.id) return null;
+		return { kind: 'worker', step };
+	}
+	return null;
+}
+
+/**
  * 跑收尾。幂等：已在 done 直接返回；从游标处接着跑（重启也成立）。
  *
  * `steps` 由调用方给——生产用 `DEFAULT_CLOSING_STEPS`，检查用假步骤证明机制不是 merge 形状。
  */
 export async function runClosing(taskId: string, options: Partial<ClosingOptions> = {}): Promise<Task> {
-	let steps = options.steps ?? stepsProvider();
-	if (!steps.length) throw hubError('E_ARGS', '收尾步骤不能为空');
+	const baseSteps = options.steps ?? stepsProvider();
+	if (!baseSteps.length) throw hubError('E_ARGS', '收尾步骤不能为空');
 	let task = await getTask(taskId);
-	let pendingAnswer = options.answer;
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
+	if (task.status === 'done') return task;
+	// 收尾中正在等：解除必须有可核对的证据（匹配的决策批次/指定子任务完成验收 + 有效步骤）。
+	// 重复验收、错子、未验、未解除重启等只能保持等待，不能清等待/跑步骤/归档/落经验。
+	const closingWait = inClosing(task) && task.status === 'waiting';
+	const release = closingWait ? await resolveClosingRelease(task, baseSteps, options) : null;
+	if (closingWait && !release) return task;
+	let steps = baseSteps;
 	// git 开发任务的 merge 是单独的合并步骤，不在 accept 时自动合。
 	// 只在生产默认步骤表上生效；检查/测试显式注入的步骤表就是它自己的流程，
 	// 不能因为任务字段被悄悄裁掉。
-	const usingDefaultSteps = !options.steps && steps === DEFAULT_CLOSING_STEPS;
+	const usingDefaultSteps = !options.steps && baseSteps === DEFAULT_CLOSING_STEPS;
 	// 恢复守卫看的是「默认步骤表本身」（显式传入 DEFAULT_CLOSING_STEPS 也算），在 develop 过滤之前记下。
-	const defaultPipeline = steps === DEFAULT_CLOSING_STEPS;
+	const defaultPipeline = baseSteps === DEFAULT_CLOSING_STEPS;
 	// 真实中断恢复的入口判据必须在本次 transition 之前取：调用进来时已经是 closing+运行中+没在等谁，
 	// 才是 reconcile 接手的中断现场；普通首次 accept（reported→closing）或等待后恢复都不算。
 	const interruptedClosingRecovery = inClosing(task) && task.status === 'running' && !task.waitingFor;
@@ -555,10 +623,13 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	//  ② 等执行者（`waitingFor.reason = 'closing:merge'`）：委托解冲突的子任务交卷后，
 	//     父任务要重跑的正是 mergeStep（旧模型靠落盘的 closing.step='merge' 表达这件事）。
 	const mergeDebt = String(task.waitingFor?.reason ?? '') === 'closing:merge';
-	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && !options.answer && !mergeDebt) {
+	const decisionMergeDebt = release?.kind === 'decision' && release.step === 'merge';
+	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && !options.answer && !mergeDebt && !decisionMergeDebt) {
 		steps = steps.filter((step) => step.name !== 'merge');
 	}
-	if (task.status === 'done') return task;
+	// 答案只交给绑定的那一步；没有绑定（不是从合法解除来的）就不带任何答案。
+	let pendingAnswer = release?.kind === 'decision' ? release.answer : undefined;
+	let pendingAnswerStep = release?.kind === 'decision' ? release.step : undefined;
 	// reported 是正常入口；迁移期的 legacy-exhausted（预算烧完但稿子在手上）也能直接验收。
 	const history = { by: options.historyBy ?? ('system' as const), reason: options.historyReason };
 	// 等答案 / 等子任务 / legacy-exhausted 的收尾恢复路径：先回 running（resumed），再进流水线。
@@ -647,11 +718,12 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		// P1：交接数据是**本次调用内**的内存量（不落盘），但要跨步骤累积：
 		// setData 写进去的字段下一步能读到（旧模型靠 task.closing.data 落盘实现同一件事）。
 		const data = handoff;
+		const stepAnswer = pendingAnswer && pendingAnswerStep === step.name ? pendingAnswer : undefined;
 		const ctx: ClosingContext = {
 			task,
 			step: step.name,
 			data,
-			...(pendingAnswer ? { answer: pendingAnswer } : {}),
+			...(stepAnswer ? { answer: stepAnswer } : {}),
 			async setData(patch) {
 				Object.assign(data, patch);
 			},
@@ -667,10 +739,11 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			process.stderr.write(`[hub] 收尾步骤 ${step.name} 抛错（${task.id}）：${message}\n`);
 			outcome = { kind: 'failed', error: clip(message, 300), retryable: true };
 		}
-		// P1：游标从头重跑，答案要**跟着问题走**——重放时回 `done` 的步骤没问过问题，
-		// 答案留给后面的步骤；只有真正消费了答案的步骤（返回 needs-worker / needs-decision /
-		// blocked / failed）才清掉它，别带给再后面的步骤。
-		if (outcome.kind !== 'done') pendingAnswer = undefined;
+		// 答案只属于绑定步骤：该步跑完（无论结果）就消费掉，后面任何步骤（即使重名选项）都拿不到。
+		if (pendingAnswer && pendingAnswerStep === step.name) {
+			pendingAnswer = undefined;
+			pendingAnswerStep = undefined;
+		}
 		if (outcome.kind === 'done') {
 			// 步骤自己交回来的 data（如 mergeStep 的 mergeCommit）也要进 handoff：
 			// 下一步（remove）靠它判断「合过才删」——旧模型靠 closing.data 落盘实现同一件事。
@@ -732,6 +805,9 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 					parentSessionId: task.parent.sessionId,
 				},
 			);
+			// 把「实际发问步骤」落成一条 closing 事件，紧挨着等待事件：恢复时按 (
+			// waitingFor.ref 批次, 最后一条 closing.stage 步骤) 绑定，答案只回交这一步。
+			task = await transition(task.id, 'closing', {}, Date.now(), { stage: step.name });
 			const waiting = await transition(task.id, 'waiting', {
 				waitingFor: { by: 'main', action: 'answer', ref: asked.batchId },
 			});

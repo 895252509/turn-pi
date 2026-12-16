@@ -211,6 +211,181 @@ await ok('答案带给重跑的步骤：步骤能按人选的路走', async () =
 	}
 });
 
+await ok('收尾决策绑定批次+实际发问步骤：merge 的 abandon 保树跳过合并，不把 verify 判 failed', async () => {
+	const seen = { verify: [], merge: [] };
+	const steps = [
+		step('verify', async (ctx) => {
+			seen.verify.push(ctx.answer?.optionIds?.[0] ?? null);
+			// 若答案被错误地交给 verify，它会把 merge 的 abandon 当成验证放弃而判 failed。
+			if (ctx.answer?.optionIds?.[0] === 'abandon') return { kind: 'failed', error: 'verify 误吃了 merge 的答案', retryable: false };
+			return { kind: 'done', data: { verify: 'passed' } };
+		}),
+		step('merge', async (ctx) => {
+			seen.merge.push(ctx.answer?.optionIds?.[0] ?? null);
+			if (!ctx.answer) {
+				return {
+					kind: 'needs-decision',
+					question: '合并冲突：怎么处理？',
+					options: [
+						{ id: 'delegate', label: '委托' },
+						{ id: 'manual', label: '人工' },
+						{ id: 'abandon', label: '放弃合并（保树）' },
+						{ id: 'retry', label: '重试' },
+					],
+				};
+			}
+			if (ctx.answer.optionIds[0] === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
+			if (ctx.answer.optionIds[0] === 'manual') return { kind: 'blocked', reason: 'merge 冲突待人工处理' };
+			return { kind: 'done' };
+		}),
+	];
+	const task = await reportedTask('合并放弃绑定');
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		const waiting = await hubClosing.runClosing(task.id);
+		assert.equal(waiting.status, 'waiting');
+		const events = await hubStore.getTaskEvents(task.id);
+		assert.equal(events.filter((event) => event.kind === 'closing').at(-1)?.stage, 'merge', '实际发问步骤写进 closing 事件');
+		const requests = await hubDecisions.batchRequests(waiting.waitingFor.ref);
+		await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+		const after = await hubStore.getTask(task.id);
+		assert.equal(after.status, 'done', 'merge 的 abandon 应保树跳过合并，任务正常收尾');
+		assert.deepEqual(seen.merge, [null, 'abandon']);
+		assert.deepEqual(seen.verify, [null, null], 'verify 重放时不能拿到 merge 的答案');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('收尾决策重名 manual：答案只给发问步骤，verify 的 manual 仍按 verify 语义处理', async () => {
+	const seen = { verify: [], merge: [] };
+	const steps = [
+		step('verify', async (ctx) => {
+			seen.verify.push(ctx.answer?.optionIds?.[0] ?? null);
+			if (ctx.answer?.optionIds?.[0] === 'manual') return { kind: 'blocked', reason: '验证未通过，等人工处理' };
+			return { kind: 'done' };
+		}),
+		step('merge', async (ctx) => {
+			seen.merge.push(ctx.answer?.optionIds?.[0] ?? null);
+			if (!ctx.answer) {
+				return {
+					kind: 'needs-decision',
+					question: '合并冲突',
+					options: [{ id: 'manual', label: '保树人工处理' }, { id: 'abandon', label: '放弃合并' }],
+				};
+			}
+			if (ctx.answer.optionIds[0] === 'manual') return { kind: 'blocked', reason: 'merge 冲突待人工处理' };
+			return { kind: 'done' };
+		}),
+	];
+	const task = await reportedTask('重名 manual');
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		const waiting = await hubClosing.runClosing(task.id);
+		const requests = await hubDecisions.batchRequests(waiting.waitingFor.ref);
+		await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['manual'] }, { sessionId: 'web-parent', kind: 'agent' });
+		const after = await hubStore.getTask(task.id);
+		assert.equal(after.status, 'waiting');
+		assert.equal(after.waitingFor?.by, 'user');
+		assert.equal(after.waitingFor?.reason, 'merge 冲突待人工处理', '应走 merge 的 blocked，而不是 verify 的同名 manual');
+		assert.deepEqual(seen.verify, [null, null]);
+		assert.deepEqual(seen.merge, [null, 'manual']);
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('verify 自己的 abandon 正常：绑定到 verify 时按验证放弃落 failed', async () => {
+	const steps = [
+		step('verify', async (ctx) => {
+			if (!ctx.answer) {
+				return {
+					kind: 'needs-decision',
+					question: '验证命令失败',
+					options: [{ id: 'retry', label: '重来' }, { id: 'abandon', label: '放弃任务' }],
+				};
+			}
+			if (ctx.answer.optionIds[0] === 'abandon') return { kind: 'failed', error: '验证未通过，按用户选择放弃', retryable: false };
+			return { kind: 'done' };
+		}),
+	];
+	const task = await reportedTask('verify 放弃');
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		const waiting = await hubClosing.runClosing(task.id);
+		const requests = await hubDecisions.batchRequests(waiting.waitingFor.ref);
+		await hubFlow.answerDecisions({ ids: [requests[0].id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+		const after = await hubStore.getTask(task.id);
+		assert.equal(after.status, 'failed');
+		assert.match(after.error ?? '', /按用户选择放弃/);
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('收尾决策批次或步骤不明：保持等待，不提前消费答案、不跑步骤', async () => {
+	let ran = 0;
+	const steps = [
+		step('freeze', async () => {
+			ran += 1;
+			return { kind: 'done' };
+		}),
+	];
+	const task = await reportedTask('找不到步骤');
+	// 造现场：closing 事件 stage 是任务 stage（develop），不等于任何收尾步骤名。
+	await hubStore.transition(task.id, 'closing', {});
+	const asked = await hubDecisions.askBatch(
+		{ to: 'parent', questions: [{ question: '怎么处理？', options: [{ id: 'abandon', label: '放弃' }] }] },
+		{ sessionId: `s-${task.id}`, taskId: task.id, agent: task.agent, depth: task.depth, parentSessionId: 'web-parent' },
+	);
+	await hubStore.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'answer', ref: asked.batchId } });
+	const beforeEvents = (await hubStore.getTaskEvents(task.id)).length;
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		await hubFlow.answerDecisions({ ids: [asked.requests[0].id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+		const after = await hubStore.getTask(task.id);
+		assert.equal(after.status, 'waiting', '步骤不明不能解除等待');
+		assert.equal(after.waitingFor?.ref, asked.batchId, '原批次等待保持不变');
+		assert.equal(ran, 0, '不明绑定不能跑任何步骤');
+		assert.equal((await hubStore.getTaskEvents(task.id)).length, beforeEvents, '不明绑定不写任务事件');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+
+	// 批次不匹配：任务等批次 A，答复的是同一任务的另一批 B，不能解除 A。
+	const task2 = await reportedTask('错批次');
+	const steps2 = [
+		step('ask', async (ctx) => {
+			if (!ctx.answer) {
+				return {
+					kind: 'needs-decision',
+					question: 'A',
+					options: [{ id: 'yes', label: '是' }],
+				};
+			}
+			ran += 1;
+			return { kind: 'done' };
+		}),
+	];
+	hubClosing.setClosingSteps(() => steps2);
+	try {
+		const waiting = await hubClosing.runClosing(task2.id);
+		const wrong = await hubDecisions.askBatch(
+			{ to: 'parent', questions: [{ question: 'B', options: [{ id: 'yes', label: '是' }] }] },
+			{ sessionId: `s-${task2.id}`, taskId: task2.id, agent: task2.agent, depth: task2.depth, parentSessionId: 'web-parent' },
+		);
+		const before2 = await hubStore.getTaskEvents(task2.id);
+		await hubFlow.answerDecisions({ ids: [wrong.requests[0].id], optionIds: ['yes'] }, { sessionId: 'web-parent', kind: 'agent' });
+		const after2 = await hubStore.getTask(task2.id);
+		assert.equal(after2.status, 'waiting');
+		assert.equal(after2.waitingFor?.ref, waiting.waitingFor.ref, '不能拿另一批的答案解除当前批次');
+		assert.equal(ran, 0);
+		assert.equal((await hubStore.getTaskEvents(task2.id)).length, before2.length);
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
 await ok('merge 步骤：没有 worktree 时直接放行', async () => {
 	const task = await reportedTask('无 worktree');
 	const done = await hubClosing.runClosing(task.id, { steps: [hubClosing.mergeStep] });

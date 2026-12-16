@@ -447,7 +447,7 @@ function stateEventFor(
 		}
 		case 'closing':
 			// 收尾流水线：公开仍是 running，`closing` 事件置内部标记。
-			return { kind: 'closing', ...base, stage: String(current.stage) };
+			return { kind: 'closing', ...base, stage: String(meta.stage ?? current.stage) };
 		case 'session_lost':
 			// `ref` 只在**真知道为什么**时写：`meta.ref` 显式给，或者 patch 的 error 里带着
 			// `process-restart`（`sessionLost` 就是这么写的）。默认不写——`autoResumable`
@@ -653,6 +653,11 @@ export interface TransitionMeta {
 	by?: TaskEventBy;
 	ref?: string;
 	reason?: string;
+	/**
+	 * 只用于 `closing` 事件：把这一条收尾推进的实际步骤名写进事件（等决策时绑定「哪一步在问」）。
+	 * 缺省仍写任务的 stage（develop / merge / cleanup）。
+	 */
+	stage?: string;
 	/**
 	 * 这次重启**丢掉多少没结算的计时**（ms）：只写进 `resumed` 事件（`lostMs`），**不参与情形**。
 	 * `null` = 不知道（计时器不可信 / 没有可信锚点），**不是 0**；口径见 `lostMsOf`。

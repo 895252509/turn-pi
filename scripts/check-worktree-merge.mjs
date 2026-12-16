@@ -802,6 +802,159 @@ function makeVerifyPlan(goal, verifyMarker) {
 	});
 }
 
+await ok('真实 Git 冲突选 abandon：保树跳过合并，不再让 verify 误判 failed（新任务）', async () => {
+	const archived = initHubForRecovery();
+	const verifyMarker = join(root, 'abandon-verify.marker');
+	rmSync(verifyMarker, { force: true });
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'README.md', '# base\nworktree abandon\n', 'worktree abandon edit');
+	commitIn(repo, 'README.md', '# base\nmain abandon edit\n', 'main abandon edit');
+	const headBefore = git(repo, ['rev-parse', 'HEAD']);
+	const plan = await hubPlans.createPlan({
+		goal: 'merge abandon verify plan',
+		delivery: 'git',
+		steps: [{ id: 'work', title: 'work', owner: 'worker', verify: `touch ${JSON.stringify(verifyMarker)}` }],
+	});
+	const task = await reportedWorktreeTask('真实冲突放弃合并', worktree.id, { planId: plan.id, stepId: 'work' });
+	const waiting = await hubClosing.runClosing(task.id, { steps: hubClosing.DEFAULT_CLOSING_STEPS });
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.waitingFor?.action, 'answer');
+	assert.equal(existsSync(verifyMarker), true, 'verify 命令应先正常跑过（不是被答案短路）');
+	const events = await hubStore.getTaskEvents(task.id);
+	assert.equal(events.filter((event) => event.kind === 'closing').at(-1)?.stage, 'merge', '真实 merge 发问步骤落盘');
+	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+	const [request] = await hubDecisions.batchRequests(waiting.waitingFor.ref);
+	await flow.answerDecisions({ ids: [request.id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const done = await hubStore.getTask(task.id);
+	assert.equal(done.status, 'done', 'merge 的 abandon 应跳过合并并正常收尾');
+	assert.equal(done.error, null);
+	assert.equal(existsSync(worktree.path), true, '放弃合并要保留 worktree');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '放弃合并不动主工作区');
+	assert.equal(readFileSync(join(repo, 'README.md'), 'utf8'), '# base\nmain abandon edit\n', '主工作区内容不变');
+	assert.ok(archived.includes(`s-${task.id}`), '收尾归档一次');
+	assert.notEqual(
+		spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status,
+		0,
+		'放弃合并的分支没有进主工作区',
+	);
+});
+
+await ok('verify 自己的 abandon 正常落 failed（分步绑定不把 verify 的放弃推给 merge）', async () => {
+	const archived = initHubForRecovery();
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'verify-abandon.txt', 'x\n', 'verify abandon commit');
+	const plan = await hubPlans.createPlan({
+		goal: 'verify abandon plan',
+		delivery: 'git',
+		steps: [{ id: 'work', title: 'work', owner: 'worker', verify: 'exit 3' }],
+	});
+	const task = await reportedWorktreeTask('verify 选择放弃', worktree.id, { planId: plan.id, stepId: 'work' });
+	const waiting = await hubClosing.runClosing(task.id, { steps: hubClosing.DEFAULT_CLOSING_STEPS });
+	assert.equal(waiting.status, 'waiting');
+	const events = await hubStore.getTaskEvents(task.id);
+	assert.equal(events.filter((event) => event.kind === 'closing').at(-1)?.stage, 'verify');
+	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+	const [request] = await hubDecisions.batchRequests(waiting.waitingFor.ref);
+	await flow.answerDecisions({ ids: [request.id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const failed = await hubStore.getTask(task.id);
+	assert.equal(failed.status, 'failed');
+	assert.match(failed.error ?? '', /验证未通过，按用户选择放弃/);
+	assert.equal(existsSync(worktree.path), true, 'verify 放弃也不删树');
+	assert.equal(archived.includes(`s-${task.id}`), false, '失败不归档当完成');
+});
+
+await ok('迁移旧 closing merge 决策（dd2835c 形态）+ 真实 Git：abandon 保树跳过合并，verify 不误判', async () => {
+	const archived = initHubForRecovery();
+	const verifyMarker = join(root, 'legacy-abandon-verify.marker');
+	rmSync(verifyMarker, { force: true });
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'README.md', '# base\nlegacy worktree conflict\n', 'legacy worktree conflict');
+	commitIn(repo, 'README.md', '# base\nlegacy main conflict\n', 'legacy main conflict');
+	const headBefore = git(repo, ['rev-parse', 'HEAD']);
+	const plan = await hubPlans.createPlan({
+		goal: 'legacy merge abandon plan',
+		delivery: 'git',
+		steps: [{ id: 'work', title: 'work', owner: 'worker', verify: `touch ${JSON.stringify(verifyMarker)}` }],
+	});
+	const id = 't-wt-legacy-abandon';
+	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+	const asked = await hubDecisions.askBatch(
+		{
+			to: 'parent',
+			questions: [
+				{
+					question: '合并冲突怎么处理？',
+					options: [
+						{ id: 'delegate', label: '委托' },
+						{ id: 'manual', label: '人工' },
+						{ id: 'abandon', label: '放弃合并（保树）' },
+					],
+				},
+			],
+		},
+		{ sessionId: `s-${id}`, taskId: id, agent: 'agent-wt', depth: 1, parentSessionId: 'web-parent' },
+	);
+	const now = Date.now();
+	const legacyEvents = [
+		{
+			kind: 'created',
+			at: now - 5_000,
+			by: 'system',
+			ref: 'created',
+			id,
+			goal: '旧任务 merge 放弃',
+			agent: 'agent-wt',
+			parent: { sessionId: 'web-parent', taskId: null, agent: 'main' },
+			parentSessionId: 'web-parent',
+			depth: 1,
+			sessionId: `s-${id}`,
+			delivery: 'git',
+			stage: 'merge',
+			planId: plan.id,
+			stepId: 'work',
+			worktreeId: worktree.id,
+			workspaceId: 'workspace',
+		},
+		{ kind: 'started', at: now - 4_900, by: 'system', sessionId: `s-${id}` },
+		{ kind: 'reported', at: now - 4_000, by: 'worker', outcome: 'done', did: '旧稿', how: 'h', pitfalls: [], tools: [], evidence: [] },
+		{ kind: 'closing', at: now - 3_000, by: 'system', stage: 'merge' },
+		{
+			kind: 'patched',
+			at: now - 2_000,
+			by: 'system',
+			fields: { waitingOn: { kind: 'decision', owner: 'main', ref: asked.batchId, since: now - 2_000 } },
+		},
+	];
+	mkdirSync(tasksDir, { recursive: true });
+	writeFileSync(join(tasksDir, `${id}.jsonl`), `${legacyEvents.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	const migration = spawnSync(
+		process.execPath,
+		[join(sourceRoot, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', runtimeDir, '--yes'],
+		{ encoding: 'utf8', env: { ...process.env } },
+	);
+	assert.equal(migration.status, 0, `${migration.stdout ?? ''}${migration.stderr ?? ''}`);
+	await hubStore.reloadTasks();
+	const migrated = await hubStore.getTask(id);
+	assert.equal(migrated.status, 'waiting');
+	assert.equal(migrated.closing, true);
+	assert.deepEqual(migrated.waitingFor, { by: 'main', action: 'answer', ref: asked.batchId, since: now - 2_000 });
+	const closingStage = (await hubStore.getTaskEvents(id)).filter((event) => event.kind === 'closing').at(-1)?.stage;
+	assert.equal(closingStage, 'merge', '旧 closing.step=merge 被保留作为发问步骤绑定');
+
+	await flow.answerDecisions({ ids: [asked.requests[0].id], optionIds: ['abandon'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const done = await hubStore.getTask(id);
+	assert.equal(done.status, 'done', '迁来的旧任务也应保树跳过合并并完成');
+	assert.equal(done.error, null);
+	assert.equal(existsSync(worktree.path), true, '旧任务放弃合并也保留树');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '主工作区不前进');
+	assert.equal(readFileSync(join(repo, 'README.md'), 'utf8'), '# base\nlegacy main conflict\n');
+	assert.equal(existsSync(verifyMarker), true, 'verify 命令正常跑过（不是被同名 abandon 判 failed）');
+	assert.ok(archived.includes(`s-${id}`), '完成后归档一次');
+});
+
 await ok('P7 中途断点：旧 t-legacy-removed 迁后凭证不足不猜成功，转 waiting(main,decide) 人工核对', async () => {
 	const archived = initHubForRecovery();
 	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });

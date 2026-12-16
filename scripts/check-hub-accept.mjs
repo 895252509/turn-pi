@@ -47,6 +47,8 @@ const closePlan = (id, input) => hubPlans.closePlan(id, input);
 
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
+const hubClosing = await import(join(root, 'server/hub/closing.ts'));
+const hubFlow = await import(join(root, 'server/hub/decisions-flow.ts'));
 const hubTools = await import(join(root, 'server/hub-tools.ts'));
 
 const failures = [];
@@ -93,6 +95,7 @@ function fakeChat(sessionId) {
 	return chat;
 }
 
+const archivedAccept = [];
 hubContracts.initHub({
 	registry: {
 		start: async () => fakeChat('s-fake'),
@@ -119,6 +122,10 @@ hubContracts.initHub({
 	workspaceInfo: () => ({ id: 'ws', kind: 'git', readonly: false, root: dir }),
 	isWriteTool: () => false,
 	isApprovalPending: () => false,
+	archiveSession: async (sessionId) => {
+		archivedAccept.push(sessionId);
+		return { sessionId, archived: true };
+	},
 	emit() {},
 });
 
@@ -345,10 +352,11 @@ await ok('子任务交卷被验收后，父任务从「等执行者」里放出�
 		parent: { sessionId: 'web-accept-parent', taskId: parentTask.id },
 	});
 	await hubStore.transition(child.id, 'running', { sessionId: 's-child-flow' });
-	// P1：等子任务 = `closing` 标记 + `waitingFor{by:'worker',action:'decide',ref:子任务}`
-	//（旧 waitingOn / closing 游标补丁面已删）。
+	// P1：等子任务 = `closing` 标记 + `waitingFor{by:'worker',action:'decide',ref:子任务,reason:'closing:<步骤>'}`。
 	await hubStore.transition(parentTask.id, 'closing', {});
-	await hubStore.patchTask(parentTask.id, { waitingFor: { by: 'worker', action: 'decide', ref: child.id } });
+	await hubStore.transition(parentTask.id, 'waiting', {
+		waitingFor: { by: 'worker', action: 'decide', ref: child.id, reason: 'closing:merge' },
+	});
 
 	await hubSpawn.reportTask({ outcome: 'done', did: '冲突解决了' }, { sessionId: 's-child-flow', taskId: child.id });
 	await hubAccept.acceptTask(child.id, { sessionId: 'web-accept-parent' });
@@ -357,6 +365,179 @@ await ok('子任务交卷被验收后，父任务从「等执行者」里放出�
 	assert.equal(child.id, child.id);
 	assert.equal(parentAfter.status, 'done', '父任务应该接着跑完收尾');
 	assert.equal(parentAfter.waitingFor, null);
+});
+
+await ok('重复验收不越过等待：等子任务只认指定子已验收，错子/未验/重复验收不跑步骤不归档不落经验', async () => {
+	const parentTask = await hubStore.createTask({ goal: '父任务等子', agent: 'agent-accept', parent });
+	await hubStore.transition(parentTask.id, 'running', { sessionId: 's-parent-wait' });
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '父稿', lessons: ['不该提前落账'] },
+		{ sessionId: 's-parent-wait', taskId: parentTask.id },
+	);
+	const makeChild = async (goal, sessionId) => {
+		const child = await hubStore.createTask({
+			goal,
+			agent: 'agent-accept',
+			parent: { sessionId: 'web-accept-parent', taskId: parentTask.id },
+		});
+		await hubStore.transition(child.id, 'running', { sessionId });
+		await hubSpawn.reportTask({ outcome: 'done', did: `${goal} 交卷` }, { sessionId, taskId: child.id });
+		return child;
+	};
+	const child = await makeChild('指定子任务', 's-child-wait');
+	const otherChild = await makeChild('错子任务', 's-child-other');
+
+	// 用真实现场造「父任务收尾等指定子任务」：waiting 事件 + reason closing:<步骤>。
+	await hubStore.transition(parentTask.id, 'closing', {});
+	await hubStore.transition(parentTask.id, 'waiting', {
+		waitingFor: { by: 'worker', action: 'decide', ref: child.id, reason: 'closing:merge' },
+	});
+	const beforeParent = await hubStore.getTask(parentTask.id);
+	const beforeEvents = (await hubStore.getTaskEvents(parentTask.id)).length;
+	const beforeArchived = archivedAccept.length;
+	const beforeMemory = await memoryCount(parentTask.id);
+
+	// 子任务还只是 reported（未验收）→ 直接派发者重复 accept 父任务必须保持等待且零副作用。
+	const repeated = await hubAccept.acceptTask(parentTask.id, { sessionId: 'web-accept-parent' });
+	assert.equal(repeated.status, 'waiting', '未验子任务不能放行父任务');
+	assert.deepEqual((await hubStore.getTask(parentTask.id)).waitingFor, beforeParent.waitingFor, '等待语义不被覆盖');
+	assert.equal((await hubStore.getTaskEvents(parentTask.id)).length, beforeEvents, '重复验收不写任务事件');
+	assert.equal(archivedAccept.length, beforeArchived, '不归档');
+	assert.equal(await memoryCount(parentTask.id), beforeMemory, '不落经验');
+
+	// 只验收了另一个子任务（错子）→ 仍不能放行父任务。
+	await hubAccept.acceptTask(otherChild.id, { sessionId: 'web-accept-parent' });
+	const afterWrong = await hubStore.getTask(parentTask.id);
+	assert.equal(afterWrong.status, 'waiting', '错子完成验收不能解除父任务等待');
+	assert.equal(afterWrong.waitingFor?.ref, child.id);
+	assert.equal((await hubStore.getTaskEvents(parentTask.id)).length, beforeEvents);
+	await hubAccept.acceptTask(parentTask.id, { sessionId: 'web-accept-parent' });
+	assert.equal((await hubStore.getTask(parentTask.id)).status, 'waiting');
+
+	// 指定的那个子任务完成验收 → 父任务解除一次并落地。
+	const childDone = await hubAccept.acceptTask(child.id, { sessionId: 'web-accept-parent' });
+	assert.equal(childDone.status, 'done');
+	const parentDone = await hubStore.getTask(parentTask.id);
+	assert.equal(parentDone.status, 'done', '指定子任务完成验收才解除父任务');
+	assert.equal(parentDone.waitingFor, null);
+	const entriesAfterRelease = await memoryCount(parentTask.id);
+	assert.equal(entriesAfterRelease, 1, '正常解除后父任务经验只落一次');
+	const eventsAfterRelease = (await hubStore.getTaskEvents(parentTask.id)).length;
+	const archivedAfterRelease = archivedAccept.length;
+	assert.ok(archivedAfterRelease > beforeArchived, '正常解除归档一次');
+
+	// 落地后重复验收幂等：不再推进/归档/写经验。
+	await hubAccept.acceptTask(parentTask.id, { sessionId: 'web-accept-parent' });
+	await hubAccept.acceptTask(child.id, { sessionId: 'web-accept-parent' });
+	assert.equal((await hubStore.getTaskEvents(parentTask.id)).length, eventsAfterRelease);
+	assert.equal(archivedAccept.length, archivedAfterRelease);
+	assert.equal(await memoryCount(parentTask.id), entriesAfterRelease);
+});
+
+await ok('重复验收不越过等待：等决策批次时保持等待，只有对应批次答完并按绑定步骤解除一次', async () => {
+	let verifyRuns = 0;
+	let mergeRuns = 0;
+	const steps = [
+		{
+			name: 'verify',
+			async run(ctx) {
+				verifyRuns += 1;
+				if (ctx.answer?.optionIds?.[0] === 'abandon') return { kind: 'failed', error: 'verify 误吃 merge 答案' };
+				return { kind: 'done' };
+			},
+		},
+		{
+			name: 'merge',
+			async run(ctx) {
+				mergeRuns += 1;
+				if (!ctx.answer) {
+					return {
+						kind: 'needs-decision',
+						question: '合并冲突',
+						options: [{ id: 'abandon', label: '放弃合并（保树）' }, { id: 'manual', label: '人工' }],
+					};
+				}
+				if (ctx.answer.optionIds[0] === 'abandon') return { kind: 'done', data: { merge: 'skipped' } };
+				return { kind: 'blocked', reason: 'merge 人工' };
+			},
+		},
+	];
+	const task = await runningTask('等决策重复验收', 's-accept-decision-wait');
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '等决策稿', lessons: ['不该提前落账'] },
+		{ sessionId: 's-accept-decision-wait', taskId: task.id },
+	);
+	hubClosing.setClosingSteps(() => steps);
+	try {
+		const waiting = await hubClosing.runClosing(task.id);
+		assert.equal(waiting.status, 'waiting');
+		const batchId = waiting.waitingFor.ref;
+		const eventsBefore = (await hubStore.getTaskEvents(task.id)).length;
+		const archivedBefore = archivedAccept.length;
+		// 未答的卡：重复验收被拦住，且无任何副作用。
+		const blockedAccept = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' }).then(() => null).catch((error) => error);
+		assert.equal(blockedAccept?.code, 'E_STATE', '未答决策拦住重复验收');
+		assert.equal((await hubStore.getTask(task.id)).status, 'waiting');
+		assert.equal((await hubStore.getTaskEvents(task.id)).length, eventsBefore);
+		assert.equal(archivedAccept.length, archivedBefore);
+		assert.equal(await memoryCount(task.id), 0);
+
+		// 对应批次答完：只解除一次并读对应步骤（abandon 给 merge，不给 verify）。
+		const [request] = await hubDecisions.batchRequests(batchId);
+		await hubFlow.answerDecisions({ ids: [request.id], optionIds: ['abandon'] }, { sessionId: 'web-accept-parent', kind: 'agent' });
+		const done = await hubStore.getTask(task.id);
+		assert.equal(done.status, 'done');
+		assert.equal(done.waitingFor, null);
+		assert.equal(verifyRuns, 2, 'verify 重放一次且没拿答案');
+		assert.equal(mergeRuns, 2, 'merge 首问 + 带答案重跑');
+		assert.equal(await memoryCount(task.id), 1, '正常解除只落一次经验');
+		const eventsAfter = (await hubStore.getTaskEvents(task.id)).length;
+		const archivedAfter = archivedAccept.length;
+		await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' });
+		assert.equal((await hubStore.getTaskEvents(task.id)).length, eventsAfter, '完成后重复验收幂等');
+		assert.equal(archivedAccept.length, archivedAfter);
+		assert.equal(await memoryCount(task.id), 1);
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('重复验收不越过等待：已答批次但绑定步骤不明时 accept 仍保持等待、不消费答案', async () => {
+	let ran = 0;
+	const task = await runningTask('边界不明等待', 's-accept-unknown-step');
+	await hubSpawn.reportTask(
+		{ outcome: 'done', did: '稿', lessons: ['不该落账'] },
+		{ sessionId: 's-accept-unknown-step', taskId: task.id },
+	);
+	// closing 事件 stage 是任务阶段 develop，不是任何收尾步骤 → 绑定不明。
+	await hubStore.transition(task.id, 'closing', {});
+	const asked = await hubDecisions.askBatch(
+		{ to: 'parent', questions: [{ question: '怎么处理？', options: [{ id: 'abandon', label: '放弃' }] }] },
+		{ sessionId: `s-${task.id}`, taskId: task.id, agent: task.agent, depth: task.depth, parentSessionId: 'web-accept-parent' },
+	);
+	await hubStore.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'answer', ref: asked.batchId } });
+	await hubFlow.answerDecisions({ ids: [asked.requests[0].id], optionIds: ['abandon'] }, { sessionId: 'web-accept-parent', kind: 'agent' });
+	const before = await hubStore.getTask(task.id);
+	const eventsBefore = (await hubStore.getTaskEvents(task.id)).length;
+	hubClosing.setClosingSteps(() => [
+		{
+			name: 'freeze',
+			async run() {
+				ran += 1;
+				return { kind: 'done' };
+			},
+		},
+	]);
+	try {
+		const after = await hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' });
+		assert.equal(after.status, 'waiting', '绑定不明时重复 accept 不能解除');
+		assert.deepEqual(after.waitingFor, before.waitingFor, '等待保持原样');
+		assert.equal(ran, 0, '不能跑任何步骤');
+		assert.equal((await hubStore.getTaskEvents(task.id)).length, eventsBefore, '不写任务事件');
+		assert.equal(await memoryCount(task.id), 0, '不写经验');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
 });
 
 await ok('父任务有未答子决策时不能 report / 被 accept（报错列出待答项）', async () => {

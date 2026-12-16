@@ -1066,7 +1066,7 @@ await ok('P7④ 迁移 → 启动：旧 closing 等决策保留 waiting+closing+
 	const sideEffects = [];
 	hubClosing.setClosingSteps(() => [
 		{
-			name: 'effect',
+			name: 'freeze',
 			async run({ task }) {
 				sideEffects.push(task.id);
 				return { kind: 'done' };
@@ -1087,6 +1087,13 @@ await ok('P7④ 迁移 → 启动：旧 closing 等决策保留 waiting+closing+
 		}
 		assert.deepEqual(sideEffects, [], '重复启动零收尾副作用');
 		assert.equal((await hubStore.getTaskEvents(id)).length, beforeEvents.length, '重复启动不写事件');
+
+		// 重复验收也不能越过未答决策：被 E_STATE 拦住且不写事件/不跑步骤。
+		const repeated = await hubAccept.acceptTask(id, { sessionId: 's-p7-parent' }).then(() => null).catch((error) => error);
+		assert.equal(repeated?.code, 'E_STATE');
+		assert.equal((await hubStore.getTask(id)).status, 'waiting');
+		assert.equal((await hubStore.getTaskEvents(id)).length, beforeEvents.length);
+		assert.deepEqual(sideEffects, []);
 
 		await hubFlow.answerDecisions({ ids: [requestId], optionIds: ['retry'] }, { sessionId: 'web-main', kind: 'user' });
 		const done = await hubStore.getTask(id);
@@ -1164,7 +1171,7 @@ await ok('P7⑤ 迁移 → 启动：旧 closing 等子任务保留 waiting(worke
 	const sideEffects = [];
 	hubClosing.setClosingSteps(() => [
 		{
-			name: 'effect',
+			name: 'merge',
 			async run({ task }) {
 				sideEffects.push(task.id);
 				return { kind: 'done' };
@@ -1190,6 +1197,19 @@ await ok('P7⑤ 迁移 → 启动：旧 closing 等子任务保留 waiting(worke
 		}
 		assert.deepEqual(sideEffects, [], '重复启动零收尾副作用');
 		assert.equal((await hubStore.getTaskEvents(id)).length, beforeEvents.length, '重复启动不写事件');
+
+		// 子任务还是 reported（未验收）时，直接派发者重复验收父任务不能推进/覆盖等待/写事件。
+		const parentRetry = await hubAccept.acceptTask(id, { sessionId: 's-p7-parent' });
+		assert.equal(parentRetry.status, 'waiting');
+		assert.deepEqual(parentRetry.waitingFor, {
+			by: 'worker',
+			action: 'decide',
+			ref: child.id,
+			reason: 'closing:merge',
+			since: waitSince,
+		});
+		assert.equal((await hubStore.getTaskEvents(id)).length, beforeEvents.length);
+		assert.deepEqual(sideEffects, []);
 
 		const accepted = await hubAccept.acceptTask(child.id, { sessionId: 's-p7-parent' });
 		assert.equal(accepted.status, 'done');

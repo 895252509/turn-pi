@@ -528,7 +528,7 @@ export async function answerDecisions(
 			const task = await getTask(requests[0].from.taskId);
 			if (task && inClosing(task)) {
 				// 收尾步骤问的问题：答案落定后回 running，重跑收尾流水线（P1：游标从头，步骤幂等）。
-				await runClosing(task.id, { answer: requests[0].answer });
+				await runClosing(task.id, { answer: requests[0].answer, answerBatchId: requests[0].batchId });
 			} else await deliverBatch(requests);
 		} else {
 			// 没有任务的会话（主脑）问的问题：答案直接开它新一轮。
