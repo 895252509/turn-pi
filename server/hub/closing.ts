@@ -24,7 +24,7 @@ import { deps } from './contracts.ts';
 import { askBatch } from './decisions.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
-import { activeTasksInWorktree, awaitsAcceptance, getTask, inClosing, patchTask, transition } from './task-store.ts';
+import { activeTasksInWorktree, awaitsAcceptance, getTask, getTaskEvents, inClosing, patchTask, transition } from './task-store.ts';
 import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree, worktreeRecoveryFact } from '../worktrees.ts';
 import { REPO_ROOT } from '../paths.ts';
 import type { Task } from './task-store.ts';
@@ -477,10 +477,26 @@ export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [
 /**
  * 树已合并且已移除时，默认流水线里这些步骤属于已完成的前缀：重启后不能再跑——
  * freeze 会因 removed 抛错把已合任务误判 failed，merge/remove 会重复副作用，
- * verify/evidence 也没了现场。只有「注册表/磁盘确认树已不在」且 git 确认分支已合进
- * 主工作区 HEAD（`worktreeRecoveryFact.merged`）才跳过；否则转人工核对，不猜成功。
+ * verify/evidence 也没了现场。只有「确属收尾中断恢复 + 注册表 removed 且目录确实不在 +
+ * 分支已合进主工作区 HEAD + 本任务事件日志里逐步完成凭据齐全」才跳过；否则转人工核对。
  */
 const SKIPPED_WHEN_REMOVED_AND_MERGED = new Set(['freeze', 'verify', 'evidence', 'merge', 'remove']);
+const STEP_DONE_REF_PREFIX = 'closing-step:done:';
+
+function stepDoneRef(name: string): string {
+	return `${STEP_DONE_REF_PREFIX}${name}`;
+}
+
+/** 读本任务事件日志里落过盘的「该步已完成」凭据（只认 closing 事件的专用 ref，不猜旧日志）。 */
+async function completedClosingSteps(taskId: string): Promise<Set<string>> {
+	const events = await getTaskEvents(taskId);
+	const done = new Set<string>();
+	for (const event of events) {
+		if (event.kind !== 'closing' || typeof event.ref !== 'string') continue;
+		if (event.ref.startsWith(STEP_DONE_REF_PREFIX)) done.add(event.ref.slice(STEP_DONE_REF_PREFIX.length));
+	}
+	return done;
+}
 
 /**
  * 步骤表是**应用配置**，不是每次调用传进来的参数：决策答完、子任务交卷后要「重跑同一步」，
@@ -529,6 +545,9 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	const usingDefaultSteps = !options.steps && steps === DEFAULT_CLOSING_STEPS;
 	// 恢复守卫看的是「默认步骤表本身」（显式传入 DEFAULT_CLOSING_STEPS 也算），在 develop 过滤之前记下。
 	const defaultPipeline = steps === DEFAULT_CLOSING_STEPS;
+	// 真实中断恢复的入口判据必须在本次 transition 之前取：调用进来时已经是 closing+运行中+没在等谁，
+	// 才是 reconcile 接手的中断现场；普通首次 accept（reported→closing）或等待后恢复都不算。
+	const interruptedClosingRecovery = inClosing(task) && task.status === 'running' && !task.waitingFor;
 	// P1：收尾游标不再落盘（`closing` 只是布尔标记），游标是**本次调用内的局部量**：
 	// 重启 / 等答案后的恢复都从头重跑——步骤按约定必须幂等（下面重试注释同一条理由）。
 	// 两种「带着 merge 的欠账回来」的情形都不能把 merge 过滤掉：
@@ -557,20 +576,41 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	}
 	if (!inClosing(task)) throw hubError('E_STATE', `任务在 ${task.status}，不能在收尾`);
 
-	// 收尾重启恢复（it-0431）：默认流水线里 worktree 已移除时，不能从头再跑 freeze/merge/remove。
-	// 只认外部可核的持久事实：树确实已不在（registry removed 或目录不存在）+ 分支已合进主工作区 HEAD。
-	// 两者齐备才跳过已完成的前缀；否则把不清楚的情况交给 main 人工核对（不猜成功、不落 failed、不丢等待）。
+	// 收尾重启恢复（it-0431）：默认流水线里 worktree 不可用时，先安全停住，不能盲跳也不能误判 failed。
+	// 跳过 freeze/verify/evidence/merge/remove 必须同时满足：
+	//   1) 调用进来时本来就是 closing+running+无等待（真实中断恢复入口，不是首次验收）；
+	//   2) 证据一致：registry removed 且目录确实不在（矛盾/仅目录缺失都不算）；
+	//   3) git 事实：分支真实存在且已合进主工作区 HEAD；
+	//   4) 本任务事件日志里对每个将要跳过的步骤都有落盘的完成凭据。
+	// 其余一律转 waiting(main,decide) 人工核对；不猜成功、不落 failed、不丢等待、不绕过验收。
 	if (defaultPipeline && task.worktreeId) {
 		const fact = await worktreeRecoveryFact(task.worktreeId);
-		const gone = !fact.known || fact.state === 'removed' || !fact.pathExists;
-		if (gone) {
-			if (fact.known && fact.merged) {
-				steps = steps.filter((step) => !SKIPPED_WHEN_REMOVED_AND_MERGED.has(step.name));
-			} else {
-				const message =
-					`收尾恢复需要人工核对：worktree ${task.worktreeId} 已移除或不可用` +
-					`（${fact.known ? `state=${fact.state ?? '未知'}，目录${fact.pathExists ? '存在' : '不存在'}` : '注册表无记录'}），` +
-					`${fact.detail}；确认合并与归档结果后再处理`;
+		const treeAvailable = fact.known && fact.state !== 'removed' && fact.pathExists;
+		if (!treeAvailable) {
+			const skipNames = steps.filter((step) => SKIPPED_WHEN_REMOVED_AND_MERGED.has(step.name)).map((step) => step.name);
+			const completed = await completedClosingSteps(task.id);
+			const missingSteps = skipNames.filter((name) => !completed.has(name));
+			const explicitRemoved = fact.known && fact.state === 'removed' && fact.removedBy === 'explicit';
+			const consistentRemoved = explicitRemoved && !fact.pathExists;
+			let why: string | null = null;
+			if (!fact.known) {
+				why = `worktree ${task.worktreeId} 在注册表里找不到记录`;
+			} else if (fact.state === 'removed' && fact.pathExists) {
+				why = `worktree ${task.worktreeId} 证据矛盾（registry=removed 但目录仍存在）`;
+			} else if (!consistentRemoved) {
+				why =
+					fact.state === 'removed'
+						? `worktree ${task.worktreeId} 仅目录不存在，注册表 removedBy=${fact.removedBy ?? '缺失'} 不是显式移除凭据`
+						: `worktree ${task.worktreeId} 仅目录不存在但注册表状态为 ${fact.state ?? '未知'}（未确认由本任务收尾移除）`;
+			} else if (!interruptedClosingRecovery) {
+				why = `worktree ${task.worktreeId} 已移除，但本次不是中断恢复入口（首次验收/普通执行不能跳过收尾步骤）`;
+			} else if (!fact.merged) {
+				why = `worktree ${task.worktreeId} 已移除，但${fact.detail}`;
+			} else if (missingSteps.length) {
+				why = `worktree ${task.worktreeId} 已移除且分支已合并，但缺少本任务已完成步骤凭据：${missingSteps.join('、')}`;
+			}
+			if (why) {
+				const message = `收尾恢复需要人工核对：${why}；请确认合并与归档结果后再处理`;
 				const waiting = await transition(
 					task.id,
 					'waiting',
@@ -584,6 +624,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 				emitTask(waiting, 'waiting');
 				return waiting;
 			}
+			steps = steps.filter((step) => !SKIPPED_WHEN_REMOVED_AND_MERGED.has(step.name));
 		}
 	}
 
@@ -634,6 +675,14 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 			// 步骤自己交回来的 data（如 mergeStep 的 mergeCommit）也要进 handoff：
 			// 下一步（remove）靠它判断「合过才删」——旧模型靠 closing.data 落盘实现同一件事。
 			if (outcome.data && typeof outcome.data === 'object') Object.assign(handoff, outcome.data);
+			// 落盘的步骤完成凭据：只在真正跳过会用到的默认步骤名上记，供中断恢复核对；
+			// ref 专用前缀不会与旧迁移的 closing ref 混淆，等价于「每步一条 closing」模型。
+			// remove 只在真的删了树（data.remove === 'removed'）时记——kept 不是「树已移除」凭据。
+			const removeCredential =
+				step.name !== 'remove' || (outcome.data as { remove?: unknown } | undefined)?.remove === 'removed';
+			if (SKIPPED_WHEN_REMOVED_AND_MERGED.has(step.name) && removeCredential) {
+				task = await transition(task.id, 'closing', {}, Date.now(), { ref: stepDoneRef(step.name) });
+			}
 			cursor.step = nextStepName(steps, step.name);
 			cursor.retries = 0;
 			continue;

@@ -45,6 +45,8 @@ export interface Worktree {
 	createdAt: string;
 	lastUsedAt: string;
 	removedAt?: string;
+	/** 删除来源：`explicit` = removeWorktree 显式回收；`reconciled` = initWorktrees 发现目录不在补记。 */
+	removedBy?: 'explicit' | 'reconciled';
 	/** worktree 里指向主工作区的依赖链接；删除时只 unlink 这些路径。 */
 	links?: WorktreeLink[];
 	/** 运行时字段，不要求调用方持久化。 */
@@ -139,6 +141,7 @@ function normalizeWorktree(raw: any): Worktree | null {
 		createdAt: String(raw.createdAt ?? new Date().toISOString()),
 		lastUsedAt: String(raw.lastUsedAt ?? raw.createdAt ?? new Date().toISOString()),
 		removedAt: typeof raw.removedAt === 'string' ? raw.removedAt : undefined,
+		removedBy: raw.removedBy === 'explicit' || raw.removedBy === 'reconciled' ? raw.removedBy : undefined,
 		links: normalizeLinks(raw.links),
 	};
 }
@@ -215,6 +218,7 @@ export async function initWorktrees(): Promise<Worktree[]> {
 		if (!available) {
 			worktree.state = 'removed';
 			worktree.removedAt = new Date().toISOString();
+			worktree.removedBy = 'reconciled';
 			changed = true;
 			await pruneEmptyParent(worktree.path);
 		} else if (worktree.state === 'creating' || worktree.state === 'missing') {
@@ -722,6 +726,7 @@ export async function removeWorktree(
 		if (!available) {
 			worktree.state = 'removed';
 			worktree.removedAt = new Date().toISOString();
+			worktree.removedBy = 'explicit';
 			await save();
 			// 注册表里「这个目录自己」那条 workspace 行也当场清掉：以前只标 worktree
 			// removed，workspace 行要等下次重启对账才可能被清（旧版根本不清），于是
@@ -752,6 +757,7 @@ export async function removeWorktree(
 		]);
 		worktree.state = 'removed';
 		worktree.removedAt = new Date().toISOString();
+		worktree.removedBy = 'explicit';
 		await save();
 		process.stdout.write(`[worktrees] 删除 ${id} ${worktree.branch}\n`);
 		return snapshot(worktree);
@@ -769,6 +775,7 @@ export interface WorktreeRecoveryFact {
 	id: string;
 	known: boolean;
 	state: WorktreeState | null;
+	removedBy: Worktree['removedBy'] | null;
 	path: string | null;
 	pathExists: boolean;
 	branch: string | null;
@@ -788,6 +795,7 @@ export async function worktreeRecoveryFact(id: string): Promise<WorktreeRecovery
 				id,
 				known: false,
 				state: null,
+				removedBy: null,
 				path: null,
 				pathExists: false,
 				branch: null,
@@ -821,6 +829,7 @@ export async function worktreeRecoveryFact(id: string): Promise<WorktreeRecovery
 			id: worktree.id,
 			known: true,
 			state: worktree.state,
+			removedBy: worktree.removedBy ?? null,
 			path: worktree.path,
 			pathExists: exists,
 			branch: worktree.branch,
