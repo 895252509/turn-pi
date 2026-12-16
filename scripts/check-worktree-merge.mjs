@@ -12,7 +12,7 @@
  *
  * 退出码：断言失败 → 1。
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -624,6 +624,332 @@ await ok('未知 worktree：直接报错', async () => {
 		threw = true;
 	}
 	if (!threw) throw new Error('未知 worktree 应该抛错');
+});
+
+/* ------------------------- P7 收尾中途断点恢复（it-0431） ------------------------- */
+
+const sourceRoot = resolve(serverDir, '..');
+const runtimeDir = process.env.PI_RUNTIME_DIR;
+const tasksDir = join(runtimeDir, 'hub', 'tasks');
+const worktreesFile = join(runtimeDir, 'worktrees.json');
+const archiveLogFile = join(root, 'archive-reentry.log');
+
+/** 独立进程用的最小 hub deps：只记归档调用（写 archiveLogFile），不碰真实会话。 */
+function childHubInitSnippet(archiveLogPath) {
+	return `
+const { appendFileSync } = await import('node:fs');
+const hubContracts = await import(${JSON.stringify(join(sourceRoot, 'server/hub/contracts.ts'))});
+hubContracts.initHub({
+  registry: {
+    start: async () => { throw new Error('不应起新会话'); },
+    open: async () => { throw new Error('不应重开会话'); },
+    find: () => undefined,
+  },
+  wire() {},
+  readCard: async () => ({ id: 'agent-wt', kind: 'domain', tools: ['read', 'edit'] }),
+  listCards: async () => [],
+  forkCard: async () => ({ id: 'agent-wt', kind: 'domain', tools: ['read', 'edit'] }),
+  countAgents: async () => 1,
+  workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: ${JSON.stringify(repo)} }),
+  isGitWorkspace: async () => true,
+  isWriteTool: () => true,
+  isApprovalPending: () => false,
+  archiveSession: async (sessionId) => {
+    if (${JSON.stringify(archiveLogPath)}) appendFileSync(${JSON.stringify(archiveLogPath)}, sessionId + '\\n');
+    return { sessionId, archived: true };
+  },
+  emit() {},
+});
+`;
+}
+
+function writeChildScript() {
+	const scriptPath = join(root, 'recovery-child.mjs');
+	const imports = `
+const hubStore = await import(${JSON.stringify(join(sourceRoot, 'server/hub/task-store.ts'))});
+const hubClosing = await import(${JSON.stringify(join(sourceRoot, 'server/hub/closing.ts'))});
+const workspaces = await import(${JSON.stringify(join(sourceRoot, 'server/workspaces.ts'))});
+const worktrees = await import(${JSON.stringify(join(sourceRoot, 'server/worktrees.ts'))});
+`;
+	const body = `
+const payload = JSON.parse(process.argv[2]);
+${imports}
+${childHubInitSnippet(archiveLogFile)}
+await workspaces.initWorkspaces();
+await worktrees.initWorktrees();
+if (payload.mode === 'crash') {
+  const steps = hubClosing.DEFAULT_CLOSING_STEPS.map((step) =>
+    step.name === 'archive'
+      ? {
+          name: 'archive',
+          async run(ctx) {
+            if (payload.afterArchive) await hubContracts.deps().archiveSession?.(ctx.task.sessionId);
+            process.exit(77); // 模拟 remove/archive 之后、closed 写入前进程死掉
+          },
+        }
+      : step,
+  );
+  await hubClosing.runClosing(payload.taskId, { steps });
+  process.exit(2);
+}
+if (payload.mode === 'startup') {
+  const recovered = await hubStore.recoverInterruptedTasks();
+  const auto = await hubStore.autoResumeInterrupted();
+  const reconciled = await hubStore.reconcileTasks(undefined, { except: auto.resumed });
+  for (const id of reconciled.closing) await hubClosing.runClosing(id);
+  const task = await hubStore.getTask(payload.taskId);
+  const events = await hubStore.getTaskEvents(payload.taskId);
+  console.log('RESULT ' + JSON.stringify({
+    reported: recovered.reported,
+    stale: recovered.stale,
+    resumed: auto.resumed,
+    closing: reconciled.closing,
+    interrupted: reconciled.interrupted,
+    status: task.status,
+    closingFlag: task.closing,
+    error: task.error,
+    waitingFor: task.waitingFor,
+    events: events.length,
+    kinds: events.map((event) => event.kind),
+  }));
+  process.exit(0);
+}
+process.exit(2);
+`;
+	writeFileSync(scriptPath, body, 'utf8');
+	return scriptPath;
+}
+
+function runRecoveryChild(scriptPath, payload) {
+	const result = spawnSync(process.execPath, [scriptPath, JSON.stringify(payload)], {
+		encoding: 'utf8',
+		env: { ...process.env, PI_RUNTIME_DIR: runtimeDir },
+	});
+	return {
+		status: result.status,
+		stdout: result.stdout ?? '',
+		stderr: result.stderr ?? '',
+	};
+}
+
+function parseChildResult(result, label) {
+	const line = result.stdout
+		.split('\n')
+		.map((item) => item.trim())
+		.find((item) => item.startsWith('RESULT '));
+	assert.ok(line, `${label} 没有输出 RESULT：${result.stdout}${result.stderr}`);
+	return JSON.parse(line.slice('RESULT '.length));
+}
+
+function initHubForRecovery() {
+	const archived = [];
+	hubContracts.initHub({
+		registry: { start: async () => undefined, open: async () => undefined, find: () => undefined },
+		wire() {},
+		readCard: async () => ({ id: 'agent-wt', kind: 'domain', tools: ['read', 'edit'] }),
+		listCards: async () => [],
+		forkCard: async () => ({ id: 'agent-wt', kind: 'domain', tools: ['read', 'edit'] }),
+		countAgents: async () => 1,
+		workspaceInfo: () => ({ id: 'workspace', kind: 'git', readonly: false, root: repo }),
+		isGitWorkspace: async () => true,
+		isWriteTool: () => true,
+		isApprovalPending: () => false,
+		archiveSession: async (sessionId) => {
+			archived.push(sessionId);
+			return { sessionId, archived: true };
+		},
+		emit() {},
+	});
+	return archived;
+}
+
+await ok('P7 中途断点：旧 t-legacy-removed 迁后（真实合并+已删树）启动不误判 failed，补归档落 done', async () => {
+	const archived = initHubForRecovery();
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'legacy-removed.txt', 'old\n', 'legacy removed feature');
+	const merged = await worktrees.mergeWorktree(worktree.id);
+	assert.equal(merged.status, 'merged');
+	await worktrees.removeWorktree(worktree.id);
+	assert.equal(worktrees.getWorktree(worktree.id)?.state, 'removed');
+	const legacyEvents = [
+		{ by: 'system', at: 1797420616219, kind: 'created', id: 't-legacy-removed', goal: 'check', agent: 'agent-wt', parent: { sessionId: 'web-main', taskId: null, agent: 'main' }, parentSessionId: 'web-main', isolation: { mode: 'shared', write: false }, depth: 1, worktreeId: worktree.id, delivery: 'git', stage: 'merge' },
+		{ by: 'system', at: 1797420616319, kind: 'started', sessionId: 's-legacy-removed' },
+		{ by: 'worker', at: 1797420616419, kind: 'reported', outcome: 'done', did: 'old report', how: 'test', pitfalls: [], tools: [], evidence: [] },
+		{ by: 'system', at: 1797420616519, kind: 'closing', stage: 'merge' },
+		{ kind: 'patched', by: 'system', at: 1797420700000, fields: { closing: { step: 'archive', retries: 0, data: { mergeCommit: merged.commit, remove: 'removed' } } } },
+	];
+	mkdirSync(tasksDir, { recursive: true });
+	writeFileSync(join(tasksDir, 't-legacy-removed.jsonl'), legacyEvents.map((event) => JSON.stringify(event)).join('\n') + '\n', 'utf8');
+	const migration = spawnSync(
+		process.execPath,
+		[join(sourceRoot, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', runtimeDir, '--yes'],
+		{ encoding: 'utf8', env: { ...process.env } },
+	);
+	assert.equal(migration.status, 0, `${migration.stdout ?? ''}${migration.stderr ?? ''}`);
+	await hubStore.reloadTasks();
+	const before = await hubStore.getTask('t-legacy-removed');
+	assert.equal(before.status, 'running');
+	assert.equal(before.closing, true, '迁移后旧收尾是 running+closing');
+	assert.equal(before.waitingFor, null);
+
+	const beforeHead = git(repo, ['rev-parse', 'HEAD']);
+	const recovered = await hubStore.recoverInterruptedTasks();
+	const auto = await hubStore.autoResumeInterrupted();
+	const reconciled = await hubStore.reconcileTasks(undefined, { except: auto.resumed });
+	assert.ok(reconciled.closing.includes('t-legacy-removed'), '收尾对账接手');
+	for (const id of reconciled.closing) await hubClosing.runClosing(id);
+	const after = await hubStore.getTask('t-legacy-removed');
+	assert.equal(after.status, 'done', `不能因已删树 freeze 误判 failed（实际 ${after.status}/${after.error}）`);
+	assert.equal(after.error, null);
+	assert.equal(after.waitingFor, null);
+	assert.deepEqual(archived, ['s-legacy-removed'], '只补最后一步归档');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), beforeHead, '不重复合并主工作区');
+	assert.equal(recovered.reported.includes('t-legacy-removed'), false, 'closing 不归启动补报');
+});
+
+await ok('P7 中途断点：新任务 remove 成功后、archive/closed 前中断，重启跳过已完成步骤且重复启动零副作用', async () => {
+	initHubForRecovery();
+	const child = writeChildScript();
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'crash-before-archive.txt', 'new\n', 'crash before archive');
+	const task = await hubStore.createTask({
+		goal: '新任务 remove 后中断',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+		delivery: 'git',
+		stage: 'merge',
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+
+	const crash = runRecoveryChild(child, { mode: 'crash', taskId: task.id, afterArchive: false });
+	assert.equal(crash.status, 77, `应停在 archive 前：${crash.stdout}${crash.stderr}`);
+	// 中断现场：任务日志还停在 closing（没有 closed），树已从真实注册表移除且分支已合并。
+	const registryAfterCrash = JSON.parse(readFileSync(worktreesFile, 'utf8')).worktrees.find((item) => item.id === worktree.id);
+	assert.equal(registryAfterCrash?.state, 'removed');
+	assert.equal(existsSync(worktree.path), false);
+	assert.equal(git(repo, ['merge-base', '--is-ancestor', worktree.branch, 'HEAD']), '');
+	const headBeforeRestart = git(repo, ['rev-parse', 'HEAD']);
+	const removedAtBefore = registryAfterCrash.removedAt;
+	assert.equal(existsSync(archiveLogFile), false, '中断点在 archive 之前：归档还没调用');
+
+	const first = runRecoveryChild(child, { mode: 'startup', taskId: task.id });
+	assert.equal(first.status, 0, `${first.stdout}${first.stderr}`);
+	const firstResult = parseChildResult(first, 'first startup');
+	assert.ok(firstResult.closing.includes(task.id), '收尾对账接手');
+	assert.equal(firstResult.status, 'done');
+	assert.equal(firstResult.closingFlag, false);
+	assert.equal(firstResult.error, null);
+	assert.equal(firstResult.waitingFor, null);
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBeforeRestart, '重启不重复合并');
+	assert.doesNotMatch(first.stdout, /\[worktrees\] (合并|已经合过|删除|冻结|回收缺失目录|创建)/, '重启不重复合并/删树/冻结');
+	const registryAfterRecovery = JSON.parse(readFileSync(worktreesFile, 'utf8')).worktrees.find((item) => item.id === worktree.id);
+	assert.equal(registryAfterRecovery?.removedAt, removedAtBefore, '不重复移除（removedAt 不变）');
+	assert.deepEqual(readFileSync(archiveLogFile, 'utf8').trim().split('\n'), [`s-${task.id}`], '归档补跑恰好一次');
+
+	// 重复启动：已经 done，不再跑收尾、不重复归档、不写事件。
+	const second = runRecoveryChild(child, { mode: 'startup', taskId: task.id });
+	assert.equal(second.status, 0, `${second.stdout}${second.stderr}`);
+	const secondResult = parseChildResult(second, 'second startup');
+	assert.deepEqual(secondResult.closing, []);
+	assert.equal(secondResult.status, 'done');
+	assert.equal(secondResult.events, firstResult.events, '重复启动不追加事件');
+	assert.deepEqual(readFileSync(archiveLogFile, 'utf8').trim().split('\n'), [`s-${task.id}`], '重复启动不再归档');
+});
+
+await ok('P7 中途断点：archive 已调用、closed 前中断，重启会重入归档但幂等完成，不重复合并/删树', async () => {
+	initHubForRecovery();
+	rmSync(archiveLogFile, { force: true });
+	const child = writeChildScript();
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'crash-after-archive.txt', 'new\n', 'crash after archive');
+	const task = await hubStore.createTask({
+		goal: '新任务 archive 后中断',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+		delivery: 'git',
+		stage: 'merge',
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	const crash = runRecoveryChild(child, { mode: 'crash', taskId: task.id, afterArchive: true });
+	assert.equal(crash.status, 77, `应停在 archive 回调后、closed 前：${crash.stdout}${crash.stderr}`);
+	assert.deepEqual(readFileSync(archiveLogFile, 'utf8').trim().split('\n'), [`s-${task.id}`], '中断前归档已经调用一次');
+	assert.equal(existsSync(worktree.path), false);
+	const headBeforeRestart = git(repo, ['rev-parse', 'HEAD']);
+
+	const first = runRecoveryChild(child, { mode: 'startup', taskId: task.id });
+	assert.equal(first.status, 0, `${first.stdout}${first.stderr}`);
+	const firstResult = parseChildResult(first, 'archive reentry startup');
+	assert.equal(firstResult.status, 'done');
+	assert.equal(firstResult.error, null);
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBeforeRestart, '不重复合并');
+	assert.doesNotMatch(first.stdout, /\[worktrees\] (合并|已经合过|删除|冻结|回收缺失目录|创建)/, '不重复合并/删树/冻结');
+	// 没有持久归档凭据：重入会再调一次（不承诺恰好一次）；生产 setSessionArchived(true) 幂等。
+	assert.deepEqual(
+		readFileSync(archiveLogFile, 'utf8').trim().split('\n'),
+		[`s-${task.id}`, `s-${task.id}`],
+		'archive 重入会再次调用（无持久凭据，不假装恰好一次）',
+	);
+	const eventsAfterFirst = firstResult.events;
+	const second = runRecoveryChild(child, { mode: 'startup', taskId: task.id });
+	assert.equal(second.status, 0, `${second.stdout}${second.stderr}`);
+	const secondResult = parseChildResult(second, 'archive reentry second startup');
+	assert.equal(secondResult.status, 'done');
+	assert.equal(secondResult.events, eventsAfterFirst);
+	assert.equal(readFileSync(archiveLogFile, 'utf8').trim().split('\n').length, 2, '落 done 后重复启动不再归档');
+});
+
+await ok('P7 收尾恢复：已删树但分支未确认合并 → waiting(main,decide) 提示人工核对，不猜成功也不落 failed', async () => {
+	const archived = initHubForRecovery();
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'unmerged-removed.txt', 'unmerged\n', 'unmerged feature');
+	// 模拟外部误删 / 不明现场：树已移除，但分支没合并进主工作区 HEAD。
+	await worktrees.removeWorktree(worktree.id);
+	const task = await hubStore.createTask({
+		goal: '已删树但未确认合并',
+		agent: 'agent-wt',
+		parent: { sessionId: 'web-parent', taskId: null },
+		workspaceId: 'workspace',
+		worktreeId: worktree.id,
+		delivery: 'git',
+		stage: 'merge',
+	});
+	await hubStore.transition(task.id, 'running', { sessionId: `s-${task.id}` });
+	await hubStore.transition(task.id, 'reported', {
+		result: { outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] },
+	});
+	await hubStore.transition(task.id, 'closing', {});
+	const waiting = await hubClosing.runClosing(task.id);
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.closing, true, '仍保留 closing 标记');
+	assert.equal(waiting.waitingFor?.by, 'main');
+	assert.equal(waiting.waitingFor?.action, 'decide');
+	assert.match(waiting.waitingFor?.reason ?? '', /人工核对/);
+	assert.match(waiting.error ?? '', new RegExp(worktree.id));
+	assert.match(waiting.error ?? '', /还没确认合并/);
+	assert.deepEqual(archived, [], '没确认合并不能归档当完成');
+	const eventsBefore = (await hubStore.getTaskEvents(task.id)).length;
+	// 重复启动：有 waitingFor 的 closing 不被对账推着跑，不改等待、不写事件。
+	const recovered = await hubStore.recoverInterruptedTasks();
+	const auto = await hubStore.autoResumeInterrupted();
+	const reconciled = await hubStore.reconcileTasks(undefined, { except: auto.resumed });
+	assert.equal(recovered.reported.includes(task.id), false, '人工核对等待不归启动补报');
+	assert.equal(auto.resumed.includes(task.id), false, 'closing 不归自动续跑');
+	assert.equal(reconciled.closing.includes(task.id), false);
+	const after = await hubStore.getTask(task.id);
+	assert.equal(after.status, 'waiting');
+	assert.equal(after.waitingFor?.by, 'main');
+	assert.equal(after.waitingFor?.action, 'decide');
+	assert.equal((await hubStore.getTaskEvents(task.id)).length, eventsBefore, '重复启动不改人工核对等待');
 });
 
 // 后台还有 fire-and-forget 的任务启动（委派出去的子任务），进程活着就可能落盘；

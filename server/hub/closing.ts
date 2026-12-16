@@ -25,7 +25,7 @@ import { askBatch } from './decisions.ts';
 import { getPlan } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import { activeTasksInWorktree, awaitsAcceptance, getTask, inClosing, patchTask, transition } from './task-store.ts';
-import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree } from '../worktrees.ts';
+import { freezeWorktree, getWorktree, mergeWorktree, removeWorktree, worktreeRecoveryFact } from '../worktrees.ts';
 import { REPO_ROOT } from '../paths.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
@@ -389,7 +389,13 @@ export const removeStep: ClosingStep = {
 	},
 };
 
-/** 归档会话（P4-3）：只是 UI 元数据，失败不影响任务终态。 */
+/**
+ * 归档会话（P4-3）：只是 UI 元数据，失败不影响任务终态。
+ *
+ * 注意：任务日志里没有「归档已调用」的持久凭据（游标/成功标记都不落盘），
+ * 所以「归档完成后、closed 写入前」再次中断时，重启会再调一次归档——不能承诺恰好一次。
+ * 生产实现 `setSessionArchived(sessionId, true)` 是幂等的（写同一份归档记录），重入安全。
+ */
 export const archiveStep: ClosingStep = {
 	name: 'archive',
 	async run({ task }) {
@@ -469,6 +475,14 @@ export const DEFAULT_CLOSING_STEPS: ClosingStep[] = [
 ];
 
 /**
+ * 树已合并且已移除时，默认流水线里这些步骤属于已完成的前缀：重启后不能再跑——
+ * freeze 会因 removed 抛错把已合任务误判 failed，merge/remove 会重复副作用，
+ * verify/evidence 也没了现场。只有「注册表/磁盘确认树已不在」且 git 确认分支已合进
+ * 主工作区 HEAD（`worktreeRecoveryFact.merged`）才跳过；否则转人工核对，不猜成功。
+ */
+const SKIPPED_WHEN_REMOVED_AND_MERGED = new Set(['freeze', 'verify', 'evidence', 'merge', 'remove']);
+
+/**
  * 步骤表是**应用配置**，不是每次调用传进来的参数：决策答完、子任务交卷后要「重跑同一步」，
  * 那些恢复路径拿不到当初调用者的参数。所以默认表用注入的方式给（检查脚本会临时换掉它）。
  */
@@ -513,6 +527,8 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	// 只在生产默认步骤表上生效；检查/测试显式注入的步骤表就是它自己的流程，
 	// 不能因为任务字段被悄悄裁掉。
 	const usingDefaultSteps = !options.steps && steps === DEFAULT_CLOSING_STEPS;
+	// 恢复守卫看的是「默认步骤表本身」（显式传入 DEFAULT_CLOSING_STEPS 也算），在 develop 过滤之前记下。
+	const defaultPipeline = steps === DEFAULT_CLOSING_STEPS;
 	// P1：收尾游标不再落盘（`closing` 只是布尔标记），游标是**本次调用内的局部量**：
 	// 重启 / 等答案后的恢复都从头重跑——步骤按约定必须幂等（下面重试注释同一条理由）。
 	// 两种「带着 merge 的欠账回来」的情形都不能把 merge 过滤掉：
@@ -540,6 +556,36 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		emitTask(task, 'closing');
 	}
 	if (!inClosing(task)) throw hubError('E_STATE', `任务在 ${task.status}，不能在收尾`);
+
+	// 收尾重启恢复（it-0431）：默认流水线里 worktree 已移除时，不能从头再跑 freeze/merge/remove。
+	// 只认外部可核的持久事实：树确实已不在（registry removed 或目录不存在）+ 分支已合进主工作区 HEAD。
+	// 两者齐备才跳过已完成的前缀；否则把不清楚的情况交给 main 人工核对（不猜成功、不落 failed、不丢等待）。
+	if (defaultPipeline && task.worktreeId) {
+		const fact = await worktreeRecoveryFact(task.worktreeId);
+		const gone = !fact.known || fact.state === 'removed' || !fact.pathExists;
+		if (gone) {
+			if (fact.known && fact.merged) {
+				steps = steps.filter((step) => !SKIPPED_WHEN_REMOVED_AND_MERGED.has(step.name));
+			} else {
+				const message =
+					`收尾恢复需要人工核对：worktree ${task.worktreeId} 已移除或不可用` +
+					`（${fact.known ? `state=${fact.state ?? '未知'}，目录${fact.pathExists ? '存在' : '不存在'}` : '注册表无记录'}），` +
+					`${fact.detail}；确认合并与归档结果后再处理`;
+				const waiting = await transition(
+					task.id,
+					'waiting',
+					{
+						waitingFor: { by: 'main', action: 'decide', reason: clip(message, 200) },
+						error: clip(message, 500),
+					},
+					Date.now(),
+					{ reason: clip(message, 300) },
+				);
+				emitTask(waiting, 'waiting');
+				return waiting;
+			}
+		}
+	}
 
 	/** 本次调用的游标（不落盘；见上）。 */
 	const cursor: { step: string; retries: number } = { step: steps[0].name, retries: 0 };

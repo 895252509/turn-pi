@@ -758,6 +758,80 @@ export async function removeWorktree(
 	});
 }
 
+/**
+ * 收尾恢复用的事实（只读）：这棵 worktree 还在不在、分支是否已合并进主工作区 HEAD。
+ *
+ * 为什么把 git 事实收在这里：收尾重启时不能凭任务日志猜「树删了所以合过了」，
+ * 也要能回答「已删树但分支没合」这种不明情况。`state === 'removed'` / 目录不存在都算
+ * 树已不在；`merged` 只在分支真实存在且 `merge-base --is-ancestor` 成立时为 true。
+ */
+export interface WorktreeRecoveryFact {
+	id: string;
+	known: boolean;
+	state: WorktreeState | null;
+	path: string | null;
+	pathExists: boolean;
+	branch: string | null;
+	branchExists: boolean;
+	merged: boolean;
+	workspaceRoot: string | null;
+	/** 给人看的依据（人工核对提示 / 日志）。 */
+	detail: string;
+}
+
+export async function worktreeRecoveryFact(id: string): Promise<WorktreeRecoveryFact> {
+	await initWorktrees();
+	return withLock(async () => {
+		const worktree = getWorktree(id);
+		if (!worktree) {
+			return {
+				id,
+				known: false,
+				state: null,
+				path: null,
+				pathExists: false,
+				branch: null,
+				branchExists: false,
+				merged: false,
+				workspaceRoot: null,
+				detail: '注册表里找不到这棵 worktree',
+			};
+		}
+		const exists = await pathExists(worktree.path);
+		const workspace = getWorkspace(worktree.workspaceId);
+		let branchExists = false;
+		let merged = false;
+		let detail = '';
+		if (!workspace) {
+			detail = `worktree 所属工作区不存在（${worktree.workspaceId}）`;
+		} else {
+			branchExists = await refExists(workspace, worktree.branch);
+			if (!branchExists) {
+				detail = `分支 ${worktree.branch} 不存在，无法确认是否已合并`;
+			} else {
+				merged = await git(workspace.root, ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'])
+					.then(() => true)
+					.catch(() => false);
+				detail = merged
+					? `分支 ${worktree.branch} 已合并进主工作区 HEAD`
+					: `分支 ${worktree.branch} 还没确认合并进主工作区 HEAD`;
+			}
+		}
+		return {
+			id: worktree.id,
+			known: true,
+			state: worktree.state,
+			path: worktree.path,
+			pathExists: exists,
+			branch: worktree.branch,
+			branchExists,
+			merged,
+			workspaceRoot: workspace?.root ?? null,
+			detail,
+		};
+	});
+}
+
 export interface WorktreeStatus {
 	worktree: Worktree;
 	clean: boolean;
