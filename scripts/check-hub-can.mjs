@@ -97,65 +97,28 @@ await ok('worker：自己派生的任务 / 当前执行的任务可操作，别�
 	assert.equal(can(worker, 'internal', { task: current }), false);
 });
 
-await ok('worker：计划归属（ownerTaskId / createdBy / parentSessionId 等价字段）', () => {
+await ok('worker：计划归属（P3 只认 ownerTaskId）', () => {
 	assert.equal(can(worker, 'plan', { plan: ownPlan }), true);
-	assert.equal(can(worker, 'plan', { plan: legacyPlan }), true);
+	assert.equal(can(worker, 'plan', { plan: legacyPlan }), false, '没有 ownerTaskId 的旧计划 worker 不再靠父会话兜底');
 	assert.equal(can(worker, 'plan', { plan: foreignPlan }), false);
 	assert.equal(can(worker, 'spawn', { plan: ownPlan }), true);
 	assert.equal(can(worker, 'spawn', { plan: foreignPlan }), false);
-	// ownerTaskId 指别的任务时不能靠 parentSessionId 兜底绕过
-	assert.equal(
-		can(worker, 'plan', { plan: { ownerTaskId: 't-foreign', parentSessionId: 's-worker' } }),
-		false,
-	);
-	// 查得到 ownerTask 时按它的 sessionId 判归属
+	// ownerTaskId 指别的任务时不能靠旧字段兜底绕过
+	assert.equal(can(worker, 'plan', { plan: { ownerTaskId: 't-foreign', createdBy: { sessionId: 's-worker' } } }), false);
+	// 查得到 ownerTask 时按它的 sessionId 判归属（ownerTaskId 属于自己的会话任务）
 	assert.equal(
 		can(worker, 'plan', {
-			plan: { ownerTaskId: 't-owned-by-session', parentSessionId: 's-other' },
+			plan: { ownerTaskId: 't-owned-by-session' },
 			ownerTask: { id: 't-owned-by-session', sessionId: 's-worker' },
 		}),
 		true,
 	);
-	// 新建计划（id 为空）：班次必须给出 createdBy.taskId 且挂在自己正在执行的 (planId, stepId) 下。
-	const draft = {
-		id: null,
-		parentSessionId: 's-worker',
-		parentPlanId: 'p-parent',
-		parentStepId: 'develop',
-		createdBy: { sessionId: 's-worker', taskId: 't-current', agent: 'agent-x' },
-	};
-	const boundTask = { id: 't-current', sessionId: 's-worker', parent: { sessionId: 'web-main' }, planId: 'p-parent', stepId: 'develop' };
-	assert.equal(can(worker, 'plan', { plan: draft, ownerTask: boundTask }), true);
-	assert.equal(
-		can(worker, 'plan', { plan: { ...draft, parentStepId: 'merge' }, ownerTask: boundTask }),
-		false,
-		'不在自己正在执行的步骤下不能建子计划',
-	);
-	assert.equal(
-		can(worker, 'plan', { plan: draft, ownerTask: { ...boundTask, planId: null, stepId: null } }),
-		false,
-		'任务没有计划归属不能建子计划',
-	);
-	assert.equal(can(worker, 'plan', { plan: draft, ownerTask: null }), false, '查不到归属任务不能建子计划');
-	assert.equal(
-		can(worker, 'plan', {
-			plan: { ...draft, createdBy: { sessionId: 's-worker', taskId: null, agent: null } },
-			ownerTask: null,
-		}),
-		false,
-		'班次没有任务归属不能凭同会话建顶层计划',
-	);
-	// 已有计划（有 id）：createdBy.taskId 的建计划会话 / 归属会话仍能读改关。
-	const existingPlan = {
-		id: 'p-child',
-		parentSessionId: 's-worker',
-		parentPlanId: 'p-parent',
-		parentStepId: 'develop',
-		createdBy: { sessionId: 's-worker', taskId: 't-current', agent: 'agent-x' },
-	};
-	assert.equal(can({ kind: 'worker', sessionId: 's-worker', taskId: null }, 'plan', { plan: existingPlan }), true);
-	assert.equal(can(worker, 'plan', { plan: existingPlan }), true);
-	assert.equal(can({ kind: 'worker', sessionId: 's-other' }, 'plan', { plan: existingPlan }), false);
+	// 新建计划：worker 必须把 ownerTaskId 设成自己的 task.id
+	const draft = { id: null, ownerTaskId: 't-current' };
+	assert.equal(can(worker, 'plan', { plan: draft }), true);
+	assert.equal(can(worker, 'plan', { plan: { id: null, ownerTaskId: null } }), false, 'worker 不能建 ownerTaskId=null 的主脑计划');
+	assert.equal(can(worker, 'plan', { plan: { id: null, ownerTaskId: 't-foreign' } }), false, 'worker 不能替别的任务建计划');
+	assert.equal(can({ kind: 'worker', sessionId: 's-worker', taskId: null }, 'plan', { plan: draft }), false, '没有 taskId 的 worker 不能建计划');
 });
 
 await ok('worker：决策路由与 ACL（P2b 行为不回退）', () => {

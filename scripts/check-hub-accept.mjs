@@ -41,13 +41,9 @@ const hubMemory = await import(join(root, 'server/hub/memory.ts'));
 const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
 const hubDecisions = await import(join(root, 'server/hub/decisions.ts'));
 
-/**
- * K19：`updatePlan` / `closePlan` 的 `rev` 必传——夹具跟工具调用方一样，写之前先「read」拿最新 rev。
- * 想显式测旧 / 错版本时在 input 里自带 `rev`（显式值优先）。
- */
-const revOf = async (id) => (await hubPlans.getPlan(id)).rev;
-const updatePlan = async (id, input) => hubPlans.updatePlan(id, { rev: await revOf(id), ...input });
-const closePlan = async (id, input) => hubPlans.closePlan(id, { rev: await revOf(id), ...input });
+/** P3 显式清单：没有 rev 锁，单写者串行；夹具直接用 store 入口。 */
+const updatePlan = (id, input) => hubPlans.updatePlan(id, input);
+const closePlan = (id, input) => hubPlans.closePlan(id, input);
 
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
@@ -443,12 +439,11 @@ await ok('证据机检：对得上 → done；对不上 → done + warning（不
 
 await ok('步骤 verify 命令：过了就收尾，失败挂决策卡', async () => {
 	const plan = await hubPlans.createPlan({
-		parentSessionId: 'web-accept-parent',
 		goal: '带验证的交付',
 		delivery: 'shared',
 		steps: [
-			{ title: '开发', kind: 'develop', verify: 'exit 0' },
-			{ title: '验收', kind: 'accept' },
+			{ id: 'develop', title: '开发', owner: 'worker', verify: 'exit 0' },
+			{ id: 'accept', title: '验收', owner: 'main' },
 		],
 	});
 	const task = await runningTask('跑验证', 's-accept-11');
