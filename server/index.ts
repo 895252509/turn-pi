@@ -20,7 +20,7 @@ import {
 	setCustomProviderEnabled,
 	testProviderConnection,
 } from './providers.ts';
-import { invalidateQuotaCache, providerQuota } from './quota.ts';
+import { invalidateQuotaCache, providerQuota, refreshProviderQuotaAndModels } from './quota.ts';
 import {
 	appendAudit,
 	CredentialError,
@@ -1368,11 +1368,15 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 		if (req.method === 'GET' && path === '/api/providers/quota') {
 			const providerId = url.searchParams.get('id')?.trim() ?? '';
 			if (!providerId) return json(res, 400, { error: 'id required' });
+			const force = url.searchParams.get('refresh') === '1';
 			try {
+				// 自动加载只探测额度；手动刷新（refresh=1）才联动刷新该供应商的远端模型。
 				return json(
 					res,
 					200,
-					await providerQuota(providerId, { force: url.searchParams.get('refresh') === '1' }),
+					force
+						? await refreshProviderQuotaAndModels(providerId)
+						: await providerQuota(providerId, { force: false }),
 				);
 			} catch (error) {
 				return json(res, 502, { error: error instanceof Error ? error.message : String(error) });

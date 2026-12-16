@@ -1936,7 +1936,13 @@ export const useStore = create<ChatStore>((set, get) => ({
 
 	// ---------- 侧栏数据 ----------
 	loadModels: async () => {
-		const models = await api<ModelInfo[]>('/api/models').catch(() => []);
+		let models: ModelInfo[];
+		try {
+			models = await api<ModelInfo[]>('/api/models');
+		} catch {
+			// 刷新失败保留已有模型列表，不把选择器清空。
+			return;
+		}
 		set({ models });
 		// 还没建会话：用所选模型的支持集合补上可用档位与默认值，别让选择器停在「思考」
 		if (!get().sessionId) {

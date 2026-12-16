@@ -29,7 +29,17 @@ process.env.PI_OFFLINE = '1';
 
 const { reportGate } = await import('./lib/gate.mjs');
 const providers = await import(`${root}/server/providers.ts`);
-const { saveCustomProvider, getCustomProviderRecord, listProviders, toRuntimeConfig, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_TOKENS } = providers;
+const {
+	saveCustomProvider,
+	getCustomProviderRecord,
+	listProviders,
+	refreshProviderModels,
+	toRuntimeConfig,
+	FALLBACK_CONTEXT_WINDOW,
+	FALLBACK_MAX_TOKENS,
+} = providers;
+const { getRuntime, listModels } = await import(`${root}/server/model-runtime.ts`);
+const { providerQuota, refreshProviderQuotaAndModels } = await import(`${root}/server/quota.ts`);
 
 const failures = [];
 const oks = [];
@@ -113,6 +123,361 @@ const cards = await listProviders();
 const declaredCard = cards.find((card) => card.id === 'probe-declared');
 check(declaredCard?.models?.[0]?.contextWindow === 1_000_000, '/api/providers 卡片模型带 contextWindow');
 check(declaredCard?.models?.[0]?.maxTokens === 200_000, '/api/providers 卡片模型带 maxTokens');
+
+// ---- 5. 内置供应商：真实运行时刷新远端目录，不转自定义 ----
+process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || 'sk-probe-builtin';
+const builtinBefore = (await listProviders()).find((card) => card.id === 'openai');
+check(builtinBefore?.kind === 'builtin', 'openai 内置供应商卡片身份是 builtin');
+const builtinSelectBefore = (await listModels()).filter((model) => model.provider === 'openai').map((model) => model.id);
+const runtimeForRefresh = await getRuntime();
+const otherBuiltinBefore = (runtimeForRefresh.getModels('anthropic') ?? []).map((model) => model.id);
+const builtinCalls = [];
+const builtinCatalog = {
+	models: [
+		{
+			id: 'probe-openai-remote',
+			name: 'Probe OpenAI Remote',
+			api: 'openai-completions',
+			provider: 'openai',
+			contextWindow: 128000,
+			maxTokens: 4096,
+			reasoning: false,
+			input: ['text'],
+		},
+	],
+};
+const builtinFetch = async (url) => {
+	const target = String(url);
+	builtinCalls.push(target);
+	if (target.startsWith('https://pi.dev/api/models/providers/openai')) {
+		return new Response(JSON.stringify(builtinCatalog), {
+			status: 200,
+			headers: {
+				'content-type': 'application/json',
+				'last-modified': new Date(Date.now() + 86_400_000).toUTCString(),
+			},
+		});
+	}
+	throw new Error(`unexpected builtin fetch: ${target}`);
+};
+const realFetch = globalThis.fetch;
+globalThis.fetch = builtinFetch;
+let builtinRefresh;
+let builtinRepeat;
+let builtinFailed;
+try {
+	builtinRefresh = await refreshProviderModels('openai');
+	check(
+		builtinRefresh.ok && builtinRefresh.kind === 'builtin' && builtinRefresh.added.includes('probe-openai-remote'),
+		`内置刷新通过运行时发现并启用新增模型（${JSON.stringify(builtinRefresh.added)}）`,
+	);
+	check(
+		builtinCalls.some((url) => url.includes('/api/models/providers/openai')),
+		'内置刷新真的请求远端目录（allowNetwork+force），不是仅重读本地缓存',
+	);
+} finally {
+	globalThis.fetch = realFetch;
+}
+const rawAfterBuiltin = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(!rawAfterBuiltin.providers.some((item) => item.id === 'openai'), '内置刷新不会把 openai 转成自定义供应商配置');
+const builtinAfter = (await listProviders()).find((card) => card.id === 'openai');
+check(builtinAfter?.kind === 'builtin', '内置刷新后卡片身份仍是 builtin');
+check(
+	builtinAfter?.modelTotal === builtinBefore.modelTotal + 1,
+	`内置卡片总数立即 +1（${builtinBefore?.modelTotal} → ${builtinAfter?.modelTotal}）`,
+);
+check(
+	builtinAfter?.modelCount === builtinBefore.modelCount + 1,
+	`内置卡片可用数立即 +1（${builtinBefore?.modelCount} → ${builtinAfter?.modelCount}）`,
+);
+const builtinModelsAfter = await listModels();
+check(
+	builtinModelsAfter.some((model) => model.provider === 'openai' && model.id === 'probe-openai-remote'),
+	'内置新增模型直接进入聊天模型选择器数据（/api/models）',
+);
+check(builtinSelectBefore.length + 1 === builtinModelsAfter.filter((model) => model.provider === 'openai').length, '内置选择器模型数量同步增加');
+check(
+	JSON.stringify((runtimeForRefresh.getModels('anthropic') ?? []).map((model) => model.id)) === JSON.stringify(otherBuiltinBefore),
+	'刷新内置供应商不改动其他内置供应商的模型目录',
+);
+
+globalThis.fetch = builtinFetch;
+try {
+	builtinCalls.length = 0;
+	builtinRepeat = await refreshProviderModels('openai');
+	check(
+		builtinRepeat.ok && builtinRepeat.added.length === 0 && builtinRepeat.total === builtinRefresh.total,
+		`内置重复刷新去重、不重复新增（added=${JSON.stringify(builtinRepeat.added)}）`,
+	);
+	check(builtinCalls.some((url) => url.includes('/api/models/providers/openai')), '内置 force 刷新会再次请求远端而不是读缓存');
+} finally {
+	globalThis.fetch = realFetch;
+}
+globalThis.fetch = async () => new Response('upstream down', { status: 500 });
+try {
+	builtinFailed = await refreshProviderModels('openai');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(!builtinFailed.ok && Boolean(builtinFailed.error), '内置刷新失败返回 ok=false 与错误信息');
+check(
+	(await listModels()).some((model) => model.provider === 'openai' && model.id === 'probe-openai-remote'),
+	'内置刷新失败保留旧模型目录',
+);
+
+// ---- 6. 自定义供应商：保存配置增量拉取、去重持久化、保留手动值 ----
+process.env.PROVIDER_REFRESH_KEY = 'refresh-secret';
+await saveCustomProvider({
+	...base,
+	id: 'probe-refresh',
+	name: '探针·刷新',
+	baseUrl: 'https://refresh.invalid/v1',
+	apiKeyEnv: 'PROVIDER_REFRESH_KEY',
+	models: [
+		{ id: 'old-a', name: 'Old A', contextWindow: 200000, maxTokens: 32000, reasoning: false, supportsImages: true },
+		{ id: 'old-b', contextWindow: 64000 },
+	],
+});
+const otherBefore = JSON.stringify(
+	JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8')).providers.find((item) => item.id === 'probe-declared'),
+);
+let customPayload = [
+	{
+		id: 'old-a',
+		name: 'Remote A',
+		reasoning: true,
+		supports_vision: false,
+		context_window: 999999,
+		max_output_tokens: 99999,
+	},
+	{
+		id: 'new-a',
+		name: 'New A',
+		reasoning: true,
+		supports_vision: true,
+		context_window: 100000,
+		max_output_tokens: 12000,
+	},
+	{ id: 'new-b', name: 'New B' },
+	{ id: 'new-a', name: 'Duplicate New A' },
+];
+let customFetchHeaders = null;
+let customFetchCalls = 0;
+const customFetch = async (url, init = {}) => {
+	customFetchCalls += 1;
+	const target = String(url);
+	if (target === 'https://refresh.invalid/v1/models') {
+		customFetchHeaders = init.headers ?? {};
+		return new Response(JSON.stringify({ data: customPayload }), {
+			status: 200,
+			headers: { 'content-type': 'application/json' },
+		});
+	}
+	throw new Error(`unexpected custom fetch: ${target}`);
+};
+globalThis.fetch = customFetch;
+let customRefresh;
+try {
+	customRefresh = await refreshProviderModels('probe-refresh');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(
+	customRefresh.ok && customRefresh.kind === 'custom' && JSON.stringify(customRefresh.added) === JSON.stringify(['new-a', 'new-b']),
+	`自定义刷新只增量启用远端新增 ID（added=${JSON.stringify(customRefresh.added)}）`,
+);
+check(customRefresh.total === 4, `自定义模型总数变为 4（实际 ${customRefresh.total}）`);
+check(
+	String(customFetchHeaders?.authorization ?? customFetchHeaders?.Authorization ?? '').includes('Bearer refresh-secret'),
+	'自定义刷新使用保存配置里的 Base URL 和环境变量凭据',
+);
+const afterCustom1Raw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+const refreshRecord1 = afterCustom1Raw.providers.find((item) => item.id === 'probe-refresh');
+check(refreshRecord1?.models?.length === 4, '自定义新模型已持久化到 providers.json');
+check(
+	refreshRecord1.models.filter((model) => model.id === 'old-a').length === 1 &&
+		refreshRecord1.models.filter((model) => model.id === 'new-a').length === 1,
+	'自定义持久化按 ID 去重，没有重复条目',
+);
+const oldA = refreshRecord1.models.find((model) => model.id === 'old-a');
+check(
+	oldA?.name === 'Old A' &&
+		oldA?.contextWindow === 200000 &&
+		oldA?.maxTokens === 32000 &&
+		oldA?.reasoning === false &&
+		oldA?.supportsImages === true,
+	'自定义刷新保留旧模型的手动能力、上下文窗口与最大输出',
+);
+check(refreshRecord1.models.some((model) => model.id === 'old-b' && model.contextWindow === 64000), '远端未返回的旧模型也保留');
+const newA = refreshRecord1.models.find((model) => model.id === 'new-a');
+check(
+	newA?.contextWindow === 100000 && newA?.maxTokens === 12000 && newA?.reasoning === true && newA?.supportsImages === true,
+	'新增模型采用远端声明的限制与能力',
+);
+check(refreshRecord1.useBuiltinModels === false, '自定义新增模型后仍保持自定义模式');
+check(
+	JSON.stringify(afterCustom1Raw.providers.find((item) => item.id === 'probe-declared')) === otherBefore,
+	'刷新某个自定义供应商不改动其他供应商配置',
+);
+const customCards = await listProviders();
+const customCard = customCards.find((card) => card.id === 'probe-refresh');
+check(customCard?.modelCount === 4 && customCard?.models?.length === 4, '自定义卡片计数立即显示新增后的模型数');
+const runtime = await getRuntime();
+check(
+	(runtime.getModels('probe-refresh') ?? []).some((model) => model.id === 'new-a') &&
+		(runtime.getModels('probe-refresh') ?? []).some((model) => model.id === 'old-a'),
+	'新增模型已注册到运行时，旧模型未丢失',
+);
+
+// 重复刷新（相同远端列表）不重复写盘、不重复模型
+const customTextAfterFirst = readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8');
+globalThis.fetch = customFetch;
+let customRepeat;
+try {
+	customFetchCalls = 0;
+	customRepeat = await refreshProviderModels('probe-refresh');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(customRepeat.ok && customRepeat.added.length === 0 && customRepeat.total === 4, '自定义重复刷新不重复新增');
+check(customFetchCalls >= 1, '自定义重复刷新仍按保存配置请求远端');
+check(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8') === customTextAfterFirst, '自定义重复刷新无新增时不重写配置');
+const newB = refreshRecord1.models.find((model) => model.id === 'new-b');
+check(newB?.id === 'new-b' && newB?.name === 'New B', '只声明名称的新模型字段保持干净');
+
+// 再新增一个模型：增量追加且旧模型不变
+customPayload = [...customPayload, { id: 'new-c', name: 'New C', context_window: 32000 }];
+globalThis.fetch = customFetch;
+let customAddMore;
+try {
+	customAddMore = await refreshProviderModels('probe-refresh');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(
+	customAddMore.ok && JSON.stringify(customAddMore.added) === JSON.stringify(['new-c']) && customAddMore.total === 5,
+	'自定义再次刷新只追加新出现的模型',
+);
+const afterCustom3Raw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+const refreshRecord3 = afterCustom3Raw.providers.find((item) => item.id === 'probe-refresh');
+check(
+	refreshRecord3.models.find((model) => model.id === 'old-a')?.contextWindow === 200000 &&
+		refreshRecord3.models.find((model) => model.id === 'new-a')?.contextWindow === 100000,
+	'多次刷新后旧模型手动值与新增模型字段保持不变',
+);
+
+// 自定义刷新失败：保留旧列表和旧配置
+const customTextBeforeFailure = readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8');
+globalThis.fetch = async () => new Response('boom', { status: 500 });
+let customFailed;
+try {
+	customFailed = await refreshProviderModels('probe-refresh');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(!customFailed.ok && Boolean(customFailed.error), '自定义刷新失败返回 ok=false 与错误');
+check(customFailed.total === 5, `自定义刷新失败报告保留的旧总数 5（实际 ${customFailed.total}）`);
+check(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8') === customTextBeforeFailure, '自定义刷新失败不改写 providers.json');
+const cardAfterFailure = (await listProviders()).find((card) => card.id === 'probe-refresh');
+check(cardAfterFailure?.modelCount === 5 && cardAfterFailure?.models?.some((model) => model.id === 'old-a'), '自定义刷新失败不清空旧模型列表');
+// 失败之后仍可重试成功
+customPayload = [...customPayload, { id: 'new-d', name: 'New D' }];
+globalThis.fetch = customFetch;
+let customRecovered;
+try {
+	customRecovered = await refreshProviderModels('probe-refresh');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(customRecovered.ok && customRecovered.added.includes('new-d') && customRecovered.total === 6, '失败后重试刷新能正常追加新增模型');
+
+// ---- 7. 手动/自动与两项失败隔离 ----
+const beforeAutoText = readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8');
+const quotaOnlyPayload = [...customPayload, { id: 'quota-only-new', name: 'Quota Only New' }];
+globalThis.fetch = async (url, init = {}) => {
+	const target = String(url);
+	if (target === 'https://refresh.invalid/v1/models') {
+		return new Response(JSON.stringify({ data: quotaOnlyPayload }), {
+			status: 200,
+			headers: { 'content-type': 'application/json' },
+		});
+	}
+	throw new Error(`unexpected quota fetch: ${target}`);
+};
+let autoQuota;
+try {
+	// 自动加载对应 providerQuota（不传 force/refreshModels）：即使远端有新增也不写配置。
+	autoQuota = await providerQuota('probe-refresh');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(!('modelsRefresh' in autoQuota), '自动额度加载结果不带 modelsRefresh（不触发模型刷新）');
+check(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8') === beforeAutoText, '自动额度加载不持久化远端新增模型');
+
+const manualPayload = [...quotaOnlyPayload, { id: 'manual-new', name: 'Manual New' }];
+globalThis.fetch = async (url) => {
+	const target = String(url);
+	if (target === 'https://refresh.invalid/v1/models') {
+		return new Response(JSON.stringify({ data: manualPayload }), {
+			status: 200,
+			headers: {
+				'content-type': 'application/json',
+				'x-ratelimit-limit-requests': '100',
+				'x-ratelimit-remaining-requests': '88',
+			},
+		});
+	}
+	throw new Error(`unexpected manual fetch: ${target}`);
+};
+let manualResult;
+try {
+	manualResult = await refreshProviderQuotaAndModels('probe-refresh');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(
+	manualResult.modelsRefresh?.ok === true && manualResult.modelsRefresh.added.includes('manual-new'),
+	'手动刷新额度同时刷新并启用供应商远端新增模型',
+);
+check(
+	manualResult.status === 'ok' && manualResult.windows.some((window) => window.label === '请求' && window.remaining === 88),
+	'手动刷新额度仍正常返回额度窗口',
+);
+const afterManualRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	afterManualRaw.providers.find((item) => item.id === 'probe-refresh')?.models?.some((model) => model.id === 'manual-new'),
+	'手动刷新额度后的新增模型已落盘启用',
+);
+
+// 两项失败隔离（注入依赖验证互不拖累）
+const quotaOk = {
+	providerId: 'probe-iso',
+	status: 'ok',
+	reachable: true,
+	checkedAt: Date.now(),
+	balances: [{ label: 'Credits', currency: 'USD', remaining: 1 }],
+	windows: [],
+	sources: ['https://probe.invalid/models'],
+	warnings: [],
+};
+const modelsOk = { ok: true, providerId: 'probe-iso', kind: 'custom', added: ['iso-new'], total: 2 };
+const modelsFail = { ok: false, providerId: 'probe-iso', kind: 'custom', added: [], total: 1, error: 'model down' };
+const modelDown = await refreshProviderQuotaAndModels('probe-iso', {
+	quota: async () => quotaOk,
+	models: async () => modelsFail,
+});
+check(modelDown.status === 'ok' && modelDown.modelsRefresh?.ok === false, '模型刷新失败不影响额度刷新结果');
+const quotaDown = await refreshProviderQuotaAndModels('probe-iso', {
+	quota: async () => {
+		throw new Error('quota down');
+	},
+	models: async () => modelsOk,
+});
+check(
+	quotaDown.status === 'error' && Boolean(quotaDown.error?.includes('quota down')) && quotaDown.modelsRefresh?.ok === true,
+	'额度刷新失败不影响模型刷新结果',
+);
+check(JSON.stringify(quotaDown.modelsRefresh?.added) === JSON.stringify(['iso-new']), '额度失败时模型刷新结果仍完整返回');
 
 // ---- 汇报 ----
 const passed = failures.length === 0;

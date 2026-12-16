@@ -696,6 +696,16 @@ export interface ProviderQuotaWindow {
 	limited?: boolean;
 }
 
+export interface ProviderModelsRefreshResult {
+	ok: boolean;
+	providerId: string;
+	kind?: 'builtin' | 'custom';
+	added: string[];
+	total: number;
+	endpoint?: string;
+	error?: string;
+}
+
 export interface ProviderQuota {
 	providerId: string;
 	status: 'ok' | 'unsupported' | 'error' | 'unconfigured';
@@ -708,6 +718,8 @@ export interface ProviderQuota {
 	sources: string[];
 	warnings: string[];
 	error?: string;
+	/** 仅手动刷新额度时返回：同一供应商的远端模型刷新结果。 */
+	modelsRefresh?: ProviderModelsRefreshResult;
 }
 
 export interface ProviderModelOption {

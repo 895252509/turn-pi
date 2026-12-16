@@ -9,7 +9,7 @@
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { getRuntime } from './model-runtime.ts';
+import { getRuntime, refreshRuntimeProviderModels } from './model-runtime.ts';
 import { RUNTIME_DIR } from './paths.ts';
 import { resolveSecret } from './credentials.ts';
 
@@ -713,6 +713,214 @@ export async function fetchProviderModels(input: unknown) {
 		ok: true as const,
 		...result,
 	};
+}
+
+/* ------------------------------------------------------------------ *
+ * 手动刷新供应商远端模型
+ * ------------------------------------------------------------------ */
+
+export interface ProviderModelsRefreshResult {
+	ok: boolean;
+	providerId: string;
+	kind?: 'builtin' | 'custom';
+	/** 本次新增并已启用的模型 ID。 */
+	added: string[];
+	/** 刷新后的模型总数（失败时为保留的旧总数）。 */
+	total: number;
+	endpoint?: string;
+	error?: string;
+}
+
+const refreshingModels = new Map<string, Promise<ProviderModelsRefreshResult>>();
+
+function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** 把远端模型条目转成持久化形状；远端未声明的能力/限制不凭空补值。 */
+function storedModelFromRemote(model: ProviderModelOption): ProviderModelRecord {
+	const stored: ProviderModelRecord = { id: model.id };
+	if (model.name && model.name !== model.id) stored.name = model.name;
+	if (model.contextWindow) stored.contextWindow = model.contextWindow;
+	if (model.maxTokens) stored.maxTokens = model.maxTokens;
+	if (model.reasoning !== undefined) stored.reasoning = model.reasoning;
+	if (model.supportsImages !== undefined) stored.supportsImages = model.supportsImages;
+	return stored;
+}
+
+async function refreshCustomProviderModels(record: CustomProviderRecord): Promise<ProviderModelsRefreshResult> {
+	const providerId = record.id;
+	try {
+		const discovered = await discoverModels({
+			api: record.api,
+			baseUrl: record.baseUrl,
+			apiKeyEnv: record.apiKeyEnv,
+		});
+		const records = await readConfig();
+		const index = records.findIndex((item) => item.id === providerId);
+		if (index < 0) {
+			return {
+				ok: false,
+				providerId,
+				kind: 'custom',
+				added: [],
+				total: record.models.length,
+				error: `自定义供应商「${providerId}」不存在`,
+			};
+		}
+		const target = records[index];
+		if (target.enabled === false) {
+			return {
+				ok: false,
+				providerId,
+				kind: 'custom',
+				added: [],
+				total: target.models.length,
+				error: '供应商已停用，跳过模型刷新',
+			};
+		}
+		// 增量合并：已有模型原样保留（手动能力、上下文窗口、最大输出都不覆盖），只追加远端新 ID。
+		const existing = new Set(target.models.map((model) => model.id));
+		const additions = discovered.models.filter((model) => !existing.has(model.id)).map(storedModelFromRemote);
+		if (!additions.length) {
+			return {
+				ok: true,
+				providerId,
+				kind: 'custom',
+				added: [],
+				total: target.models.length,
+				endpoint: discovered.endpoint,
+			};
+		}
+		const added = additions.map((model) => model.id);
+		target.models = [...target.models, ...additions];
+		target.useBuiltinModels = false;
+		target.updatedAt = Date.now();
+		await writeConfig(records);
+		if (target.enabled !== false) {
+			try {
+				await registerRecord(target);
+			} catch (error) {
+				return {
+					ok: false,
+					providerId,
+					kind: 'custom',
+					added,
+					total: target.models.length,
+					endpoint: discovered.endpoint,
+					error: `新模型已保存但注册到运行时失败：${describeError(error)}`,
+				};
+			}
+		}
+		return {
+			ok: true,
+			providerId,
+			kind: 'custom',
+			added,
+			total: target.models.length,
+			endpoint: discovered.endpoint,
+		};
+	} catch (error) {
+		const latest = await getCustomProviderRecord(providerId).catch(() => undefined);
+		return {
+			ok: false,
+			providerId,
+			kind: 'custom',
+			added: [],
+			total: latest?.models.length ?? record.models.length,
+			error: describeError(error),
+		};
+	}
+}
+
+async function refreshBuiltinProviderModels(providerId: string): Promise<ProviderModelsRefreshResult> {
+	const runtime = await getRuntime();
+	const before = new Set((runtime.getModels(providerId) ?? []).map((model: any) => String(model.id)));
+	try {
+		const result = await refreshRuntimeProviderModels(providerId);
+		const failure = result?.errors?.get(providerId);
+		const models = runtime.getModels(providerId) ?? [];
+		const added = models.map((model: any) => String(model.id)).filter((id: string) => !before.has(id));
+		if (failure) {
+			return {
+				ok: false,
+				providerId,
+				kind: 'builtin',
+				added,
+				total: models.length,
+				error: describeError(failure),
+			};
+		}
+		return {
+			ok: true,
+			providerId,
+			kind: 'builtin',
+			added,
+			total: models.length,
+		};
+	} catch (error) {
+		const models = runtime.getModels(providerId) ?? [];
+		return {
+			ok: false,
+			providerId,
+			kind: 'builtin',
+			added: [],
+			total: models.length,
+			error: describeError(error),
+		};
+	}
+}
+
+async function performRefreshProviderModels(providerId: string): Promise<ProviderModelsRefreshResult> {
+	await initCustomProviders();
+	const record = await getCustomProviderRecord(providerId);
+	if (record) {
+		if (record.enabled === false) {
+			return {
+				ok: false,
+				providerId,
+				kind: 'custom',
+				added: [],
+				total: record.models.length,
+				error: '供应商已停用，跳过模型刷新',
+			};
+		}
+		return refreshCustomProviderModels(record);
+	}
+	const runtime = await getRuntime();
+	if (!runtime.getProvider(providerId)) {
+		return { ok: false, providerId, added: [], total: 0, error: `供应商「${providerId}」不存在` };
+	}
+	return refreshBuiltinProviderModels(providerId);
+}
+
+/**
+ * 刷新单个供应商的远端模型（手动触发；自动额度加载不会走这里）。
+ *
+ * - 内置：走 SDK 的真实运行时目录刷新，不建自定义配置；新模型随可用目录自动启用。
+ * - 自定义：用保存的配置拉远端 /models，增量去重写回 providers.json；旧模型和手动覆盖保留。
+ * - 同供应商并发刷新共享同一个 Promise；失败不写配置、不清空旧列表。
+ */
+export function refreshProviderModels(providerId: unknown): Promise<ProviderModelsRefreshResult> {
+	const id = String(providerId ?? '').trim();
+	if (!id) {
+		return Promise.resolve({ ok: false, providerId: '', added: [], total: 0, error: '供应商 ID 不能为空' });
+	}
+	const running = refreshingModels.get(id);
+	if (running) return running;
+	let task: Promise<ProviderModelsRefreshResult>;
+	const failure = performRefreshProviderModels(id).catch((error) => ({
+		ok: false,
+		providerId: id,
+		added: [],
+		total: 0,
+		error: describeError(error),
+	}));
+	task = failure.finally(() => {
+		if (refreshingModels.get(id) === task) refreshingModels.delete(id);
+	});
+	refreshingModels.set(id, task);
+	return task;
 }
 
 export async function testProviderConnection(input: unknown) {

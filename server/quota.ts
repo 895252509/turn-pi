@@ -10,7 +10,12 @@
 
 import { getRuntime } from './model-runtime.ts';
 import { resolveSecret } from './credentials.ts';
-import { getCustomProviderRecord, type CustomProviderRecord } from './providers.ts';
+import {
+	getCustomProviderRecord,
+	refreshProviderModels,
+	type CustomProviderRecord,
+	type ProviderModelsRefreshResult,
+} from './providers.ts';
 
 export interface QuotaBalanceDetail {
 	label: string;
@@ -707,6 +712,51 @@ async function probe(providerId: string): Promise<QuotaResult> {
 		warnings,
 		...(ok ? {} : { error: error ?? (reachable ? '接口没有返回余额或速率额度' : '无法连接额度接口') }),
 	};
+}
+
+export interface QuotaRefreshResult extends QuotaResult {
+	/** 仅手动刷新（refresh=1）时返回；自动额度加载不带这个字段、也不会触发模型刷新。 */
+	modelsRefresh?: ProviderModelsRefreshResult;
+}
+
+export interface QuotaRefreshDependencies {
+	quota?: (providerId: string, options: { force?: boolean }) => Promise<QuotaResult>;
+	models?: (providerId: string) => Promise<ProviderModelsRefreshResult>;
+}
+
+function failedQuota(providerId: string, error: unknown): QuotaResult {
+	return {
+		providerId,
+		status: 'error',
+		reachable: false,
+		checkedAt: Date.now(),
+		balances: [],
+		windows: [],
+		sources: [],
+		warnings: [],
+		error: message(error),
+	};
+}
+
+/**
+ * 手动点「刷新额度」：额度探测与该供应商的远端模型刷新并发执行、互不拖累。
+ * 一边失败不会阻止另一边完成，也不会清空已有额度/模型列表。
+ */
+export async function refreshProviderQuotaAndModels(
+	providerId: string,
+	deps: QuotaRefreshDependencies = {},
+): Promise<QuotaRefreshResult> {
+	const key = String(providerId ?? '');
+	if (!key) throw new Error('providerId required');
+	const quotaTask = Promise.resolve().then(() => (deps.quota ?? providerQuota)(key, { force: true }));
+	const modelsTask = Promise.resolve().then(() => (deps.models ?? refreshProviderModels)(key));
+	const [quotaOutcome, modelsOutcome] = await Promise.allSettled([quotaTask, modelsTask]);
+	const quota = quotaOutcome.status === 'fulfilled' ? quotaOutcome.value : failedQuota(key, quotaOutcome.reason);
+	const models: ProviderModelsRefreshResult =
+		modelsOutcome.status === 'fulfilled'
+			? modelsOutcome.value
+			: { ok: false, providerId: key, added: [], total: 0, error: message(modelsOutcome.reason) };
+	return { ...quota, modelsRefresh: models };
 }
 
 export async function providerQuota(providerId: string, options: { force?: boolean } = {}): Promise<QuotaResult> {

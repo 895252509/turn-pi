@@ -343,32 +343,53 @@ export function ProviderSettings() {
 		}
 	}, []);
 
-	const loadQuota = useCallback(async (providerId: string, force = false) => {
-		setQuotaBusy((current) => ({ ...current, [providerId]: true }));
+	/** 手动刷新后静默更新卡片计数；失败保留旧列表，不清空。 */
+	const reloadProviderCards = useCallback(async () => {
 		try {
-			const quota = await api<ProviderQuota>(
-				`/api/providers/quota?id=${encodeURIComponent(providerId)}${force ? '&refresh=1' : ''}`,
-			);
-			setQuotas((current) => ({ ...current, [providerId]: quota }));
-		} catch (error) {
-			setQuotas((current) => ({
-				...current,
-				[providerId]: {
-					providerId,
-					status: 'error',
-					reachable: false,
-					checkedAt: Date.now(),
-					balances: [],
-					windows: [],
-					sources: [],
-					warnings: [],
-					error: errorText(error),
-				},
-			}));
-		} finally {
-			setQuotaBusy((current) => ({ ...current, [providerId]: false }));
+			setProviders(await api<ProviderCard[]>('/api/providers'));
+		} catch {
+			/* 保留现有卡片，下一次刷新再试 */
 		}
 	}, []);
+
+	const reloadProviderData = useCallback(async () => {
+		await Promise.allSettled([reloadProviderCards(), loadModels()]);
+	}, [loadModels, reloadProviderCards]);
+
+	const loadQuota = useCallback(
+		async (providerId: string, force = false) => {
+			setQuotaBusy((current) => ({ ...current, [providerId]: true }));
+			try {
+				const quota = await api<ProviderQuota>(
+					`/api/providers/quota?id=${encodeURIComponent(providerId)}${force ? '&refresh=1' : ''}`,
+				);
+				setQuotas((current) => ({ ...current, [providerId]: quota }));
+				if (force && quota.modelsRefresh && !quota.modelsRefresh.ok) {
+					showToast(`模型刷新失败：${quota.modelsRefresh.error ?? '未知错误'}`);
+				}
+			} catch (error) {
+				setQuotas((current) => ({
+					...current,
+					[providerId]: {
+						providerId,
+						status: 'error',
+						reachable: false,
+						checkedAt: Date.now(),
+						balances: [],
+						windows: [],
+						sources: [],
+						warnings: [],
+						error: errorText(error),
+					},
+				}));
+			} finally {
+				// 手动刷新额外联动更新卡片计数与聊天模型选择器；不是自动加载。
+				if (force) await reloadProviderData();
+				setQuotaBusy((current) => ({ ...current, [providerId]: false }));
+			}
+		},
+		[reloadProviderData, showToast],
+	);
 
 	useEffect(() => {
 		void loadProviders();
