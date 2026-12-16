@@ -7,15 +7,20 @@
  *     --runtime /workspace/turn-pi/runtime \
  *     --old-tree /tmp/pi-old-tree
  *
- * 新口径投影只看 `steps[].doneAt/cancelledAt/status`、计划 `closed` 与任务侧 `taskIds`：
+ * 新口径投影核对 `steps[].doneAt/cancelledAt/status`、计划 `closed`、任务侧 `taskIds`，以及
+ * 每一步的 `owner/verify/dependsOn` 配置：
  *  - 新侧先跑 `scripts/migrate-hub-minimal-tasks.mjs --yes` 与
  *    `scripts/migrate-hub-minimal-plans.mjs --yes`（都用沙箱 runtime，真实语料一个字节不写）；
  *  - 旧树算出来的 acceptance/removed/close 翻译成「按 §G.2 迁移后**应该**得到的显式清单」，
  *    与新侧实际投影比较；旧模型独有的派生状态（running/awaiting_accept/blocked 等）只作为
  *    「按新口径解释」计数，不算差异；
- *  - **任何未解释差异、解析失败、计划缺失/多出都 exit 1**（不再像旧脚本那样 144 条差异还 exit 0）。
+ *  - `owner/verify/dependsOn` 直接从未迁移的旧 `plan.json` + 旧 `judgments.jsonl` 独立推导
+ *    （不复用迁移脚本的输出），逐项与迁后实际值比较；缺失/多出步骤或配置变动未解释都失败；
+ *  - **任何未解释差异、解析失败、计划缺失/多出都 exit 1**（不再像旧脚本那样 144 条差异还 exit 0）；
+ *  - 输出差异时不打印 verify 命令正文，只报长度与摘要，避免把命令里的参数/密钥带进日志。
  */
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -275,6 +280,10 @@ const projection = plans.map((plan) => {
 			acceptance: step.acceptance?.state ?? null,
 			removed: Boolean(step.removed),
 			taskIds: [...(step.taskIds ?? [])].map(String).sort(),
+			// 步骤配置：新侧由显式清单给出；旧侧没有这些字段也不影响既有对照。
+			owner: typeof step.owner === 'string' ? step.owner : null,
+			verify: typeof step.verify === 'string' ? step.verify : null,
+			dependsOn: Array.isArray(step.dependsOn) ? [...step.dependsOn] : [],
 		})),
 	};
 });
@@ -391,13 +400,81 @@ function expectedStepTimes(planId, stepId) {
 
 const unexplained = [];
 const explained = new Map();
+const unexplainedKeys = new Set();
 const noteExplained = (planId, where, oldValue, newValue, why) => {
 	const key = why;
 	explained.set(key, (explained.get(key) ?? 0) + 1);
 };
 const pushUnexplained = (planId, where, expected, actual) => {
+	const key = JSON.stringify([planId, where, expected, actual]);
+	if (unexplainedKeys.has(key)) return;
+	unexplainedKeys.add(key);
 	unexplained.push({ planId, where, expected, actual });
 };
+
+/**
+ * 独立从旧树未迁移的原始数据推导每一步在 §G.2 迁移后的应有配置。
+ * 只读旧 plan.json + 旧 judgments.jsonl，不读取也不调用迁移脚本的产物/函数。
+ */
+const STEP_ID_RE = /^[a-z][a-z0-9-]{0,39}$/;
+const STEP_OWNERS = new Set(['main', 'worker', 'system']);
+// 与 §G.2 的字段收敛口径一致：字符串 trim 后按字段上限截断；dependsOn 去空、上限 10 项、每项 30 字。
+function migratedClip(value, max) {
+	return String(value ?? '').trim().slice(0, max);
+}
+function expectedStepConfigs(planId) {
+	const { raw, judgments } = rawOf(planId);
+	const expected = new Map();
+	if (!raw || typeof raw !== 'object') return expected;
+	const usedIds = new Set();
+	const rawSteps = Array.isArray(raw.steps) ? raw.steps : [];
+	rawSteps.forEach((step, index) => {
+		if (!step || typeof step !== 'object' || Array.isArray(step)) return;
+		let stepId = typeof step.id === 'string' && STEP_ID_RE.test(step.id) ? step.id : '';
+		if (!stepId) stepId = `step-${index + 1}`;
+		if (usedIds.has(stepId)) {
+			const base = stepId;
+			for (let n = 2; n < 100; n += 1) {
+				if (!usedIds.has(`${base}-${n}`)) {
+					stepId = `${base}-${n}`;
+					break;
+				}
+			}
+		}
+		usedIds.add(stepId);
+		const kind = typeof step.kind === 'string' ? step.kind : '';
+		const owner =
+			STEP_OWNERS.has(step.owner) ? step.owner : kind === 'develop' || kind === 'merge' ? 'worker' : 'main';
+		const dependsOn = Array.isArray(step.dependsOn)
+			? step.dependsOn
+					.map((item) => migratedClip(item, 30))
+					.filter(Boolean)
+					.slice(0, 10)
+			: [];
+		expected.set(stepId, {
+			owner,
+			verify: migratedClip(step.verify, 500),
+			dependsOn,
+			origin: `旧 steps[${index}]`,
+		});
+	});
+	const ordered = judgments
+		.filter((item) => item && item.value && typeof item.value === 'object')
+		.sort((a, b) => (Number(a.value.at) || 0) - (Number(b.value.at) || 0) || a.index - b.index);
+	for (const { value: judgment } of ordered) {
+		if (!judgment || (judgment.kind !== 'acceptance' && judgment.kind !== 'structure')) continue;
+		if (typeof judgment.step !== 'string' || !judgment.step) continue;
+		if (expected.has(judgment.step)) continue;
+		// 只出现在旧判断日志里的步骤：迁移补最小步骤（owner=worker, verify 空, 无依赖）。
+		expected.set(judgment.step, {
+			owner: 'worker',
+			verify: '',
+			dependsOn: [],
+			origin: `旧 judgments ${judgment.kind}${judgment.op ? ` ${judgment.op}` : ''} 补步`,
+		});
+	}
+	return expected;
+}
 
 for (const oldPlan of oldProjection) {
 	const newPlan = newById.get(oldPlan.id);
@@ -538,12 +615,54 @@ for (const oldPlan of oldProjection) {
 			pushUnexplained(oldPlan.id, `step ${newStep.id}`, '缺失', '存在');
 		}
 	}
+
+	// 步骤配置独立核对：以旧树原始未迁数据推导 owner / verify / dependsOn，与迁后实际逐项比。
+	const expectedConfigs = expectedStepConfigs(oldPlan.id);
+	for (const [stepId, expected] of expectedConfigs) {
+		const newStep = newSteps.get(stepId);
+		if (!newStep) {
+			pushUnexplained(oldPlan.id, `step ${stepId}.存在`, '存在', '缺失');
+			continue;
+		}
+		if (newStep.owner !== expected.owner) {
+			pushUnexplained(oldPlan.id, `step ${stepId}.owner`, expected.owner, newStep.owner);
+		}
+		if (newStep.verify !== expected.verify) {
+			pushUnexplained(oldPlan.id, `step ${stepId}.verify`, expected.verify, newStep.verify);
+		}
+		if (JSON.stringify(newStep.dependsOn) !== JSON.stringify(expected.dependsOn)) {
+			pushUnexplained(oldPlan.id, `step ${stepId}.dependsOn`, expected.dependsOn, newStep.dependsOn);
+		}
+	}
+	for (const newStep of newPlan.steps) {
+		if (!expectedConfigs.has(newStep.id)) {
+			pushUnexplained(oldPlan.id, `step ${newStep.id}.存在`, '缺失', '存在');
+		}
+	}
 }
 for (const newPlan of newProjection) {
 	if (!oldById.has(newPlan.id)) pushUnexplained(newPlan.id, 'plan', '缺失', '存在');
 }
 
 // ⑤ 输出：旧树对照保留；未解释差异 / 解析失败必须 exit 非零。
+const redactVerify = (value) => {
+	const text = typeof value === 'string' ? value : null;
+	if (text === null) return `<verify 非字符串：${value === null ? 'null' : typeof value}>`;
+	const digest = createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
+	return `<verify 长度=${text.length} sha256=${digest}>`;
+};
+const redactForLog = (value, key = '') => {
+	if (key === 'verify') return redactVerify(value);
+	if (Array.isArray(value)) return value.map((item) => redactForLog(item));
+	if (value && typeof value === 'object') {
+		const out = {};
+		for (const [k, v] of Object.entries(value)) out[k] = redactForLog(v, k);
+		return out;
+	}
+	return value;
+};
+const displayMismatchValue = (where, value) => JSON.stringify(redactForLog(value, where.split('.').at(-1)));
+
 console.log(taskMigrateOut.trim().split('\n').slice(-1).join('\n'));
 console.log(planMigrateOut.trim().split('\n').slice(-2).join('\n'));
 console.log(
@@ -561,7 +680,7 @@ if (unexplained.length) {
 	const width = Math.max(...unexplained.map((row) => row.where.length));
 	for (const row of unexplained.slice(0, 120)) {
 		console.log(
-			`${row.planId}  ${row.where.padEnd(width)}  期望 ${JSON.stringify(row.expected)}  →  实际 ${JSON.stringify(row.actual)}`,
+			`${row.planId}  ${row.where.padEnd(width)}  期望 ${displayMismatchValue(row.where, row.expected)}  →  实际 ${displayMismatchValue(row.where, row.actual)}`,
 		);
 	}
 	if (unexplained.length > 120) console.log(`  …还有 ${unexplained.length - 120} 条未解释差异`);

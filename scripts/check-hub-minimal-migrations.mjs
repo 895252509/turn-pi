@@ -11,9 +11,10 @@
  *     的 journal 迁入目标卡 experience 后清理、备份可回滚、幂等、混合失败不写半份；
  *  C. `migrate-hub-minimal-decisions.mjs`：旧形状归一（删 expiresAt/defer/顶层 optionIds/retract，
  *     deferred→cleared、旧 cleared cause 归一、三条旧 pending 自动 clear 写原因）、dry-run/备份/幂等/失败停；
- *  D. `hub-plan-fold-replay.mjs`：调用 minimal 迁移、投影对齐 steps/doneAt/cancelledAt/closed/taskIds，
- *     旧树对照按新口径解释且 0 未解释差异；未解释差异 / 解析失败必须 exit 非零；
- *     另在临时副本上回放真实 runtime 语料（有则跑，不碰真实 runtime）。
+ *  D. `hub-plan-fold-replay.mjs`：调用 minimal 迁移、投影对齐 steps/doneAt/cancelledAt/closed/taskIds
+ *     与步骤配置 owner/verify/dependsOn（由旧树原始未迁数据独立推导）；旧树对照按新口径解释且
+ *     0 未解释差异；未解释差异 / 配置篡改 / 漏步骤 / 解析失败必须 exit 非零且点名计划/步骤/字段；
+ *     不泄漏 verify 命令正文；旧版假绿与新版真红对照；另在临时副本上回放真实 runtime 语料。
  *  E. `hub-task-fold-replay.mjs`：新侧调用 minimal-tasks 迁移，旧 12 状态 → 新 7 状态 + waitingFor，
  *     夹具覆盖 paused/waiting/blocked/exhausted/interrupted/closing/done，全量回放 0 mustFix 且只读语料。
  */
@@ -623,8 +624,102 @@ function seedReplayRuntime(runtime, { close = true } = {}) {
 	);
 }
 
+function seedReplayPlanOnly(runtime, plan, judgments) {
+	const planDir = join(runtime, 'hub/plans', plan.id);
+	mkdirSync(planDir, { recursive: true });
+	writeFileSync(join(planDir, 'plan.json'), `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+	writeFileSync(join(planDir, 'judgments.jsonl'), `${judgments.map((row) => JSON.stringify(row)).join('\n')}\n`, 'utf8');
+}
+
+function replayTamperProjection(id = 'p-replay-0001') {
+	return [
+		{
+			id,
+			status: 'done',
+			closed: true,
+			close: { outcome: 'done', reason: '做完了', at: 4000, by: 'main', cleanup: null },
+			steps: [
+				{ id: 'dispatch', status: 'pending', acceptance: { state: 'pending' }, removed: false, taskIds: [] },
+				{ id: 'develop', status: 'done', acceptance: { state: 'accepted' }, removed: false, taskIds: [] },
+				{ id: 'accept', status: 'skipped', acceptance: { state: 'waived' }, removed: false, taskIds: [] },
+				{ id: 'cleanup', status: 'pending', acceptance: { state: 'pending' }, removed: false, taskIds: [] },
+			],
+		},
+	];
+}
+
+function buildTamperStubTree() {
+	const stubTree = join(sandbox, 'replay-stub-tamper');
+	mkdirSync(join(stubTree, 'server/hub'), { recursive: true });
+	writeFileSync(
+		join(stubTree, 'server/hub/plan-store.ts'),
+		`import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+export async function listPlanViews() {
+	const config = JSON.parse(readFileSync(process.env.PI_REPLAY_STUB_PROJECTION, 'utf8'));
+	const action = config.tamper;
+	if (action) {
+		const work = dirname(process.env.PI_RUNTIME_DIR);
+		const planPath = join(work, 'new/hub/plans', action.planId, 'plan.json');
+		const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+		const step = plan.steps.find((item) => item.id === action.step);
+		if (action.kind === 'verify') step.verify = action.value;
+		else if (action.kind === 'owner') step.owner = action.value;
+		else if (action.kind === 'dependsOn') step.dependsOn = action.value;
+		else if (action.kind === 'remove-step') plan.steps = plan.steps.filter((item) => item.id !== action.step);
+		writeFileSync(planPath, JSON.stringify(plan, null, 2) + '\\n');
+	}
+	return config.projection;
+}
+`,
+		'utf8',
+	);
+	return stubTree;
+}
+
+function buildOldReplayScript() {
+	const tree = join(sandbox, 'old-replay-tree');
+	mkdirSync(join(tree, 'scripts'), { recursive: true });
+	const show = spawnSync(
+		'git',
+		['show', 'd1218d2508983ccf98a74914aff84f85b4b005e0:scripts/hub-plan-fold-replay.mjs'],
+		{ cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+	);
+	assert.equal(show.status, 0, `读取旧版回放脚本失败：${show.stderr ?? ''}`);
+	const script = join(tree, 'scripts/hub-plan-fold-replay.mjs');
+	writeFileSync(script, show.stdout, 'utf8');
+	symlinkSync(join(root, 'server'), join(tree, 'server'), 'dir');
+	symlinkSync(join(root, 'node_modules'), join(tree, 'node_modules'), 'dir');
+	for (const name of ['migrate-hub-minimal-tasks.mjs', 'migrate-hub-minimal-plans.mjs']) {
+		symlinkSync(join(root, 'scripts', name), join(tree, 'scripts', name));
+	}
+	return script;
+}
+
+function buildProtectedWork(label) {
+	const work = join(sandbox, `replay-protected-work-${label}`);
+	mkdirSync(join(work, 'run-user-existing'), { recursive: true });
+	writeFileSync(join(work, 'sentinel.txt'), 'KEEP-ME\n', 'utf8');
+	writeFileSync(join(work, 'run-user-existing/keep.txt'), 'KEEP-USER-RUN\n', 'utf8');
+	return work;
+}
+
+function assertProtectedWork(work, label) {
+	assert.equal(readFileSync(join(work, 'sentinel.txt'), 'utf8'), 'KEEP-ME\n', `${label}：哨兵文件不能变`);
+	assert.equal(
+		readFileSync(join(work, 'run-user-existing/keep.txt'), 'utf8'),
+		'KEEP-USER-RUN\n',
+		`${label}：用户已有的 run-* 目录不能被删改`,
+	);
+	assert.deepEqual(
+		readdirSync(work).sort(),
+		['run-user-existing', 'sentinel.txt'],
+		`${label}：只清理本次回放自己的 run-* 子目录`,
+	);
+}
+
 await ok('D1 replay：旧树对照按新口径解释，0 未解释差异 exit 0（回放旧语料夹具）', () => {
-	const oldTree = buildOldTree();
+	const oldTree = buildOldTree('dd2835c');
 	const runtime = join(sandbox, 'replay-ok');
 	seedReplayRuntime(runtime);
 	const before = hashTree(runtime);
@@ -719,6 +814,175 @@ await ok('D4 replay：临时副本回放真实 runtime 语料（存在则 0 未�
 	assert.deepEqual(hashTree(copy), before, '回放只读语料副本');
 });
 
+
+await ok('D5 replay 步骤配置：正常无 verify + 合法历史转换（dd2835c 旧树）exit 0，源只读、保护 --work、可重跑', () => {
+	const oldTree = buildOldTree('dd2835c', 'old-tree-dd2835c');
+	const clean = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+
+	// 正常无 verify：旧语料所有步 verify=''（也覆盖根本没有 verify 字段的旧夹具）。
+	const normalRuntime = join(sandbox, 'replay-normal-no-verify');
+	seedReplayRuntime(normalRuntime);
+	const normalBefore = hashTree(normalRuntime);
+	const normalWork = buildProtectedWork('normal-no-verify');
+	for (const round of [1, 2]) {
+		const result = runCli(
+			replayScript,
+			['--runtime', normalRuntime, '--old-tree', oldTree, '--work', normalWork],
+			clean,
+		);
+		assert.equal(result.status, 0, `正常无 verify 第 ${round} 次：${result.stderr || result.stdout}`);
+		assert.match(result.stdout, /未解释差异 0 条/);
+		assert.match(result.stdout, /回放通过/);
+		assertProtectedWork(normalWork, `正常无 verify 第 ${round} 次`);
+		assert.deepEqual(hashTree(normalRuntime), normalBefore, '重跑回放只读源语料');
+	}
+
+	// 合法历史转换：owner 缺省/非法按 kind 归一、verify 去空白/null、dependsOn 去空白项、
+	// 非法 step id 回落 step-N、旧 judgments 里的 structure add 补最小步骤。
+	const legalRuntime = join(sandbox, 'replay-legal-history');
+	const legalPlan = oldPlanFixture('p-replay-0001');
+	legalPlan.steps = [
+		{ id: 'dispatch', kind: 'dispatch', title: '派活', dependsOn: [], criteria: [], note: '' },
+		{ id: 'develop', kind: 'develop', title: '开发', owner: 'worker', dependsOn: [' dispatch ', ''], criteria: [], verify: '  npm test  ', note: '' },
+		{ id: 'accept', kind: 'accept', title: '验收', owner: 'not-an-owner', dependsOn: ['develop'], criteria: [], verify: null, note: '' },
+		{ id: 'cleanup', kind: 'cleanup', title: '清理', owner: 'main', dependsOn: ['accept'], criteria: [], verify: '', note: '' },
+		{ id: 'bad id', kind: 'verify', title: '补验', owner: 'system', dependsOn: ['develop'], criteria: [], verify: '  echo ok  ', note: '' },
+	];
+	const legalJudgments = [
+		{ kind: 'acceptance', step: 'develop', value: 'accepted', reason: '通过', at: 2000, by: 'main', rev: 2 },
+		{ kind: 'structure', op: 'add', step: 'verify', reason: '补一步验证', at: 2500, by: 'main', rev: 3 },
+		{ kind: 'acceptance', step: 'accept', value: 'waived', reason: '跳过验收', at: 3000, by: 'main', rev: 4 },
+		{ kind: 'close', outcome: 'done', reason: '做完了', evidence: [], at: 4000, by: 'main', rev: 5 },
+	];
+	seedReplayPlanOnly(legalRuntime, legalPlan, legalJudgments);
+	const legalBefore = hashTree(legalRuntime);
+	const legalWork = buildProtectedWork('legal-history');
+	const legalResult = runCli(
+		replayScript,
+		['--runtime', legalRuntime, '--old-tree', oldTree, '--work', legalWork],
+		clean,
+	);
+	assert.equal(legalResult.status, 0, `合法历史转换必须通过：${legalResult.stderr || legalResult.stdout}`);
+	assert.match(legalResult.stdout, /未解释差异 0 条/);
+	assertProtectedWork(legalWork, '合法历史转换');
+	assert.deepEqual(hashTree(legalRuntime), legalBefore, '合法转换回放只读源语料');
+
+	// --keep 检查迁后实际字段确实是旧数据独立推导出来的合法值。
+	const inspectWork = join(sandbox, 'replay-legal-inspect');
+	mkdirSync(inspectWork, { recursive: true });
+	const kept = runCli(
+		replayScript,
+		['--runtime', legalRuntime, '--old-tree', oldTree, '--work', inspectWork, '--keep'],
+		clean,
+	);
+	assert.equal(kept.status, 0, kept.stderr || kept.stdout);
+	const runDir = readdirSync(inspectWork).find((name) => name.startsWith('run-'));
+	assert.ok(runDir, '--keep 应保留本次沙箱');
+	const migrated = JSON.parse(
+		readFileSync(join(inspectWork, runDir, 'new/hub/plans/p-replay-0001/plan.json'), 'utf8'),
+	);
+	const byId = new Map(migrated.steps.map((step) => [step.id, step]));
+	for (const [stepId, expected] of [
+		['dispatch', { owner: 'main', verify: '', dependsOn: [] }],
+		['develop', { owner: 'worker', verify: 'npm test', dependsOn: ['dispatch'] }],
+		['accept', { owner: 'main', verify: '', dependsOn: ['develop'] }],
+		['cleanup', { owner: 'main', verify: '', dependsOn: ['accept'] }],
+		['step-5', { owner: 'system', verify: 'echo ok', dependsOn: ['develop'] }],
+		['verify', { owner: 'worker', verify: '', dependsOn: [] }],
+	]) {
+		const step = byId.get(stepId);
+		assert.ok(step, `迁后应存在步骤 ${stepId}`);
+		assert.deepEqual(
+			{ owner: step.owner, verify: step.verify, dependsOn: step.dependsOn },
+			expected,
+			`${stepId} 的显式配置`,
+		);
+	}
+});
+
+await ok('D6 replay 配置篡改：旧版假绿 vs 新版真红（仅 verify/仅 owner/仅依赖/漏步骤），点名且不泄漏命令', () => {
+	const runtime = join(sandbox, 'replay-config-tamper');
+	const plan = oldPlanFixture('p-replay-0001');
+	plan.steps.find((step) => step.id === 'develop').verify = 'npm run secret-verify -- --token=TOPSECRET_VERIFY_BODY';
+	const judgments = [
+		{ kind: 'acceptance', step: 'develop', value: 'accepted', reason: '通过', at: 2000, by: 'main', rev: 2 },
+		{ kind: 'acceptance', step: 'accept', value: 'waived', reason: '跳过验收', at: 3000, by: 'main', rev: 3 },
+		{ kind: 'cleanup', ledger: { baseHead: null, removed: [], skipped: [], blocked: [] }, at: 3500, by: 'main', rev: 4 },
+		{ kind: 'close', outcome: 'done', reason: '做完了', evidence: [], at: 4000, by: 'main', rev: 5 },
+	];
+	seedReplayPlanOnly(runtime, plan, judgments);
+	const before = hashTree(runtime);
+	const stubTree = buildTamperStubTree();
+	const oldScript = buildOldReplayScript();
+	const clean = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+	const scenarios = [
+		{
+			name: 'verify',
+			tamper: { kind: 'verify', planId: 'p-replay-0001', step: 'develop', value: 'echo TAMPERED_VERIFY_TOKEN' },
+			field: 'step develop.verify',
+			oldGreen: true,
+		},
+		{
+			name: 'owner',
+			tamper: { kind: 'owner', planId: 'p-replay-0001', step: 'develop', value: 'main' },
+			field: 'step develop.owner',
+			oldGreen: true,
+		},
+		{
+			name: 'dependsOn',
+			tamper: { kind: 'dependsOn', planId: 'p-replay-0001', step: 'develop', value: ['accept'] },
+			field: 'step develop.dependsOn',
+			oldGreen: true,
+		},
+		{
+			name: 'remove-step',
+			tamper: { kind: 'remove-step', planId: 'p-replay-0001', step: 'cleanup' },
+			field: 'step cleanup.存在',
+			oldGreen: false,
+		},
+	];
+	for (const scenario of scenarios) {
+		const config = join(sandbox, `replay-tamper-config-${scenario.name}.json`);
+		writeFileSync(
+			config,
+			JSON.stringify({ projection: replayTamperProjection(), tamper: scenario.tamper }),
+			'utf8',
+		);
+		const env = { ...clean, PI_REPLAY_STUB_PROJECTION: config };
+
+		const oldWork = buildProtectedWork(`old-${scenario.name}`);
+		const oldResult = runCli(
+			oldScript,
+			['--runtime', runtime, '--old-tree', stubTree, '--work', oldWork],
+			env,
+		);
+		if (scenario.oldGreen) {
+			assert.equal(
+				oldResult.status,
+				0,
+				`旧版对 ${scenario.name} 篡改应假绿：${oldResult.stdout}${oldResult.stderr}`,
+			);
+		} else {
+			assert.notEqual(oldResult.status, 0, `旧版对 ${scenario.name} 也应已失败（不是假绿）`);
+		}
+		assertProtectedWork(oldWork, `旧版 ${scenario.name}`);
+
+		const newWork = buildProtectedWork(`new-${scenario.name}`);
+		const newResult = runCli(
+			replayScript,
+			['--runtime', runtime, '--old-tree', stubTree, '--work', newWork],
+			env,
+		);
+		const output = `${newResult.stdout}${newResult.stderr}`;
+		assert.notEqual(newResult.status, 0, `新版对 ${scenario.name} 篡改必须非零：${output}`);
+		assert.match(output, /p-replay-0001/, `${scenario.name}：要点名计划`);
+		assert.ok(output.includes(scenario.field), `${scenario.name}：要点名步骤与字段 ${scenario.field}\n${output}`);
+		assert.equal(output.includes('TOPSECRET_VERIFY_BODY'), false, `${scenario.name}：不能泄漏旧 verify 命令正文`);
+		assert.equal(output.includes('TAMPERED_VERIFY_TOKEN'), false, `${scenario.name}：不能泄漏篡改后的 verify 正文`);
+		assertProtectedWork(newWork, `新版 ${scenario.name}`);
+		assert.deepEqual(hashTree(runtime), before, `${scenario.name}：篡改回放也不改源语料`);
+	}
+});
 
 /* ============================== E. task fold replay ============================== */
 
