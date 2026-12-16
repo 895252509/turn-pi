@@ -12,10 +12,12 @@
  * 继续重派同树写子任务，或在冲突已被消除时直接合并并删树。
  *
  * 本脚本只读 `runtime/hub/tasks/*.jsonl`，不加载 task-store、不调用迁移/收尾/派工、不写盘，
- * 发现歧义或坏输入一律非零退出并点名父任务、子任务与 worktree。合法且已绑定的等待
- * （父有 waiting / 完整 delegation 绑定）、终态任务、普通无关任务不报。
+ * 发现歧义或坏输入一律非零退出并点名父任务、子任务与 worktree。显式 --runtime 必须是存在的
+ * 快照根目录且含 hub/tasks 与至少一份可识别任务日志，否则同样非零（不把错快照当通过）。
+ * 父已有等待时也只认其明确指名的那个子任务；同父同树其余未绑定非终态子任务仍报。
+ * 合法单一明确绑定等待 / 完整 delegation 指定的子、终态任务、普通无关任务不报。
  */
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -156,7 +158,7 @@ function reduceOld(events) {
 		format: 'old',
 		status,
 		closing: status === 'closing',
-		hasWaiting: waitingOn !== null && waitingOn !== undefined,
+		waitingOn: waitingOn && typeof waitingOn === 'object' ? waitingOn : null,
 		manualStep: null,
 		delegationStep: null,
 		delegationChildId: null,
@@ -183,7 +185,7 @@ function fromNewView(view) {
 		format: 'v2',
 		status: view.status,
 		closing: view.closing === true,
-		hasWaiting: view.waitingFor !== null && view.waitingFor !== undefined,
+		waitingFor: view.waitingFor ?? null,
 		manualStep,
 		delegationStep,
 		delegationChildId,
@@ -229,15 +231,39 @@ if (!args.runtime) {
 
 const runtimeDir = resolve(args.runtime);
 const tasksDir = join(runtimeDir, 'hub', 'tasks');
+const inputErrors = [];
 let entries = [];
+let runtimeInfo = null;
 try {
-	entries = await readdir(tasksDir);
+	runtimeInfo = await stat(runtimeDir);
 } catch (error) {
-	if (error?.code === 'ENOENT') {
-		console.log(`升级预检通过：没有任务目录（${tasksDir}），无事可查。`);
-		process.exit(0);
+	inputErrors.push(`--runtime 路径不存在或不可读：${runtimeDir}（${error?.code ?? error?.message ?? error}）`);
+}
+if (runtimeInfo && !runtimeInfo.isDirectory()) {
+	inputErrors.push(`--runtime 不是目录：${runtimeDir}（应指向停写快照根目录，例如 <snapshot>，而不是文件或 <snapshot>/hub）`);
+}
+if (!inputErrors.length) {
+	let tasksInfo = null;
+	try {
+		tasksInfo = await stat(tasksDir);
+	} catch (error) {
+		inputErrors.push(`缺少任务目录：${tasksDir}（--runtime 应指向包含 hub/tasks 的快照根；${error?.code ?? error?.message ?? error}）`);
 	}
-	throw error;
+	if (tasksInfo && !tasksInfo.isDirectory()) {
+		inputErrors.push(`任务路径不是目录：${tasksDir}`);
+	}
+	if (!inputErrors.length) {
+		try {
+			entries = await readdir(tasksDir);
+		} catch (error) {
+			inputErrors.push(`任务目录不可读：${tasksDir}（${error?.code ?? error?.message ?? error}）`);
+		}
+	}
+}
+if (inputErrors.length) {
+	for (const message of inputErrors) console.error(`  ✗ ${message}`);
+	console.error('升级预检未通过：无法检查指定快照（不能当作已通过；源文件未改动）。');
+	process.exit(1);
 }
 
 const { foldTask } = await import(join(root, 'server/hub/task-fold.ts'));
@@ -274,15 +300,37 @@ for (const name of jsonlNames) {
 		errors.push(`${id}：fold 失败（${error.message}）`);
 	}
 }
+if (records.size === 0) {
+	errors.push(`没有任何可识别的任务日志：${tasksDir} 下没有合法的 t-*.jsonl 任务（本次升级以已有数据为准，空目录或错目录不能当作通过）`);
+}
 
 const all = [...records.values()];
 const ambiguous = [];
 for (const parent of all) {
 	if (!parent.closing || TERMINAL.has(parent.status)) continue;
-	// 父已经写了等待（旧 waitingOn / 新 waitingFor）或新模型已落盘的有效人工等待：不接管、不误报。
-	if (parent.hasWaiting || parent.manualStep) continue;
 	const worktreeId = parent.worktreeId;
 	if (!worktreeId) continue;
+	// 只把父日志里明确指定的那一个子任务算已绑定：旧 waitingOn(kind=worker,ref=子) /
+	// 新 waitingFor(by=worker,action=decide,ref=子) / 完整 closingPending.delegation。
+	// 父写了等待但同树同父还有别的未终态子任务时，那些多余子任务仍是未绑定歧义，不能整段跳过。
+	const boundChildIds = new Set();
+	if (parent.format === 'old') {
+		const waitingOn = parent.waitingOn;
+		if (waitingOn?.kind === 'worker' && typeof waitingOn.ref === 'string' && waitingOn.ref) {
+			boundChildIds.add(waitingOn.ref);
+		}
+	} else {
+		const waitingFor = parent.waitingFor;
+		if (
+			waitingFor?.by === 'worker' &&
+			waitingFor?.action === 'decide' &&
+			typeof waitingFor.ref === 'string' &&
+			waitingFor.ref
+		) {
+			boundChildIds.add(waitingFor.ref);
+		}
+		if (parent.delegationStep && parent.delegationChildId) boundChildIds.add(parent.delegationChildId);
+	}
 	const children = all
 		.filter(
 			(child) =>
@@ -293,11 +341,7 @@ for (const parent of all) {
 		)
 		.sort((a, b) => a.id.localeCompare(b.id));
 	for (const child of children) {
-		const bound =
-			parent.format === 'v2' &&
-			parent.delegationStep &&
-			parent.delegationChildId === child.id;
-		if (bound) continue;
+		if (boundChildIds.has(child.id)) continue;
 		ambiguous.push({ parent, child, worktreeId });
 	}
 }
@@ -309,15 +353,23 @@ for (const error of errors) console.error(`  ✗ ${error}`);
 if (ambiguous.length) {
 	console.error('阻断：发现未绑定的同树收尾父子任务，不能在迁移或启动对账时自动接管：');
 	for (const { parent, child, worktreeId } of ambiguous) {
-		const waitText = parent.format === 'v2' ? 'waitingFor=null' : 'waitingOn=null';
+		const waitingText =
+			parent.format === 'v2'
+				? parent.waitingFor
+					? `waitingFor=${parent.waitingFor.by}/${parent.waitingFor.action}${parent.waitingFor.ref ? `:${parent.waitingFor.ref}` : ''}`
+					: 'waitingFor=null'
+				: parent.waitingOn
+					? `waitingOn=${parent.waitingOn.kind}${parent.waitingOn.ref ? `:${parent.waitingOn.ref}` : ''}`
+					: 'waitingOn=null';
 		const delegationText =
 			parent.format === 'v2'
-				? parent.delegationChildId
-					? `delegation.childTaskId=${parent.delegationChildId}（未指向该子任务）`
+				? parent.delegationStep
+					? `delegation=${parent.delegationStep}:${parent.delegationChildId ?? '未落盘子任务'}`
 					: '无有效 delegation'
 				: '旧模型无 delegation 凭据';
+		const manualText = parent.manualStep ? `，manual=${parent.manualStep}` : '';
 		console.error(
-			`  ✗ 父任务 ${parent.id}（${parent.format}，状态 ${parent.status}，收尾中，${waitText}，${delegationText}） ↔ 子任务 ${child.id}（${child.status}，同父同树 worktree=${worktreeId}）`,
+			`  ✗ 父任务 ${parent.id}（${parent.format}，状态 ${parent.status}，收尾中，${waitingText}，${delegationText}${manualText}） ↔ 未绑定子任务 ${child.id}（${child.status}，同父同树 worktree=${worktreeId}）`,
 		);
 	}
 	console.error('处理要求：先停写保留 worktree，由人工核对父子任务与树；禁止认领、重派、自动合并或删树。源文件未改动。');

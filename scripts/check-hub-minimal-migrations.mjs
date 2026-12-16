@@ -1672,6 +1672,11 @@ if (scenario === 'ambiguous') {
 	out.parentId = await parentClosing('b', at);
 	out.childId = await childOf(out.parentId, '绑定子', 'running', at + 10);
 	await store.patchTask(out.parentId, { waitingOn: { kind: 'worker', owner: 'worker', ref: out.childId, since: at + 30 } });
+} else if (scenario === 'bound-extra') {
+	out.parentId = await parentClosing('e', at);
+	out.boundChildId = await childOf(out.parentId, '已绑定子', 'running', at + 10);
+	out.extraChildId = await childOf(out.parentId, '多余未绑定子', 'reported', at + 20);
+	await store.patchTask(out.parentId, { waitingOn: { kind: 'worker', owner: 'worker', ref: out.boundChildId, since: at + 30 } });
 } else if (scenario === 'clean-terminal') {
 	out.parentId = await parentClosing('c', at);
 	out.doneChildId = await childOf(out.parentId, '终态子', 'done', at + 10);
@@ -1936,6 +1941,124 @@ await ok('G3 预检反例：合法已绑定等待 / 完整 delegation / 终态 /
 	assert.deepEqual(hashTree(bad), badBefore, '坏输入预检也不改源');
 	const noArg = runCli(preflightScript, [], quiet);
 	assert.notEqual(noArg.status, 0, '缺少 --runtime 必须失败');
+});
+
+await ok('G4 预检：错误快照/缺失 hub/tasks/无任务日志非零不假绿；父绑定一个子时同树多余未终态子仍阻断', () => {
+	const quiet = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+	const assertNotGreen = (result, label, pattern) => {
+		assert.notEqual(result.status, 0, `${label} 必须非零：${result.stdout}${result.stderr}`);
+		const output = `${result.stdout}${result.stderr}`;
+		assert.equal(output.includes('预检通过'), false, `${label} 不能打印预检通过：${output}`);
+		assert.match(output, pattern, `${label} 要有明确原因：${output}`);
+	};
+
+	// 显式 --runtime 指向不存在的目录。
+	assertNotGreen(
+		runCli(preflightScript, ['--runtime', join(sandbox, 'preflight-missing-root')], quiet),
+		'不存在的快照根',
+		/不存在|不可读/,
+	);
+	// 显式 --runtime 指向文件而非目录。
+	const fileRoot = join(sandbox, 'preflight-file-root');
+	writeFileSync(fileRoot, 'not-a-directory\n', 'utf8');
+	assertNotGreen(runCli(preflightScript, ['--runtime', fileRoot], quiet), '文件快照根', /不是目录/);
+	// 指错层级（<snapshot>/hub 而不是 <snapshot>）：缺 hub/tasks。
+	const wrongLayer = join(sandbox, 'preflight-wrong-layer');
+	mkdirSync(join(wrongLayer, 'hub'), { recursive: true });
+	assertNotGreen(
+		runCli(preflightScript, ['--runtime', wrongLayer], quiet),
+		'错误层级快照根',
+		/缺少任务目录|hub\/tasks/,
+	);
+	// 空任务目录 / 只有非任务文件：没有任何可识别任务日志也必须非零，且只读。
+	const empty = join(sandbox, 'preflight-empty-tasks');
+	mkdirSync(join(empty, 'hub/tasks'), { recursive: true });
+	writeFileSync(join(empty, 'hub/tasks/README.txt'), 'not a task log\n', 'utf8');
+	const emptyBefore = hashTree(empty);
+	const emptyRun = runCli(preflightScript, ['--runtime', empty], quiet);
+	assertNotGreen(emptyRun, '无任务日志的空库', /没有任何可识别的任务日志/);
+	assert.deepEqual(hashTree(empty), emptyBefore, '空库非零退出也不改源');
+
+	// 父只绑定一个子（waitingOn worker ref=boundChild），同树同父另有未终态子：多余子必须阻断。
+	const oldTree = oldTreeDd();
+	const extraRuntime = join(sandbox, 'preflight-bound-extra');
+	const info = runOldSeed(oldTree, extraRuntime, 'bound-extra');
+	const extraBefore = hashTree(extraRuntime);
+	const oldExtra = runCli(preflightScript, ['--runtime', extraRuntime], quiet);
+	assert.notEqual(oldExtra.status, 0, '旧格式绑定一个子但另有未绑定子必须非零');
+	const oldOut = `${oldExtra.stdout}${oldExtra.stderr}`;
+	for (const token of [info.parentId, info.extraChildId, info.worktreeId]) {
+		assert.ok(oldOut.includes(token), `旧格式多余子要点名 ${token}：${oldOut}`);
+	}
+	assert.match(oldOut, new RegExp(`↔ 未绑定子任务 ${info.extraChildId}`));
+	assert.equal(oldOut.includes(`↔ 未绑定子任务 ${info.boundChildId}`), false, '已绑定的那个子不该被点名');
+	assert.match(oldOut, new RegExp(`waitingOn=worker:${info.boundChildId}`));
+	assert.deepEqual(hashTree(extraRuntime), extraBefore, '旧格式多余子预检只读');
+
+	const extraV2 = join(sandbox, 'preflight-bound-extra-v2');
+	cpSync(extraRuntime, extraV2, { recursive: true });
+	const migExtra = runCli(tasksScript, ['--runtime', extraV2, '--yes'], quiet);
+	assert.equal(migExtra.status, 0, migExtra.stderr || migExtra.stdout);
+	const extraV2Before = hashTree(extraV2);
+	const v2Extra = runCli(preflightScript, ['--runtime', extraV2], quiet);
+	assert.notEqual(v2Extra.status, 0, 'v2 绑定一个子但另有未绑定子必须非零');
+	const v2Out = `${v2Extra.stdout}${v2Extra.stderr}`;
+	for (const token of [info.parentId, info.extraChildId, info.worktreeId]) {
+		assert.ok(v2Out.includes(token), `v2 多余子要点名 ${token}：${v2Out}`);
+	}
+	assert.match(v2Out, new RegExp(`↔ 未绑定子任务 ${info.extraChildId}`));
+	assert.equal(v2Out.includes(`↔ 未绑定子任务 ${info.boundChildId}`), false, 'v2 已绑定的那个子不该被点名');
+	assert.match(v2Out, new RegExp(`waitingFor=worker/decide:${info.boundChildId}`));
+	assert.deepEqual(hashTree(extraV2), extraV2Before, 'v2 多余子预检只读');
+
+	// 完整 delegation 只绑定一个子时，同树同父多余的活跃子同样不能放过。
+	const delExtra = join(sandbox, 'preflight-delegation-extra');
+	const delTasks = join(delExtra, 'hub/tasks');
+	mkdirSync(delTasks, { recursive: true });
+	const at = 1_700_000_000_000;
+	const report = { kind: 'reported', at: at + 2, by: 'worker', outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] };
+	const head = (id, extra) => [
+		{ kind: 'created', at, by: 'system', v: 2, id, goal: id, agent: 'agent-dev', parentSessionId: 'main-session', ...extra },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+	];
+	const writeEvents = (id, events) =>
+		writeFileSync(join(delTasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	writeEvents('t-v2-del-extra-parent', [
+		...head('t-v2-del-extra-parent', { delivery: 'git', stage: 'merge', worktreeId: 'wt_v2_del_extra' }),
+		{ ...report, at: at + 2 },
+		{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+		{
+			kind: 'patched',
+			at: at + 4,
+			by: 'system',
+			fields: { closingPending: { picks: {}, delegation: { step: 'merge', id: 'd-v2-extra', childTaskId: 't-v2-del-extra-bound' } } },
+		},
+	]);
+	writeEvents('t-v2-del-extra-bound', [
+		...head('t-v2-del-extra-bound', {
+			parent: { taskId: 't-v2-del-extra-parent', agent: null, domain: null },
+			delivery: 'git',
+			stage: 'develop',
+			worktreeId: 'wt_v2_del_extra',
+		}),
+	]);
+	writeEvents('t-v2-del-extra-other', [
+		...head('t-v2-del-extra-other', {
+			parent: { taskId: 't-v2-del-extra-parent', agent: null, domain: null },
+			delivery: 'git',
+			stage: 'develop',
+			worktreeId: 'wt_v2_del_extra',
+		}),
+	]);
+	const delBefore = hashTree(delExtra);
+	const delRun = runCli(preflightScript, ['--runtime', delExtra], quiet);
+	assert.notEqual(delRun.status, 0, 'delegation 绑一个子但另有未绑定子必须非零');
+	const delOut = `${delRun.stdout}${delRun.stderr}`;
+	assert.match(delOut, /↔ 未绑定子任务 t-v2-del-extra-other/);
+	assert.equal(delOut.includes('↔ 未绑定子任务 t-v2-del-extra-bound'), false, 'delegation 指定的子不该被点名');
+	assert.match(delOut, /delegation=merge:t-v2-del-extra-bound/);
+	assert.match(delOut, /worktree=wt_v2_del_extra/);
+	assert.deepEqual(hashTree(delExtra), delBefore, 'delegation 多余子预检只读');
 });
 
 rmSync(sandbox, { recursive: true, force: true });
