@@ -1370,66 +1370,69 @@ globalThis.fetch = async (url, options = {}) => {
 			],
 			plans: [
 				{
+					// P3 显式清单：steps 只有 doneAt/cancelledAt + verify/note/owner/dependsOn/taskIds。
+					// 页面按「doneAt/cancelledAt + 步骤上任务事实」展示 todo/doing/done/cancelled 四态。
 					id: 'p-mock-1',
-					parentSessionId: 'web-main',
-					goal: 'P3 三层显示',
+					goal: '显式清单计划',
+					ownerTaskId: null,
 					delivery: 'git',
 					status: 'active',
 					createdAt: now - 600_000,
 					updatedAt: now - 60_000,
-					progress: { done: 0, total: 2 },
-					closed: false,
-					close: null,
+					progress: { done: 1, total: 4 },
+					closed: null,
+					supersedesPlanId: null,
+					needsClose: false,
+					children: [],
 					steps: [
 						{
-							id: 'step-1',
-							title: '调研旧 schema',
-							kind: 'investigate',
-							owner: 'worker',
-							status: 'running',
-							taskId: 't-mock-1',
-							taskIds: ['t-mock-1', 't-missing'],
-							progress: {
-								phase: 'active',
-								counts: {
-									done: 0,
-									failed: 0,
-									cancelledAfterReport: 0,
-									cancelledBare: 0,
-									running: 1,
-									awaitingAccept: 0,
-								},
-							},
+							id: 'dispatch',
+							title: '派活',
+							owner: 'main',
+							verify: '',
 							dependsOn: [],
-							criteria: [],
-							acceptance: { state: 'pending', by: 'main', at: 0, basedOnT: 0, evidence: [] },
-							evidence: [],
-							note: '',
+							note: '主脑派活',
+							doneAt: now - 500_000,
+							cancelledAt: null,
+							status: 'done',
+							taskIds: [],
 						},
 						{
-							id: 'step-2',
-							title: '复核结论',
-							kind: 'review',
+							id: 'develop',
+							title: '开发',
+							owner: 'worker',
+							verify: 'npm test',
+							dependsOn: ['dispatch'],
+							note: '写代码',
+							doneAt: null,
+							cancelledAt: null,
+							status: 'pending',
+							// 任务侧归属（planId+stepId 投影）：t-mock-1 还在跑 → 步骤显示「进行中」。
+							taskIds: ['t-mock-1', 't-missing'],
+						},
+						{
+							id: 'accept',
+							title: '验收',
 							owner: 'main',
-							status: 'awaiting_accept',
-							// 旧数据：只有单个 taskId，前端要按单元素回退。
-							taskId: 't-mock-1',
-							progress: {
-								phase: 'settled',
-								counts: {
-									done: 1,
-									failed: 0,
-									cancelledAfterReport: 0,
-									cancelledBare: 1,
-									running: 0,
-									awaitingAccept: 0,
-								},
-							},
-							dependsOn: [],
-							criteria: [],
-							acceptance: { state: 'pending', by: 'main', at: 0, basedOnT: 0, evidence: [] },
-							evidence: [],
+							verify: '',
+							dependsOn: ['develop'],
 							note: '',
+							doneAt: null,
+							cancelledAt: now - 120_000,
+							status: 'cancelled',
+							taskIds: ['t-mock-3'],
+						},
+						{
+							id: 'merge',
+							title: '合并',
+							owner: 'worker',
+							verify: 'git status',
+							dependsOn: ['accept'],
+							note: '待合并',
+							doneAt: null,
+							cancelledAt: null,
+							status: 'pending',
+							taskIds: [],
 						},
 					],
 				},
@@ -3450,12 +3453,31 @@ assert(text('#module-hub').includes('修凭据前缀'), '任务行显示标题')
 assert(text('#module-hub').includes('agent-ci'), '任务行显示岗位');
 assert($('#module-hub .hub-approval') !== null, '收件箱显示待审批');
 assert(text('#module-hub').includes('写完了'), '团队显示最近记忆');
-assert(text('#module-hub').includes('调研'), '计划步骤：investigate 显示中文短名「调研」');
-assert($('#module-hub .hub-plan-step-layer') !== null, '计划步骤：事实 / 判断两层并排渲染');
-assert(text('#module-hub').includes('已结算 · 完成 1 / 取消 1'), '计划步骤：事实层显示 phase + 计数');
-assert(text('#module-hub').includes('待判断'), '计划步骤：事实 settled + 判断 pending 时显式标「待判断」');
-assert(text('#module-hub').includes('t-missing'), '计划步骤：taskIds[] 每个 id 都渲染');
-assert($('#module-hub .hub-plan-step-task code') !== null, '计划步骤：旧数据只有 taskId 时回退成单元素任务行');
+// 计划页：显式清单四态（done/doing/cancelled/todo）+ verify/note/owner/dependsOn + 任务事实。
+assert(text('#module-hub').includes('显式清单计划'), '计划卡显示 goal');
+const stepByStatus = (status) => document.querySelector(`#module-hub .hub-plan-step.status-${status}`);
+const doneStep = stepByStatus('done');
+assert(doneStep !== null && doneStep.textContent.includes('派活') && doneStep.textContent.includes('完成'), 'done：doneAt 步骤显示完成');
+assert(doneStep.textContent.includes('主脑') && doneStep.textContent.includes('完成于'), 'done 步骤显示 owner 与 doneAt');
+assert(doneStep.textContent.includes('主脑派活'), 'done 步骤显示 note');
+const doingStep = stepByStatus('doing');
+assert(doingStep !== null && doingStep.textContent.includes('开发') && doingStep.textContent.includes('进行中'), 'doing：有未落地任务 → 进行中');
+assert(doingStep.textContent.includes('执行者'), 'doing 步骤显示 owner（worker → 执行者）');
+assert(doingStep.textContent.includes('校验命令：npm test'), 'doing 步骤显示 verify 命令');
+assert(doingStep.textContent.includes('依赖：dispatch'), 'doing 步骤显示 dependsOn');
+assert(doingStep.textContent.includes('备注：写代码'), 'doing 步骤显示 note');
+assert(doingStep.textContent.includes('t-mock-1') && doingStep.textContent.includes('t-missing'), '步骤任务 taskIds 每个 id 都渲染');
+assert(doingStep.textContent.includes('在跑'), '步骤上的任务事实读 look 的 7 状态文案（t-mock-1 在跑）');
+assert(doingStep.querySelector('.hub-plan-step-task code') !== null, '步骤任务按 id 渲染成任务标签');
+const cancelledStep = stepByStatus('cancelled');
+assert(cancelledStep !== null && cancelledStep.textContent.includes('验收') && cancelledStep.textContent.includes('已取消'), 'cancelled：cancelledAt 步骤显示已取消');
+assert(cancelledStep.textContent.includes('取消于'), 'cancelled 步骤显示 cancelledAt');
+const todoStep = stepByStatus('todo');
+assert(todoStep !== null && todoStep.textContent.includes('合并') && todoStep.textContent.includes('未开始'), 'todo：无 doneAt/cancelledAt 且无未落地任务 → 未开始');
+assert(text('#module-hub').includes('校验命令：git status'), 'todo 步骤也显示 verify 命令');
+assert($('#module-hub .hub-plan-step-layer') === null, '旧事实/判断两层已删');
+assert(!text('#module-hub').includes('已结算'), '旧进度投影「已结算」不渲染');
+assert(!text('#module-hub').includes('待判断'), '旧判断层「待判断」不渲染');
 // 7 状态 + waitingFor{by,action,reason}：状态词说停在哪，waiting 行说等谁 / 等什么 / 原因 / 等了多久。
 const taskRow = (title) =>
 	[...document.querySelectorAll('#module-hub .hub-task')].find((row) => row.textContent.includes(title));
@@ -3549,19 +3571,22 @@ assert(
 	$('#module-hub .hub-plan.status-active .hub-status.hub-tone-accent') !== null,
 	'active 计划状态用强调色类别（hub-tone-accent）',
 );
-const factLine = [...document.querySelectorAll('#module-hub .hub-plan-step-layer')].find((layer) =>
-	layer.textContent.includes('已结算 · 完成 1 / 取消 1'),
-);
-assert(factLine !== undefined, '事实层那一行还在');
 assert(
-	factLine.querySelector('.hub-tone-warn') !== null,
-	'有取消的结算事实行染橙（异常先于正常，不许整行绿）',
+	$('#module-hub .hub-plan-step.status-doing .hub-status.hub-tone-accent') !== null,
+	'进行中的步骤状态用强调色（hub-tone-accent）',
 );
-const pendingJudgement = [...document.querySelectorAll('#module-hub .hub-plan-step-acceptance')].find((pill) =>
-	pill.textContent.includes('未判断'),
+assert(
+	$('#module-hub .hub-plan-step.status-done .hub-status.hub-tone-ok') !== null,
+	'完成的步骤状态用成功色（hub-tone-ok）',
 );
-assert(pendingJudgement !== undefined, '判断层有「未判断」这一格');
-assert(!/hub-tone-/.test(pendingJudgement.className), 'pending 不上色（不挂 hub-tone-*）');
+assert(
+	$('#module-hub .hub-plan-step.status-cancelled .hub-status.hub-tone-warn') !== null,
+	'已取消的步骤状态用警告色（hub-tone-warn）',
+);
+assert(
+	$('#module-hub .hub-plan-step.status-todo .hub-status.hub-tone-muted') !== null,
+	'未开始的步骤状态用中性灰（hub-tone-muted）',
+);
 // 首屏 loading（清单 #8）：/api/hub 挂着不返回时，页面必须说「正在读取」，不许说「还没有任务」。
 hubMode = 'hang';
 $('.rail-nav-btn[data-module="chat"]').click();
@@ -4751,24 +4776,23 @@ assert(
 	/\.hub-plan-step-title strong\s*\{[^}]*overflow-wrap:\s*anywhere/s.test(hubCssScroll),
 	'计划步骤标题能断开长 token（命令 / 路径 / URL）',
 );
-// 新 plan 语义：光改类型不算，页面上得有对应的文字，否则“看得到”就是空的。
+// 显式清单语义：光改类型不算，页面上得有对应的文字，否则“看得到”就是空的。
 const hubViewSource = readFileSync(`${WEB}/src/components/HubView.tsx`, 'utf8');
 assert(
-	hubViewSource.includes('judgmentCountText') && hubViewSource.includes('判过 '),
-	'计划步骤显示判断条数（1 条记录 / 判过 N 次）',
+	hubViewSource.includes('planStepStatus(step, linkedTasks)') && hubViewSource.includes('PLAN_STEP_STATUS_LABELS'),
+	'计划步骤四态由 doneAt/cancelledAt + 任务事实推出',
 );
 assert(
-	hubViewSource.includes("waived: '已豁免'") && hubViewSource.includes('→ 跳过'),
-	'waived 第三态可见，并标出它投影成 skipped',
+	hubViewSource.includes('校验命令：') && hubViewSource.includes('依赖：') && hubViewSource.includes('备注：'),
+	'显式清单显示 verify / dependsOn / note',
 );
 assert(
-	hubViewSource.includes('已移除') && hubViewSource.includes('不计入进度'),
-	'已移除的步划掉并写明不计入进度',
+	hubViewSource.includes('hub_plan close plan={plan.id}'),
+	'待关闭给出 hub_plan close 下一步',
 );
-assert(
-	hubViewSource.includes('结构变更') && hubViewSource.includes('清理快照'),
-	'structureLog 与 close 清理快照可见',
-);
+for (const legacy of ['judgmentCountText', 'waived:', '结构变更', '清理快照', 'structureLog', 'resourcesWaived']) {
+	assert(!hubViewSource.includes(legacy), `旧计划展示 ${legacy} 已删`);
+}
 
 const buildErrors = errors.length;
 console.log(`\n${buildErrors ? `${buildErrors} failure(s)` : 'all checks passed'}`);

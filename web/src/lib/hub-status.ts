@@ -247,7 +247,7 @@ const TERMINAL_STEP_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
 /**
  * 步骤展示状态：`doneAt` → 完成，`cancelledAt` → 已取消；否则看这一步绑定的任务事实
  * （`task.planId` + `task.stepId` 投影出的 taskIds）—— 只要还有未落地任务，这一步就是「进行中」，
- * 没有绑定/已经全是终态但还没显式 done 的就是「未开始」。不再读旧的派生 `status` / judgments。
+ * 没有绑定/已经全是终态但还没显式 done 的就是「未开始」。不再读旧的派生状态或判断日志。
  */
 export function planStepStatus(
 	step: PlanStepChecklistInput | null | undefined,

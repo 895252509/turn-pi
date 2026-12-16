@@ -21,13 +21,14 @@
  */
 
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const read = (relative) => readFileSync(join(root, relative), 'utf8');
+const existsSyncForCheck = (path) => existsSync(path);
 
 /* --------------------------- 动态 import（给出可读的失败） --------------------------- */
 
@@ -337,28 +338,27 @@ await ok('⑦ 计划状态 → 类别：进行中=强调 / 完成=绿 / 阻塞=�
 	assert.equal(tone.planStatusTone('unknown-status'), 'none', '不认识的状态保持中性，不假装是某种结论');
 });
 
-await ok('⑦ 判断层 → 类别：accepted=绿 / rejected=红 / waived=灰 / pending 不上色', async () => {
+await ok('⑦b 计划步骤显式清单 → 四态（todo/doing/done/cancelled）+ 语义色', async () => {
 	if (!tone) throw new Error('缺少 web/src/lib/hub-tone.ts');
-	assert.equal(tone.acceptanceTone('accepted'), 'ok');
-	assert.equal(tone.acceptanceTone('rejected'), 'err');
-	assert.equal(tone.acceptanceTone('waived'), 'muted');
-	assert.equal(tone.acceptanceTone('pending'), 'none');
-	assert.equal(tone.acceptanceTone(undefined), 'none');
+	assert.equal(tone.planStepTone('todo'), 'muted');
+	assert.equal(tone.planStepTone('doing'), 'accent');
+	assert.equal(tone.planStepTone('done'), 'ok');
+	assert.equal(tone.planStepTone('cancelled'), 'warn');
+	assert.equal(tone.planStepTone('unknown'), 'none');
+	// 四态来自 doneAt / cancelledAt + 步骤上任务事实；不再有 judgments / acceptance / 派生 status。
+	assert.equal(hub.planStepStatus({ doneAt: 123, cancelledAt: null }), 'done');
+	assert.equal(hub.planStepStatus({ doneAt: null, cancelledAt: 123 }), 'cancelled');
+	assert.equal(hub.planStepStatus({}, [{ status: 'running', final: null }]), 'doing');
+	assert.equal(hub.planStepStatus({}, [{ status: 'waiting', final: null }]), 'doing');
+	assert.equal(hub.planStepStatus({}, [{ status: 'done', final: 'done' }]), 'todo', '任务全终态但步骤没显式 done → 未开始');
+	assert.equal(hub.planStepStatus({}, []), 'todo');
+	for (const [status, word] of Object.entries(hub.PLAN_STEP_STATUS_LABELS)) {
+		assert.match(word, /[\u4e00-\u9fa5]/, `${status} 的状态词必须是中文`);
+	}
+	assert.equal(hub.planStepStatusLabel('brand-new'), '未识别状态', '未知步骤状态不直接吐英文 token');
 });
 
-await ok('⑦ 事实层 → 类别：失败先红、取消次橙、在跑强调、完成绿、idle 灰', async () => {
-	if (!tone) throw new Error('缺少 web/src/lib/hub-tone.ts');
-	assert.equal(tone.stepProgressTone(null), 'none');
-	assert.equal(tone.stepProgressTone({ phase: 'active', counts: { running: 1 } }), 'accent');
-	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1 } }), 'ok');
-	assert.equal(tone.stepProgressTone({ phase: 'idle' }), 'muted');
-	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, cancelledBare: 1 } }), 'warn', '有取消就不整行绿');
-	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, cancelledAfterReport: 1 } }), 'warn');
-	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, failed: 1 } }), 'err', '有失败先红');
-	assert.equal(tone.stepProgressTone({ phase: 'settled', counts: { done: 1, failed: 1, cancelledBare: 1 } }), 'err');
-});
-
-await ok('⑦ 类别只认令牌：不写死十六进制，两套主题都有这些变量', async () => {
+await ok('⑦c 类别只认令牌：不写死十六进制，两套主题都有这些变量', async () => {
 	if (!tone) throw new Error('缺少 web/src/lib/hub-tone.ts');
 	const css = read('web/src/styles/hub.css');
 	const app = read('web/src/styles/app.css');
@@ -372,14 +372,74 @@ await ok('⑦ 类别只认令牌：不写死十六进制，两套主题都有这
 	for (const rule of rules) {
 		assert.doesNotMatch(rule, /#[0-9a-fA-F]{3,8}\b/, `类别色不许写死十六进制：${rule.trim()}`);
 	}
-	assert.equal(tone.toneClass('none'), '', 'none 不加类');
+	assert.equal(tone.toneClass('none'), '');
 	assert.equal(tone.withTone('hub-status', 'none'), 'hub-status');
 	assert.equal(tone.withTone('hub-status', 'ok'), 'hub-status hub-tone-ok');
 	const view = read('web/src/components/HubView.tsx');
 	assert.match(view, /withTone\('hub-status', planStatusTone\(plan\.status\)\)/, '计划状态的颜色来自 planStatusTone');
-	assert.match(view, /withTone\('hub-plan-step-meta', stepProgressTone\(step\.progress\)\)/, '事实层的颜色来自 stepProgressTone');
-	assert.match(view, /acceptanceTone\(judgment\.state\)/, '判断层的颜色来自 acceptanceTone');
+	assert.match(view, /withTone\('hub-status', planStepTone\(stepStatus\)\)/, '步骤状态的颜色来自 planStepTone');
 	assert.doesNotMatch(view, /hub-status status-\$\{plan\.status\}/, '计划状态不再走旧的 status-* 上色');
+});
+
+await ok('⑦d 计划页只画显式清单：verify/note/owner/dependsOn/doneAt/cancelledAt + 任务事实；旧判断层整层删掉', async () => {
+	const view = read('web/src/components/HubView.tsx');
+	// 显式清单字段与四态真的消费了。
+	assert.match(view, /planStepStatus\(step, linkedTasks\)/, '步骤状态由 doneAt/cancelledAt + 任务事实推出');
+	assert.match(view, /PLAN_STEP_STATUS_LABELS\[stepStatus\]/, '四态状态词来自统一表');
+	assert.match(view, /校验命令：\{step\.verify\}/, '显示 verify 命令');
+	assert.match(view, /依赖：\{step\.dependsOn\.join/, '显示 dependsOn');
+	assert.match(view, /备注：\{step\.note\}/, '显示 note');
+	assert.match(view, /PLAN_OWNER_LABELS\[step\.owner/, '显示 owner');
+	assert.match(view, /step\.doneAt \?\? step\.cancelledAt/, '显示 doneAt / cancelledAt');
+	assert.match(view, /outcome: 'done' \| 'blocked' \| 'cancelled'/, '新模型 closed={outcome,reason,at,by}');
+	assert.match(view, /closed\?: HubPlanClosed/, '关闭记录读 closed，不读旧 close 字段');
+	assert.match(view, /hub_plan close plan=\{plan\.id\}/, '待关闭给 hub_plan close 下一步');
+	assert.match(view, /plan\.supersedesPlanId/, '接替历史计划可见');
+	assert.match(view, /plan\.children/, '子计划由 ownerTaskId 推导展示');
+	// 旧判断层 / 结构日志 / 清理账 / 计划树字段整层删掉（不是藏起来）。
+	for (const legacy of [
+		'judgmentOf',
+		'judgmentCountText',
+		'acceptanceTone',
+		'stepProgressTone',
+		'criteria',
+		'waived',
+		'structureLog',
+		'resourcesWaived',
+		'HubCleanup',
+		'acceptance',
+		'judgments',
+		'parentSessionId',
+		'PLAN_STEP_KIND_LABELS',
+		'PLAN_STEP_STATUS_LABELS.*pending',
+	]) {
+		assert.doesNotMatch(view, new RegExp(legacy), `HubView 不该再保留旧计划展示：${legacy}`);
+	}
+	assert.doesNotMatch(read('web/src/lib/hub-tone.ts'), /acceptanceTone|stepProgressTone/, 'hub-tone 旧判断/进度投影映射已删');
+});
+
+await ok('⑦e 已删视图 / 接口不留前端残留：budget/roster 独立块、记忆版本树、计划树', async () => {
+	for (const file of ['web/src/components/agents/MemoryHistoryTree.tsx', 'web/src/lib/memory-history.ts']) {
+		assert.equal(existsSyncForCheck(join(root, file)), false, `${file} 应已删除`);
+	}
+	const walk = (dir, out = []) => {
+		for (const name of readdirSync(dir)) {
+			const path = join(dir, name);
+			if (statSync(path).isDirectory()) walk(path, out);
+			else if (/\.(ts|tsx)$/.test(name)) out.push(path.replace(`${root}/`, ''));
+		}
+		return out;
+	};
+	const files = walk(join(root, 'web/src'));
+	const banned = ['MemoryHistoryTree', 'memory-history', '/memory/history', '/memory/rollback', '/memory/clear', '/api/hub/tree'];
+	for (const file of files) {
+		const source = read(file);
+		for (const token of banned) {
+			assert.equal(source.includes(token), false, `${file} 不该残留已删入口 ${token}`);
+		}
+	}
+	const hubView = read('web/src/components/HubView.tsx');
+	assert.doesNotMatch(hubView, /hub_budget|hub_roster|\bbudget\b|\broster\b/, 'HubView 不再有 budget/roster 独立视图');
 });
 
 /* ------------------------------ ⑧ 决策：只显示活着 pending + forward ------------------------------ */

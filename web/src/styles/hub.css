@@ -172,28 +172,23 @@
 .hub-tone-muted { color: var(--muted); }
 
 /* 药丸（计划状态 / 判断）在文字色之外再叠一层同色低透明度底；事实行只上文字色，不做色块。 */
-.hub-status.hub-tone-accent,
-.hub-plan-step-acceptance.hub-tone-accent {
+.hub-status.hub-tone-accent {
 	background: color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
-.hub-status.hub-tone-ok,
-.hub-plan-step-acceptance.hub-tone-ok {
+.hub-status.hub-tone-ok {
 	background: color-mix(in srgb, var(--ok) 16%, transparent);
 }
 
-.hub-status.hub-tone-err,
-.hub-plan-step-acceptance.hub-tone-err {
+.hub-status.hub-tone-err {
 	background: color-mix(in srgb, var(--err) 16%, transparent);
 }
 
-.hub-status.hub-tone-warn,
-.hub-plan-step-acceptance.hub-tone-warn {
+.hub-status.hub-tone-warn {
 	background: color-mix(in srgb, var(--warn) 18%, transparent);
 }
 
-.hub-status.hub-tone-muted,
-.hub-plan-step-acceptance.hub-tone-muted {
+.hub-status.hub-tone-muted {
 	background: color-mix(in srgb, var(--muted) 14%, transparent);
 }
 
@@ -580,52 +575,19 @@
 	box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 16%, transparent);
 }
 
-.hub-plan-step.status-running .hub-plan-dot,
-.hub-plan-step.status-awaiting_accept .hub-plan-dot {
+.hub-plan-step.status-doing .hub-plan-dot {
 	background: var(--accent);
 	box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
-.hub-plan-step.status-blocked .hub-plan-dot {
+.hub-plan-step.status-cancelled .hub-plan-dot {
 	background: var(--warn);
 	box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent);
 }
 
-.hub-plan-step.status-skipped {
-	opacity: 0.55;
-}
-
-/* 已移除（软删）：划掉 + 降低对比，一眼看出「这条还在账上，但已经不算范围」。
-   注意：它不进进度分母（分母由 server 的 plan.progress 给，已经排除了 removed）。 */
-.hub-plan-step.is-removed {
-	opacity: 0.62;
-	background: color-mix(in srgb, var(--panel-2) 55%, transparent);
-}
-
-.hub-plan-step.is-removed .hub-plan-dot {
+.hub-plan-step.status-todo .hub-plan-dot {
 	background: transparent;
 	box-shadow: inset 0 0 0 2px var(--muted-2);
-}
-
-.hub-plan-step-title strong.is-removed {
-	text-decoration: line-through;
-	text-decoration-color: color-mix(in srgb, var(--muted-2) 70%, transparent);
-}
-
-.hub-plan-step-removed-tag {
-	flex: none;
-	padding: 0 6px;
-	border-radius: 999px;
-	border: 1px dashed color-mix(in srgb, var(--muted-2) 55%, transparent);
-	color: var(--muted-2);
-	font-size: 10.5px;
-	line-height: 1.55;
-}
-
-/* 已移除的一排：单独放在活步骤下方，与进度分母隔开。 */
-.hub-plan-removed {
-	padding: 6px 12px 8px;
-	border-top: 1px dashed color-mix(in srgb, var(--line) 70%, transparent);
 }
 
 .hub-plan-block-title {
@@ -636,41 +598,7 @@
 	letter-spacing: 0.04em;
 }
 
-/* 结构变更（P2，append-only）：+ / − 一眼可分，理由是必填项。 */
-.hub-plan-structure {
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-	padding-bottom: 6px;
-	border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
-}
-
-.hub-plan-structure-line {
-	display: flex;
-	align-items: baseline;
-	flex-wrap: wrap;
-	gap: 6px;
-	padding: 0 12px;
-	/* 行里放的是步骤 id / 理由（可能是路径），同样要能断行 */
-	overflow-wrap: anywhere;
-}
-
-.hub-plan-structure-op {
-	flex: none;
-	width: 12px;
-	text-align: center;
-	font: 12px/1.4 var(--mono);
-}
-
-.hub-plan-structure-op.op-add {
-	color: var(--ok);
-}
-
-.hub-plan-structure-op.op-drop {
-	color: var(--muted-2);
-}
-
-/* 计划级判断：资源还在但决定不清 —— 判断，不是事实，用虚线框跟事实行分开。 */
+/* 计划级提示（如「待关闭」）：不是结论，只是下一步提示。 */
 .hub-plan-flags {
 	display: flex;
 	flex-direction: column;
@@ -686,7 +614,20 @@
 	overflow-wrap: anywhere;
 }
 
-/* 关闭块：outcome / 理由 / 证据 / 资源豁免（close 判断）在上，cleanup 清理账（事实）在下。 */
+/* 子计划引用：由 ownerTaskId → 任务所属 (planId, stepId) 推导。 */
+.hub-plan-children {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding-bottom: 6px;
+	border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+
+.hub-plan-children .hub-plan-step-meta {
+	padding: 0 12px;
+}
+
+/* 关闭块：outcome / 理由 / 谁在何时关的（closed={outcome,reason,at,by}）。 */
 .hub-plan-close {
 	display: flex;
 	flex-direction: column;
@@ -703,7 +644,6 @@
 	gap: 6px;
 }
 
-/* 关闭标签：实心中性 pill，和「已移除」的虚线轮廓分开（两个完全不同的意思）。 */
 .hub-plan-close-tag {
 	flex: none;
 	padding: 0 6px;
@@ -712,54 +652,6 @@
 	color: var(--muted);
 	font-size: 10.5px;
 	line-height: 1.55;
-}
-
-.hub-plan-close .hub-plan-block-title {
-	padding: 4px 0 0;
-}
-
-.hub-plan-cleanup-list {
-	margin: 2px 0 0;
-	padding: 0;
-	list-style: none;
-	display: flex;
-	flex-direction: column;
-	gap: 2px;
-}
-
-.hub-plan-cleanup-item {
-	display: flex;
-	align-items: baseline;
-	flex-wrap: wrap;
-	gap: 6px;
-	/* worktree / 本地分支 / 远端分支的名字可能是很长的不可断 token */
-	overflow-wrap: anywhere;
-}
-
-.hub-plan-cleanup-kind {
-	flex: none;
-	padding: 0 5px;
-	border-radius: 4px;
-	font-size: 10.5px;
-	line-height: 1.5;
-	background: color-mix(in srgb, var(--muted) 14%, transparent);
-	color: var(--muted);
-}
-
-/* 清干净 = 成功色；跳过是中性；阻塞才需要人看。 */
-.hub-plan-cleanup-item.is-removed .hub-plan-cleanup-kind {
-	background: color-mix(in srgb, var(--ok) 16%, transparent);
-	color: var(--ok);
-}
-
-.hub-plan-cleanup-item.is-skipped .hub-plan-cleanup-kind {
-	background: color-mix(in srgb, var(--muted) 14%, transparent);
-	color: var(--muted-2);
-}
-
-.hub-plan-cleanup-item.is-blocked .hub-plan-cleanup-kind {
-	background: color-mix(in srgb, var(--err) 16%, transparent);
-	color: var(--err);
 }
 
 .hub-plan-step-main {
@@ -793,83 +685,6 @@
 	margin-left: 4px;
 	padding: 1px 6px;
 	font-size: 11px;
-}
-
-/* 三层状态（P3）：事实 / 判断并排，各自一个标签，避免互相冒充。 */
-.hub-plan-step-layer {
-	display: flex;
-	align-items: baseline;
-	flex-wrap: wrap;
-	gap: 6px;
-}
-
-.hub-plan-step-layer-tag {
-	flex: none;
-	padding: 0 5px;
-	border-radius: 4px;
-	border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
-	color: var(--muted);
-	font-size: 10.5px;
-	line-height: 1.5;
-}
-
-.hub-plan-step-acceptance {
-	flex: none;
-	padding: 0 6px;
-	border-radius: 999px;
-	/* 未判断（pending）不上色：只有中性文字，不加底色 / 边框 —— 未判断不是一种结论。 */
-	background: transparent;
-	color: var(--muted);
-	font-size: 10.5px;
-}
-
-/*
- * accepted / rejected / waived 的颜色来自 `acceptanceTone()` → `.hub-tone-*`（绿 / 红 / 灰），
- * 不在这里再写一套（两处颜色迟早会分叉）。这里只留**形状**信号：
- * waived（第三态 = 决定不做）用虚线轮廓 —— 形状不同，不靠颜色也能分。
- * 它只是**判断**；生效状态是投影出来的 skipped，所以旁边另画一个「→ 跳过」。
- */
-.hub-plan-step-acceptance.state-waived {
-	background: transparent;
-	border: 1px dashed color-mix(in srgb, var(--muted-2) 60%, transparent);
-	padding: 0 5px;
-}
-
-.hub-plan-step-projection {
-	flex: none;
-	color: var(--muted-2);
-	font-size: 10.5px;
-	line-height: 1.55;
-}
-
-/* 判断条数：单独一块等宽数字，和状态/时间分开读。 */
-.hub-plan-step-judgment-count {
-	flex: none;
-	color: var(--muted);
-	font: 10.5px/1.55 var(--mono);
-	font-variant-numeric: tabular-nums;
-}
-
-/* 判断理由：必须直接看得见（判断是输入，理由就是这个输入的说明）。 */
-.hub-plan-step-judgment-reason {
-	margin-top: 1px;
-	color: var(--muted);
-	font-size: 11.5px;
-	line-height: 1.5;
-	overflow-wrap: anywhere;
-	border-left: 2px solid color-mix(in srgb, var(--line) 80%, transparent);
-	padding-left: 7px;
-}
-
-/* 事实已 settled、判断还 pending：最容易漏看的一格。 */
-.hub-plan-step-needs-judgement {
-	flex: none;
-	padding: 0 6px;
-	border-radius: 999px;
-	background: color-mix(in srgb, var(--warn) 14%, transparent);
-	color: var(--warn);
-	font-size: 10.5px;
-	font-weight: 600;
 }
 
 .hub-plan-step-task {
