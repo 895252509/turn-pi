@@ -418,6 +418,71 @@ await ok('A13 waitingFor.reason 不写进 error：暂停不是报错，也不覆
 	assert.equal(exhausted.waitingFor.reason, 'legacy-exhausted');
 });
 
+await ok('A14 reported 自何时 = 本轮有效交卷事件时刻：后续事实事件不漂移，打回再交用新轮', () => {
+	const reportAt = 1_700_000_000_007;
+	const assertStartsAt = (label, view, at, noiseAt, forbidden) => {
+		assert.ok(view.why.summary.includes(`自 ${new Date(at).toISOString()}`), `${label}：自何时要用交卷事件时刻 ${new Date(at).toISOString()}，实际：${view.why.summary}`);
+		assert.equal(view.why.summary.includes(new Date(noiseAt).toISOString()), false, `${label}：后续事实事件 ${new Date(noiseAt).toISOString()} 不该成为起点`);
+		for (const other of forbidden) {
+			assert.equal(view.why.summary.includes(new Date(other).toISOString()), false, `${label}：不能用别的轮次时刻 ${new Date(other).toISOString()}`);
+		}
+	};
+	// 同例：交卷 .007，后续 usage / turn / patched 在 .011（4ms 后）。
+	const later = reportAt + 4;
+	const reportThenFacts = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, reportAt - 100),
+		ev('reported', REPORTED, reportAt),
+		ev('usage', { tokens: 10, calls: 1 }, later),
+		ev('turn', { phase: 'start' }, later),
+		ev('patched', { fields: { nudgedAt: later } }, later),
+	]);
+	assert.equal(reportThenFacts.status, 'reported');
+	assert.equal(reportThenFacts.updatedAt, later, 'updatedAt 仍是最新事实事件的时间');
+	assert.equal(reportThenFacts.resultFresh, true);
+	assertStartsAt('4ms 同例', reportThenFacts, reportAt, later, []);
+	// 较大时间偏移：同一轮交卷后隔一天多再来事实事件，起点也不能被拉走。
+	const farLater = reportAt + 26 * 60 * 60 * 1000 + 321;
+	const reportThenFarFacts = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, reportAt - 100),
+		ev('reported', REPORTED, reportAt),
+		ev('usage', { tokens: 20, calls: 2 }, farLater),
+		ev('turn', { phase: 'end' }, farLater),
+		ev('patched', { fields: { nudgedAt: farLater } }, farLater),
+	]);
+	assert.equal(reportThenFarFacts.status, 'reported');
+	assert.equal(reportThenFarFacts.updatedAt, farLater);
+	assert.equal(reportThenFarFacts.resultFresh, true);
+	assertStartsAt('大时间偏移', reportThenFarFacts, reportAt, farLater, []);
+	// 打回再交：旧报告保留为事实但 resultFresh=false；新轮用新交卷事件时刻。
+	const rejected = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, reportAt - 100),
+		ev('reported', REPORTED, reportAt),
+		ev('started', { sessionId: 's-1', ref: 'reject' }, reportAt + 10_000),
+	]);
+	assert.equal(rejected.status, 'running');
+	assert.equal(rejected.resultFresh, false, '打回后旧报告不算本轮有效交卷');
+	assert.equal(rejected.result?.did, '做了', '旧报告正文仍作为事实保留');
+	const reReportedAt = reportAt + 20_000;
+	const latestFactAt = reReportedAt + 99;
+	const rework = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, reportAt - 100),
+		ev('reported', REPORTED, reportAt),
+		ev('started', { sessionId: 's-1', ref: 'reject' }, reportAt + 10_000),
+		ev('reported', { ...REPORTED, did: '重做' }, reReportedAt),
+		ev('usage', { tokens: 20, calls: 2 }, reReportedAt + 77),
+		ev('turn', { phase: 'end' }, reReportedAt + 88),
+		ev('patched', { fields: { rejects: 1 } }, latestFactAt),
+	]);
+	assert.equal(rework.status, 'reported');
+	assert.equal(rework.resultFresh, true);
+	assert.equal(rework.result?.did, '重做');
+	assertStartsAt('打回再交', rework, reReportedAt, latestFactAt, [reportAt]);
+});
+
 /* ------------------------------ B. store 只追加 ------------------------------ */
 
 const fileOf = (id) => join(tasksDir, `${id}.jsonl`);

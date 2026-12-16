@@ -546,8 +546,12 @@ for (const oldRow of oldSide.rows) {
 		}
 	}
 	// `why.summary` 是给人看的那句话：只比文案，依据行在 ③.6 里另验。
+	// 只差时间戳的是真实时间漂移（例如 reported 的「自何时」），不能一概当「新 fold 更准」放行，留人工核对。
 	if ((oldRow.why?.summary ?? null) !== (newRow.why?.summary ?? null)) {
-		push(oldRow.id, 'why.summary', oldRow.why?.summary ?? null, newRow.why?.summary ?? null, '新 fold 更准');
+		const stripTime = (text) => String(text ?? '').replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, '<time>');
+		const category =
+			stripTime(oldRow.why?.summary) === stripTime(newRow.why?.summary) ? '需人工判断' : '新 fold 更准';
+		push(oldRow.id, 'why.summary', oldRow.why?.summary ?? null, newRow.why?.summary ?? null, category);
 	}
 	for (const field of [
 		'activeMs',
