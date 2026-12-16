@@ -49,22 +49,22 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
 	'hub_spawn 的 planId + stepId 是可选的显式归属：缺任意一个会自动建 ownerTaskId=caller.taskId（main 为 null）的最简计划（step id=work）并绑定；显式给了就校验计划存在 / 未关闭 / delivery 一致 / 步骤存在未终结且当前会话有权（main 全部；worker 只能自己拥有的计划或自己正在执行的步骤）。',
-	'hub_spawn 不再有「单卡恒 1」闸门：同一张卡可以并行多个班次；只有工作区写锁忙时自动排队（共享写任务 FIFO），不报错。并发额度由全局 maxLive 管。',
-	'hub_spawn 的 fork.from 可以是任意已有卡：一次性复制父卡配置并快照父卡 MEMORY.md，生成普通新卡（无临时卡合并/退役生命周期）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true 看现有岗位。',
+	'hub_spawn 并发只受全局 maxLive 与工作区写锁串行约束：同一张卡可以并行多个班次；工作区写锁忙时共享写任务自动排队（FIFO），不报错。',
+	'hub_spawn 的 fork.from 可以是任意已有卡：一次性复制父卡配置并快照父卡 MEMORY.md，生成普通新卡（不复制 experience.jsonl；没有临时卡生命周期/自动合并/退役/深度限制）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true 看现有岗位。',
 ];
 
 const ASK_GUIDELINES = [
 	'hub_ask 是交棒，不是阻塞：发出去本轮就结束（后续工具一律被拒），答案回来会开新一轮。一次把要问的问清楚。',
 	'hub_ask 一次最多 4 题，且每题必须互相独立；有依赖的（先选 A/B，再定 A 的细节）要分两次问，否则答案会互相矛盾。',
 	'hub_ask 能自己决定的技术细节自己定，不要问；只有「需要授权」或「用户偏好」才上行。问的时候用 defaultOptionId 给出你倾向的推荐项（只作推荐、不会自动生效）。',
-	'hub_ask 的 worker 只能 to=parent（问派活者）；需要用户拍板由主脑 to=user 或 hub_forward。没有 expiresAt——不答就一直等，直到父处理或取消。',
+	'hub_ask 的 worker 只能 to=parent（问派活者）；需要用户拍板由主脑 to=user 或 hub_forward。不自动过期：不答就一直等，直到父处理或取消。',
 	'hub_ask 的 details 是给人和派活者看的背景（可选），不要把密钥或整段日志塞进去。',
 ];
 
 const ANSWER_GUIDELINES = [
 	'hub_answer 只能答 to 指向你的决策；问用户的那类只能 hub_forward，不能代答。',
 	'hub_answer 的 text 是补充约束（和选项一起用时以文字为准），不是装饰：写清范围、例外、验收标准。',
-	'hub_answer 要么选一个选项、要么写一句话；两个都不给是空回答（没有 defer，答不了就 hub_forward）。',
+	'hub_answer 要么选一个选项、要么写一句话；两个都不给是空回答（答不了用 hub_forward）。',
 	'hub_answer 答完就是最终答案：同一批只 resume 一次，之后不能再改。',
 ];
 
@@ -174,12 +174,12 @@ const hubSpawnMeta = {
 
 const PLAN_GUIDELINES = [
 	'hub_plan 是计划的唯一写入口，op 只有 create / read / update / done / reopen / cancel / close；main 可管所有计划，worker 只能操作 ownerTaskId 属于自己会话任务的计划。',
-	'hub_plan 的计划是显式清单：plan.json 只有 {id,goal,ownerTaskId,delivery,steps:[{id,title,owner,verify,dependsOn,note,doneAt,cancelledAt}],closed}；没有 judgments.jsonl、没有 rev、没有派生步骤状态。',
+	'hub_plan 的计划是显式清单：plan.json 只有 {id,goal,ownerTaskId,delivery,steps:[{id,title,owner,verify,dependsOn,note,doneAt,cancelledAt}],closed}；步骤状态只看 doneAt / cancelledAt。',
 	'hub_plan 步骤是否终结只看 doneAt / cancelledAt：done 写 doneAt（该 step 上有非终态任务或活跃子计划时拒绝并列出）；reopen 清 doneAt 与 cancelledAt；cancel 写 cancelledAt 并级联取消该 step 未终态任务、递归关闭子计划为 cancelled。',
 	'hub_plan cancel 只取消一个步骤（plan+step 必填），不是在关闭整个计划；要关整个计划用 close outcome=cancelled。',
 	'hub_plan close 写 closed={outcome,reason,at,by}：done 要求所有 step 已终结且无活跃子计划；blocked 不自动取消但会列出活跃子计划；cancelled 级联取消未终态任务并关闭子计划；已关闭只读，要接着干请新开计划并用 supersedes 指过去。',
 	'hub_plan 的计划由 hub_spawn 显式绑定 planId+stepId 或自动建最简计划（ownerTaskId=caller.taskId，main 为 null；step id=work）产生；显式给时校验计划/步骤存在、未关闭、未终结且当前会话有权。',
-	'hub_plan 步骤写了 verify 时，hub_accept 收尾会在 worktree/base 跑它，非 0 挂决策卡；没写 verify 就不验证（不再读 PI_HUB_VERIFY_CMD）。',
+	'hub_plan 步骤写了 verify 时，hub_accept 收尾会在 worktree/base 跑它，非 0 转 waiting 等决策；没写 verify 就不验证。',
 	'hub_plan 子计划关系由 ownerTaskId → 任务所属 (planId,stepId) 推导；任务拥有计划（ownerTaskId=task.id）时，accept 前必须先把这些计划 close，否则拒绝并列出。',
 ];
 
@@ -471,7 +471,7 @@ const hubReportMeta = {
 const ACCEPT_GUIDELINES = [
 	'hub_accept：worker 交卷后是 reported，不是完成；accept 才收尾，reject 要写清楚改什么。',
 	'hub_accept 要看证据：报告里的文件、命令、链接要能对上目标；对不上就 reject，不要替它补结论。',
-	'hub_accept 收尾会自动跑 verify（步骤里写了 verify 才有）和 evidence 机检；两道题不过会落到 blocked 并给出原因，用 hub_send 让 worker 改完再交卷。',
+	'hub_accept 收尾会自动跑 verify（步骤里写了 verify 才有）和 evidence 机检；verify 不过转 waiting 等决策并给出原因，evidence 对不上只记 warning 不拦收尾。要让 worker 改完再交卷用 hub_send。',
 	'hub_accept 打回有上限（默认 3 次，PI_HUB_MAX_REJECTS）：到上限还不过说明目标写错了，改目标重派比再返修一轮便宜。',
 	'hub_accept 的 note 是 worker 唯一能看到的反馈：写要求、写判据，不写情绪。',
 ];

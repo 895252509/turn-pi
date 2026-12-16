@@ -195,6 +195,25 @@
 					"to": "\"c6cec452658b807a504decf853367a2bb47a80379df83cf9f9f75351357d3941\""
 				}
 			]
+		},
+		{
+			"at": "2026-12-16T09:22:42.282Z",
+			"baseCommit": "0f2109e",
+			"reason": "P6 提示词/指南收敛到最小核心：server/hub-tools.ts 的 SPAWN/ASK/ANSWER/PLAN/ACCEPT guidelines 与 runtime/mainAgent/CARD.md 去除旧工具/状态/流程描述并同步 7 状态/11 工具/单层记忆口径；仅 systemSha 变，tools/specHash/omitted 未变",
+			"changed": [
+				{
+					"case": "orchestrator",
+					"key": "systemSha",
+					"from": "\"13223d6ee81db74c498bf0acdc0da5d0ff8d95943eedc71d02282e1885bd0d36\"",
+					"to": "\"41b694c112a0933b5b8f21b6ec41666c256c4d026ec7eb11ac0acdfbb4aa0081\""
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"c6cec452658b807a504decf853367a2bb47a80379df83cf9f9f75351357d3941\"",
+					"to": "\"858aab6ed38d2b92ad3191f910423c5115a513bc357343c54004afb79fb2a418\""
+				}
+			]
 		}
 	],
 	"cases": {
@@ -250,7 +269,7 @@
 				"hub_forward",
 				"read"
 			],
-			"systemSha": "13223d6ee81db74c498bf0acdc0da5d0ff8d95943eedc71d02282e1885bd0d36",
+			"systemSha": "41b694c112a0933b5b8f21b6ec41666c256c4d026ec7eb11ac0acdfbb4aa0081",
 			"specHash": "06bbb04990850cb80ef23e1941f6b5f91040668b436780c7431a8dc8bcf0e6e8",
 			"omitted": [
 				"hub_report:no-task",
@@ -270,7 +289,7 @@
 				"read",
 				"write"
 			],
-			"systemSha": "c6cec452658b807a504decf853367a2bb47a80379df83cf9f9f75351357d3941",
+			"systemSha": "858aab6ed38d2b92ad3191f910423c5115a513bc357343c54004afb79fb2a418",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
 				"hub_memory:unknown",

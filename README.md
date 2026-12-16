@@ -100,7 +100,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 |---|---|
 | 对话 | Pi SDK 内嵌；流式输出、思考与工具调用可展开、生成中插话（Enter）与排队（Ctrl/Cmd+Enter） |
 | 轨迹 | 三轮道时间线 + 按时间还原执行过程；展开任一步看该步之前的系统提示词 / 工具 schema / 消息上下文 / 原始 provider payload |
-| Agent 模板 | 左栏「Agent」：把 `runtime/agents/<id>/CARD.md` 当唯一真相，可视化编辑工具 / MCP / 技能 / 系统提示词 / 模型；预览用 **dry-run 会话**读出模型真正会收到的提示词（含 token 估算）；支持 fork 与合并。**环境工具集**（`environment`）是默认卡：没选模板的会话都按它装载，不可 fork / 合并 |
+| Agent 模板 | 左栏「Agent」：把 `runtime/agents/<id>/CARD.md` 当唯一真相，可视化编辑工具 / MCP / 技能 / 系统提示词 / 模型；预览用 **dry-run 会话**读出模型真正会收到的提示词（含 token 估算）；支持 fork（一次性配置复制 + 父卡 `MEMORY.md` 快照，普通新卡，无临时生命周期 / 自动合并）。**环境工具集**（`environment`）是默认卡：没选模板的会话都按它装载，不可 fork / 合并 |
 | 技能 | 内容寻址技能库（`runtime/skillstore/<kind>/<name>/<hash>/`）+ 有序组合；左侧「技能」页接入 GitHub 技能市场（Superpowers / OK Skills / GameDev / Anthropic …），可看原文与中文对照、审计后进 prompt；模板只钉引用，注入时现读现验 hash |
 | MCP | 平台托管一份 `runtime/mcp.json`，stdio / streamable HTTP 都支持，带连接测试；默认 `exposure=codemode`，工具只在 codemode 脚本里可达，不占工具声明 |
 | 凭据 | 加密 vault；scoped 凭据给 agent `cred_list` / `cred_use`，审批后发租约 + loopback 代理，真实密钥由服务端注入；env 层保存后即时生效；带轮换、撤销、审计流水 |
@@ -110,7 +110,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | worktree | 新会话可开在隔离 worktree 里；共享依赖用符号链接，装依赖会写穿到主工作区时直接拦住 |
 | Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情、提交/工作区 diff |
 | 右栏 | 文件树（多 root，含只读 `/tmp`）+ Markdown / 代码 / 图片 / SVG / PDF 预览；检索面板按批次列出 `web_search` 来源 |
-| 中枢 | 主脑 `main` 派活给岗位（`hub_spawn / hub_send / hub_status / hub_roster / hub_cancel`）；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（冻结 / 验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。任务与岗位记忆落盘，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/known-issues.md`](docs/known-issues.md)「中枢语义 / 工具 / 状态机」 |
+| 中枢 | 主脑 `main` 派活给岗位（11 个中枢工具：`hub_spawn / hub_status / hub_send / hub_cancel / hub_pause / hub_report / hub_accept / hub_plan / hub_ask / hub_answer / hub_forward`）；任务 7 公开状态 + `waitingFor`；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。记忆为 `MEMORY.md` + `experience.jsonl`，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/known-issues.md`](docs/known-issues.md)「中枢语义 / 工具 / 状态机」 |
 | 定时任务 | 进程内调度器，状态落 `runtime/jobs/` |
 | codemode | `codemode` 工具让模型写一段 JS 在 QuickJS 沙箱里批量调工具，中间结果不进上下文；脚本内每次工具调用在工具行下实时展开 |
 
