@@ -266,6 +266,12 @@ async function readIndex(): Promise<SkillIndex> {
 	}
 }
 
+/** 只读索引（不做本地来源刷新、不回写）：给任务开工时的只读核对用。 */
+export async function readSkillIndexReadonly(): Promise<{ entries: SkillEntry[]; selection: SkillSelection }> {
+	const index = await readIndex();
+	return { entries: index.entries, selection: index.selection };
+}
+
 async function writeIndex(index: SkillIndex): Promise<void> {
 	await mkdir(dirname(INDEX_FILE), { recursive: true });
 	const payload = JSON.stringify({ ...index, version: 1 }, null, 2) + '\n';

@@ -54,6 +54,7 @@ import type { CanCaller, PrincipalKind } from './can.ts';
 import { taskPrompt } from './prompts.ts';
 import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
+import { PR_DELIVERY_SKILL, resolveApprovedSkill } from '../delivery-skill.ts';
 import { memoryEvidence, memoryList, memoryText } from './memory.ts';
 import { abortMemoryCompaction, finalizeMemoryCompaction } from './memory-compaction.ts';
 // 计量统一入口（K20）：`hub_status` / 越界报文 / 交卷快照都从这里取数，不再各自读 `task.usage`。
@@ -557,12 +558,69 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
  *  - 现场快照（`handoff.ts`，base / worktree / 上游的真实状态）。
  * 全部 best-effort：读不到就不注入，不能因为快照读不出来就派不出活。
  */
-async function promptContext(task: Task): Promise<PromptContext> {
+/** 只在真正属于代码交付的 Hub 任务上按需读取交付技能：普通聊天 / internal 压缩 / shared / 无关任务都不算。 */
+function isCodeDeliveryTask(task: Task): boolean {
+	if (task.internal === true) return false;
+	if (task.delivery !== 'git') return false;
+	return task.stage === 'develop' || task.stage === 'merge' || task.stage === 'cleanup';
+}
+
+function deliverySkillNotice(status: string, name: string, reason: string): string {
+	const manual = `未自动注入正文；既有技能库与手动调用机制（如卡已钉住 ${name} 时的 /skill:${name}）保持不变。`;
+	if (status === 'missing') return `交付技能 ${name} 缺失（${reason}）：${manual}`;
+	if (status === 'modified') return `交付技能 ${name} 当前内容与审核哈希不一致（${reason}）：${manual}`;
+	if (status === 'unreviewed') return `交付技能 ${name} 未审核（${reason}）：${manual}请让用户审核该版本。`;
+	if (status === 'blocked') return `交付技能 ${name} 已禁用（${reason}）：${manual}`;
+	if (status === 'manual-only') return `交付技能 ${name} 为手动限定（${reason}）：${manual}`;
+	return `交付技能 ${name} 不可用（${reason}）：${manual}`;
+}
+
+async function deliverySkillContext(
+	task: Task,
+	card: HubCard,
+): Promise<Pick<PromptContext, 'deliverySkill' | 'deliverySkillNotice'>> {
+	if (!isCodeDeliveryTask(task)) return {};
+	const ref = String(card.deliverySkill ?? '').trim();
+	if (!ref) return {};
+	// 卡级引用目前只认 pr-delivery；未知引用给出可区分提示，绝不擅自换别的技能。
+	if (ref !== PR_DELIVERY_SKILL) {
+		return {
+			deliverySkillNotice: `卡引用的交付技能 ${ref} 不是受支持的 pr-delivery：未自动注入正文；既有手动机制保持不变。`,
+		};
+	}
+	try {
+		const resolved = await resolveApprovedSkill(ref);
+		if (resolved.status === 'ready' && resolved.content && resolved.treeHash) {
+			return {
+				deliverySkill: {
+					name: resolved.name,
+					treeHash: resolved.treeHash,
+					content: resolved.content,
+				},
+			};
+		}
+		return {
+			deliverySkillNotice: deliverySkillNotice(resolved.status, resolved.name || ref, resolved.reason),
+		};
+	} catch (error) {
+		return {
+			deliverySkillNotice: deliverySkillNotice(
+				'unavailable',
+				ref,
+				error instanceof Error ? error.message : String(error),
+			),
+		};
+	}
+}
+
+async function promptContext(task: Task, card: HubCard): Promise<PromptContext> {
 	const acceptance = await acceptanceOf(task).catch(() => undefined);
 	const handoff = await handoffLines(task).catch(() => []);
+	const delivery = await deliverySkillContext(task, card).catch(() => ({}));
 	return {
 		...(acceptance?.length ? { acceptance } : {}),
 		...(handoff.length ? { handoff } : {}),
+		...delivery,
 	};
 }
 
@@ -650,7 +708,7 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	// 首条消息不 await（一轮可能跑几分钟）；但提示词要先补上验收判据和现场快照。
 	// 上下文在返回前取：快照是几条 git 查询（几十毫秒），派活结果里看到的提示词
 	// 必须就是 worker 真收到的那一版。
-	const context = internal ? ({} as PromptContext) : await promptContext(running).catch((): PromptContext => ({}));
+	const context = internal ? ({} as PromptContext) : await promptContext(running, card).catch((): PromptContext => ({}));
 	chat.prompt(taskPrompt(running, context), 'prompt').catch(async (error) => {
 		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
 		emitTask((await getTask(task.id)) ?? running, 'failed');

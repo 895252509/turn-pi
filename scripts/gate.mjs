@@ -36,6 +36,7 @@ export const REGISTRY = {
 	'check-closing-driver': {},
 	'check-credential-policy': {},
 	'check-credentials': {},
+	'check-delivery-skill': { note: '新 fork 代码交付首次提示按需读取已审核 pr-delivery：旧卡/非交付/缺失/改动/未审核/禁用/手动限定不注入且只读' },
 	'check-diff': {},
 	'check-docs-index': { note: 'docs/README.md 索引页：覆盖全部文档 / 链接可达 / 状态列只用图例标记（不判状态对不对）' },
 	'check-e2e': { note: '要真模型运行时，环境不具备时红（缺凭据 ≤5s 点名变量；跳过只认 PI_GATE_SKIP_E2E=1）' },

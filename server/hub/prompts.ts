@@ -14,6 +14,10 @@ export interface PromptContext {
 	acceptance?: readonly string[];
 	/** 派活当时读到的现场（base / worktree / 上游）；见 handoff.ts。 */
 	handoff?: readonly string[];
+	/** 代码交付任务开工时按需读取的已审核技能正文（不是只列名称）。 */
+	deliverySkill?: { name: string; treeHash: string; content: string };
+	/** 卡引用了交付技能但当前不可自动注入时的可区分提示（未注入正文）。 */
+	deliverySkillNotice?: string;
 }
 
 /** base / worktree 的未提交改动不属于执行者：这条写死在每个 git 步骤里。 */
@@ -43,6 +47,22 @@ export function taskPrompt(task: PromptTask, context: PromptContext = {}): strin
 	if (context.handoff?.length) {
 		lines.push('', '现场快照（平台在派活时读出来的事实，不是结论；按它判断，不要凭想象写前提）：');
 		for (const item of context.handoff.slice(0, 12)) lines.push(`- ${item}`);
+	}
+
+	if (context.deliverySkill?.content.trim()) {
+		const { name, treeHash, content } = context.deliverySkill;
+		const body = content.trim();
+		// 去重：goal 里若已带同一份正文，不再重复一遍。
+		if (!task.goal.includes(body)) {
+			lines.push(
+				'',
+				`已审核交付技能（${name} @ ${treeHash.slice(0, 12)}）：以下是技能库里通过审核的同一份正文，只在本次任务开工时按需读取；不要改写它，也不要自动执行其中的脚本。`,
+				body,
+			);
+		}
+	}
+	if (context.deliverySkillNotice) {
+		lines.push('', `交付技能提示：${context.deliverySkillNotice}`);
 	}
 
 	if (task.delivery === 'git' && task.stage === 'develop') {

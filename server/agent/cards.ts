@@ -23,6 +23,7 @@ import {
 import { readMcpFile } from '../mcp.ts';
 import { toolRegistry } from '../tool-discovery.ts';
 import { getRuntime } from '../model-runtime.ts';
+import { PR_DELIVERY_SKILL } from '../delivery-skill.ts';
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -106,6 +107,7 @@ function serializeCard(card: AgentCard): string {
 		`tools: ${yamlList(card.tools)}`,
 		`mcp: ${yamlList(card.mcp ?? [])}`,
 		`skills: ${yamlList(card.skills)}`,
+		...(card.deliverySkill ? [`deliverySkill: ${yamlScalar(card.deliverySkill)}`] : []),
 		// 空数组不写进 CARD：绝大多数卡不选段，写一行 `sections: []` 只是噪音。
 		...(card.sections?.length ? [`sections: ${yamlList(card.sections)}`] : []),
 		...(Object.keys(card.sectionTexts ?? {}).length ? yamlSectionTexts(card.sectionTexts ?? {}) : []),
@@ -139,6 +141,7 @@ function parseCard(id: string, text: string, path: string): AgentCard {
 		tools: asStringList(frontmatter.tools),
 		mcp: asStringList(frontmatter.mcp),
 		skills: asStringList(frontmatter.skills),
+		deliverySkill: asString(frontmatter.deliverySkill) || null,
 		sections: asStringList(frontmatter.sections),
 		sectionTexts: asTextMap(frontmatter.sectionTexts),
 		model: asString(frontmatter.model),
@@ -300,6 +303,9 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 		tools,
 		mcp,
 		skills: [...new Set(asStringList(input.skills))],
+		deliverySkill: 'deliverySkill' in input
+			? asString(input.deliverySkill) || null
+			: (existing?.deliverySkill ?? null),
 		sections: [...new Set(asStringList(input.sections))],
 		sectionTexts: asTextMap(input.sectionTexts ?? existing?.sectionTexts),
 		model,
@@ -435,6 +441,9 @@ export async function forkAgent(
 		description: options.description ? String(options.description).replace(/\s+/g, ' ').trim() : parent.description,
 		...(options.prompt !== undefined ? { prompt: String(options.prompt).trim() } : {}),
 		parent: parent.kind === 'base' ? 'base' : parent.id,
+		// 新 fork 都带卡级交付技能引用：从 base、任意父卡、以及已 fork 的卡再 fork 都写。
+		// 历史卡没有这个字段，不会被当成新 fork。
+		deliverySkill: PR_DELIVERY_SKILL,
 		forkedAt: new Date().toISOString(),
 		forkOffset: 0,
 		expiresAt: targetKind === 'variant' ? new Date(Date.now() + 24 * 3600 * 1000).toISOString() : null,
