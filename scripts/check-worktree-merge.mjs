@@ -865,6 +865,50 @@ await ok('verify 自己的 abandon 正常落 failed（分步绑定不把 verify 
 	assert.equal(archived.includes(`s-${task.id}`), false, '失败不归档当完成');
 });
 
+await ok('develop 首次 verify 失败选 retry：只重验成功，不凭 options.answer 自动 merge/删开发树', async () => {
+	const archived = initHubForRecovery();
+	const verifyMarker = join(root, 'develop-retry-verify.marker');
+	rmSync(verifyMarker, { force: true });
+	const worktree = await worktrees.createWorktree({ workspaceId: 'workspace' });
+	commitIn(worktree.path, 'develop-retry.txt', 'dev\n', 'develop retry commit');
+	const headBefore = git(repo, ['rev-parse', 'HEAD']);
+	const verifyCmd = `if [ -f ${JSON.stringify(verifyMarker)} ]; then exit 0; else touch ${JSON.stringify(verifyMarker)}; exit 1; fi`;
+	const plan = await hubPlans.createPlan({
+		goal: 'develop verify retry plan',
+		delivery: 'git',
+		steps: [{ id: 'work', title: 'work', owner: 'worker', verify: verifyCmd }],
+	});
+	const task = await reportedWorktreeTask('develop 重试验证', worktree.id, {
+		planId: plan.id,
+		stepId: 'work',
+		stage: 'develop',
+	});
+	const waiting = await hubClosing.runClosing(task.id, { steps: hubClosing.DEFAULT_CLOSING_STEPS });
+	assert.equal(waiting.status, 'waiting');
+	assert.equal(waiting.waitingFor?.action, 'answer');
+	assert.equal(existsSync(verifyMarker), true, '首次 verify 应真实运行并失败');
+	const events = await hubStore.getTaskEvents(task.id);
+	assert.equal(events.filter((event) => event.kind === 'closing').at(-1)?.stage, 'verify', '决策绑定在 verify，不是 merge');
+	const hubDecisions = await import(join(serverDir, 'hub/decisions.ts'));
+	const flow = await import(join(serverDir, 'hub/decisions-flow.ts'));
+	const [request] = await hubDecisions.batchRequests(waiting.waitingFor.ref);
+	assert.ok(request.options.some((option) => option.id === 'retry'), '验证失败卡要有 retry');
+	await flow.answerDecisions({ ids: [request.id], optionIds: ['retry'] }, { sessionId: 'web-parent', kind: 'agent' });
+	const done = await hubStore.getTask(task.id);
+	assert.equal(done.status, 'done', 'verify retry 通过后正常收尾');
+	assert.equal(done.error, null);
+	assert.equal(existsSync(worktree.path), true, 'develop 任务不自动合并，开发树必须保留');
+	assert.equal(git(repo, ['rev-parse', 'HEAD']), headBefore, '主分支 HEAD 不变（没有误 merge）');
+	assert.equal(git(repo, ['status', '--porcelain']), '', '主工作区干净、无合并残留');
+	assert.notEqual(
+		spawnSync('git', ['merge-base', '--is-ancestor', worktree.branch, 'HEAD'], { cwd: repo }).status,
+		0,
+		'develop 分支没有被合进主工作区',
+	);
+	assert.equal(existsSync(join(repo, 'develop-retry.txt')), false, '开发提交没有进主工作区');
+	assert.ok(archived.includes(`s-${task.id}`), '收尾归档一次（但 remove 保留树）');
+});
+
 await ok('迁移旧 closing merge 决策（dd2835c 形态）+ 真实 Git：abandon 保树跳过合并，verify 不误判', async () => {
 	const archived = initHubForRecovery();
 	const verifyMarker = join(root, 'legacy-abandon-verify.marker');

@@ -618,13 +618,14 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 	const interruptedClosingRecovery = inClosing(task) && task.status === 'running' && !task.waitingFor;
 	// P1：收尾游标不再落盘（`closing` 只是布尔标记），游标是**本次调用内的局部量**：
 	// 重启 / 等答案后的恢复都从头重跑——步骤按约定必须幂等（下面重试注释同一条理由）。
-	// 两种「带着 merge 的欠账回来」的情形都不能把 merge 过滤掉：
-	//  ① 带 `answer` 恢复：问题很可能就是 mergeStep 问的（冲突卡），过滤掉答案就没有落点；
-	//  ② 等执行者（`waitingFor.reason = 'closing:merge'`）：委托解冲突的子任务交卷后，
-	//     父任务要重跑的正是 mergeStep（旧模型靠落盘的 closing.step='merge' 表达这件事）。
+	// develop 任务只有在「确实欠 merge」时才保留 merge 步骤，绝不能凭调用方带了任意
+	// `options.answer` 就开启合并（verify 的 retry 也可能带 answer；否则 verify 通过后会误合并/删树）：
+	//  ① 等子任务委托解除（`waitingFor.reason = 'closing:merge'`）：子任务交卷后要重跑 mergeStep；
+	//  ② 已确认绑定到 merge 的决策答复/旧任务（release.kind='decision' 且 step='merge'）。
+	// 绑定到 verify 等其他步骤的答复（含 retry）只解除那一步，不把 merge 放回来。
 	const mergeDebt = String(task.waitingFor?.reason ?? '') === 'closing:merge';
 	const decisionMergeDebt = release?.kind === 'decision' && release.step === 'merge';
-	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && !options.answer && !mergeDebt && !decisionMergeDebt) {
+	if (usingDefaultSteps && task.delivery === 'git' && task.stage === 'develop' && !mergeDebt && !decisionMergeDebt) {
 		steps = steps.filter((step) => step.name !== 'merge');
 	}
 	// 答案只交给绑定的那一步；没有绑定（不是从合法解除来的）就不带任何答案。
