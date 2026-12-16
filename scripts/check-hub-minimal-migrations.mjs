@@ -2061,6 +2061,88 @@ await ok('G4 预检：错误快照/缺失 hub/tasks/无任务日志非零不假�
 	assert.deepEqual(hashTree(delExtra), delBefore, 'delegation 多余子预检只读');
 });
 
+await ok('G5 预检：v2 waitingFor.ref 与 delegation.childTaskId 矛盾指向 A/B 时非零点名；同指一子仍通过', () => {
+	const quiet = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+	const at = 1_700_000_000_000;
+	const report = { kind: 'reported', at: at + 2, by: 'worker', outcome: 'done', did: 'x', how: 'y', pitfalls: [], tools: [], evidence: [] };
+	const head = (id, extra) => [
+		{ kind: 'created', at, by: 'system', v: 2, id, goal: id, agent: 'agent-dev', parentSessionId: 'main-session', ...extra },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+	];
+	function seedConflict(name, { parentId, waitingRef, delegationChildId, children, worktreeId }) {
+		const runtime = join(sandbox, name);
+		const tasks = join(runtime, 'hub/tasks');
+		mkdirSync(tasks, { recursive: true });
+		const put = (id, events) =>
+			writeFileSync(join(tasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+		put(parentId, [
+			...head(parentId, { delivery: 'git', stage: 'merge', worktreeId }),
+			{ ...report, at: at + 2 },
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+			{
+				kind: 'waiting',
+				at: at + 4,
+				by: 'system',
+				waitingFor: { by: 'worker', action: 'decide', ref: waitingRef, reason: 'closing:merge' },
+			},
+			{
+				kind: 'patched',
+				at: at + 5,
+				by: 'system',
+				fields: { closingPending: { picks: {}, delegation: { step: 'merge', id: 'd-conflict', childTaskId: delegationChildId } } },
+			},
+		]);
+		for (const childId of children) {
+			put(childId, [
+				...head(childId, {
+					parent: { taskId: parentId, agent: null, domain: null },
+					delivery: 'git',
+					stage: 'develop',
+					worktreeId,
+				}),
+			]);
+		}
+		return { runtime, parentId, worktreeId };
+	}
+
+	// 矛盾：waitingFor 指 A、delegation 指 B，A/B 都未终态同树同父——不能并集放行。
+	const conflict = seedConflict('preflight-v2-bind-conflict', {
+		parentId: 't-v2-conflict-parent',
+		waitingRef: 't-v2-conflict-a',
+		delegationChildId: 't-v2-conflict-b',
+		children: ['t-v2-conflict-a', 't-v2-conflict-b'],
+		worktreeId: 'wt_v2_conflict',
+	});
+	const conflictBefore = hashTree(conflict.runtime);
+	const conflictRun = runCli(preflightScript, ['--runtime', conflict.runtime], quiet);
+	assert.notEqual(conflictRun.status, 0, `waiting/delegation 矛盾证据必须非零：${conflictRun.stdout}${conflictRun.stderr}`);
+	const conflictOut = `${conflictRun.stdout}${conflictRun.stderr}`;
+	assert.equal(conflictOut.includes('预检通过'), false, '矛盾现场不能打印预检通过');
+	for (const token of [conflict.parentId, 't-v2-conflict-a', 't-v2-conflict-b', conflict.worktreeId]) {
+		assert.ok(conflictOut.includes(token), `矛盾现场要点名 ${token}：${conflictOut}`);
+	}
+	assert.match(conflictOut, /矛盾证据|绑定冲突/, `要明确说明是绑定矛盾：${conflictOut}`);
+	assert.match(conflictOut, /绑定冲突 1 组/);
+	assert.deepEqual(hashTree(conflict.runtime), conflictBefore, '矛盾现场预检只读：源字节不变');
+
+	// 同指 A：waitingFor 与 delegation 都指 A，A 是唯一同树子任务——合法，保持通过。
+	const same = seedConflict('preflight-v2-bind-same', {
+		parentId: 't-v2-same-parent',
+		waitingRef: 't-v2-same-a',
+		delegationChildId: 't-v2-same-a',
+		children: ['t-v2-same-a'],
+		worktreeId: 'wt_v2_same',
+	});
+	const sameBefore = hashTree(same.runtime);
+	const sameRun = runCli(preflightScript, ['--runtime', same.runtime], quiet);
+	assert.equal(sameRun.status, 0, `两路同指 A 应保持通过：${sameRun.stderr || sameRun.stdout}`);
+	const sameOut = `${sameRun.stdout}${sameRun.stderr}`;
+	assert.match(sameOut, /绑定冲突 0 组/);
+	assert.match(sameOut, /同树收尾歧义 0 组/);
+	assert.match(sameOut, /预检通过/);
+	assert.deepEqual(hashTree(same.runtime), sameBefore, '同指一子正例预检只读：源字节不变');
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);

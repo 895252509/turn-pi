@@ -15,7 +15,9 @@
  * 发现歧义或坏输入一律非零退出并点名父任务、子任务与 worktree。显式 --runtime 必须是存在的
  * 快照根目录且含 hub/tasks 与至少一份可识别任务日志，否则同样非零（不把错快照当通过）。
  * 父已有等待时也只认其明确指名的那个子任务；同父同树其余未绑定非终态子任务仍报。
- * 合法单一明确绑定等待 / 完整 delegation 指定的子、终态任务、普通无关任务不报。
+ * waitingFor.ref 与 delegation.childTaskId 同时存在却指向不同子任务视为矛盾证据，非零阻断，
+ * 不用并集放行。合法单一明确绑定等待 / 完整 delegation 指定的子、两者同指一子、终态任务、
+ * 普通无关任务不报。
  */
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -306,18 +308,20 @@ if (records.size === 0) {
 
 const all = [...records.values()];
 const ambiguous = [];
+const conflicts = [];
 for (const parent of all) {
 	if (!parent.closing || TERMINAL.has(parent.status)) continue;
 	const worktreeId = parent.worktreeId;
 	if (!worktreeId) continue;
 	// 只把父日志里明确指定的那一个子任务算已绑定：旧 waitingOn(kind=worker,ref=子) /
 	// 新 waitingFor(by=worker,action=decide,ref=子) / 完整 closingPending.delegation。
-	// 父写了等待但同树同父还有别的未终态子任务时，那些多余子任务仍是未绑定歧义，不能整段跳过。
-	const boundChildIds = new Set();
+	// 两条证据同时存在却指向不同子任务 = 矛盾证据，不能用并集当两个都绑定。
+	let waitingBoundChildId = null;
+	let delegationBoundChildId = null;
 	if (parent.format === 'old') {
 		const waitingOn = parent.waitingOn;
 		if (waitingOn?.kind === 'worker' && typeof waitingOn.ref === 'string' && waitingOn.ref) {
-			boundChildIds.add(waitingOn.ref);
+			waitingBoundChildId = waitingOn.ref;
 		}
 	} else {
 		const waitingFor = parent.waitingFor;
@@ -327,9 +331,26 @@ for (const parent of all) {
 			typeof waitingFor.ref === 'string' &&
 			waitingFor.ref
 		) {
-			boundChildIds.add(waitingFor.ref);
+			waitingBoundChildId = waitingFor.ref;
 		}
-		if (parent.delegationStep && parent.delegationChildId) boundChildIds.add(parent.delegationChildId);
+		if (parent.delegationStep && parent.delegationChildId) delegationBoundChildId = parent.delegationChildId;
+	}
+	const bindingConflict =
+		Boolean(waitingBoundChildId) &&
+		Boolean(delegationBoundChildId) &&
+		waitingBoundChildId !== delegationBoundChildId;
+	if (bindingConflict) {
+		conflicts.push({
+			parent,
+			waitingChildId: waitingBoundChildId,
+			delegationChildId: delegationBoundChildId,
+			worktreeId,
+		});
+	}
+	const boundChildIds = new Set();
+	if (!bindingConflict) {
+		if (waitingBoundChildId) boundChildIds.add(waitingBoundChildId);
+		if (delegationBoundChildId) boundChildIds.add(delegationBoundChildId);
 	}
 	const children = all
 		.filter(
@@ -347,9 +368,17 @@ for (const parent of all) {
 }
 
 console.log(
-	`升级预检：扫描 ${records.size} 个任务（旧格式 ${oldCount} · v2 ${v2Count}）· 同树收尾歧义 ${ambiguous.length} 组 · 输入错误 ${errors.length}`,
+	`升级预检：扫描 ${records.size} 个任务（旧格式 ${oldCount} · v2 ${v2Count}）· 同树收尾歧义 ${ambiguous.length} 组 · 绑定冲突 ${conflicts.length} 组 · 输入错误 ${errors.length}`,
 );
 for (const error of errors) console.error(`  ✗ ${error}`);
+if (conflicts.length) {
+	console.error('阻断：父任务收尾等待与委托绑定指向不同子任务（矛盾证据，禁止用并集放行）：');
+	for (const { parent, waitingChildId, delegationChildId, worktreeId } of conflicts) {
+		console.error(
+			`  ✗ 父任务 ${parent.id}（v2，状态 ${parent.status}，收尾中） waitingFor.ref=${waitingChildId} ≠ closingPending.delegation.childTaskId=${delegationChildId}（同父同树 worktree=${worktreeId}；涉及子任务 ${waitingChildId}、${delegationChildId}）`,
+		);
+	}
+}
 if (ambiguous.length) {
 	console.error('阻断：发现未绑定的同树收尾父子任务，不能在迁移或启动对账时自动接管：');
 	for (const { parent, child, worktreeId } of ambiguous) {
@@ -374,8 +403,8 @@ if (ambiguous.length) {
 	}
 	console.error('处理要求：先停写保留 worktree，由人工核对父子任务与树；禁止认领、重派、自动合并或删树。源文件未改动。');
 }
-if (errors.length || ambiguous.length) {
-	if (errors.length && !ambiguous.length) console.error('升级预检未通过：输入有错误，先修好再迁移；源文件未改动。');
+if (errors.length || ambiguous.length || conflicts.length) {
+	if (errors.length && !ambiguous.length && !conflicts.length) console.error('升级预检未通过：输入有错误，先修好再迁移；源文件未改动。');
 	process.exit(1);
 }
 console.log('升级预检通过：未发现未绑定的同树收尾父子任务。');
