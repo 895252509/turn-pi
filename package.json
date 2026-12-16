@@ -105,7 +105,8 @@
 		"check:credential-policy": "node scripts/check-credential-policy.mjs",
 		"check:worktree-guidance": "node scripts/check-worktree-guidance.mjs",
 		"check:hub-clean": "node scripts/check-hub-clean.mjs",
-		"check:hub-memory-compaction": "node scripts/check-hub-memory-compaction.mjs"
+		"check:hub-memory-compaction": "node scripts/check-hub-memory-compaction.mjs",
+		"check:hub-minimal-migrations": "node scripts/check-hub-minimal-migrations.mjs"
 	},
 	"dependencies": {
 		"@codemirror/language": "^6.13.1",

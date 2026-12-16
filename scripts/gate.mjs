@@ -75,6 +75,9 @@ export const REGISTRY = {
 	'check-hub-memory-compaction': {
 		note: 'P4b 记忆账本/压缩 job：MEMORY.md 全文注入 + experience.jsonl 只追加（不加 principal）+ state.json 水位线；未压缩 ≥20 或最老 >24h 且距上次 >6h；internal 班次（system 身份/默认不列/不占 maxLive/report 后自动 accept/不写 lessons）；只允许改 memory/MEMORY.md（其它文件 hash 校验），成功推进水位线、失败还原旧文件不推进；默认开启',
 	},
+	'check-hub-minimal-migrations': {
+		note: 'P3/P4 旧数据迁移：memory journal→experience（未知行 unmigrated）、cards 删旧字段/incoming/.trash、decisions 形状归一+三条旧 pending clear；统一 dry-run/备份/幂等/混合失败整批不写；计划回放旧树对照按新口径解释且未解释差异/解析失败非零退出',
+	},
 	'check-hub-pause': {},
 	'check-hub-plan': {},
 	'check-hub-plan-binding': {},
