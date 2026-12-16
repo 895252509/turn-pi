@@ -918,6 +918,122 @@ await ok('F3 回放只写自身沙箱：--work 与语料/旧树/代码树重叠�
 	}
 });
 
+await ok('F4 回放不删调用者 --work：哨兵/原有文件不变、坏输入提前退出、正常重跑可用、源只读', () => {
+	const oldTree = existsSync(join(sandbox, 'old-tree')) ? join(sandbox, 'old-tree') : buildOldTree();
+	const cases = [
+		{
+			label: 'plan',
+			script: replayScript,
+			seed: seedReplayRuntime,
+			seedBad: (runtime) => {
+				mkdirSync(join(runtime, 'hub/plans/not-a-plan-id'), { recursive: true });
+			},
+			badToken: 'not-a-plan-id',
+		},
+		{
+			label: 'task',
+			script: taskReplayScript,
+			seed: seedTaskReplayRuntime,
+			seedBad: (runtime) => {
+				const tasks = join(runtime, 'hub/tasks');
+				mkdirSync(tasks, { recursive: true });
+				const at = 1_700_000_000_000;
+				const bad = { kind: 'created', at, by: 'system', id: 't-other-9999', goal: 'id 不符', agent: 'agent-dev', parentSessionId: 'web-main' };
+				writeFileSync(
+					join(tasks, 't-test-mismatch.jsonl'),
+					`${JSON.stringify(bad)}\n${JSON.stringify({ kind: 'started', at: at + 1, by: 'system', sessionId: 's-bad' })}\n`,
+					'utf8',
+				);
+			},
+			badToken: 't-test-mismatch',
+		},
+	];
+	for (const item of cases) {
+		const runtime = join(sandbox, `work-sentinel-${item.label}-ok`);
+		item.seed(runtime);
+		const runtimeBefore = hashTree(runtime);
+		const work = join(sandbox, `work-sentinel-${item.label}-dir`);
+		mkdirSync(join(work, 'keep'), { recursive: true });
+		writeFileSync(join(work, 'sentinel.txt'), 'KEEP-ME\n', 'utf8');
+		writeFileSync(join(work, 'keep/inner.txt'), 'KEEP-INNER\n', 'utf8');
+		const clean = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+		const baseArgs = ['--runtime', runtime, '--old-tree', oldTree, '--work', work];
+
+		const first = runCli(item.script, baseArgs, clean);
+		assert.equal(first.status, 0, `${item.label} 非空 --work 正常回放：${first.stderr || first.stdout}`);
+		assert.equal(readFileSync(join(work, 'sentinel.txt'), 'utf8'), 'KEEP-ME\n', `${item.label}：哨兵文件不能变`);
+		assert.equal(readFileSync(join(work, 'keep/inner.txt'), 'utf8'), 'KEEP-INNER\n', `${item.label}：原有子文件不能变`);
+		assert.deepEqual(hashTree(runtime), runtimeBefore, `${item.label}：源语料只读`);
+
+		if (item.label === 'plan') {
+			assert.equal(readdirSync(work).filter((name) => name.startsWith('run-')).length, 0, 'plan 回放默认只清理自己创建的本次子目录');
+			const second = runCli(item.script, [...baseArgs, '--keep'], clean);
+			assert.equal(second.status, 0, `${item.label} --keep 重跑可用：${second.stderr || second.stdout}`);
+			const third = runCli(item.script, [...baseArgs, '--keep'], clean);
+			assert.equal(third.status, 0, `${item.label} 再次 --keep 重跑可用：${third.stderr || third.stdout}`);
+			assert.equal(readdirSync(work).filter((name) => name.startsWith('run-')).length, 2, '多次 --keep 回放各有专有子目录，互不删除');
+		} else {
+			assert.equal(readdirSync(work).filter((name) => name.startsWith('run-')).length, 1, 'task 回放每次建专有子目录');
+			const second = runCli(item.script, baseArgs, clean);
+			assert.equal(second.status, 0, `${item.label} 重跑可用：${second.stderr || second.stdout}`);
+			assert.equal(readdirSync(work).filter((name) => name.startsWith('run-')).length, 2, '多次 task 回放互不删除之前沙箱');
+		}
+		assert.equal(readFileSync(join(work, 'sentinel.txt'), 'utf8'), 'KEEP-ME\n', `${item.label}：重跑后哨兵仍不变`);
+		assert.deepEqual(hashTree(runtime), runtimeBefore, `${item.label}：重跑后源语料仍只读`);
+
+		// 坏输入：源清单预检失败必须提前退出，--work 的目录树（含已有 run-* 与哨兵）一个字节都不动，也不新建目录。
+		const badRuntime = join(sandbox, `work-sentinel-${item.label}-bad`);
+		item.seedBad(badRuntime);
+		const badRuntimeBefore = hashTree(badRuntime);
+		const workBeforeBad = hashTree(work);
+		const bad = runCli(item.script, ['--runtime', badRuntime, '--old-tree', oldTree, '--work', work], clean);
+		assert.notEqual(bad.status, 0, `${item.label} 坏输入必须非零退出`);
+		assert.match(`${bad.stdout}${bad.stderr}`, new RegExp(item.badToken), `${item.label} 坏输入要点名`);
+		assert.deepEqual(hashTree(work), workBeforeBad, `${item.label}：坏输入不得创建/删除/改写 --work 已有内容`);
+		assert.equal(readFileSync(join(work, 'sentinel.txt'), 'utf8'), 'KEEP-ME\n', `${item.label}：坏输入后哨兵不变`);
+		assert.deepEqual(hashTree(badRuntime), badRuntimeBefore, `${item.label}：坏输入源语料只读`);
+		const freshWork = join(sandbox, `work-sentinel-${item.label}-fresh`);
+		const badFresh = runCli(item.script, ['--runtime', badRuntime, '--old-tree', oldTree, '--work', freshWork], clean);
+		assert.notEqual(badFresh.status, 0, `${item.label} 坏输入 + 不存在 --work 必须非零退出`);
+		assert.equal(existsSync(freshWork), false, `${item.label}：源清单失败连 --work 目录都不创建`);
+	}
+});
+
+await ok('F5 回放符号链接 --work：按实际路径拒绝与语料/旧树/代码树重叠，不落任何字节', () => {
+	const oldTree = existsSync(join(sandbox, 'old-tree')) ? join(sandbox, 'old-tree') : buildOldTree();
+	for (const [script, label] of [
+		[replayScript, 'plan'],
+		[taskReplayScript, 'task'],
+	]) {
+		for (const kind of ['runtime', 'old-tree', 'code-tree']) {
+			const runtime = join(sandbox, `symlink-target-${label}-${kind}`);
+			seedReplayRuntime(runtime);
+			const target = kind === 'runtime' ? runtime : kind === 'old-tree' ? oldTree : root;
+			const before = kind === 'runtime' ? hashTree(runtime) : null;
+			const link = join(sandbox, `symlink-work-${label}-${kind}`);
+			symlinkSync(target, link, 'dir');
+			const result = runCli(
+				script,
+				['--runtime', runtime, '--old-tree', oldTree, '--work', link],
+				{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+			);
+			assert.notEqual(result.status, 0, `${label}：符号链接指向 ${kind} 的 --work 必须拒绝`);
+			assert.match(`${result.stdout}${result.stderr}`, /重叠/, `${label}/${kind}：报错要说重叠`);
+			if (kind === 'runtime') assert.deepEqual(hashTree(runtime), before, `${label}：拒绝时语料一字节不动`);
+			if (kind === 'runtime') {
+				const nested = join(link, 'child-sandbox');
+				const nestedResult = runCli(
+					script,
+					['--runtime', runtime, '--old-tree', oldTree, '--work', nested],
+					{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+				);
+				assert.notEqual(nestedResult.status, 0, `${label}：符号链接下的子路径也必须拒绝`);
+				assert.equal(existsSync(join(runtime, 'child-sandbox')), false, `${label}：符号链接子路径不能在语料里建目录`);
+			}
+		}
+	}
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 if (failures.length) {
 	console.error(`\n${failures.length} 项失败 / ${passed + failures.length} 项`);

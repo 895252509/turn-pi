@@ -22,9 +22,9 @@
  * `迁移翻译遗漏必须修` 与 `需人工判断` 会非零退出。
  */
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -84,18 +84,45 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2));
 const runtimeDir = resolve(args.runtime);
 const oldTree = resolve(args.oldTree);
-const work = resolve(args.work ?? join(tmpdir(), 'pi-task-replay'));
 const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 const overlaps = (a, b) => within(a, b) || within(b, a);
-for (const [label, other] of [
+/** 解析到真实路径（含符号链接）；路径尚不存在时回溯到最近的已存在祖先再拼回尾部。 */
+function actualPath(path) {
+	const absolute = resolve(path);
+	const tail = [];
+	let current = absolute;
+	while (true) {
+		try {
+			const real = realpathSync(current);
+			return tail.length ? join(real, ...tail.reverse()) : real;
+		} catch (error) {
+			if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+		}
+		const parent = dirname(current);
+		if (parent === current) return absolute;
+		tail.push(basename(current));
+		current = parent;
+	}
+}
+const pathTargets = [
 	['--runtime 语料目录', runtimeDir],
 	['--old-tree', oldTree],
 	['代码树', root],
-]) {
-	if (overlaps(work, other)) {
-		console.error(`--work 沙箱不能与${label}重叠：${work} ↔ ${other}`);
-		process.exit(2);
+];
+const actualTargets = pathTargets.map(([label, path]) => [label, actualPath(path)]);
+function rejectWorkOverlap(candidatePath, candidateActual, cleanup = null) {
+	for (const [label, other] of [...pathTargets, ...actualTargets]) {
+		if (overlaps(candidatePath, other) || overlaps(candidateActual, other)) {
+			if (cleanup) cleanup();
+			console.error(`--work 沙箱不能与${label}重叠：${candidateActual} ↔ ${other}`);
+			process.exit(2);
+		}
 	}
+}
+// 先核对 --work 的（真实）路径：符号链接也不能把沙箱绕进语料 / old-tree / 代码树。
+if (args.work !== null) {
+	const requestedWork = resolve(args.work);
+	rejectWorkOverlap(requestedWork, actualPath(requestedWork));
 }
 
 /** 回放子进程只继承非 PI_* 环境（PI_REPLAY_STUB_PROJECTION 是回放夹具专用口），路径全由显式覆盖给。 */
@@ -163,7 +190,28 @@ for (const entry of sourceTaskEntries.sort((a, b) => a.name.localeCompare(b.name
 	}
 }
 
-rmSync(work, { recursive: true, force: true });
+// 源清单预检失败：提前退出，不建沙箱、不碰调用者 --work 的任何文件。
+if (errors.length) {
+	console.error(`\n回放源清单校验失败 ${errors.length} 条：`);
+	for (const error of errors) console.error(`  ✗ ${error}`);
+	process.exit(1);
+}
+
+// 不递归删除调用者提供的目录：显式 --work 下只建本次专有子目录；默认也每次 mkdtemp 隔离（多次回放互不删除）。
+let work;
+if (args.work !== null) {
+	const base = resolve(args.work);
+	const info = existsSync(base) ? statSync(base) : null;
+	if (info && !info.isDirectory()) {
+		console.error(`--work 不是目录：${base}`);
+		process.exit(2);
+	}
+	mkdirSync(base, { recursive: true });
+	work = mkdtempSync(join(base, 'run-'));
+} else {
+	work = mkdtempSync(join(tmpdir(), 'pi-task-replay-'));
+}
+rejectWorkOverlap(work, actualPath(work), () => rmSync(work, { recursive: true, force: true }));
 mkdirSync(join(work, 'old/hub'), { recursive: true });
 mkdirSync(join(work, 'new/hub'), { recursive: true });
 
@@ -583,5 +631,5 @@ console.log(
 );
 writeFileSync(join(work, 'diff.json'), JSON.stringify(rows, null, 2));
 console.log(`（逐条明细：${join(work, 'diff.json')}）`);
-if (!args.keep) console.log('（沙箱保留在 --work 目录，便于复看；不需要就删掉）');
+console.log(`（本次沙箱：${work}；${args.keep ? '--keep 保留' : '不需要就删掉'}）`);
 process.exit(bad.length || errors.length ? 1 : 0);
