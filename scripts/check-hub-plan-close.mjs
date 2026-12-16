@@ -8,7 +8,7 @@
  *  - close 必填（outcome 枚举 + reason）、落一条 close 判断（outcome / reason / evidence / by / at）+ 一条 cleanup 判断；
  *  - 关闭后一律只读：update（含 note / acceptance / verify）、挂子计划、派任务全部 E_PLAN_CLOSED；
  *  - 子计划没全终态时不许关父计划（E_PLAN_OPEN_CHILDREN）；
- *  - worker 只能关自己的子计划（顶层 / 别人的 → E_PLAN_FORBIDDEN）；
+ *  - worker 只能关自己的子计划（顶层 / 别人的 → E_PLAN_FORBIDDEN）；main 全部允许（can 矩阵）；
  *  - `owner=main` 的步骤：有证据 + 状态显式写过 → 派生 done，否则 pending；
  *  - rev 乐观锁：**必传**（K19）——不符 → E_PLAN_STALE（报文给当前 rev），缺了 → E_PLAN_REV_REQUIRED；
  *  - `[待关闭]` 判定与「只提一次」的收件箱提示（绝不自动关闭）；
@@ -311,11 +311,16 @@ await ok('worker 只能关自己的子计划：顶层 / 别人的 → E_PLAN_FOR
 	});
 	assert.equal(closed.close.by, 'worker');
 	assert.equal(closed.close.outcome, 'cancelled');
-	// 主脑关别人的计划也不行（工具层已经挡过一次，这里守 store）。
-	await rejectionCode(
-		() => closePlan(other.id, { outcome: 'done', reason: 'x', by: 'main', actorSessionId: 'web-main' }),
-		'E_PLAN_FORBIDDEN',
-	);
+	// 主脑全部允许（can 矩阵）：别人的计划也能关，但同样要满足逐步有终态判断。
+	await acceptAll(other.id, ['主脑代收核对']);
+	const closedByMain = await closePlan(other.id, {
+		outcome: 'done',
+		reason: '主脑代收别人的计划',
+		by: 'main',
+		actorSessionId: 'web-main',
+	});
+	assert.equal(closedByMain.close.by, 'main');
+	assert.equal(closedByMain.close.outcome, 'done');
 });
 
 await ok('owner=main 步骤派生：只看判断（accepted → done，rejected → blocked，pending → pending）', () => {

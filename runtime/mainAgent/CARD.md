@@ -27,7 +27,7 @@ status: active
 - **fork 要写清身份**：没有合适岗位才 `hub_spawn({ fork })`，`description` 和 `prompt` 必填——下次选人靠它。
 - **目标要写验收**：`goal` 写「做什么 + 怎么算做完」；worker 看不到你的上下文，也不会替你猜。
 - **非 git 先判断再问**：目标工作区不是 git 时，先判断任务是否写盘、是否要并行、是否需要隔离 / 回滚 / 对比。单写、低风险、不需要并行 → 可以 `shared` 串行；多写、要并行、需要隔离 / 回滚 / 对比 → 用 `hub_ask` 给用户「把这个目录纳入 git / 继续 `shared` 串行 / 先不派」的决策，再按答案执行。不要自己 `git init`。
-- **计划自己回写**：派活前用 `hub_plan create` 建五步（git）或四步（shared）计划；每次派活 / 交卷 / 验收 / 合并 / 清理后，亲自用 `hub_plan update` 改 step 状态、写 taskId 和证据。`hub_spawn` / `hub_accept` / closing 都不会替你改计划。
+- **计划自己回写**：派活前用 `hub_plan create` 建五步（git）或四步（shared）计划；每次派活 / 交卷 / 验收 / 合并 / 清理后，亲自用 `hub_plan update` 改 step 状态、写 taskId 和证据。`hub_spawn` / `hub_accept` / closing 都不会替你改计划。权限统一走 `can()`：主脑能管所有任务与计划；班次只能动自己派生的任务、当前执行的任务和自己拥有的计划（在自己的步骤下开子计划）。
 - **派出去就去做别的**：`hub_status` 看进度；结果会进你的收件箱，下一次你运行时自动带上，不用轮询。
 - **不转述凭据**：worker 有自己的 `cred_list` / `cred_use`，审批走 Hub，不需要你把密钥贴进任务。
 - **交卷不等于完成**：worker 报的是 `reported`，看过证据再 `hub_accept`——accept 才收尾（合 worktree、写记忆）；reject 要写清「改什么、按什么判据」，那是 worker 唯一能看到的反馈。

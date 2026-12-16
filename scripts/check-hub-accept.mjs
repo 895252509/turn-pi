@@ -364,6 +364,29 @@ await ok('非派活者不能验收', async () => {
 	await assert.rejects(() => hubAccept.acceptTask(task.id, { sessionId: 'web-someone-else' }), /只有派活者/);
 });
 
+await ok('验收权限走 can()：main 全部允许 / system 拒绝 / 派活者不能替执行者交卷', async () => {
+	// main：不是派活会话也能验收（can main 全部）。
+	const mainTask = await runningTask('主脑代验收', 's-main-accept');
+	await hubSpawn.reportTask({ outcome: 'done', did: '主脑验收' }, { sessionId: 's-main-accept', taskId: mainTask.id });
+	const doneByMain = await hubAccept.acceptTask(mainTask.id, { sessionId: 'web-other-main', kind: 'main' });
+	assert.equal(doneByMain.status, 'done');
+
+	// system：只允许 internal，验收一律拒绝。
+	const systemTask = await runningTask('system 不能验收', 's-system-accept');
+	await hubSpawn.reportTask({ outcome: 'done', did: 'x' }, { sessionId: 's-system-accept', taskId: systemTask.id });
+	await assert.rejects(
+		() => hubAccept.acceptTask(systemTask.id, { sessionId: 'hub-system', kind: 'system' }),
+		(error) => error?.code === 'E_FORBIDDEN',
+	);
+
+	// report 只认当前执行任务的会话：派活者不能替 worker 交卷（旧守卫 task.sessionId 口径不回退）。
+	const childTask = await runningTask('执行者自己的交卷', 's-report-only');
+	await assert.rejects(
+		() => hubSpawn.reportTask({ outcome: 'done', did: '替交' }, { sessionId: 'web-accept-parent', taskId: childTask.id }),
+		(error) => error?.code === 'E_FORBIDDEN',
+	);
+});
+
 await ok('不在 reported 的任务不能验收 / 打回', async () => {
 	const task = await runningTask('状态不对', 's-accept-6');
 	await assert.rejects(() => hubAccept.acceptTask(task.id, { sessionId: 'web-accept-parent' }), /只有 reported/);

@@ -23,7 +23,7 @@ import { planDivergence } from './hub/reconcile.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
 import { hubError } from './hub/util.ts';
 import { can, principalOf } from './hub/can.ts';
-import type { CanAction, CanResource, Principal, PrincipalKind } from './hub/can.ts';
+import type { Principal, PrincipalKind } from './hub/can.ts';
 import type { Task } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
@@ -175,7 +175,7 @@ const hubSpawnMeta = {
 } satisfies ToolMeta;
 
 const PLAN_GUIDELINES = [
-	'hub_plan 是计划的唯一写入口，只有主脑能调；hub_spawn / hub_accept / hub_reject / hub_cancel / closing 都不会自动改计划。',
+	'hub_plan 是计划的唯一写入口：主脑能管所有计划，班次只能读 / 改 / 关自己拥有的计划（在自己正在执行的步骤下建子计划）；hub_spawn / hub_accept / hub_reject / hub_cancel / closing 都不会自动改计划。',
 	'hub_plan 的步骤归属只由 hub_spawn plan=… step=… 写在任务侧（task.planId / task.stepId）；计划侧不存 taskIds，也没有「事后绑 taskId」这条路（传 taskId 报 E_PLAN_TASK）。步骤的 running / done 由判断 + 任务事实算出来，不用也不能手写（传 status 报 E_PLAN_DERIVED）。',
 	'hub_plan 的 git 计划是五步：dispatch → develop → accept → merge → cleanup；shared 计划是四步：dispatch → develop → accept → cleanup。PR 属于 merge 步骤，不单独拆一步。',
 	'hub_plan 的 planId / stepId 绑定只由 hub_spawn 做校验和任务追溯，不会替你写计划；工具结果里的提醒不是可选项。',
@@ -216,7 +216,7 @@ const hubPlanMeta = {
 	name: 'hub_plan',
 	label: 'Create, read or update the orchestrator plan',
 	description:
-		'Main orchestrator only: create a flat five-step (git) or four-step (shared) plan, or explicitly update one step. No task/accept/closing tool writes the plan automatically.',
+		'Create a flat five-step (git) or four-step (shared) plan, or explicitly update / close one. Main can operate on any plan; a worker can only access plans it owns (create a sub-plan under its own executing step). No task/accept/closing tool writes the plan automatically.',
 	promptSnippet: 'create or update the orchestrator plan',
 	promptGuidelines: PLAN_GUIDELINES,
 	parameters: Type.Object({
@@ -647,12 +647,6 @@ function hostCaller(host: HubToolHost, taskId?: string | null) {
 	};
 }
 
-function assertCanHost(host: HubToolHost, action: CanAction, resource: CanResource = {}, taskId?: string | null): void {
-	if (!can(hostPrincipal(host, taskId), action, resource)) {
-		throw new Error('只有主脑（kind=orchestrator）能派活；执行岗位请把结果交给主脑');
-	}
-}
-
 function text(value: string) {
 	return { content: [{ type: 'text', text: value }], details: undefined };
 }
@@ -909,9 +903,9 @@ export function createHubTools(host: HubToolHost) {
 		...hubPlanMeta,
 		async execute(_toolCallId: string, params: any) {
 			const op = params?.op;
-			// close 是唯一允许活着的班次（worker）调的 op：它只能关自己的子计划，
-			// 能不能关由 closePlan 判（父计划 / 别人的计划一律 E_PLAN_FORBIDDEN）。
-			if (op !== 'close') assertCanHost(host, 'plan', {}, claimed()?.id ?? null);
+			const claimedTask = claimed();
+			const principal = hostPrincipal(host, claimedTask?.id ?? null);
+			// 权限统一走 can()：main 全部允许；worker 只能操作自己拥有的计划 / 自己步骤下的子计划。
 			if (op === 'close') {
 				const planId = String(params?.plan ?? '').trim();
 				if (!planId) throw new Error('close 需要 plan id');
@@ -947,18 +941,32 @@ export function createHubTools(host: HubToolHost) {
 				);
 			}
 			if (op === 'create') {
+				const parentPlanId = typeof params?.parentPlan === 'string' ? params.parentPlan.trim() || null : null;
+				const parentStepId = typeof params?.parentStep === 'string' ? params.parentStep.trim() || null : null;
+				const createdBy = {
+					sessionId: host.sessionId,
+					taskId: claimedTask?.id ?? null,
+					agent: host.agentId ?? null,
+				};
+				if (
+					!can(principal, 'plan', {
+						plan: { id: null, parentSessionId: host.sessionId, parentPlanId, parentStepId, createdBy },
+						ownerTask: claimedTask ?? null,
+					})
+				) {
+					throw hubError(
+						'E_FORBIDDEN',
+						'只有主脑（kind=orchestrator）能建计划；班次只能在自己正在执行的步骤下开子计划（hub_plan create parentPlan=… parentStep=…）',
+					);
+				}
 				const created = await createPlan({
 					parentSessionId: host.sessionId,
 					goal: String(params?.goal ?? ''),
 					delivery: params?.delivery,
-					parentPlanId: typeof params?.parentPlan === 'string' ? params.parentPlan.trim() || null : null,
-					parentStepId: typeof params?.parentStep === 'string' ? params.parentStep.trim() || null : null,
+					parentPlanId,
+					parentStepId,
 					supersedesPlanId: typeof params?.supersedes === 'string' ? params.supersedes.trim() || null : null,
-					createdBy: {
-						sessionId: host.sessionId,
-						taskId: claimed()?.id ?? null,
-						agent: host.agentId ?? null,
-					},
+					createdBy,
 					context: host.workspaceId ? { workspaceId: host.workspaceId } : null,
 					steps: Array.isArray(params?.steps)
 						? params.steps.map((step: any) => ({
@@ -978,8 +986,8 @@ export function createHubTools(host: HubToolHost) {
 				const planId = String(params?.plan ?? '').trim();
 				if (!planId) throw new Error('update 需要 plan id');
 				const existing = await getPlan(planId);
-				if (!existing || !can(hostPrincipal(host, claimed()?.id ?? null), 'plan', { plan: existing })) {
-					throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
+				if (!existing || !can(principal, 'plan', { plan: existing })) {
+					throw hubError('E_FORBIDDEN', `计划不存在或不属于当前会话：${planId}`);
 				}
 				const before = new Set((existing.steps ?? []).map((step) => step.id));
 				const updated = await updatePlan(planId, {
@@ -1024,13 +1032,16 @@ export function createHubTools(host: HubToolHost) {
 				const planId = typeof params?.plan === 'string' ? params.plan.trim() : '';
 				if (planId) {
 					const found = await getPlan(planId);
-					if (!found || !can(hostPrincipal(host, claimed()?.id ?? null), 'plan', { plan: found })) {
-						throw new Error(`计划不存在或不属于当前主脑会话：${planId}`);
+					if (!found || !can(principal, 'plan', { plan: found })) {
+						throw hubError('E_FORBIDDEN', `计划不存在或不属于当前会话：${planId}`);
 					}
 					return text(await renderPlanWithReality(found));
 				}
-				const plans = await listPlans({ parentSessionId: host.sessionId, limit: 20 });
-				if (!plans.length) return text('当前主脑会话还没有计划。');
+				// 列表同样按 can() 过滤：main 全可见；worker 只看到自己拥有的计划。
+				const plans = (await listPlans({ limit: 1000 }))
+					.filter((item) => can(principal, 'plan', { plan: item }))
+					.slice(0, 20);
+				if (!plans.length) return text('当前会话还没有计划。');
 				const rendered: string[] = [];
 				for (const item of plans) rendered.push(await renderPlanWithReality(item));
 				return text(rendered.join('\n\n'));
@@ -1189,15 +1200,15 @@ export function createHubTools(host: HubToolHost) {
 	const accept = {
 		...hubAcceptMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertCanHost(host, 'accept', {}, claimed()?.id ?? null);
 			const taskId = String(params?.task ?? '').trim();
 			if (!taskId) throw new Error('要给出任务 id');
 			const note = typeof params?.note === 'string' ? params.note : undefined;
+			const caller = hostCaller(host, claimed()?.id ?? null);
 			if (params?.decision === 'reject') {
-				const task = await rejectTask(taskId, { sessionId: host.sessionId }, note);
+				const task = await rejectTask(taskId, caller, note);
 				return text(`已打回：${task.id}（第 ${task.rejects} 次），反馈已投递给 worker。`);
 			}
-			const task = await acceptTask(taskId, { sessionId: host.sessionId });
+			const task = await acceptTask(taskId, caller);
 			// 机检有出入但不拦收尾时，这里必须把它说出来：不然主脑只看到「已验收」，
 			// 把一条错证据当成核过的（以前失败直接进 blocked，现在改成警告）。
 			const warning = task.result?.warning ? `\n警告：${task.result.warning}` : '';

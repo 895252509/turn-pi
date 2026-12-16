@@ -1,15 +1,16 @@
 /**
  * 权限判定：一个纯函数 `can(principal, action, resource)`。
  *
- * 以前「谁能操作这个任务 / 计划 / 决策」散在 spawn / hub-tools / decisions 的各自比较里，
+ * 以前「谁能操作这个任务 / 计划 / 决策」散在 spawn / hub-tools / accept / plan-store 的各自比较里，
  * 每加一个入口都要重新抄一遍。这里只回答「该不该允许」，不做 IO、不读盘、不抛错：
  * 调用方自己查好资源事实（任务 / 计划 / 决策），把事实交给这个函数。
  *
  * 允许矩阵（spec §F）：
- *  - `main`：全部允许；
- *  - `worker`：自己会话派生的任务（`task.parent.sessionId`）、自己当前执行的任务
- *    （`task.sessionId`）、自己拥有的计划（`ownerTaskId` / 现有 `createdBy` / `parentSessionId`
- *    属于自己会话的等价字段）、问/答/转交指向自己的决策；不能替别人问用户（`to=user`）；
+ *  - `main`：全部允许（问用户的决策除外：agent 身份不能代答 / 代转）；
+ *  - `worker`：自己会话派生的任务（`task.parent.sessionId`：send / cancel / pause / accept /
+ *    status）、自己当前执行的任务（`task.sessionId`：report / ask / status）、自己拥有的计划
+ *    （`ownerTaskId` / 现有 `createdBy` / `parentSessionId` 等价字段，含班次在自己正在执行的
+ *    step 下建子计划的约束）、问/答/转交指向自己的决策；不能替别人问用户（`to=user`）；
  *  - `system`：只允许 `internal`（internal 任务与自动清理）。
  */
 import type { Task } from './task-store.ts';
@@ -48,19 +49,24 @@ export type CanAction =
 	| 'internal';
 
 /** 任务资源：直接收 Task，也收结构相同的子集（测试 / 过滤时不用造整份任务）。 */
-export type CanTask = Pick<Task, 'id' | 'sessionId' | 'parent'> | {
+export interface CanTask {
 	id?: string | null;
 	sessionId?: string | null;
 	parent?: { sessionId?: string | null; taskId?: string | null } | null;
-};
+	/** 班次任务自己的计划归属（校「班次只能在自己正在执行的 step 下开子计划」）。 */
+	planId?: string | null;
+	stepId?: string | null;
+}
 
 /** 计划资源：兼容现有 PlanView，也预留 spec §F 的 `ownerTaskId`。 */
 export type CanPlan =
-	| Pick<PlanView, 'id' | 'parentSessionId' | 'createdBy'>
+	| Pick<PlanView, 'id' | 'parentSessionId' | 'createdBy' | 'parentPlanId' | 'parentStepId'>
 	| {
 			id?: string | null;
 			ownerTaskId?: string | null;
 			parentSessionId?: string | null;
+			parentPlanId?: string | null;
+			parentStepId?: string | null;
 			createdBy?: { sessionId?: string | null; taskId?: string | null; agent?: string | null } | null;
 	  };
 
@@ -74,7 +80,7 @@ export interface CanResource {
 	task?: CanTask | null;
 	plan?: CanPlan | null;
 	decision?: CanDecision | null;
-	/** 计划归属任务（`plan.ownerTaskId` 对应任务）：调用方查得到时一并给，纯函数不查盘。 */
+	/** 计划归属任务（`plan.ownerTaskId` / `createdBy.taskId` 对应任务）：调用方查得到时一并给，纯函数不查盘。 */
 	ownerTask?: CanTask | null;
 	/** 路由目标（ask / forward）：worker 只能 to=parent，main 才可 to=user。 */
 	to?: 'parent' | 'user' | null;
@@ -106,16 +112,34 @@ function ownsPlan(principal: Principal, plan: CanPlan, ownerTask?: CanTask | nul
 		return false;
 	}
 	const createdBy = plan.createdBy ?? null;
-	if (createdBy?.taskId && principal.taskId && createdBy.taskId === principal.taskId) return true;
+	if (createdBy?.taskId) {
+		// 班次建的计划只属于那个任务：别再靠同会话的旧字段兜底。
+		if (!principal.taskId || createdBy.taskId !== principal.taskId) return false;
+		// 新建计划（无 id）或调用方交了归属任务时必须校步骤：只能挂在自己正在执行的 (planId, stepId) 下。
+		if (plan.id == null || ownerTask !== undefined) {
+			if (!ownerTask || !ownerTask.planId || !ownerTask.stepId) return false;
+			const parentPlanId = (plan as { parentPlanId?: string | null }).parentPlanId ?? null;
+			const parentStepId = (plan as { parentStepId?: string | null }).parentStepId ?? null;
+			if (parentPlanId !== ownerTask.planId || parentStepId !== ownerTask.stepId) return false;
+		}
+		return true;
+	}
+	// 班次（worker）没有任务归属时不能凭「同会话」新建顶层计划：新建只能由 main 做，
+	// 班次走的路径是上面 createdBy.taskId + 自己正在执行的步骤。
+	if (plan.id == null && principal.kind === 'worker') return false;
 	if (createdBy?.sessionId && createdBy.sessionId === principal.sessionId) return true;
 	if (plan.parentSessionId && plan.parentSessionId === principal.sessionId) return true;
 	return false;
 }
 
-function ownsTask(principal: Principal, task: CanTask): boolean {
-	if (task.sessionId && task.sessionId === principal.sessionId) return true;
-	if (task.parent?.sessionId && task.parent.sessionId === principal.sessionId) return true;
-	return false;
+/** 自己会话派生的任务（parent.sessionId）：派活者视角的操作。 */
+function ownsDerivedTask(principal: Principal, task: CanTask): boolean {
+	return Boolean(task.parent?.sessionId && task.parent.sessionId === principal.sessionId);
+}
+
+/** 自己当前正在执行的任务（task.sessionId）：执行者视角的操作。 */
+function ownsCurrentTask(principal: Principal, task: CanTask): boolean {
+	return Boolean(task.sessionId && task.sessionId === principal.sessionId);
 }
 
 function canDecision(principal: Principal, decision: CanDecision): boolean {
@@ -146,18 +170,39 @@ export function can(principal: Principal, action: CanAction, resource: CanResour
 		return canDecision(principal, decision);
 	}
 
-	if (action === 'ask' || action === 'forward') {
+	if (action === 'ask') {
 		if (to === 'user') return false;
 		if (!task) return false;
-		return ownsTask(principal, task);
+		return ownsCurrentTask(principal, task);
 	}
 
-	if (action === 'answer' || action === 'decide') {
-		if (task) return ownsTask(principal, task);
+	if (action === 'forward') {
+		if (to === 'user') return false;
+		if (task) return ownsCurrentTask(principal, task);
 		return false;
 	}
 
-	// 任务动作：status / send / cancel / pause / report / accept
-	if (task) return ownsTask(principal, task);
+	if (action === 'answer' || action === 'decide') {
+		if (task) return ownsCurrentTask(principal, task);
+		return false;
+	}
+
+	if (action === 'report') {
+		if (!task) return false;
+		return ownsCurrentTask(principal, task);
+	}
+
+	if (action === 'accept') {
+		if (!task) return false;
+		return ownsDerivedTask(principal, task);
+	}
+
+	if (action === 'status') {
+		if (!task) return false;
+		return ownsDerivedTask(principal, task) || ownsCurrentTask(principal, task);
+	}
+
+	// 派活者视角的任务动作：send / cancel / pause
+	if (task) return ownsDerivedTask(principal, task);
 	return false;
 }

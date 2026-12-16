@@ -2,7 +2,7 @@
  * 计划存储：`runtime/hub/plans/<planId>/plan.json`（结构）+ `judgments.jsonl`（判断）。
  *
  * 计划是**主脑的检查清单**，不是任务状态机：
- *  - 只有主脑通过 `hub_plan` 显式写入；
+ *  - 只有主脑 / 拥有计划的班次通过 `hub_plan` 显式写入（权限统一走 can()）；
  *  - spawn / accept / reject / cancel / closing 都不自动改结构；
  *  - 计划可以挂子计划（`parentPlanId` / `parentStepId`），但**每个步骤只由本计划的主脑写**；
  *    子计划是另一份计划，有自己的主脑会话，不共享写权。
@@ -60,6 +60,7 @@ import type { Task } from './task-store.ts';
 import { appendInbox } from './inbox.ts';
 import { cleanupPlanResources, loadPlanResourceLedger, resourceDryRunText, resourceErrorText } from './plan-resources.ts';
 import { HUB_PAGE_DEFAULT, clip, hubError, isPlanId, isTaskId, newPlanId, pageLimit, pageOffset, positiveInt, serialQueue } from './util.ts';
+import { can, principalOf } from './can.ts';
 
 export {
 	isPlanDelivery,
@@ -449,26 +450,39 @@ export async function createPlan(input: CreatePlanInput): Promise<HubPlan> {
 	const createdBy: PlanCreatedBy | null = input.createdBy
 		? normalizeCreatedBy(input.createdBy)
 		: { sessionId: parentSessionId, taskId: null, agent: null };
-	// 所有权：班次在开计划时 `createdBy.taskId` 有值（主脑 / 人没有），它只能在自己**正在执行的步骤**下开子计划。
-	// 先把授权判掉再看目标：否则「拿别的计划去建」会先撞深度 / 扇出，报文指错方向。
-	if (createdBy?.taskId) {
-		const ownTask = await getTask(createdBy.taskId);
-		const ownPlanId = ownTask?.planId ?? null;
-		const ownStepId = ownTask?.stepId ?? null;
-		if (!ownPlanId || !ownStepId) {
-			throw hubError(
-				'E_PLAN_FORBIDDEN',
-				`任务 ${createdBy.taskId} 没有计划归属（plan=${ownPlanId ?? '空'} step=${ownStepId ?? '空'}）：` +
-					'子计划必须挂在你正在执行的步骤下',
-			);
-		}
-		if (parentPlanId !== ownPlanId || parentStepId !== ownStepId) {
+	// 所有权走 can()（纯函数）：班次在开计划时 `createdBy.taskId` 有值（主脑 / 人没有），它只能在自己
+	// **正在执行的步骤**下开子计划（K14）。先把授权判掉再看目标：否则「拿别的计划去建」会先撞深度 / 扇出。
+	const ownerTask = createdBy?.taskId ? ((await getTask(createdBy.taskId)) ?? null) : null;
+	const creator = principalOf({
+		sessionId: createdBy?.sessionId ?? parentSessionId,
+		// 有任务归属 = 班次（只许在自己步骤下开子计划）；没有任务归属 = 主脑 / 人（不受这条限制）。
+		kind: createdBy?.taskId ? 'worker' : 'main',
+		taskId: createdBy?.taskId ?? null,
+		agent: createdBy?.agent ?? null,
+	});
+	if (
+		!can(creator, 'plan', {
+			plan: { id: null, parentSessionId, parentPlanId, parentStepId, createdBy },
+			ownerTask,
+		})
+	) {
+		if (createdBy?.taskId) {
+			const ownPlanId = ownerTask?.planId ?? null;
+			const ownStepId = ownerTask?.stepId ?? null;
+			if (!ownPlanId || !ownStepId) {
+				throw hubError(
+					'E_PLAN_FORBIDDEN',
+					`任务 ${createdBy.taskId} 没有计划归属（plan=${ownPlanId ?? '空'} step=${ownStepId ?? '空'}）：` +
+						'子计划必须挂在你正在执行的步骤下',
+				);
+			}
 			throw hubError(
 				'E_PLAN_FORBIDDEN',
 				`你只能在自己所在的步骤下开子计划（plan=${ownPlanId} step=${ownStepId}），` +
 					`收到的是 plan=${parentPlanId ?? '（空）'} step=${parentStepId ?? '（空）'}`,
 			);
 		}
+		throw hubError('E_PLAN_FORBIDDEN', `会话 ${creator.sessionId} 无权建这个计划（不在自己的计划 / 步骤下）`);
 	}
 	const parent = parentPlanId ? index!.get(parentPlanId) : undefined;
 	if (parentPlanId && !parent) throw hubError('E_PLAN_PARENT', `父计划不存在：${parentPlanId}`);
@@ -897,16 +911,16 @@ export async function closePlan(id: string, input: ClosePlanInput): Promise<HubP
 	}
 	const by: PlanClosedBy = input.by === 'user' ? 'user' : input.by === 'worker' ? 'worker' : 'main';
 	const actor = String(input.actorSessionId ?? '').trim();
-	if (by === 'worker') {
-		// worker 只能关自己的子计划：父（顶层）计划没有别人替它收口的余地。
+	// 权限收敛到 can()：main / 用户通道全部允许；worker 只能关自己拥有的计划（自己的子计划）。
+	const closer = principalOf({
+		sessionId: actor || (by === 'worker' ? '' : 'user'),
+		kind: by === 'worker' ? 'worker' : 'main',
+	});
+	if (!can(closer, 'plan', { plan: stored.structure })) {
 		if (!stored.structure.parentPlanId) {
 			throw hubError('E_PLAN_FORBIDDEN', `worker 只能关自己的子计划：${id} 是顶层计划，关它由它的主脑或人来做`);
 		}
-		if (!actor || stored.structure.parentSessionId !== actor) {
-			throw hubError('E_PLAN_FORBIDDEN', `worker 只能关自己的子计划：${id} 属于会话 ${stored.structure.parentSessionId}`);
-		}
-	} else if (by === 'main' && actor && stored.structure.parentSessionId !== actor) {
-		throw hubError('E_PLAN_FORBIDDEN', `只能关自己主脑会话的计划：${id} 属于 ${stored.structure.parentSessionId}`);
+		throw hubError('E_PLAN_FORBIDDEN', `worker 只能关自己的子计划：${id} 属于会话 ${stored.structure.parentSessionId}`);
 	}
 	const now = input.now ?? Date.now();
 	// 资源不清的豁免：跟步骤 waived 同一条规矩 —— 决定不做必须说为什么。

@@ -273,8 +273,8 @@ export function applyToolFacts(
 		{ name: 'hub_ask', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_answer', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_forward', allow: Boolean(facts.taskId) || isOrchestrator },
-		// 验收只有主脑能做：「谁派的活谁验收」。
-		{ name: 'hub_accept', allow: isOrchestrator },
+		// 验收权限走 can(principal, 'accept', task)：主脑全部允许；领了任务的班次可以验收自己派生的子任务。
+		{ name: 'hub_accept', allow: Boolean(facts.taskId) || isOrchestrator },
 	];
 	for (const { name, allow } of taskFacts) {
 		if (!byName.has(name)) continue;

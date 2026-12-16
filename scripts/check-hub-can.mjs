@@ -77,14 +77,22 @@ await ok('system：只允许 internal', () => {
 });
 
 await ok('worker：自己派生的任务 / 当前执行的任务可操作，别人的不行', () => {
+	// 派活者视角（parent.sessionId）：send / cancel / pause / accept；status 两边都能看。
 	for (const action of ['status', 'send', 'cancel', 'pause', 'accept']) {
 		assert.equal(can(worker, action, { task: spawned }), true, `spawned 允许 ${action}`);
-		assert.equal(can(worker, action, { task: current }), true, `current 允许 ${action}`);
 		assert.equal(can(worker, action, { task: foreign }), false, `foreign 拒绝 ${action}`);
 	}
+	assert.equal(can(worker, 'status', { task: current }), true, '当前任务也能看自己的状态');
+	// 执行者视角（task.sessionId）：report / ask / status；不能对自己的任务做派活者动作。
+	for (const action of ['send', 'cancel', 'pause', 'accept']) {
+		assert.equal(can(worker, action, { task: current }), false, `current 拒绝派活者动作 ${action}`);
+	}
+	assert.equal(can(worker, 'status', { task: foreign }), false);
 	assert.equal(can(worker, 'report', { task: current }), true);
+	assert.equal(can(worker, 'report', { task: spawned }), false, '派活者不能替执行者交卷');
 	assert.equal(can(worker, 'report', { task: foreign }), false);
 	assert.equal(can(worker, 'ask', { task: current }), true);
+	assert.equal(can(worker, 'ask', { task: spawned }), false);
 	assert.equal(can(worker, 'ask', { task: foreign }), false);
 	assert.equal(can(worker, 'internal', { task: current }), false);
 });
@@ -107,6 +115,35 @@ await ok('worker：计划归属（ownerTaskId / createdBy / parentSessionId 等�
 			ownerTask: { id: 't-owned-by-session', sessionId: 's-worker' },
 		}),
 		true,
+	);
+	// 新建计划（id 为空）：班次必须给出 createdBy.taskId 且挂在自己正在执行的 (planId, stepId) 下。
+	const draft = {
+		id: null,
+		parentSessionId: 's-worker',
+		parentPlanId: 'p-parent',
+		parentStepId: 'develop',
+		createdBy: { sessionId: 's-worker', taskId: 't-current', agent: 'agent-x' },
+	};
+	const boundTask = { id: 't-current', sessionId: 's-worker', parent: { sessionId: 'web-main' }, planId: 'p-parent', stepId: 'develop' };
+	assert.equal(can(worker, 'plan', { plan: draft, ownerTask: boundTask }), true);
+	assert.equal(
+		can(worker, 'plan', { plan: { ...draft, parentStepId: 'merge' }, ownerTask: boundTask }),
+		false,
+		'不在自己正在执行的步骤下不能建子计划',
+	);
+	assert.equal(
+		can(worker, 'plan', { plan: draft, ownerTask: { ...boundTask, planId: null, stepId: null } }),
+		false,
+		'任务没有计划归属不能建子计划',
+	);
+	assert.equal(can(worker, 'plan', { plan: draft, ownerTask: null }), false, '查不到归属任务不能建子计划');
+	assert.equal(
+		can(worker, 'plan', {
+			plan: { ...draft, createdBy: { sessionId: 's-worker', taskId: null, agent: null } },
+			ownerTask: null,
+		}),
+		false,
+		'班次没有任务归属不能凭同会话建顶层计划',
 	);
 });
 

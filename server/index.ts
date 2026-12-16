@@ -1600,7 +1600,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const id = String(body.id ?? '').trim();
 			const task = await getTask(id);
 			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
-			const next = await cancelTask(id, { sessionId: task.parent.sessionId });
+			const next = await cancelTask(id, { sessionId: 'web', kind: 'main' });
 			return json(res, 200, { task: taskView(next) });
 		}
 
@@ -1613,7 +1613,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			try {
 				await sendToTask(
 					{ task: id, text: '继续：先检查已完成的部分，再决定下一步；如果已经做完，立即调用 hub_report 收尾。' },
-					{ sessionId: task.parent.sessionId },
+					{ sessionId: 'web', kind: 'main' },
 				);
 			} catch (error) {
 				return json(res, 409, { error: error instanceof Error ? error.message : String(error) });

@@ -200,7 +200,53 @@ await ok('hub_plan 工具：只有主脑能建，create/update/read 都能用', 
 	const denied = createHubTools({ sessionId: 's-worker', cardKind: 'domain', agentId: 'agent-dev' }).find(
 		(tool) => tool.name === 'hub_plan',
 	);
-	await assert.rejects(() => denied.execute('x', { op: 'read' }), /只有主脑/);
+	// worker 没有自己的计划：列表为空；不能读主脑的计划；不能建顶层计划（can 矩阵）。
+	const workerRead = await denied.execute('x', { op: 'read' });
+	assert.match(workerRead.content[0].text, /当前会话还没有计划/);
+	await assert.rejects(() => denied.execute('x', { op: 'read', plan: planId }), /不存在或不属于当前会话|E_FORBIDDEN/);
+	await assert.rejects(
+		() => denied.execute('x', { op: 'create', goal: '班次建顶层计划', delivery: 'shared' }),
+		/只有主脑/,
+	);
+});
+
+await ok('hub_plan 工具：worker 在自己正在执行的步骤下能建/读自己的子计划，别人的不行', async () => {
+	const parentPlan = await hubPlans.createPlan({ parentSessionId: 'web-main', goal: 'worker 子计划父计划', delivery: 'git' });
+	const workerTask = await hubStore.createTask({
+		goal: '执行开发步',
+		agent: 'agent-dev',
+		parent: { sessionId: 'web-main' },
+		planId: parentPlan.id,
+		stepId: 'develop',
+	});
+	await hubStore.transition(workerTask.id, 'running', { sessionId: 's-worker-plan' });
+	const workerTool = createHubTools({ sessionId: 's-worker-plan', cardKind: 'domain', agentId: 'agent-dev' }).find(
+		(tool) => tool.name === 'hub_plan',
+	);
+	const created = await workerTool.execute('x', {
+		op: 'create',
+		goal: 'worker 自己的子计划',
+		delivery: 'shared',
+		parentPlan: parentPlan.id,
+		parentStep: 'develop',
+	});
+	assert.match(created.content[0].text, /已建计划/);
+	const childId = created.content[0].text.match(/计划 (p-[a-z0-9-]+)/)?.[1];
+	assert.ok(childId, created.content[0].text);
+	const readBack = await workerTool.execute('x', { op: 'read', plan: childId });
+	assert.match(readBack.content[0].text, new RegExp(childId));
+	// 别人的 worker 读不到它。
+	const otherWorker = createHubTools({ sessionId: 's-other-worker', cardKind: 'domain', agentId: 'agent-dev' }).find(
+		(tool) => tool.name === 'hub_plan',
+	);
+	await assert.rejects(() => otherWorker.execute('x', { op: 'read', plan: childId }), /不存在或不属于当前会话|E_FORBIDDEN/);
+	// 主脑能读所有计划（can main 全部）。
+	const mainTool = createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator', agentId: 'main' }).find(
+		(tool) => tool.name === 'hub_plan',
+	);
+	const mainRead = await mainTool.execute('x', { op: 'read', plan: childId });
+	assert.match(mainRead.content[0].text, new RegExp(childId));
+	await cleanup(workerTask.id);
 });
 
 await ok('建 git 计划：五步，PR 在 merge 里，不单独成步', async () => {

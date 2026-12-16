@@ -439,7 +439,7 @@ export function buildAddedStep(delivery: PlanDelivery, raw: PlanStepInput, exist
 }
 
 /**
- * 建计划。工具层还挡了一层身份（只有主脑能调 `hub_plan create`），这里只补**所有权**：
+ * 建计划。工具层与存储层都走 `can()`，这里只补**所有权**的说明：
  * 带 `createdBy.taskId` 的班次只能在自己正在执行的步骤下开子计划（`E_PLAN_FORBIDDEN`）；
  * 主脑 / 人（`taskId` 为空）不受这条限制。
  */

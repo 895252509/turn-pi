@@ -36,6 +36,8 @@ import type { SpawnBinding } from './spawn.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 import { listRequests, pendingDecisionsForTaskTree } from './decisions.ts';
+import { can, principalOf } from './can.ts';
+import type { CanCaller } from './can.ts';
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	const { registry, wire } = deps();
@@ -62,8 +64,9 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	return chat;
 }
 
-function assertParent(task: Task, caller: { sessionId: string }): void {
-	if (task.parent.sessionId !== caller.sessionId) {
+function assertCanAccept(task: Task, caller: CanCaller): void {
+	// 权限收敛到 can()：main 全部允许；worker 只能验收自己会话派生的任务（派活者视角）。
+	if (!can(principalOf(caller), 'accept', { task })) {
 		throw hubError('E_FORBIDDEN', '只有派活者能验收这个任务');
 	}
 }
@@ -131,10 +134,10 @@ async function assertNoPendingChildDecisions(task: Task): Promise<void> {
 }
 
 /** 验收通过：reported → closing → done。重复调用直接返回已完成的任务（幂等）。 */
-export async function acceptTask(taskId: string, caller: { sessionId: string }): Promise<Task> {
+export async function acceptTask(taskId: string, caller: CanCaller): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	assertParent(task, caller);
+	assertCanAccept(task, caller);
 	if (isTerminal(task)) return task;
 	// 父任务有未答子决策时不能验收：先让主脑处理子决策（spec §E）。
 	await assertNoPendingChildDecisions(task);
@@ -193,10 +196,10 @@ async function markStepAccepted(task: Task): Promise<void> {
 }
 
 /** 打回重做：report 的稿子不进记忆，任务回 running，反馈投递给 worker。 */
-export async function rejectTask(taskId: string, caller: { sessionId: string }, note?: string): Promise<Task> {
+export async function rejectTask(taskId: string, caller: CanCaller, note?: string): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	assertParent(task, caller);
+	assertCanAccept(task, caller);
 	if (task.status !== 'reported') {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能打回`);
 	}

@@ -76,7 +76,8 @@ const RULES: Rule[] = [
 	{
 		mode: 'grant',
 		tool: 'hub_accept',
-		when: (facts) => facts.cardKind === 'orchestrator',
+		// 验收权限走 can(principal, 'accept', task)：主脑全部允许；领了任务的班次可以验收自己派生的子任务。
+		when: (facts) => Boolean(facts.taskId) || facts.cardKind === 'orchestrator',
 		reason: 'no-task',
 	},
 	{
