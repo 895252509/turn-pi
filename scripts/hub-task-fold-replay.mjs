@@ -1,21 +1,25 @@
 #!/usr/bin/env node
 /**
- * 真实语料回放：同一批任务，**旧实现**（`--old-tree` 指向 base HEAD 的 checkout）与
- * **新 fold**（当前 worktree）各算一份投影，逐条 diff。
+ * 真实语料回放：同一批任务，**旧实现**（`--old-tree` 指向 base HEAD 的 checkout，12 情形旧模型）
+ * 与**新 fold**（当前 worktree，P1 最小核心 7 状态 + waitingFor）各算一份投影，逐条 diff。
  *
  *   node scripts/hub-task-fold-replay.mjs \
  *     --runtime /workspace/turn-pi/runtime \
  *     --old-tree /tmp/pi-base-tree
  *
- * 为什么要有这个脚本：fold 重写最怕「看起来差不多」。这里把两份投影拍平成文本再比：
- *  - `status`（旧状态）/ `debt` + `exec` + `outcome`（新的三个正交结果）；
- *  - 冻结（`pausedAt` / `pausedMs` / `pauseRequestedAt`）、用量、收尾游标、交卷正文、错误、打回次数；
- *  - 新侧还带 `why`（依据行 = `.jsonl` 的行号），每条差异都能指回具体几行事件。
+ * 新侧先跑 `scripts/migrate-hub-minimal-tasks.mjs --yes`（12 情形旧事件日志 → 新 11 事件），
+ * 真实 `runtime/` 只读复制、一个字节不写。
  *
- * 差异**不自动判对错**：脚本按规则分四类（见 `classify`），逐条打印；报告里逐条解释。
+ * 为什么要有这个脚本：fold 重写最怕「看起来差不多」。这里把两份投影按**新口径**拍平再比：
+ *  - 旧 12 状态 → 新 7 状态（paused/waiting/blocked/exhausted/interrupted 并入 waiting，
+ *    closing 并入 running 且 closing=true），以及 waitingFor{by,action,reason,ref}；
+ *  - 两侧共有事实：sessionId / startedAt / endedAt / activeMs / turn 计时 / usage / rejects /
+ *    result / error；新侧还带 `why`（依据行 = `.jsonl` 的行号），每条差异都能指回具体几行事件；
+ *  - 新模型已删字段（pausedAt / pausedMs / pauseRequestedAt / budget / waitingOn / closing.step）
+ *    不再逐字段比较（pauseReason / blocked reason 归到 waitingFor.reason，closing 游标归成布尔）。
  *
- * 只读真实语料：先把 `tasks/` 复制到 `--work` 下两个沙箱（旧 json / 迁移后的 jsonl），
- * 原始 `runtime/` 一个字节都不写。
+ * 差异**不自动判对错**：脚本按规则分类（见 `classifyField`），逐条打印；报告里逐条解释。
+ * `迁移翻译遗漏必须修` 与 `需人工判断` 会非零退出。
  */
 import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -72,12 +76,17 @@ for (const side of ['old', 'new']) {
 	}
 }
 
-// ② 新侧迁移（--yes 落盘到沙箱；旧侧保持平铺 .json）。
-const migrateOut = execFileSync(process.execPath, [join(root, 'scripts/migrate-hub-tasks.mjs'), '--yes'], {
-	encoding: 'utf8',
-	env: { ...process.env, PI_RUNTIME_DIR: join(work, 'new'), PI_HUB_DIR: join(work, 'new/hub') },
-});
-const migratedSummary = (migrateOut.match(/已写 (\d+) 个任务/) ?? [])[1] ?? '?';
+// ② 新侧迁移（--yes 落盘到沙箱；旧侧保持 12 情形旧事件日志）。
+// 旧树读得动 12 情形日志；新 fold 只认 7 状态 11 事件，所以新侧先按 §G.1 翻译（带 v:2 标记、幂等）。
+const migrateOut = execFileSync(
+	process.execPath,
+	[join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', join(work, 'new'), '--yes'],
+	{
+		encoding: 'utf8',
+		env: { ...process.env, PI_RUNTIME_DIR: join(work, 'new'), PI_HUB_DIR: join(work, 'new/hub') },
+	},
+);
+const migratedSummary = (migrateOut.match(/已写 (\d+) 个任务/) ?? [])[1] ?? '0';
 const migrateErrors = migrateOut
 	.split('\n')
 	.filter((line) => line.trim().startsWith('✗'))
@@ -106,26 +115,31 @@ for (const id of ids) {
 	rows.push({
 		id: task.id,
 		status: task.status,
+		// 旧 12 情形模型才有（用于按新口径推期望值）；新模型已删这些字段。
 		exec: task.exec ?? null,
 		debt: task.debt ?? null,
 		outcome: task.outcome ?? null,
-		sessionId: task.sessionId ?? null,
-		startedAt: task.startedAt ?? null,
-		endedAt: task.endedAt ?? null,
 		pausedAt: task.pausedAt ?? null,
 		pausedMs: task.pausedMs ?? 0,
 		pauseRequestedAt: task.pauseRequestedAt ?? null,
 		pauseReason: task.pauseReason ?? null,
+		budget: task.budget ?? null,
+		waitingOn: task.waitingOn ? { kind: task.waitingOn.kind, owner: task.waitingOn.owner, ref: task.waitingOn.ref ?? null, since: task.waitingOn.since ?? null } : null,
+		closingCursor: task.closing && typeof task.closing === 'object' ? { step: task.closing.step, retries: task.closing.retries } : null,
+		// 两侧共有事实。
+		sessionId: task.sessionId ?? null,
+		startedAt: task.startedAt ?? null,
+		endedAt: task.endedAt ?? null,
 		activeMs: task.activeMs ?? 0,
 		turnStartedAt: task.turnStartedAt ?? null,
 		timerAttached: task.timerAttached ?? null,
 		usage: task.usage ?? null,
-		budget: task.budget ?? null,
 		rejects: task.rejects ?? 0,
-		closing: task.closing ? { step: task.closing.step, retries: task.closing.retries } : null,
+		closing: typeof task.closing === 'boolean' ? task.closing : Boolean(task.closing),
+		interrupted: task.interrupted === true,
+		waitingFor: task.waitingFor ?? null,
 		result: task.result ? { outcome: task.result.outcome, did: task.result.did, late: task.result.late ?? false } : null,
 		error: task.error ?? null,
-		waitingOn: task.waitingOn ? { kind: task.waitingOn.kind, owner: task.waitingOn.owner, ref: task.waitingOn.ref ?? null } : null,
 		history: (task.history ?? []).map((entry) => entry.s),
 		why: task.why ? { lines: task.why.facts.map((fact) => fact.event), summary: task.why.summary } : null,
 		consistent: store.viewIsConsistent ? store.viewIsConsistent(task) : null,
@@ -161,21 +175,57 @@ for (const name of readdirSync(join(work, 'old/hub/tasks'))) {
 const oldById = new Map(oldSide.rows.map((row) => [row.id, row]));
 const newById = new Map(newSide.rows.map((row) => [row.id, row]));
 
-/** 旧状态 → (debt, exec, outcome)：**期望值**（跟 `task-fold.ts` 的映射表同一份）。 */
-const EXPECTED = {
-	queued: { exec: 'none', owedBy: null, actions: [], outcome: null },
-	running: { exec: 'running', owedBy: 'executor', actions: ['execute'], outcome: null },
-	paused: { exec: 'frozen', owedBy: 'main', actions: ['send'], outcome: null },
-	waiting: { exec: 'frozen', owedBy: 'main', actions: ['answer'], outcome: null },
-	blocked: { exec: 'none', owedBy: 'user', actions: ['decide'], outcome: null },
-	exhausted: { exec: 'frozen', owedBy: 'budget', actions: ['budget'], outcome: null },
-	reported: { exec: 'none', owedBy: 'main', actions: ['accept'], outcome: null },
-	closing: { exec: 'none', owedBy: 'system', actions: ['merge'], outcome: null },
-	interrupted: { exec: 'none', owedBy: 'system', actions: ['resume'], outcome: null },
-	done: { exec: 'none', owedBy: null, actions: [], outcome: 'done' },
-	failed: { exec: 'none', owedBy: null, actions: [], outcome: 'failed' },
-	cancelled: { exec: 'none', owedBy: null, actions: [], outcome: 'cancelled' },
+/** 旧 12 情形 → 新 7 公开状态（§G.1 / task-fold.ts 的并入规则）。 */
+const OLD_TO_NEW_STATUS = {
+	queued: 'queued',
+	running: 'running',
+	paused: 'waiting',
+	waiting: 'waiting',
+	blocked: 'waiting',
+	exhausted: 'waiting',
+	interrupted: 'waiting',
+	closing: 'running',
+	reported: 'reported',
+	done: 'done',
+	failed: 'failed',
+	cancelled: 'cancelled',
 };
+
+/** 旧视图按 §G.1 迁移后，新 fold 上应有的 waitingFor（只取映射里能确定的部分）。 */
+function expectedWaitingFor(oldRow) {
+	switch (oldRow.status) {
+		case 'paused':
+			return { by: 'main', action: 'send', ...(oldRow.pauseReason ? { reason: oldRow.pauseReason } : {}) };
+		case 'waiting':
+			return {
+				by: oldRow.debt?.owedBy === 'user' ? 'user' : 'main',
+				action: 'answer',
+				...(oldRow.waitingOn?.ref ? { ref: oldRow.waitingOn.ref } : {}),
+			};
+		case 'blocked':
+			return {
+				by: oldRow.debt?.owedBy === 'main' ? 'main' : 'user',
+				action: 'decide',
+				...(oldRow.error ? { reason: oldRow.error } : {}),
+			};
+		case 'exhausted':
+			return { by: 'main', action: 'decide', reason: 'legacy-exhausted' };
+		case 'interrupted':
+			return { by: 'system', action: 'resume', ...(oldRow.error ? { ref: oldRow.error } : {}) };
+		default:
+			return null;
+	}
+}
+
+function normWaitingFor(waitingFor) {
+	if (!waitingFor) return null;
+	return {
+		by: waitingFor.by ?? null,
+		action: waitingFor.action ?? null,
+		reason: waitingFor.reason ?? null,
+		ref: waitingFor.ref ?? null,
+	};
+}
 
 const rows = [];
 const push = (id, where, oldValue, newValue, category) => {
@@ -205,8 +255,8 @@ function classifyStatus(id, oldRow) {
 }
 
 function classifyField(where) {
-	if (/pause|activeMs|turnStartedAt|timerAttached/.test(where)) return '新 fold 更准';
-	if (/usage|closing|result|error|budget|rejects|waitingOn|sessionId|startedAt|endedAt/.test(where)) {
+	if (/activeMs|turnStartedAt|timerAttached/.test(where)) return '新 fold 更准';
+	if (/usage|closing|result|rejects|sessionId|startedAt|endedAt|error/.test(where)) {
 		return '迁移翻译遗漏必须修';
 	}
 	return '需人工判断';
@@ -218,59 +268,55 @@ for (const oldRow of oldSide.rows) {
 		push(oldRow.id, 'task', '存在', '缺失', '迁移翻译遗漏必须修');
 		continue;
 	}
-	if (oldRow.status !== newRow.status) push(oldRow.id, 'status', oldRow.status, newRow.status, classifyStatus(oldRow.id, oldRow));
-	// 期望的 (debt, exec, outcome)：由**旧状态**推出来的，新 fold 必须落在这一格上。
-	const expected = EXPECTED[oldRow.status];
-	if (expected && newRow.exec !== expected.exec) push(oldRow.id, 'exec', `${oldRow.status}→${expected.exec}`, newRow.exec, '迁移翻译遗漏必须修');
-	if (expected && newRow.outcome !== expected.outcome) {
-		push(oldRow.id, 'outcome', `${oldRow.status}→${expected.outcome ?? null}`, newRow.outcome ?? null, '迁移翻译遗漏必须修');
+	const expectedStatus = OLD_TO_NEW_STATUS[oldRow.status] ?? null;
+	if (expectedStatus !== newRow.status) {
+		push(oldRow.id, 'status', `${oldRow.status}→${expectedStatus}`, newRow.status, classifyStatus(oldRow.id, oldRow));
 	}
-	if (expected && newRow.debt) {
-		const actions = newRow.debt.actions ?? [];
-		const okOwner = expected.owedBy === null ? true : newRow.debt.owedBy === expected.owedBy;
-		const okAction = expected.actions.length === 0 ? true : expected.actions.some((action) => actions.includes(action));
-		if (!okOwner || !okAction) {
-			push(oldRow.id, 'debt', expected, newRow.debt, '迁移翻译遗漏必须修');
-		}
+	const expectedClosing = oldRow.status === 'closing';
+	if (expectedClosing !== newRow.closing) {
+		push(oldRow.id, 'closing', expectedClosing, newRow.closing, '迁移翻译遗漏必须修');
 	}
-	if (expected && !newRow.debt && expected.owedBy !== null) {
-		push(oldRow.id, 'debt', expected, null, '迁移翻译遗漏必须修');
+	const expectedInterrupted = oldRow.status === 'interrupted';
+	if (expectedInterrupted !== newRow.interrupted) {
+		push(oldRow.id, 'interrupted', expectedInterrupted, newRow.interrupted, '迁移翻译遗漏必须修');
 	}
-	// `debt.since` = 开账时刻（本次修的重启语义）：不参与上面的 owedBy/actions 对表，单独比，
-	// 否则「续跑把 since 刷成 resumed 时刻」这种差异会静默漏掉。
-	if (oldRow.debt && newRow.debt && oldRow.debt.since !== newRow.debt.since) {
-		push(oldRow.id, 'debt.since', oldRow.debt.since, newRow.debt.since, '新 fold 更准');
+	const oldWaiting = normWaitingFor(expectedWaitingFor(oldRow));
+	const newWaiting = normWaitingFor(newRow.waitingFor);
+	if (JSON.stringify(oldWaiting) !== JSON.stringify(newWaiting)) {
+		push(oldRow.id, 'waitingFor', oldWaiting, newWaiting, '迁移翻译遗漏必须修');
 	}
-	// `why.summary` 是给人看的那句话（带 since）：只比文案，依据行在 ③.6 里另验。
+	// `waitingFor.since` = 开账时刻（本次修的重启语义）：不参与上面的 by/action 对表，单独比。
+	const oldSince = oldRow.waitingOn?.since ?? oldRow.debt?.since ?? null;
+	const newSince = newRow.waitingFor?.since ?? null;
+	if (oldSince !== null && newSince !== null && oldSince !== newSince) {
+		push(oldRow.id, 'waitingFor.since', oldSince, newSince, '新 fold 更准');
+	}
+	// `why.summary` 是给人看的那句话：只比文案，依据行在 ③.6 里另验。
 	if ((oldRow.why?.summary ?? null) !== (newRow.why?.summary ?? null)) {
 		push(oldRow.id, 'why.summary', oldRow.why?.summary ?? null, newRow.why?.summary ?? null, '新 fold 更准');
 	}
 	for (const field of [
-		'pausedAt',
-		'pausedMs',
-		'pauseRequestedAt',
-		'pauseReason',
 		'activeMs',
 		'timerAttached',
+		'turnStartedAt',
 		'sessionId',
 		'startedAt',
 		'endedAt',
 		'rejects',
+		'usage',
+		'result',
 		'error',
 	]) {
-		if (JSON.stringify(oldRow[field]) !== JSON.stringify(newRow[field])) {
-			// 冻结字段的差异（两个字段、一个根因）：
-			//  - `pausedAt` 还是旧值：旧实现离开 paused 时没清它 / 没累加（**旧实现算错**）；
-			//  - `pausedMs` 对不上：新 fold 从 froze / thawed / 落地三行现算，比旧记录值准（**新 fold 更准**）。
+		if (JSON.stringify(oldRow[field] ?? null) !== JSON.stringify(newRow[field] ?? null)) {
 			let category = classifyField(field);
-			if (field === 'pausedAt' && newRow.pausedAt === null) category = '旧实现算错';
-			if (field === 'pausedMs' && newRow.pausedMs > (oldRow.pausedMs ?? 0)) category = '新 fold 更准';
-			push(oldRow.id, field, oldRow[field], newRow[field], category);
-		}
-	}
-	for (const field of ['usage', 'budget', 'closing', 'result', 'waitingOn']) {
-		if (JSON.stringify(oldRow[field]) !== JSON.stringify(newRow[field])) {
-			push(oldRow.id, field, oldRow[field], newRow[field], classifyField(field));
+			// 新模型不再把「等谁/为什么等」塞进 error：旧 blocked 的 reason / interrupted 的 ref
+			// 迁到 waitingFor.reason / waitingFor.ref（见 task-fold.ts waitingFor 语义）。
+			if (field === 'error' && ['blocked', 'interrupted'].includes(oldRow.status) && oldRow.error) {
+				if (newRow.waitingFor?.reason === oldRow.error || newRow.waitingFor?.ref === oldRow.error) {
+					category = '新 fold 更准';
+				}
+			}
+			push(oldRow.id, field, oldRow[field] ?? null, newRow[field] ?? null, category);
 		}
 	}
 	if (newRow.consistent === false) push(oldRow.id, 'viewIsConsistent', true, false, '迁移翻译遗漏必须修');

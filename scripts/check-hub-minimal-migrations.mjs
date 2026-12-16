@@ -14,6 +14,8 @@
  *  D. `hub-plan-fold-replay.mjs`：调用 minimal 迁移、投影对齐 steps/doneAt/cancelledAt/closed/taskIds，
  *     旧树对照按新口径解释且 0 未解释差异；未解释差异 / 解析失败必须 exit 非零；
  *     另在临时副本上回放真实 runtime 语料（有则跑，不碰真实 runtime）。
+ *  E. `hub-task-fold-replay.mjs`：新侧调用 minimal-tasks 迁移，旧 12 状态 → 新 7 状态 + waitingFor，
+ *     夹具覆盖 paused/waiting/blocked/exhausted/interrupted/closing/done，全量回放 0 mustFix 且只读语料。
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -30,6 +32,7 @@ const memoryScript = join(root, 'scripts/migrate-hub-minimal-memory.mjs');
 const cardsScript = join(root, 'scripts/migrate-hub-minimal-cards.mjs');
 const decisionsScript = join(root, 'scripts/migrate-hub-minimal-decisions.mjs');
 const replayScript = join(root, 'scripts/hub-plan-fold-replay.mjs');
+const taskReplayScript = join(root, 'scripts/hub-task-fold-replay.mjs');
 
 const failures = [];
 let passed = 0;
@@ -516,11 +519,11 @@ await ok('C4 decisions：混合失败整批不写（坏 JSON 整批失败、合�
 
 /* ============================== D. plan fold replay ============================== */
 
-function buildOldTree() {
-	const oldTree = join(sandbox, 'old-tree');
+function buildOldTree(ref = '9753478', dirName = 'old-tree') {
+	const oldTree = join(sandbox, dirName);
 	mkdirSync(oldTree, { recursive: true });
-	const archive = spawnSync('git', ['archive', '9753478'], { cwd: root, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 });
-	assert.equal(archive.status, 0, `git archive 9753478 失败：${archive.stderr?.toString?.() ?? ''}`);
+	const archive = spawnSync('git', ['archive', ref], { cwd: root, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 });
+	assert.equal(archive.status, 0, `git archive ${ref} 失败：${archive.stderr?.toString?.() ?? ''}`);
 	const extract = spawnSync('tar', ['-x', '-C', oldTree], { input: archive.stdout });
 	assert.equal(extract.status, 0, `解包旧树失败：${extract.stderr?.toString?.() ?? ''}`);
 	symlinkSync(join(root, 'node_modules'), join(oldTree, 'node_modules'), 'dir');
@@ -698,6 +701,60 @@ await ok('D4 replay：临时副本回放真实 runtime 语料（存在则 0 未�
 	assert.equal(result.status, 0, result.stderr || result.stdout);
 	assert.match(result.stdout, /未解释差异 0 条/);
 	assert.deepEqual(hashTree(copy), before, '回放只读语料副本');
+});
+
+
+/* ============================== E. task fold replay ============================== */
+
+function seedTaskReplayRuntime(runtime) {
+	const dir = join(runtime, 'hub/tasks');
+	mkdirSync(dir, { recursive: true });
+	const at = 1_700_000_000_000;
+	const head = (id) => [
+		{ kind: 'created', at, by: 'system', id: `t-replay-${id}`, goal: '旧 12 状态回放夹具', agent: 'agent-dev', parentSessionId: 'web-main' },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+	];
+	const report = {
+		kind: 'reported',
+		at: at + 2,
+		by: 'worker',
+		outcome: 'done',
+		did: '交卷',
+		how: 'h',
+		pitfalls: [],
+		tools: [],
+		evidence: [],
+	};
+	const fixtures = {
+		paused: [{ kind: 'froze', at: at + 2, by: 'system', pauseReason: '维护暂停' }],
+		waiting: [{ kind: 'asked', at: at + 2, by: 'system', requestId: 'req-fixture-1', owedBy: 'user' }],
+		blocked: [{ kind: 'blocked', at: at + 2, by: 'system', owedBy: 'user', reason: '等用户决定' }],
+		exhausted: [{ kind: 'budget_exhausted', at: at + 2, by: 'system' }],
+		interrupted: [{ kind: 'session_lost', at: at + 2, by: 'system', ref: 'process-restart' }],
+		closing: [report, { kind: 'closing', at: at + 3, by: 'system', stage: 'merge' }],
+		done: [report, { kind: 'closing', at: at + 3, by: 'system', stage: 'merge' }, { kind: 'closed', at: at + 4, by: 'main', outcome: 'done' }],
+	};
+	for (const [id, events] of Object.entries(fixtures)) {
+		const lines = [...head(id), ...events].map((event) => JSON.stringify(event)).join('\n');
+		writeFileSync(join(dir, `t-replay-${id}.jsonl`), `${lines}\n`, 'utf8');
+	}
+}
+
+await ok('E1 task replay：旧 12 状态经 minimal-tasks 迁到 7 状态 + waitingFor，全量回放 0 mustFix（只读语料）', () => {
+	const runtime = join(sandbox, 'task-replay-real');
+	seedTaskReplayRuntime(runtime);
+	const before = hashTree(runtime);
+	const oldTree = buildOldTree('9753478', 'old-tree-task');
+	const result = runScript(
+		taskReplayScript,
+		['--runtime', runtime, '--old-tree', oldTree, '--work', join(sandbox, 'task-replay-work')],
+		{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+	);
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /旧侧 7 个任务（缺 0） · 新侧 7 个任务（缺 0） · 迁移 7 个/);
+	assert.match(result.stdout, /"mustFix":0/);
+	assert.equal(result.stdout.includes('迁移翻译遗漏必须修：'), false, '回放不应有迁移遗漏');
+	assert.deepEqual(hashTree(runtime), before, '回放只读语料副本');
 });
 
 rmSync(sandbox, { recursive: true, force: true });
