@@ -29,7 +29,7 @@ const {
 	createCustomTools,
 } = await import(join(root, 'server/custom-tools.ts'));
 const { withToolName } = await import(join(root, 'server/tool-types.ts'));
-const { HUB_TOOL_META } = await import(join(root, 'server/hub-tools.ts'));
+const { HUB_TOOL_META, HUB_TOOL_NAMES, createHubTools } = await import(join(root, 'server/hub-tools.ts'));
 const {
 	DEFAULT_ENV_TOOL_NAMES,
 	PINNED_TOOL_NAMES,
@@ -59,9 +59,28 @@ ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
 	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
 	'browser_snapshot', 'browser_click', 'browser_fill', 'browser_fill_secret', 'browser_scroll', 'wake_me', 'todo',
-	'hub_spawn', 'hub_plan', 'hub_send', 'hub_status', 'hub_roster', 'hub_cancel', 'hub_pause', 'hub_report', 'hub_accept', 'hub_say',
-	'hub_ask', 'hub_answer', 'hub_forward', 'hub_memory',
+	'hub_spawn', 'hub_status', 'hub_send', 'hub_cancel', 'hub_pause', 'hub_report', 'hub_accept',
+	'hub_plan', 'hub_ask', 'hub_answer', 'hub_forward',
 ]), names.join(','));
+
+// P2a：工具面收敛为 11 个（删 say / roster / budget / memory；roster 并入 hub_status）。
+const HUB_TOOL_NAMES_EXPECTED = [
+	'hub_spawn', 'hub_status', 'hub_send', 'hub_cancel', 'hub_pause', 'hub_report',
+	'hub_accept', 'hub_plan', 'hub_ask', 'hub_answer', 'hub_forward',
+];
+ok('HUB_TOOL_META 顺序与集合 = 11 个', JSON.stringify(HUB_TOOL_NAMES) === JSON.stringify(HUB_TOOL_NAMES_EXPECTED), HUB_TOOL_NAMES.join(','));
+const hubRuntimeNames = createHubTools({ sessionId: 'check-tools-hub', cardKind: 'orchestrator' }).map((tool) => tool.name);
+ok('createHubTools 返回顺序与 HUB_TOOL_META 一致', JSON.stringify(hubRuntimeNames) === JSON.stringify(HUB_TOOL_NAMES_EXPECTED), hubRuntimeNames.join(','));
+ok('已删除的四个工具入口不在注册表里', ['hub_say', 'hub_roster', 'hub_budget', 'hub_memory'].every((name) => !names.includes(name)), names.join(','));
+const hubStatusMeta = HUB_TOOL_META.find((tool) => tool.name === 'hub_status');
+ok(
+	'hub_status 合并 roster：参数含 task / roster / query 且都可选',
+	Boolean(hubStatusMeta?.parameters?.properties?.task) &&
+		hubStatusMeta?.parameters?.properties?.roster?.type === 'boolean' &&
+		hubStatusMeta?.parameters?.properties?.query?.type === 'string' &&
+		(hubStatusMeta.parameters.required ?? []).length === 0,
+	JSON.stringify(hubStatusMeta?.parameters),
+);
 
 const VALID_KINDS = new Set(['builtin', 'sdk', 'extension', 'mcp']);
 const VALID_TAGS = new Set(['write', 'network', 'credential', 'meta']);
@@ -93,9 +112,8 @@ ok(
 );
 ok('中枢工具默认全关（不随环境卡下发）', HUB_TOOL_META.every((tool) => tool.defaultOn === false && !tool.pinned), HUB_TOOL_META.map((tool) => tool.name).join(','));
 ok('hub_report 标记 requiresTask（按事实注入，不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_report')?.requiresTask === true);
-ok('hub_memory 标记 requiresMemory（按事实注入，不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_memory')?.requiresMemory === true);
-ok('hub_say 标记 requiresTask（班次事实，同样不写 CARD）', HUB_TOOL_META.find((tool) => tool.name === 'hub_say')?.requiresTask === true);
-ok('其余中枢工具不带 requiresTask', HUB_TOOL_META.filter((tool) => !['hub_report', 'hub_say'].includes(tool.name)).every((tool) => !tool.requiresTask));
+ok('其余中枢工具不带 requiresTask', HUB_TOOL_META.filter((tool) => tool.name !== 'hub_report').every((tool) => !tool.requiresTask));
+ok('已删除工具不再声明 requiresMemory / requiresTask', HUB_TOOL_META.every((tool) => tool.requiresMemory !== true && !['hub_say', 'hub_roster', 'hub_memory'].includes(tool.name)));
 ok('中枢工具都在注册表且带 meta 标签', HUB_TOOL_META.every((tool) => names.includes(tool.name) && tool.kind === 'sdk' && tool.tags.includes('meta')));
 ok(
 	'wake_me 标记 notForTask 且默认关（班次会话不装，CARD 里显式开）',
@@ -203,10 +221,12 @@ ok('有 taskId 时注入 hub_report', withTask.tools.includes('hub_report'), wit
 const withoutTask = applyToolFacts(resolveToolSelection({ tools: ['read', 'hub_report'], registry: specs }), { codemode: 'auto' }, specs);
 ok('没有 taskId 时不装 hub_report，并记 no-task', !withoutTask.tools.includes('hub_report') && withoutTask.omitted.some((item) => item.name === 'hub_report' && item.reason === 'no-task'), JSON.stringify(withoutTask));
 
-const withMemory = applyToolFacts(resolveToolSelection({ tools: ['read'], registry: specs }), { codemode: 'auto', memoryAgentId: 'agent-x' }, specs);
-ok('有岗位记忆时注入 hub_memory', withMemory.tools.includes('hub_memory'), withMemory.tools.join(','));
-const withoutMemory = applyToolFacts(resolveToolSelection({ tools: ['read', 'hub_memory'], registry: specs }), { codemode: 'auto' }, specs);
-ok('没有岗位记忆时不装 hub_memory，并记 no-agent-memory', !withoutMemory.tools.includes('hub_memory') && withoutMemory.omitted.some((item) => item.name === 'hub_memory' && item.reason === 'no-agent-memory'), JSON.stringify(withoutMemory));
+const orchFacts = applyToolFacts(resolveToolSelection({ tools: ['read'], registry: specs }), { codemode: 'auto', cardKind: 'orchestrator' }, specs);
+ok('主脑不会再被注入已删的 hub_say / hub_budget / hub_memory', ['hub_say', 'hub_budget', 'hub_memory', 'hub_roster'].every((name) => !orchFacts.tools.includes(name)), orchFacts.tools.join(','));
+const removedSelection = resolveToolSelection({ tools: ['read', 'hub_say', 'hub_memory', 'hub_roster', 'hub_budget'], registry: specs });
+ok('已删工具即使写进卡也按 unknown 摘掉', ['hub_say', 'hub_memory', 'hub_roster', 'hub_budget'].every((name) => removedSelection.omitted.some((item) => item.name === name && item.reason === 'unknown')), JSON.stringify(removedSelection));
+const withMemoryFact = applyToolFacts(resolveToolSelection({ tools: ['read'], registry: specs }), { codemode: 'auto', memoryAgentId: 'agent-x' }, specs);
+ok('旧 memoryAgentId 事实不再注入 hub_memory', !withMemoryFact.tools.includes('hub_memory'), withMemoryFact.tools.join(','));
 
 const excluded = resolveToolSelection({ tools: ['read', 'web_search'], excludeTools: ['web_search'], registry: specs });
 ok('显式排除的名字会从 tools 去掉并记原因', excluded.omitted.some((item) => item.name === 'web_search' && item.reason === 'excluded') && !excluded.tools.includes('web_search'), JSON.stringify(excluded));

@@ -90,7 +90,7 @@ export function retiredMessage(card: HubCard): string {
 		`岗位 ${card.id} 已退役（retired）：它是临时卡，` +
 		(parent ? `记忆已经合并回父卡 ${parent}` : '记忆已经合并回父卡') +
 		'，不能再派活。' +
-		(parent ? `要继续这个方向就去 hub_spawn agent:'${parent}'；` : '去 hub_roster 找它的父卡；') +
+		(parent ? `要继续这个方向就去 hub_spawn agent:'${parent}'；` : '用 hub_status roster:true 找它的父卡；') +
 		'要并行请从父卡重新 fork 一张临时卡（不要复用退役卡）'
 	);
 }
@@ -697,7 +697,7 @@ export async function spawnTask(
 		if (!parent && from !== 'base') {
 			throw hubError(
 				'E_FORK',
-				`未知岗位：${from}；先 hub_roster 看现有卡（按 domain / description 选），或从 base fork（fork:{from:'base', …}）`,
+				`未知岗位：${from}；先 hub_status roster:true 看现有卡（按 domain / description 选），或从 base fork（fork:{from:'base', …}）`,
 			);
 		}
 		if (parent?.retired) throw hubError('E_AGENT_RETIRED', retiredMessage(parent));
@@ -727,7 +727,7 @@ export async function spawnTask(
 		if (!card) {
 			throw hubError(
 				'E_CARD',
-				`未知岗位：${input.agent}；先 hub_roster 看现有卡（按 domain / description 选），` +
+				`未知岗位：${input.agent}；先 hub_status roster:true 看现有卡（按 domain / description 选），` +
 					'没有合适的再从 base fork（hub_spawn fork:{from:\'base\', …}）',
 			);
 		}
@@ -748,7 +748,7 @@ export async function spawnTask(
 		throw hubError(
 			'E_CARD',
 			`${card.id} 的 maxActive=0，不能开班：它的卡配置写着不可激活（runtime/agents/${card.id}/CARD.md 的 maxActive）；` +
-				'要开班得把那张卡的 maxActive 改成 >0（或让主脑改），或者 hub_roster 换一张能开班的卡',
+				'要开班得把那张卡的 maxActive 改成 >0（或让主脑改），或者 hub_status roster:true 换一张能开班的卡',
 		);
 	}
 

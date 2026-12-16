@@ -452,7 +452,6 @@ export class Session {
 			mcpEnabled: MCP_ENABLED && !readonly,
 			taskId: this.taskId,
 			cardKind: this.card?.kind,
-			memoryAgentId: this.memoryAgentId(),
 		};
 	}
 
@@ -773,7 +772,6 @@ export class Session {
 				mcpEnabled: MCP_ENABLED && !this.readonlyWorkspace(),
 				taskId: this.taskId,
 				cardKind: this.card?.kind,
-				memoryAgentId: this.memoryAgentId(),
 			},
 			// 与会话事实同一个判断，别再各算一次。
 			mcpEnabled: MCP_ENABLED && !this.readonlyWorkspace(),

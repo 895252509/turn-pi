@@ -681,7 +681,6 @@ export function renderStatus(
 	tasks: readonly Task[],
 	options: {
 		detail?: boolean;
-		notes?: ReadonlyMap<string, string>;
 		/** 这一组的读取时刻（毫秒）；不给就是现在。一次列表只读一次。 */
 		at?: number;
 		/** 多任务时是否给合计行；默认「多于一个就给」，单项保持老行为。 */
@@ -734,13 +733,10 @@ export function renderStatus(
 			if (task.interrupted) parts.push('被重启打断（等续跑）');
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
 			const line = `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;
-			// 额外提示（目前只有孤儿，K11）：一行，跟在任务行后面，不参与状态判断。
-			const extra = options.notes?.get(task.id);
-			const note = extra ? `\n  ${extra}` : '';
-			if (!task.result) return `${line}${note}`;
+			if (!task.result) return line;
 			// warning 是平台加的提醒（机检有出入但没拦收尾），别埋在结果里没人看。
 			const warning = task.result.warning ? `\n  警告：${clip(task.result.warning, 160)}` : '';
-			return `${line}${note}\n  结论：${clip(task.result.did, 120)}${warning}`;
+			return `${line}\n  结论：${clip(task.result.did, 120)}${warning}`;
 		})
 		.join('\n');
 	// 一组任务的合计（K20 接线）：单项时不给，保持 `hub_status <id>` 的老输出。

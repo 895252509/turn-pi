@@ -77,6 +77,73 @@
 					"to": "[\"bash\",\"browser_click\",\"browser_fill\",\"browser_fill_secret\",\"browser_scroll\",\"browser_snapshot\",\"codemode\",\"cred_list\",\"cred_use\",\"edit\",\"find\",\"grep\",\"ls\",\"read\",\"read_fetched\",\"report_files\",\"todo\",\"web_fetch\",\"web_search\",\"write\"]"
 				}
 			]
+		},
+		{
+			"at": "2026-12-16T03:22:49.866Z",
+			"baseCommit": "b5708e6",
+			"reason": "P2a 工具面收敛为 11 个：删 hub_say/hub_roster/hub_memory（hub_budget 已在 P1 删），roster 并入 hub_status；golden 夹具里的旧工具名按 unknown 摘掉",
+			"changed": [
+				{
+					"case": "domain",
+					"key": "omitted",
+					"from": "[\"no_such_tool:unknown\"]",
+					"to": "[\"hub_memory:unknown\",\"no_such_tool:unknown\"]"
+				},
+				{
+					"case": "domain",
+					"key": "systemSha",
+					"from": "\"70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae\"",
+					"to": "\"f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e\""
+				},
+				{
+					"case": "domain",
+					"key": "tools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_memory\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"read\",\"write\"]"
+				},
+				{
+					"case": "orchestrator",
+					"key": "omitted",
+					"from": "[\"hub_report:no-task\",\"hub_say:no-task\"]",
+					"to": "[\"hub_report:no-task\",\"hub_say:unknown\"]"
+				},
+				{
+					"case": "preview",
+					"key": "activeTools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_memory\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"read\",\"write\"]"
+				},
+				{
+					"case": "preview",
+					"key": "omitted",
+					"from": "[\"no_such_tool:unknown\"]",
+					"to": "[\"hub_memory:unknown\",\"no_such_tool:unknown\"]"
+				},
+				{
+					"case": "preview",
+					"key": "systemSha",
+					"from": "\"70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae\"",
+					"to": "\"f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e\""
+				},
+				{
+					"case": "task",
+					"key": "omitted",
+					"from": "[\"no_such_tool:unknown\"]",
+					"to": "[\"hub_memory:unknown\",\"no_such_tool:unknown\"]"
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"3745a273953419b89a60526f0455cc278b1f8d05608af3183d8f3aeb920dc919\"",
+					"to": "\"5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50\""
+				},
+				{
+					"case": "task",
+					"key": "tools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_memory\",\"hub_report\",\"hub_say\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]"
+				}
+			]
 		}
 	],
 	"cases": {
@@ -112,13 +179,13 @@
 				"cred_list",
 				"cred_use",
 				"grep",
-				"hub_memory",
 				"read",
 				"write"
 			],
-			"systemSha": "70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae",
+			"systemSha": "f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
+				"hub_memory:unknown",
 				"no_such_tool:unknown"
 			]
 		},
@@ -136,7 +203,7 @@
 			"specHash": "06bbb04990850cb80ef23e1941f6b5f91040668b436780c7431a8dc8bcf0e6e8",
 			"omitted": [
 				"hub_report:no-task",
-				"hub_say:no-task"
+				"hub_say:unknown"
 			]
 		},
 		"task": {
@@ -147,15 +214,14 @@
 				"hub_answer",
 				"hub_ask",
 				"hub_forward",
-				"hub_memory",
 				"hub_report",
-				"hub_say",
 				"read",
 				"write"
 			],
-			"systemSha": "3745a273953419b89a60526f0455cc278b1f8d05608af3183d8f3aeb920dc919",
+			"systemSha": "5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
+				"hub_memory:unknown",
 				"no_such_tool:unknown"
 			]
 		},
@@ -164,13 +230,13 @@
 				"cred_list",
 				"cred_use",
 				"grep",
-				"hub_memory",
 				"read",
 				"write"
 			],
-			"systemSha": "70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae",
+			"systemSha": "f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e",
 			"sections": [],
 			"omitted": [
+				"hub_memory:unknown",
 				"no_such_tool:unknown"
 			]
 		}

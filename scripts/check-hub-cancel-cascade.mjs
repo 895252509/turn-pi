@@ -28,7 +28,7 @@
  *  13. K11 ②：对照组 —— 父任务还在 `running` / `reported` 时，主脑取消 B 仍是 `E_FORBIDDEN`（不顺带放宽）；
  *  14. K11 ③：真实形态 —— B 是等待中（旧 paused）、父已终态 → 能 cancel 收尸（P1 已无 pausedMs）；
  *  15. K11 ④：`parent.taskId === null`（顶层会话直派）不算孤儿；
- *  16. K11 ⑤：父任务已不存在也算孤儿；`hub_status` 单任务多渲染一行孤儿提示（只展示，不改状态）。
+ *  16. K11 ⑤：父任务已不存在也算孤儿（P2a：`hub_status` 已删 orphanNote/notes，不再多渲染孤儿提示）。
  *  17. K11 ⑥：父任务 `interrupted`（进程重启打断）也算孤儿、能收尸；`exhausted` 有意不算（能加时回 running）。
  *  18. K11 ⑦：第三种形态 —— `parent.taskId === null` 但派活的是**同角色（main）的另一个会话**：也算孤儿、能收尸。
  *  19. K11 ⑧：对照组 —— 同样形状但 `parent.agent` 不是 `main`（agent-docs）→ 仍 `E_FORBIDDEN`；同会话直派不受影响。
@@ -659,7 +659,7 @@ await ok('K11 ④parent.taskId === null（顶层会话直派）不算孤儿，�
 	assert.equal((await hubStore.getTask(foreign.id)).status, 'running');
 });
 
-await ok('K11 ⑤父任务已不存在 → 算孤儿；hub_status 单任务多渲染一行提示（只是展示）', async () => {
+await ok('K11 ⑤父任务已不存在 → 算孤儿；hub_status 不再渲染孤儿提示（P2a 删 notes）', async () => {
 	const vanished = await makeTask({
 		goal: '父任务已经不在盘上的班次',
 		parentSessionId: 's-gone-parent',
@@ -678,17 +678,15 @@ await ok('K11 ⑤父任务已不存在 → 算孤儿；hub_status 单任务多�
 		(await statusTool.execute('call-orphan', { task: taskId })).content.map((item) => item.text).join('\n');
 
 	const goneOut = await render(vanished.id);
-	assert.ok(goneOut.includes('孤儿：父任务 t-gone-parent 已不存在'), `要提示父任务不在了：${goneOut}`);
-	assert.match(goneOut, /hub_cancel/, '提示要给出处置手段');
-	assert.equal((await hubStore.getTask(vanished.id)).status, 'running', '提示只是展示，不改状态');
+	assert.ok(goneOut.includes(vanished.id), `仍要能查到任务本身：${goneOut}`);
+	assert.ok(!goneOut.includes('孤儿：'), `P2a：hub_status 已删 orphanNote/notes，不该再渲染孤儿提示：${goneOut}`);
+	assert.equal((await hubStore.getTask(vanished.id)).status, 'running', '查询只展示，不改状态');
 
-	// 父任务在终态的孤儿：提示里写清父任务的状态（现场 t-mwyt6gmc-3c2a 的形态）。
+	// 父任务在终态 / 非孤儿：同样不再多渲染孤儿行。
 	const doneOut = await render(childB.id);
-	assert.ok(doneOut.includes(`孤儿：父任务 ${parentA.id} 已 done`), `要提示父任务状态：${doneOut}`);
-
-	// 非孤儿不渲染这一行（父任务 reported = 还没结束）。
+	assert.ok(!doneOut.includes('孤儿：'), `终态父任务也不渲染孤儿行：${doneOut}`);
 	const normalOut = await render(childB2.id);
-	assert.ok(!normalOut.includes('孤儿：'), `父任务没结束就不该说孤儿：${normalOut}`);
+	assert.ok(!normalOut.includes('孤儿：'), `父任务没结束也不该说孤儿：${normalOut}`);
 });
 
 await ok('K11 ⑥父任务被进程重启打断（interrupted）→ 仍算孤儿、能收尸；exhausted 有意不算', async () => {
@@ -749,16 +747,15 @@ await ok('K11 ⑦第三种形态：parent.taskId === null + agent=main + 别的�
 	assert.equal(facts.parentTaskId, null);
 	assert.equal(facts.parentStatus, null);
 
-	// 提示文案说的是「派活会话」，不是「父任务」；只是展示，不改状态。
+	// P2a：hub_status 单任务查询只展示任务本身，不再附带孤儿提示（orphanOf 归 P2c 清理）。
 	const tools = hubTools.createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator' });
 	const statusTool = tools.find((tool) => tool.name === 'hub_status');
 	const rendered = (await statusTool.execute('call-session-orphan', { task: orphan.id })).content
 		.map((item) => item.text)
 		.join('\n');
-	assert.ok(rendered.includes('孤儿：派活会话 01a21c5e'), `要提示派活会话：${rendered}`);
-	assert.ok(!rendered.includes('父任务'), `这个形态没有父任务，文案不能写成父任务：${rendered}`);
-	assert.match(rendered, /hub_cancel/);
-	assert.equal((await hubStore.getTask(orphan.id)).status, 'waiting', '提示只是展示，不改状态');
+	assert.ok(rendered.includes(orphan.id), `仍要能查到任务本身：${rendered}`);
+	assert.ok(!rendered.includes('孤儿：'), `P2a：hub_status 不再渲染孤儿提示：${rendered}`);
+	assert.equal((await hubStore.getTask(orphan.id)).status, 'waiting', '查询只展示，不改状态');
 
 	// 只放开 cancel：sendToTask 仍只认派活会话。
 	await assert.rejects(

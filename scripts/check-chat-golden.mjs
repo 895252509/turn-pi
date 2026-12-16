@@ -51,6 +51,9 @@ const UPDATE = process.env.UPDATE_GOLDEN === '1';
  * `worker` 场景那 12 条是显式卡（tools: [read, grep, find, ls] + 固定自定义工具），未变。
  */
 const RECORD_NOTE = [
+	'2026-12-16（P2a）hub 工具面收敛为 11 个：worker 会话不再有 hub_memory / hub_say（12→10 个工具），roster 并入 hub_status；',
+	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
+	'',
 	'2026-12-10（第二次）会话级 plan 工具改名 todo：main.system.toolNames 里 plan→todo，条数仍 20；',
 	'同一次改名把工具描述 / promptGuidelines 的措辞从「计划」改成「待办」，没有别的行为变更。',
 	'持久化 custom entry 同批 session-plan→session-todo（改前核对历史条目 0 条），不在基线里。',

@@ -15,7 +15,7 @@
  *  ⑥  起会话抛错 → 不留任何残留状态（incoming/ 原样、无标记文件），下次能重跑；
  *  ⑦  整合成功 → 子目录进 incoming/done/，MEMORY.md 有新版本且 reason='integration'、≤4096；
  *  ⑧  中断（不搬 done/）→ 原文仍在 incoming/（字节不变，下次重跑能完成）；
- *      ⑧b hub_memory 写：reason=integration 只认派活会话 = memory-integration 的任务（标题前缀冒领不认）；
+ *      ⑧b 工具面：hub_memory 入口已删（模型不能直接写记忆），服务端整合写入仍落 reason=integration；
  *  ⑨  防递归：整合任务（agent = 父卡自己，非临时卡）收尾不产生新的 incoming；
  *  ⑩  job 默认 paused：注册进 scheduler 后 enabled=false（默认开着 = 静默烧钱，这条最关键）；
  *  ⑪  drainIncomingDone：>7 天才删（注入时钟），认不出年龄的不删；与 TRASH_RETENTION_DAYS 同参数；
@@ -433,39 +433,25 @@ await ok('⑧ 中断（不搬 done/）→ 原文仍在 incoming/（下次重跑�
 	assert.deepEqual(donePackages('p-interrupted').sort(), ['keep-1', 'keep-2', 'keep-3'], '⑧：重跑成功后才进 done/');
 });
 
-await ok('⑧b hub_memory 写：reason=integration 只认派活会话 = memory-integration 的任务（标题前缀冒领不认）', async () => {
+await ok('⑧b hub_memory 工具入口已删；服务端整合写入仍落 reason=integration', async () => {
 	const hubTools = await import(join(root, 'server/hub-tools.ts'));
-	const taskStore = await import(join(root, 'server/hub/task-store.ts'));
 	const parent = 'p-badge';
 	writeCard(parent);
 	mkdirSync(join(agentsDir, parent, 'memory'), { recursive: true });
-	// 守卫认的是 parent.sessionId（只有平台侧 spawn 能写），**不是标题前缀**（任务自己起的，冒领得逞）。
-	const intTask = await taskStore.createTask({ goal: '整合', title: `${mi.MEMORY_INTEGRATION_TITLE_PREFIX}：${parent}`, agent: parent, parent: { sessionId: mi.MEMORY_INTEGRATION_CALLER_SESSION } });
-	const plainTask = await taskStore.createTask({ goal: '普通活', title: 'S3c 的普通任务', agent: parent, parent: { sessionId: 's-sys' } });
-	// 冒领者：标题带前缀、派活会话是普通会话 —— 旧版守卫会放行，新版必须拒。
-	const spoofTask = await taskStore.createTask({ goal: '冒领', title: `${mi.MEMORY_INTEGRATION_TITLE_PREFIX}：${parent}`, agent: parent, parent: { sessionId: 's-spoof' } });
-
-	const callWith = async (taskId, params) => {
-		const tools = hubTools.createHubTools({ sessionId: 's-call', taskId, agentId: parent });
-		const memory = tools.find((tool) => tool.name === 'hub_memory');
-		assert.ok(memory, '⑧b：工具表里该有 hub_memory');
-		return memory.execute('call-1', params);
-	};
+	// P2a：工具面 11 个，hub_memory 不再暴露给模型。
+	const tools = hubTools.createHubTools({ sessionId: 's-call', taskId: 't-int', agentId: parent });
+	assert.equal(tools.some((tool) => tool.name === 'hub_memory'), false, '⑧b：工具表里不该再有 hub_memory');
+	assert.equal(tools.some((tool) => tool.name === 'hub_say'), false, '⑧b：工具表里不该再有 hub_say');
+	// 服务端单写者（整合 job 走 writeMemoryDoc）仍能落 integration 版本。
 	const body = '# 岗位记忆\n- 整合后的方法论\n';
-	// 整合任务里：放行，且版本树里真的是 integration。
-	await callWith(intTask.id, { op: 'write', text: body, reason: 'integration', note: '吸收了 1 份：t-x' });
+	await hubMemory.writeMemoryDoc(parent, body, {
+		reason: 'integration',
+		agent: parent,
+		taskId: 't-int',
+		note: '吸收了 1 份：t-x',
+	});
 	const versions = await hubMemory.readMemoryDocVersions(parent);
-	assert.equal(versions.filter((v) => v.reason === 'integration').length, 1, `⑧b：整合任务里该落 integration 版：${JSON.stringify(versions.map((v) => v.reason))}`);
-	// 普通任务 / 冒领标题的任务 / 没任务的会话：拒绝，不许冒领徽章。
-	await assert.rejects(() => callWith(plainTask.id, { op: 'write', text: body, reason: 'integration' }), /记忆整合/, '⑧b：普通任务不该能用 reason=integration');
-	await assert.rejects(() => callWith(spoofTask.id, { op: 'write', text: body, reason: 'integration' }), /记忆整合/, '⑧b：标题带前缀但派活会话不是 memory-integration 的，不该能用 reason=integration');
-	await assert.rejects(() => callWith(null, { op: 'write', text: body, reason: 'integration' }), /记忆整合/, '⑧b：没绑任务的会话不该能用 reason=integration');
-	const afterReject = await hubMemory.readMemoryDocVersions(parent);
-	assert.equal(afterReject.filter((v) => v.reason === 'integration').length, 1, '⑧b：被拒的写不该落盘');
-	// 普通写（默认 manual）照常。
-	await callWith(plainTask.id, { op: 'write', text: '# 岗位记忆\n- 普通更新\n' });
-	const afterManual = await hubMemory.readMemoryDocVersions(parent);
-	assert.ok(afterManual.some((v) => v.reason === 'manual'), '⑧b：普通写该落 manual 版');
+	assert.equal(versions.filter((v) => v.reason === 'integration').length, 1, `⑧b：整合写入该落 integration 版：${JSON.stringify(versions.map((v) => v.reason))}`);
 });
 
 /* ------------------------------ ⑨ 防递归：整合任务收尾不产生新 incoming ------------------------------ */

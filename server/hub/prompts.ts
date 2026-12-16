@@ -80,7 +80,7 @@ export function taskPrompt(task: PromptTask, context: PromptContext = {}): strin
 	lines.push(
 		'收尾必须调用 hub_report：写下结论、做法、踩过的坑和用到的工具组合；不调用任务会一直停在 running。',
 		'证据给能核对的东西（`文件:行号`、命令、PR 链接）；写了 `文件:行号` 就要保证那一行真是你说的内容——主脑会按内容核对，不只是看行号在不在范围里。',
-		'如果这次学到可复用的做法/坑，收尾前用 hub_memory 更新 MEMORY.md；它只对下一个班次生效。',
+		'如果这次学到可复用的做法/坑，写进 hub_report 的 how / pitfalls。',
 	);
 	return lines.join('\n');
 }

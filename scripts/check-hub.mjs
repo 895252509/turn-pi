@@ -1535,6 +1535,64 @@ await ok('P2 主脑直接问用户：用户答完开它新一轮（不依赖任�
 	assert.ok(delivered.text.includes('<decision>') && delivered.text.includes('要'), delivered.text);
 });
 
+await ok('P2a hub_status：roster:true/query 并入岗位表；非主脑只看自己的任务范围', async () => {
+	const cards = [
+		{ id: 'agent-ci', kind: 'domain', domain: 'ci', description: 'CI 修复', maxActive: 1, tools: ['read'] },
+		{ id: 'agent-docs', kind: 'domain', domain: 'docs', description: '文档整理', maxActive: 1, tools: ['read'] },
+	];
+	hubContracts.initHub({
+		registry: { start: async () => ({}), open: async () => ({}), find: () => undefined },
+		wire() {},
+		readCard: async () => undefined,
+		listCards: async () => cards,
+		forkCard: async () => ({ id: 'agent-x', kind: 'domain', maxActive: 1, tools: [] }),
+		countAgents: async () => cards.length,
+		workspaceInfo: () => undefined,
+		isWriteTool: () => false,
+		isApprovalPending: () => false,
+		emit() {},
+	});
+	const orchestrator = hubTools.createHubTools({ sessionId: 'web-main', cardKind: 'orchestrator' });
+	const statusTool = orchestrator.find((tool) => tool.name === 'hub_status');
+	assert.ok(statusTool, '找不到 hub_status 工具');
+	assert.equal(orchestrator.length, 11, `hub 工具面应为 11 个，实际 ${orchestrator.length}`);
+	assert.deepEqual(orchestrator.map((tool) => tool.name), [
+		'hub_spawn', 'hub_status', 'hub_send', 'hub_cancel', 'hub_pause', 'hub_report',
+		'hub_accept', 'hub_plan', 'hub_ask', 'hub_answer', 'hub_forward',
+	]);
+
+	const filtered = (await statusTool.execute('r1', { roster: true, query: 'agent-docs' })).content[0].text;
+	assert.ok(filtered.includes('agent-docs'), filtered);
+	assert.ok(!filtered.includes('agent-ci'), `query 要过滤掉不匹配的岗位：${filtered}`);
+	const full = (await statusTool.execute('r2', { roster: true })).content[0].text;
+	assert.ok(full.includes('agent-ci') && full.includes('agent-docs'), full);
+
+	const own = await hubStore.createTask({ goal: 'worker 自己的任务', agent: 'agent-docs', parent: { sessionId: 's-other-main' } });
+	await hubStore.transition(own.id, 'running', { sessionId: 's-worker' });
+	const child = await hubStore.createTask({
+		goal: 'worker 会话派生的任务',
+		agent: 'agent-ci',
+		parent: { sessionId: 's-worker', taskId: own.id },
+	});
+	const other = await hubStore.createTask({ goal: '别的会话的任务', agent: 'agent-ci', parent: { sessionId: 's-other-main' } });
+
+	const worker = hubTools.createHubTools({ sessionId: 's-worker', cardKind: 'domain' });
+	const workerStatus = worker.find((tool) => tool.name === 'hub_status');
+	const listText = (await workerStatus.execute('w1', {})).content[0].text;
+	assert.ok(listText.includes(own.id), `worker 应看到自己的任务：${listText}`);
+	assert.ok(listText.includes(child.id), `worker 应看到自己会话派生的任务：${listText}`);
+	assert.ok(!listText.includes(other.id), `worker 不该看到别的会话任务：${listText}`);
+	const detailOwn = (await workerStatus.execute('w2', { task: own.id })).content[0].text;
+	assert.ok(detailOwn.includes(own.id), detailOwn);
+	await assert.rejects(
+		() => workerStatus.execute('w3', { task: other.id }),
+		(error) => error?.code === 'E_FORBIDDEN',
+		'worker 查别的会话任务应被拒',
+	);
+	const workerRoster = (await workerStatus.execute('w4', { roster: true, query: 'ci' })).content[0].text;
+	assert.ok(workerRoster.includes('agent-ci'), workerRoster);
+});
+
 rmSync(sandbox, { recursive: true, force: true });
 
 if (failures.length) {

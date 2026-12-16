@@ -11,18 +11,17 @@
 
 import { Type } from 'typebox';
 import { answerDecisions, askDecisions, forwardDecisions, renderRoster, renderStatus, roster } from './hub/decisions-flow.ts';
-import { readMemoryBrief, writeMemoryDoc } from './hub/memory.ts';
-import { cancelTask, orphanNote, orphanOf, pauseTask, reportTask, resolveSpawnBinding, sayToTask, sendToTask, spawnTask } from './hub/spawn.ts';
+import { cancelTask, pauseTask, reportTask, resolveSpawnBinding, sendToTask, spawnTask } from './hub/spawn.ts';
 import type { PauseReceipt, SpawnResult } from './hub/spawn.ts';
 import { acceptTask, rejectTask } from './hub/accept.ts';
 import { deps } from './hub/contracts.ts';
-import { MEMORY_INTEGRATION_CALLER_SESSION } from './hub/memory-integration.ts';
 import { deriveTaskState, isStoppedStatus } from './hub/plan-derive.ts';
 import { blockedStepHints, hintFactOf } from './hub/plan-hints.ts';
 import { closePlan, createPlan, getPlan, listPlans, planTaskFacts, updatePlan } from './hub/plan-store.ts';
 import type { HubPlan, PlanClosedBy, PlanView } from './hub/plan-store.ts';
 import { planDivergence } from './hub/reconcile.ts';
 import { getTask, listTasks, taskForSession } from './hub/task-store.ts';
+import { hubError } from './hub/util.ts';
 import type { Task } from './hub/task-store.ts';
 import type { ToolMeta } from './tool-types.ts';
 
@@ -38,7 +37,7 @@ export interface HubToolHost {
 }
 
 const SPAWN_GUIDELINES = [
-	'hub_spawn 之前先用 hub_roster 确认现有岗位里没有更合适的（看 description / domain），没有再从 base fork；fork 太便宜，会很快长出一堆没人认识的岗位。',
+	'hub_spawn 之前先用 hub_status roster:true 确认现有岗位里没有更合适的（看 description / domain），没有再从 base fork；fork 太便宜，会很快长出一堆没人认识的岗位。',
 	'hub_spawn 的 goal 要写清「做什么 + 验收标准」：worker 只看得到这一段，不会自动继承你脑子里的上下文。',
 	'hub_spawn 派代码类任务时让 worker 在 worktree 里跑（默认有写工具就会开）；不要向 worker 转述凭据，它有自己的 cred_list / cred_use。',
 	'hub_spawn 默认继承你自己的工作区；目标在已注册的子工作区时，先查 runtime/workspaces.json 拿到 workspaceId 再显式传入，不要因为目标路径在子目录就默认落到父目录的 shared。',
@@ -51,14 +50,7 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
 	'hub_spawn 必须带 planId + stepId：不带 planId 报 E_PLAN_REQUIRED（报文列最近 3 个 active 计划），带了 planId 缺 stepId 报 E_PLAN_STEP_REQUIRED（列该计划所有未终态步骤）。运行期不再自动建计划、也不默认绑第一个步骤——缺什么就按报文补齐，别猜。',
 	'hub_spawn 不再有「单卡恒 1」闸门：同一张卡可以并行多个班次；只有工作区写锁忙时自动排队（共享写任务 FIFO），不报错。并发额度由全局 maxLive 管。',
-	'hub_spawn 的 fork.from 可以是任意已有卡：非 base 的 fork 出**临时卡**（ephemeral，fork 深度限 1，最后一个任务收尾——done 或 cancelled 都算——自动把记忆 append 回父卡并 retired）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_roster，退役卡（retired）不能派活，去它的父卡。',
-];
-
-const SAY_GUIDELINES = [
-	'hub_say 是给派活者的非阻塞进度：发现、结论、踩到的坑。它不改任务状态、不写记忆；收尾还是要 hub_report。',
-	'hub_say 默认不叫醒派活者（notify=later）：消息进收件箱，等它下一次说话时一起带上。只有真的需要它现在就知道才用 notify=now，每个任务最多 5 次。',
-	'hub_say 每 2 分钟最多一条：窗口内的新内容会合并进同一条（保留最新 + 计数），不要为了绕过限频反复调用。',
-	'hub_say 的 text 控制在 500 字内；要指路就带 evidence（file / cmd / url / session），别把整段输出粘进来。',
+	'hub_spawn 的 fork.from 可以是任意已有卡：非 base 的 fork 出**临时卡**（ephemeral，fork 深度限 1，最后一个任务收尾——done 或 cancelled 都算——自动把记忆 append 回父卡并 retired）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true，退役卡（retired）不能派活，去它的父卡。',
 ];
 
 const ASK_GUIDELINES = [
@@ -370,37 +362,6 @@ const hubPlanMeta = {
 	defaultOn: false,
 } satisfies ToolMeta;
 
-const hubSayMeta = {
-	name: 'hub_say',
-	label: 'Send a non-blocking progress note to the orchestrator',
-	description:
-		'Send a short progress note or finding to the session that spawned you. Does not change task state and does not close the task; by default it does not wake the orchestrator.',
-	promptSnippet: 'send a short progress note to the orchestrator',
-	promptGuidelines: SAY_GUIDELINES,
-	parameters: Type.Object({
-		text: Type.String({ description: 'What to say. ≤500 chars; the current state or finding, not a full log.' }),
-		notify: Type.Optional(
-			Type.Union([Type.Literal('later'), Type.Literal('now')], {
-				description: 'later (default) = inbox only; now = wake the orchestrator (max 5 per task).',
-			}),
-		),
-		evidence: Type.Optional(
-			Type.Array(
-				Type.Object({
-					kind: Type.Union([Type.Literal('file'), Type.Literal('cmd'), Type.Literal('url'), Type.Literal('session')]),
-					ref: Type.String({ description: 'Path, command, URL or session id.' }),
-					note: Type.Optional(Type.String({ description: 'One line on why it matters.' })),
-				}),
-				{ description: 'At most 8 items.' },
-			),
-		),
-	}),
-	kind: 'sdk',
-	tags: ['meta'],
-	defaultOn: false,
-	requiresTask: true,
-} satisfies ToolMeta;
-
 const hubAskMeta = {
 	name: 'hub_ask',
 	label: 'Ask the orchestrator (or user) for a decision, ending this turn',
@@ -548,38 +509,23 @@ const hubPauseMeta = {
 const STATUS_GUIDELINES = [
 	'查进度用 hub_status，不要在 hub_spawn 之后反复 hub_send 催。',
 	'hub_status 不用轮询：结果到了会进你的收件箱，下一次你运行时自动带上。',
-];
-
-const ROSTER_GUIDELINES = [
-	'hub_roster 派活前先看：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多。',
-	'hub_roster 里的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
-	'hub_roster 里标 `临时（fork of <父卡>）` 的是一次性卡：最后一个任务收尾时记忆自动合并回父卡并 retired，不要拿它当长期岗位。',
-	'hub_roster 里标 `retired · 已合并 → <父卡>` 的卡不能派活（会报 E_AGENT_RETIRED）：它的经验已经在父卡，去父卡派活。',
+	'hub_status roster:true 派活前先看：已有岗位的描述和最近记忆比「新 fork 一个」便宜得多（可用 query 过滤 id / domain / description）。',
+	'hub_status roster:true 里的「最近」是它上一次收尾自述的结论；没有记忆说明它还没真正干过活。',
+	'hub_status roster:true 里标 `临时（fork of <父卡>）` 的是一次性卡：最后一个任务收尾时记忆自动合并回父卡并 retired，不要拿它当长期岗位。',
+	'hub_status roster:true 里标 `retired · 已合并 → <父卡>` 的卡不能派活（会报 E_AGENT_RETIRED）：它的经验已经在父卡，去父卡派活。',
 ];
 
 const hubStatusMeta = {
 	name: 'hub_status',
-	label: 'List task status',
-	description: 'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors.',
-	promptSnippet: 'list task status',
+	label: 'List task status or the agent roster',
+	description:
+		'Show recent tasks (or one task) with status, agent, elapsed time, token usage and errors; roster:true lists agent cards with domain, description, active task count, fork/retired markers and the last thing they learned (query filters id / domain / description).',
+	promptSnippet: 'list task status or the agent roster',
 	promptGuidelines: STATUS_GUIDELINES,
 	parameters: Type.Object({
 		task: Type.Optional(Type.String({ description: 'Task id (t-...). Omit for the 20 most recent tasks.' })),
-	}),
-	kind: 'sdk',
-	tags: ['meta'],
-	defaultOn: false,
-} satisfies ToolMeta;
-
-const hubRosterMeta = {
-	name: 'hub_roster',
-	label: 'List agent roster',
-	description:
-		'List agent cards with domain, description, active task count, whether a card is a temporary fork (and its parent) or retired, and the last thing they learned.',
-	promptSnippet: 'list the agent roster and what each one has done',
-	promptGuidelines: ROSTER_GUIDELINES,
-	parameters: Type.Object({
-		query: Type.Optional(Type.String({ description: 'Substring filter over id / domain / description.' })),
+		roster: Type.Optional(Type.Boolean({ description: 'true = list the agent roster instead of tasks.' })),
+		query: Type.Optional(Type.String({ description: 'Substring filter over roster id / domain / description.' })),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -661,52 +607,19 @@ const hubAcceptMeta = {
 } satisfies ToolMeta;
 
 
-const MEMORY_GUIDELINES = [
-	'hub_memory 写的 MEMORY.md 是给下一个班次看的：写可复用的做法、坑、工具组合和偏好，不写这次任务的流水账。',
-	'hub_memory 的 write 是覆盖写：先 read，再把旧内容里有用的合并进来；上限 4096 字符，超了先删过时的。',
-	'hub_memory 只能写自己的岗位记忆；别的岗位的记忆看不到也改不了。',
-	'hub_memory 写完只对下一个班次生效；这一轮你刚写的内容就在工具结果里，不用重复读。',
-];
-
-const hubMemoryMeta = {
-	name: 'hub_memory',
-	label: "Read or update this agent's long-term memory",
-	description:
-		"Read this agent's MEMORY.md plus its recent task lines, or overwrite MEMORY.md with a curated version (max 4096 chars). Use it when a task taught you something reusable.",
-	promptSnippet: "read or update this agent's MEMORY.md",
-	promptGuidelines: MEMORY_GUIDELINES,
-	parameters: Type.Object({
-		op: Type.Union([Type.Literal('read'), Type.Literal('write')], { description: 'read = show current memory; write = replace MEMORY.md.' }),
-		text: Type.Optional(Type.String({ description: 'Required for write: the full new MEMORY.md body.' })),
-		reason: Type.Optional(
-			Type.Union([Type.Literal('manual'), Type.Literal('integration')], {
-				description: "write only: 'manual' (default), or 'integration' — only allowed inside a 记忆整合 task; shows an 整合 badge in the version tree.",
-			}),
-		),
-		note: Type.Optional(Type.String({ description: "write only: short provenance note for the version record, e.g. '吸收了 3 份：t-a,t-b'." })),
-	}),
-	kind: 'sdk',
-	tags: ['meta'],
-	defaultOn: false,
-	requiresMemory: true,
-} satisfies ToolMeta;
-
 /** 目录顺序 = 模型看到的声明顺序；放在自定义工具末尾，默认不开启。 */
 export const HUB_TOOL_META: ToolMeta[] = [
 	hubSpawnMeta,
-	hubPlanMeta,
-	hubSendMeta,
 	hubStatusMeta,
-	hubRosterMeta,
+	hubSendMeta,
 	hubCancelMeta,
 	hubPauseMeta,
 	hubReportMeta,
 	hubAcceptMeta,
-	hubSayMeta,
+	hubPlanMeta,
 	hubAskMeta,
 	hubAnswerMeta,
 	hubForwardMeta,
-	hubMemoryMeta,
 ];
 
 export const HUB_TOOL_NAMES: string[] = HUB_TOOL_META.map((tool) => tool.name);
@@ -1102,28 +1015,6 @@ export function createHubTools(host: HubToolHost) {
 		},
 	};
 
-	const say = {
-		...hubSayMeta,
-		async execute(_toolCallId: string, params: any) {
-			const task = claimed();
-			if (!task) throw new Error('这个会话没有领任务；hub_say 只给班次会话用');
-			const result = await sayToTask(
-				{
-					text: String(params?.text ?? ''),
-					notify: params?.notify === 'now' ? 'now' : 'later',
-					evidence: params?.evidence,
-				},
-				{ sessionId: host.sessionId, taskId: task.id },
-			);
-			const tail =
-				result.notify === 'now'
-					? '已通知派活者。'
-					: '已进派活者收件箱，它下次说话时会看到（没有叫醒它）。';
-			const merged = result.merged ? '（合并进窗口内的上一条）' : '';
-			return text(`已记录 ${result.id}${merged}。${tail}`);
-		},
-	};
-
 	const ask = {
 		...hubAskMeta,
 		async execute(_toolCallId: string, params: any) {
@@ -1281,64 +1172,31 @@ export function createHubTools(host: HubToolHost) {
 	const status = {
 		...hubStatusMeta,
 		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
+			const isOrchestrator = host.cardKind === 'orchestrator';
+			// 岗位表只读查询：任意会话可用；query 过滤 id / domain / description。
+			if (params?.roster === true) {
+				const query = typeof params?.query === 'string' ? params.query : '';
+				return text(renderRoster(await roster(query)));
+			}
 			const id = typeof params?.task === 'string' ? params.task.trim() : '';
 			if (id) {
 				const task = await getTask(id);
 				if (!task) throw new Error(`任务不存在：${id}`);
-				// 孤儿（K11）：父任务已终态 / 已不在盘上，或派活的是同角色（main）的另一个会话
-				// （parent.taskId === null）——多渲染一行，说清「不归你管但能收尸」。
-				// 纯展示：不据此改状态，也不动守卫（能取消不能发话）。
-				const orphan = await orphanOf(task, { sessionId: host.sessionId });
-				const notes = orphan ? new Map([[task.id, orphanNote(orphan)]]) : undefined;
-				return text(renderStatus([task], { detail: true, ...(notes ? { notes } : {}) }));
-			}
-			return text(renderStatus(await listTasks({ limit: 20 })));
-		},
-	};
-
-	const listRoster = {
-		...hubRosterMeta,
-		async execute(_toolCallId: string, params: any) {
-			assertOrchestrator(host);
-			return text(renderRoster(await roster(typeof params?.query === 'string' ? params.query : '')));
-		},
-	};
-
-	const memory = {
-		...hubMemoryMeta,
-		async execute(_toolCallId: string, params: any) {
-			const agentId = host.agentId?.trim();
-			if (!agentId) throw new Error('这个会话没有岗位记忆（只有 domain / variant 岗位有）');
-			if (params?.op === 'write') {
-				// 版本树要记「谁改的」：index 的 `by` 不进正文（正文有 4096 硬上限），
-				// 但没它就分不出这一版是模型自己写的还是整合会话改的。
-				// `reason='integration'` 会在 Agent 页显示成「整合」徽章（S3b）：只认系统起的
-				// 整合任务（派活会话 = `MEMORY_INTEGRATION_CALLER_SESSION`）。**不认标题前缀**：
-				// 标题是任务自己起的，任何会话 hub_spawn 时都能带一样的标题 —— 认标题 = 防冒领
-				// 形同虚设；`parent.sessionId` 只有平台侧 spawn 能写，才挡得住冒领。
-				const reason = params?.reason === 'integration' ? 'integration' : 'manual';
-				const taskId = host.taskId ?? null;
-				if (reason === 'integration') {
-					const bound = taskId ? await getTask(taskId) : undefined;
-					if (!bound || bound.parent?.sessionId !== MEMORY_INTEGRATION_CALLER_SESSION) {
-						throw new Error(`reason="integration" 只能在系统起的「记忆整合」任务里用（派活会话 = ${MEMORY_INTEGRATION_CALLER_SESSION}）；普通写用默认 manual`);
-					}
+				// 非主脑只能看到自己领的任务或自己会话派生的任务。
+				if (!isOrchestrator && task.sessionId !== host.sessionId && task.parent?.sessionId !== host.sessionId) {
+					throw hubError('E_FORBIDDEN', `任务不在当前会话可见范围：${id}`);
 				}
-				const note = typeof params?.note === 'string' && params.note.trim() ? params.note.trim().slice(0, 200) : null;
-				const result = await writeMemoryDoc(agentId, String(params?.text ?? ''), {
-					reason,
-					agent: agentId,
-					taskId,
-					...(note ? { note } : {}),
-				});
-				return text(`已写入 MEMORY.md（${result.chars} 字符，版本 ${result.versionId}）。下一个班次生效。`);
+				return text(renderStatus([task], { detail: true }));
 			}
-			return text(await readMemoryBrief(agentId));
+			if (isOrchestrator) return text(renderStatus(await listTasks({ limit: 20 })));
+			const visible = (await listTasks({ limit: 1000 }))
+				.filter((task) => task.sessionId === host.sessionId || task.parent?.sessionId === host.sessionId)
+				.slice(0, 20);
+			return text(renderStatus(visible));
 		},
 	};
 
 	// 返回顺序必须与 HUB_TOOL_META 一致：注册表顺序就是模型看到的声明顺序，
 	// 两边错位时 CUSTOM_TOOL_META 按下标配到的 description / parameters 会张冠李戴。
-	return [spawn, plan, send, status, listRoster, cancel, pause, report, accept, say, ask, answer, forward, memory];
+	return [spawn, status, send, cancel, pause, report, accept, plan, ask, answer, forward];
 }

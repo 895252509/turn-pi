@@ -1,5 +1,5 @@
 {
-	"$note": "2026-12-10（第二次）会话级 plan 工具改名 todo：main.system.toolNames 里 plan→todo，条数仍 20；\n同一次改名把工具描述 / promptGuidelines 的措辞从「计划」改成「待办」，没有别的行为变更。\n持久化 custom entry 同批 session-plan→session-todo（改前核对历史条目 0 条），不在基线里。\n重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs\n\n上一次（2026-12-10）system.tools 14→20（main 场景；worker 显式卡 12 条未变），同时开始快照工具名集合。\n原因：PR #196 feat(preview) 让 browser_snapshot/browser_click/browser_fill/browser_scroll（0c0da91）\n与 browser_fill_secret（eeccbaa）进默认工具集（14→19）；PR #200 feat(session) 让 plan（e06f708）进默认工具集（19→20）。",
+	"$note": "2026-12-16（P2a）hub 工具面收敛为 11 个：worker 会话不再有 hub_memory / hub_say（12→10 个工具），roster 并入 hub_status；\n重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs\n\n2026-12-10（第二次）会话级 plan 工具改名 todo：main.system.toolNames 里 plan→todo，条数仍 20；\n同一次改名把工具描述 / promptGuidelines 的措辞从「计划」改成「待办」，没有别的行为变更。\n持久化 custom entry 同批 session-plan→session-todo（改前核对历史条目 0 条），不在基线里。\n重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs\n\n上一次（2026-12-10）system.tools 14→20（main 场景；worker 显式卡 12 条未变），同时开始快照工具名集合。\n原因：PR #196 feat(preview) 让 browser_snapshot/browser_click/browser_fill/browser_scroll（0c0da91）\n与 browser_fill_secret（eeccbaa）进默认工具集（14→19）；PR #200 feat(session) 让 plan（e06f708）进默认工具集（19→20）。",
 	"main": {
 		"events": [
 			"turn",
@@ -68,7 +68,7 @@
 				"docs",
 				"cwd"
 			],
-			"tools": 12,
+			"tools": 10,
 			"toolNames": [
 				"cred_list",
 				"cred_use",
@@ -77,9 +77,7 @@
 				"hub_answer",
 				"hub_ask",
 				"hub_forward",
-				"hub_memory",
 				"hub_report",
-				"hub_say",
 				"ls",
 				"read"
 			]

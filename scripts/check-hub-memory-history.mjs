@@ -454,9 +454,10 @@ await ok('⑪ 路由接线：history 列表 / 单版正文 / rollback 都注册�
 	}
 	// 页面保存那条路也要带上「谁改的」（index 的 by）。
 	assert.ok(/writeMemoryDoc\(card\.id, doc,[^)]*agent:/.test(source), '⑪：页面保存 MEMORY.md 时没带 by.agent');
-	// 写入口也要接上：模型工具那条路要带上「谁改的 + 哪个任务」。
+	// P2a：hub_memory 工具入口已删，模型不再通过中枢工具直接写 MEMORY.md（P4 再收内存内部）。
 	const tools = readFileSync(join(root, 'server/hub-tools.ts'), 'utf8');
-	assert.match(tools, /writeMemoryDoc\([\s\S]{0,240}?taskId/, '⑪：hub_memory 工具写记忆时没带 taskId（index 的 by.taskId 会永远是 null）');
+	assert.ok(!/writeMemoryDoc\(/.test(tools), '⑪：hub_memory 工具入口已删，hub-tools.ts 不应再调用 writeMemoryDoc');
+	assert.ok(!/name:\s*'hub_memory'/.test(tools), '⑪：hub-tools.ts 不应再声明 hub_memory 工具');
 });
 
 /* --------------------- ⑫ 顺序保护：先内容后 index --------------------- */
