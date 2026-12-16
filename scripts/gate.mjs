@@ -53,7 +53,7 @@ export const REGISTRY = {
 	'check-hub-aging': {},
 	'check-hub-auto-sync': {},
 	'check-hub-blocked-hints': { note: 'blocked 计划能否派活（A）+ 读侧出路提示是否真可用（C）' },
-	'check-hub-can': { note: 'can(principal, action, resource) 权限矩阵：main 全部 / worker 自己派生任务·当前任务·拥有计划 / system 仅 internal' },
+	'check-hub-can': { note: 'can(principal, action, resource) 权限矩阵：main 除普通任务 accept 外允许 / worker 自己派生任务·当前任务·拥有计划 / system 仅 internal' },
 	'check-hub-cancel-cascade': {},
 	'check-hub-clean': { args: ['--no-network'], note: '不带 --plan 的工作区体检；0=passed / 3=warned / 1=failed' },
 	'check-hub-delivery-async': {
@@ -117,7 +117,7 @@ export const REGISTRY = {
 	'check-turn-context': {},
 	'check-wakeme': {},
 	'check-web-hub-debt': {
-		note: '任务卡片的「等谁」= fold 的 debt.owedBy（12 情形 → word/who/next 逐行）；反向：status 不参与判断、缺字段必须显示未知、颜色仍走 hub-tone',
+		note: '任务卡片的「等谁」= fold 的 waitingFor/状态依据（7 状态细分 → word/who/next 逐行）；reported 归直接派发会话；反向：status 不参与判断、缺字段必须显示未知、颜色仍走 hub-tone',
 	},
 	'check-web-hub-ui': {
 		note: '中枢前端：状态标签（含 paused / 未知兜底）/ waitingOn 文案 / 收件箱徽标=列表行 / 决策批不伪造已答 / api 解析失败必须抛',

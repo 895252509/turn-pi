@@ -485,6 +485,58 @@ await ok('A14 reported 自何时 = 本轮有效交卷事件时刻：后续事实
 	assertStartsAt('打回再交', rework, reReportedAt, latestFactAt, [reportAt]);
 });
 
+await ok('A15 责任展示：obligation 的 reported 归直接派发会话；closing 等待时 summary 说真实等待', () => {
+	const reportedB = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-b' }, 1_100),
+		ev('reported', REPORTED, 1_200),
+	]);
+	const reportedC = fold.foldTask([
+		{ ...base, id: 't-fold-child', parentSessionId: 's-b-worker', parent: { taskId: 't-fold-parent' } },
+		ev('started', { sessionId: 's-c' }, 1_100),
+		ev('reported', REPORTED, 1_200),
+	]);
+	// A 主脑派 B、B 派 C：两个 reported 都只欠「直接派发会话」，obligation 不写成 main。
+	for (const view of [reportedB, reportedC]) {
+		assert.deepEqual(fold.obligation(view), { owedBy: 'dispatcher', actions: ['accept'] }, 'reported 欠直接派发会话的 accept');
+		assert.match(view.why.summary, /欠派发会话的 accept/);
+		assert.doesNotMatch(view.why.summary, /欠 main|等 main/, '不能把 direct dispatch 说成等 main');
+	}
+	// closing 还在（closing=true）但停下来等答案：真实等待优先，不能写「系统推进 merge/cleanup」。
+	const waitingAnswer = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('reported', REPORTED, 1_200),
+		ev('closing', { stage: 'verify' }, 1_300),
+		ev('waiting', { waitingFor: { by: 'main', action: 'answer', ref: 'req-1' } }, 1_400),
+	]);
+	assert.equal(waitingAnswer.status, 'waiting');
+	assert.equal(waitingAnswer.closing, true, '收尾标记仍在');
+	assert.match(waitingAnswer.why.summary, /等 main 的 answer/);
+	assert.doesNotMatch(waitingAnswer.why.summary, /系统推进 merge\/cleanup/, '等待时不能说系统在自动推进');
+
+	const waitingWorker = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('reported', REPORTED, 1_200),
+		ev('closing', { stage: 'merge' }, 1_300),
+		ev('waiting', { waitingFor: { by: 'worker', action: 'decide', ref: 't-child', reason: 'closing:merge' } }, 1_400),
+	]);
+	assert.equal(waitingWorker.status, 'waiting');
+	assert.equal(waitingWorker.closing, true);
+	assert.match(waitingWorker.why.summary, /等 worker 的 decide（closing:merge）/);
+	assert.doesNotMatch(waitingWorker.why.summary, /系统推进 merge\/cleanup/);
+
+	// 对照：closing 且没等任何人时，才说系统在推进收尾。
+	const closingOnly = fold.foldTask([
+		base,
+		ev('started', { sessionId: 's-1' }, 1_100),
+		ev('reported', REPORTED, 1_200),
+		ev('closing', { stage: 'merge' }, 1_300),
+	]);
+	assert.match(closingOnly.why.summary, /收尾流水线中（系统推进 merge\/cleanup/);
+});
+
 /* ------------------------------ B. store 只追加 ------------------------------ */
 
 const fileOf = (id) => join(tasksDir, `${id}.jsonl`);
@@ -1330,6 +1382,7 @@ await ok('E1 docs/known-issues.md 在，且公开状态映射与 fold 的值域�
 	}
 	// 旧 12 情形不许再以「公开状态」的口吻出现（映射表里只作为「旧情形 → 新状态」的迁移说明）。
 	assert.doesNotMatch(doc, /TASK_SITUATION_SHAPE/, '文档不该再引用已删的 TASK_SITUATION_SHAPE');
+	assert.doesNotMatch(doc, /main 全部允许/, '文档不能再写「main 全部允许」（普通任务 accept/reject 只认直接派发会话）');
 });
 
 await ok('E2 文档写清 `resumed.lostMs`：定义 / 锚点 / 为何不进 facts / 为何未知写 null 而不是 0', () => {

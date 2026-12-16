@@ -32,6 +32,8 @@ process.env.PI_RUNTIME_DIR = join(dir, 'runtime');
 process.env.PI_AGENT_DIR = join(dir, 'runtime', 'agents');
 process.env.PI_HUB_DIR = join(dir, 'hub');
 process.env.PI_MCP = '0';
+// 本脚本串行跑多单，收尾委托会临时起子任务；把并发上限抬高，别让夹具互相撞 E_LIMIT_LIVE。
+process.env.PI_HUB_MAX_LIVE = '16';
 mkdirSync(process.env.PI_RUNTIME_DIR, { recursive: true });
 
 const hubAccept = await import(join(root, 'server/hub/accept.ts'));
@@ -700,6 +702,152 @@ await ok('验收授权：A 主脑派 B、B 派 C，只能直接派发会话验�
 	assert.equal(rejectEntry?.by, 'main', '打回记录要如实归因 main');
 	assert.equal(rejectEntry?.ref, 'hub_accept:reject');
 	assert.match(rejectEntry?.reason ?? '', /A 主脑打回：补证据/);
+});
+
+await ok('验收责任与回执：A 主脑派 B、B 派 C 的 UI/工具与真实返回一致（waiting/failed/done 不虚报落账）', async () => {
+	const debt = await import(join(root, 'web/src/lib/hub-debt.ts'));
+	const hubClosing = await import(join(root, 'server/hub/closing.ts'));
+	const sessionA = 'web-a-responsibility';
+	const sessionB = 's-b-responsibility';
+	const sessionC = 's-c-responsibility';
+	const toolA = hubTools
+		.createHubTools({ sessionId: sessionA, cardKind: 'orchestrator', agentId: 'main' })
+		.find((tool) => tool.name === 'hub_accept');
+	const toolB = hubTools
+		.createHubTools({ sessionId: sessionB, cardKind: 'domain', agentId: 'agent-accept' })
+		.find((tool) => tool.name === 'hub_accept');
+	assert.ok(toolA && toolB, '找不到 hub_accept 工具');
+
+	// A（主脑）派 B；B（worker）派 C；两单 reported。
+	const taskB = await hubStore.createTask({ goal: 'B：主脑直接派', agent: 'agent-accept', parent: { sessionId: sessionA, taskId: null } });
+	await hubStore.transition(taskB.id, 'running', { sessionId: sessionB });
+	await hubSpawn.reportTask({ outcome: 'done', did: 'B 交卷', lessons: ['B 责任经验'] }, { sessionId: sessionB, taskId: taskB.id });
+	const taskC = await hubStore.createTask({
+		goal: 'C：B 直接派',
+		agent: 'agent-accept',
+		parent: { sessionId: sessionB, taskId: taskB.id },
+	});
+	await hubStore.transition(taskC.id, 'running', { sessionId: sessionC });
+	await hubSpawn.reportTask({ outcome: 'done', did: 'C 交卷', lessons: ['C 责任经验'] }, { sessionId: sessionC, taskId: taskC.id });
+
+	// UI 文案：B、C 都归直接派发会话，不因 B 是主脑派就写「等主脑验收」。
+	for (const id of [taskB.id, taskC.id]) {
+		const view = await hubStore.getTask(id);
+		const label = debt.debtLabel({
+			status: view.status,
+			waitingFor: view.waitingFor,
+			closing: view.closing,
+			interrupted: view.interrupted,
+			final: null,
+		});
+		assert.equal(label.who, '等直接派发会话验收', `${id} 的「等谁」要写直接派发会话`);
+		assert.doesNotMatch(label.who, /主脑/, `${id} 不能误导成等主脑验收`);
+	}
+
+	// 工具回执 + 真实状态：A 验收 B（done 归因 main）、B 验收 C（done 归因 worker）。
+	const receiptB = (await toolA.execute('accept-b', { task: taskB.id, decision: 'accept' })).content[0].text;
+	const afterB = await hubStore.getTask(taskB.id);
+	assert.equal(afterB.status, 'done');
+	assert.match(receiptB, /已验收：.*（done）/);
+	assert.match(receiptB, /收尾流水线已完成/);
+	assert.equal(await memoryCount(taskB.id), 1, 'B done 后经验按终态落账');
+	assert.ok(afterB.history.some((entry) => entry.by === 'main'), 'A 主脑验收归因 main');
+
+	const receiptC = (await toolB.execute('accept-c', { task: taskC.id, decision: 'accept' })).content[0].text;
+	const afterC = await hubStore.getTask(taskC.id);
+	assert.equal(afterC.status, 'done');
+	assert.match(receiptC, /已验收：.*（done）/);
+	assert.equal(await memoryCount(taskC.id), 1, 'C done 后经验按终态落账');
+	assert.ok(afterC.history.some((entry) => entry.by === 'worker'), 'B worker 验收归因 worker');
+
+	// waiting(main, answer)：verify 失败挂决策卡，回执不能说已完成归档 / 落账。
+	const plan = await hubPlans.createPlan({
+		goal: '回执验证等待',
+		delivery: 'shared',
+		steps: [{ id: 'develop', title: '开发', owner: 'worker', verify: 'exit 1' }],
+	});
+	const taskD = await hubStore.createTask({ goal: 'D：verify 失败等答案', agent: 'agent-accept', parent: { sessionId: sessionA, taskId: null } });
+	await hubStore.transition(taskD.id, 'running', { sessionId: 's-d-responsibility' });
+	await hubStore.patchTask(taskD.id, { planId: plan.id, stepId: 'develop', delivery: 'shared' });
+	await hubSpawn.reportTask({ outcome: 'done', did: 'D 交卷' }, { sessionId: 's-d-responsibility', taskId: taskD.id });
+	const receiptD = (await toolA.execute('accept-d', { task: taskD.id, decision: 'accept' })).content[0].text;
+	const afterD = await hubStore.getTask(taskD.id);
+	assert.equal(afterD.status, 'waiting');
+	assert.equal(afterD.waitingFor?.by, 'main');
+	assert.equal(afterD.waitingFor?.action, 'answer');
+	assert.match(receiptD, /waiting/);
+	assert.match(receiptD, /等 main 的 answer/);
+	assert.match(receiptD, /收尾未完成/);
+	assert.doesNotMatch(receiptD, /收尾流水线已完成|已归档|已按终态落账/, 'waiting(main,answer) 不能说已完成归档/落账');
+	assert.equal(await memoryCount(taskD.id), 0, 'waiting 不是终态，不得落账');
+
+	// failed 与 waiting(worker, decide)：用真实 hub_accept 入口 + 注入的收尾步骤返回态。
+	hubClosing.setClosingSteps(() => [
+		{
+			name: 'verify',
+			async run() {
+				return { kind: 'failed', error: '模拟收尾失败', retryable: false };
+			},
+		},
+	]);
+	try {
+		const taskE = await hubStore.createTask({ goal: 'E：收尾失败', agent: 'agent-accept', parent: { sessionId: sessionA, taskId: null } });
+		await hubStore.transition(taskE.id, 'running', { sessionId: 's-e-responsibility' });
+		await hubSpawn.reportTask({ outcome: 'done', did: 'E 交卷' }, { sessionId: 's-e-responsibility', taskId: taskE.id });
+		const receiptE = (await toolA.execute('accept-e', { task: taskE.id, decision: 'accept' })).content[0].text;
+		const afterE = await hubStore.getTask(taskE.id);
+		assert.equal(afterE.status, 'failed');
+		assert.match(receiptE, /failed/);
+		assert.match(receiptE, /模拟收尾失败/);
+		assert.match(receiptE, /尚未归档，收尾未完成/);
+		assert.doesNotMatch(receiptE, /收尾流水线已完成|已归档|已按终态落账/, 'failed 不能说已完成归档/落账');
+		// failed 终态由服务端单写者按现有规则落一条摘要（task-store），但工具回执不能据此声称归档/落账完成。
+		assert.equal(await memoryCount(taskE.id), 1, 'failed 终态经验由服务端落账（与回执是否声称无关）');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+
+	hubClosing.setClosingSteps(() => [
+		{
+			name: 'merge',
+			async run() {
+				return { kind: 'needs-worker', goal: '解冲突：README.md', agent: 'agent-accept' };
+			},
+		},
+	]);
+	try {
+		const taskF = await hubStore.createTask({ goal: 'F：收尾委托等执行者', agent: 'agent-accept', parent: { sessionId: sessionA, taskId: null } });
+		await hubStore.transition(taskF.id, 'running', { sessionId: 's-f-responsibility' });
+		await hubSpawn.reportTask({ outcome: 'done', did: 'F 交卷' }, { sessionId: 's-f-responsibility', taskId: taskF.id });
+		const receiptF = (await toolA.execute('accept-f', { task: taskF.id, decision: 'accept' })).content[0].text;
+		const afterF = await hubStore.getTask(taskF.id);
+		assert.equal(afterF.status, 'waiting');
+		assert.equal(afterF.waitingFor?.by, 'worker');
+		assert.equal(afterF.waitingFor?.action, 'decide');
+		assert.match(receiptF, /waiting/);
+		assert.match(receiptF, /等 worker 的 decide/);
+		assert.match(receiptF, /收尾未完成/);
+		assert.doesNotMatch(receiptF, /收尾流水线已完成|已归档|已按终态落账/, 'waiting(worker,decide) 不能说已完成归档/落账');
+		assert.equal(await memoryCount(taskF.id), 0, 'waiting(worker,decide) 不得落账');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+
+	// hub_report 工具回执同样不能把 blocked(waiting) 说成已收尾 / 已落账。
+	const taskG = await hubStore.createTask({ goal: 'G：worker blocked', agent: 'agent-accept', parent: { sessionId: sessionA, taskId: null } });
+	await hubStore.transition(taskG.id, 'running', { sessionId: 's-g-responsibility' });
+	const reportG = hubTools
+		.createHubTools({ sessionId: 's-g-responsibility', cardKind: 'domain', agentId: 'agent-accept' })
+		.find((tool) => tool.name === 'hub_report');
+	const receiptG = (await reportG.execute('report-g', { outcome: 'blocked', did: '等外部决定', how: '试过了' })).content[0].text;
+	const afterG = await hubStore.getTask(taskG.id);
+	assert.equal(afterG.status, 'waiting');
+	assert.equal(afterG.waitingFor?.by, 'main');
+	assert.equal(afterG.waitingFor?.action, 'decide');
+	assert.match(receiptG, /waiting/);
+	assert.match(receiptG, /等 main 的 decide/);
+	assert.doesNotMatch(receiptG, /已收尾|终态经验已落账|收尾已完成/);
+	assert.equal(await memoryCount(taskG.id), 0, 'blocked waiting 不落账');
 });
 
 await ok('验收权限：system 拒绝 / 派活者不能替执行者交卷 / internal 任务不能由普通 caller 冒充', async () => {

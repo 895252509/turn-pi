@@ -204,6 +204,10 @@ for (const file of files) {
 	if (id === 'main') {
 		if (kind !== 'orchestrator') problems.push({ file, message: `main 必须是 orchestrator，实际是 ${kind || '(空)'}` });
 		if (!tools.includes('hub_spawn')) problems.push({ file, message: 'main 没有 hub_spawn：主脑不能派活等于没有主脑' });
+		// 主脑模板不能写「main 全部允许 / 主脑全权」：普通任务的 accept/reject 只认直接派发会话。
+		if (/main\s*全部允许|主脑全权/.test(text)) {
+			problems.push({ file, message: '主脑模板写了 main 全部允许 / 主脑全权：普通任务验收与打回只认直接派发会话（main 不越级）' });
+		}
 	}
 
 	const model = String(frontmatter.model ?? '').trim();

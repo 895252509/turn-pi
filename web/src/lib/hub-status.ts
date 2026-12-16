@@ -26,7 +26,7 @@ export const TASK_STATUS_LABELS: Record<string, string> = {
 	running: '在跑',
 	// 等某方发话：细分为 等恢复(send) / 等答案(answer) / 等决定(decide) / 等补齐(fix) / 等系统续跑(interrupted)。
 	waiting: '等待中',
-	// 已交卷待验收：等主脑验收（也不许归档，见 archiveBlockingTask）。
+	// 已交卷待验收：等直接派发会话验收（也不许归档，见 archiveBlockingTask）。
 	reported: '待验收',
 	// 落地：不欠任何人。
 	done: '完成',

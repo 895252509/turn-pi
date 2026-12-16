@@ -518,12 +518,12 @@ export function occupiesSlot(task: FactInput): boolean {
  *  - `reported` → 直接派发会话欠 `accept`；
  *  - 其余（queued / 终态）→ null。
  */
-export function obligation(task: FactInput): { owedBy: WaitingBy | 'executor'; actions: string[] } | null {
+export function obligation(task: FactInput): { owedBy: WaitingBy | 'executor' | 'dispatcher'; actions: string[] } | null {
 	if (isTerminal(task)) return null;
 	if (task.status === 'queued') return null;
 	if (task.status === 'running') return task.closing ? { owedBy: 'system', actions: ['merge', 'cleanup'] } : { owedBy: 'executor', actions: ['execute'] };
 	if (task.status === 'waiting') return task.waitingFor ? { owedBy: task.waitingFor.by, actions: [task.waitingFor.action] } : null;
-	if (task.status === 'reported') return { owedBy: 'main', actions: ['accept'] };
+	if (task.status === 'reported') return { owedBy: 'dispatcher', actions: ['accept'] };
 	return null;
 }
 
@@ -827,17 +827,19 @@ function summaryOf(draft: Draft, facts: readonly TaskFactRef[]): string {
 		const line = [...facts].reverse().find((fact) => fact.effect.includes('outcome'));
 		return `已落地 ${draft.status}（事件 ${line ? `${line.kind}@${line.event}` : cited}，${draft.history.length} 条情形变化）`;
 	}
-	if (draft.closing) return `情形 ${draft.status}：收尾流水线中（系统推进 merge/cleanup，${cited}）`;
-	if (draft.status === 'queued') return `情形 ${draft.status}：等系统起会话（${cited}）`;
 	if (draft.status === 'reported') {
 		// 待验收的起点是**本轮有效交卷**那条事件（打回后的 started 会另起一轮）；后续 usage / turn / patched
 		// 只推进 updatedAt，不能把「自何时」往后拉。
 		const reportedAt = [...draft.history].reverse().find((entry) => entry.s === 'reported')?.t ?? draft.updatedAt;
 		return `情形 ${draft.status}：欠派发会话的 accept，自 ${new Date(reportedAt).toISOString()}（${cited}）`;
 	}
+	// closing 期间停下来等答案 / 等子任务时，真实等待优先于「系统自动推进」——closing 标记还在，
+	// 但此刻不是系统在跑，而是等某方动作（例如 verify 失败等 main answer、merge 委托等 worker decide）。
 	if (draft.waitingFor) {
 		return `情形 ${draft.status}：等 ${draft.waitingFor.by} 的 ${draft.waitingFor.action}${draft.waitingFor.reason ? `（${draft.waitingFor.reason}）` : ''}（${cited}）`;
 	}
+	if (draft.closing) return `情形 ${draft.status}：收尾流水线中（系统推进 merge/cleanup，${cited}）`;
+	if (draft.status === 'queued') return `情形 ${draft.status}：等系统起会话（${cited}）`;
 	return `情形 ${draft.status}：${draft.status === 'running' ? '执行者干活中' : '不欠任何动作'}（${cited}）`;
 }
 
