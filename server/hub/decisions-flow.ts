@@ -102,7 +102,7 @@ export async function roster(query = ''): Promise<RosterEntry[]> {
 			spawnable: (card.kind === 'domain' || card.kind === 'variant') && card.status !== 'inactive',
 			active: active.filter((task) => task.agent === card.id).length,
 			lastMemory: last
-				? { taskId: last.taskId, outcome: last.outcome, did: last.did, at: last.ts }
+				? { taskId: last.taskId, outcome: last.outcome, did: last.text, at: last.at }
 				: null,
 		});
 	}

@@ -11,7 +11,6 @@ import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promi
 import { join } from 'node:path';
 import { parseFrontmatter } from '@earendil-works/pi-coding-agent';
 import { AGENTS_DIR, MAIN_AGENT_DIR } from '../paths.ts';
-import { latestMemoryVersionId, recordMemoryVersion } from '../memory-history.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from '../agent-defaults.ts';
 import { ENV_AGENT_ID, type AgentCard, type AgentKind } from './types.ts';
 import { DEFAULT_CUSTOM_TOOLS, SECTION_NAME_RE } from './spec.ts';
@@ -403,7 +402,7 @@ async function readMemoryDocBytes(file: string): Promise<Buffer> {
  * - `base` → `domain`，其它已有卡 → `variant`；`environment` / `orchestrator` 不可 fork；
  * - 新卡是普通卡：没有临时卡生命周期、自动合并/退役、深度限制或存活上限；
  * - 父卡有非空 `MEMORY.md` 就逐字节复制到子卡 `memory/MEMORY.md`；没有或只有空白就不建文件；
- * - 不复制经验账本（`journal.jsonl`），子卡经验从空开始。
+ * - 不复制经验账本（`experience.jsonl`），子卡经验从空开始；也没有版本树/指纹/同步合并。
  */
 export async function forkAgent(
 	id: string,
@@ -448,14 +447,6 @@ export async function forkAgent(
 	await mkdir(dir, { recursive: true });
 	if (parentDoc.length) {
 		await mkdir(join(dir, 'memory'), { recursive: true });
-		// 版本树（P4b 删除前保留现状）：先记账、再落正文；记账失败时子卡不留 MEMORY.md。
-		const parentMemoryDir = join(cardDir(parent.path), 'memory');
-		const parentVersion = await latestMemoryVersionId(parentMemoryDir);
-		await recordMemoryVersion(join(dir, 'memory'), parentDoc, {
-			reason: 'fork-copy',
-			agent: candidate,
-			note: `fork-copy from ${parent.id}${parentVersion ? ` (parent version ${parentVersion})` : ''}`,
-		});
 		await writeFile(memoryDocFileIn(dir), parentDoc);
 	}
 	await writeFile(card.path, serializeCard(card), 'utf8');
@@ -465,9 +456,3 @@ export async function forkAgent(
 async function extraIdExists(id: string): Promise<boolean> {
 	return Boolean(await cardById(id));
 }
-
-/**
- * 兼容导出：`hub/memory-integration.ts`（P4b 删除前）仍用这个保留期清理 `incoming/done/`。
- * 它不再对应任何卡级回收站生命周期；P4b 移除 memory-integration 时一并删掉。
- */
-export const TRASH_RETENTION_DAYS = 7;

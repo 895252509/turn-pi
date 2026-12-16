@@ -29,6 +29,7 @@ export interface TaskView {
 	agent: string;
 	sessionId: string | null;
 	parent: { sessionId: string; taskId: string | null; agent: string | null; domain: string | null };
+	internal: boolean;
 	depth: number;
 	delivery: TaskDelivery;
 	stage: TaskStage;
@@ -80,6 +81,7 @@ export function taskView(task: Task, now = Date.now()): TaskView {
 		agent: task.agent,
 		sessionId: task.sessionId,
 		parent: { ...task.parent },
+		internal: task.internal === true,
 		depth: task.depth,
 		delivery: task.delivery,
 		stage: task.stage,

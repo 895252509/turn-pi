@@ -35,9 +35,6 @@ export interface ExperienceEntry {
 	text: string;
 }
 
-/** 旧导出名保留给调用方/回归脚本；形状就是 experience 条目。 */
-export type MemoryEntry = ExperienceEntry;
-
 export interface ExperienceInput {
 	taskId: string;
 	agent?: string;
@@ -169,36 +166,32 @@ export async function appendExperienceEntries(
 	return next;
 }
 
-/** 单条兼容入口（旧调用方 / 回归）；返回是否真的写入（幂等命中 = false）。 */
-export async function appendMemoryEntry(raw: ExperienceInput): Promise<boolean> {
-	const agent = String(raw.agent ?? '');
-	const added = await appendExperienceEntries(agent, [raw]);
-	return added > 0;
-}
-
 /** 把一份报告转成 experience 条目：有 lessons[] 就逐条落（index=0..n-1），否则落一条摘要。 */
 export function experienceInputsForTask(
 	task: { id: string; agent: string; result: { outcome: TaskOutcome; did: string; how?: string; pitfalls?: string[]; lessons?: string[] } | null },
 	at: number = Date.now(),
+	finalOutcome?: TaskOutcome,
 ): Omit<ExperienceInput, 'agent'>[] {
 	const result = task.result;
 	if (!result) return [];
+	const outcome = finalOutcome ?? result.outcome;
 	const lessons = (Array.isArray(result.lessons) ? result.lessons : []).map((item) => String(item ?? '').trim()).filter(Boolean);
 	if (lessons.length) {
-		return lessons.slice(0, 8).map((text, index) => ({ taskId: task.id, at, outcome: result.outcome, index, text }));
+		return lessons.slice(0, 8).map((text, index) => ({ taskId: task.id, at, outcome, index, text }));
 	}
 	const parts = [`结论：${result.did}`];
 	if (result.how) parts.push(`做法：${result.how}`);
 	if (Array.isArray(result.pitfalls) && result.pitfalls.length) parts.push(`坑：${result.pitfalls.join('；')}`);
-	return [{ taskId: task.id, at, outcome: result.outcome, index: 0, text: parts.join(' ｜ ') }];
+	return [{ taskId: task.id, at, outcome, index: 0, text: parts.join(' ｜ ') }];
 }
 
 /** 收尾 / 失败终态的落账入口；返回新增条数（重复调用按 (taskId,index) 幂等）。 */
 export async function appendTaskExperience(
 	task: { agent: string; id: string; result: { outcome: TaskOutcome; did: string; how?: string; pitfalls?: string[]; lessons?: string[] } | null },
 	at: number = Date.now(),
+	finalOutcome?: TaskOutcome,
 ): Promise<number> {
-	const inputs = experienceInputsForTask(task, at);
+	const inputs = experienceInputsForTask(task, at, finalOutcome);
 	if (!inputs.length) return 0;
 	return appendExperienceEntries(task.agent, inputs);
 }

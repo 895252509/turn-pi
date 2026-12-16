@@ -55,7 +55,8 @@ import { taskPrompt } from './prompts.ts';
 import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
 import { randomBytes } from 'node:crypto';
-import { CANCELLED_DID, SECRET_RE, appendMemoryEntry, appendUnreportedMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
+import { SECRET_RE, memoryEvidence, memoryList, memoryText } from './memory.ts';
+import { abortMemoryCompaction, finalizeMemoryCompaction } from './memory-compaction.ts';
 // 计量统一入口（K20）：`hub_status` / 越界报文 / 交卷快照都从这里取数，不再各自读 `task.usage`。
 import { renderUsage, usageBreakdownOf, usageSnapshot } from './usage.ts';
 import type { UsageSnapshot, UsageStatsLike } from './usage.ts';
@@ -75,17 +76,6 @@ export interface SpawnFacts {
 }
 
 export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children'; message: string };
-
-/** 收尾没交卷时给卡自己的经验账本补一条占位条目；失败只写 stderr，不阻断取消/收尾。 */
-async function recordUnreportedEntry(task: Task, did: string): Promise<void> {
-	try {
-		await appendUnreportedMemoryEntry(task, did);
-	} catch (error) {
-		process.stderr.write(
-			`[hub] 任务 ${task.id} 的收尾条目没写进 ${task.agent} 的 journal：${error instanceof Error ? error.message : String(error)}\n`,
-		);
-	}
-}
 
 /** 派活前的上限检查；返回原因而不是布尔，UI/工具可以直接回给模型。 */
 export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: true } | SpawnDenial {
@@ -137,6 +127,8 @@ export interface SpawnInput {
 	workspaceId?: string;
 	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
 	allowShared?: boolean;
+	/** 系统内部班次（定时记忆压缩）：默认不列、不占 maxLive、report 后 system 自动 accept、不写 lessons。 */
+	internal?: boolean;
 	/** 交付方式与流程位置；不传时按工作区/岗位自动判断，保持旧调用兼容。 */
 	delivery?: TaskDelivery;
 	stage?: TaskStage;
@@ -518,6 +510,11 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 						.catch(() => undefined);
 					return;
 				}
+				if (current.internal) {
+					const failed = await transition(task.id, 'failed', { error: 'internal 任务未调用 hub_report' }).catch(() => undefined);
+					if (failed) emitTask(failed, 'failed');
+					return;
+				}
 				// 提醒过还是没收尾：转 waiting（等主脑决定续跑还是取消），别再烧 token。
 				const waiting = await transition(
 					task.id,
@@ -577,17 +574,22 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	const reuseWorktree = task.worktreeId ?? undefined;
 	// 交付方式在派活时已经定死：开发任务在 worktree，合并/清理在 base。
 	// 旧任务没有 delivery 字段，normalizeTask 会按 worktreeId 反推。
-	const mode: IsolationMode = reuseWorktree
-		? 'worktree'
-		: task.delivery === 'git' && task.stage === 'develop'
+	const internal = task.internal === true;
+	const mode: IsolationMode = internal
+		? 'shared'
+		: reuseWorktree
 			? 'worktree'
-			: 'shared';
-	const isolation: TaskIsolation = {
-		mode,
-		reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git, task.stage),
-		write: wantsWrite,
-		blockedBy: null,
-	};
+			: task.delivery === 'git' && task.stage === 'develop'
+				? 'worktree'
+				: 'shared';
+	const isolation: TaskIsolation = internal
+		? { mode: 'shared', reason: 'internal 系统任务（不占 maxLive / 不占工作区写锁）', write: false, blockedBy: null }
+		: {
+				mode,
+				reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git, task.stage),
+				write: wantsWrite,
+				blockedBy: null,
+			};
 
 	let chat: HubChat;
 	try {
@@ -631,7 +633,7 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	// 首条消息不 await（一轮可能跑几分钟）；但提示词要先补上验收判据和现场快照。
 	// 上下文在返回前取：快照是几条 git 查询（几十毫秒），派活结果里看到的提示词
 	// 必须就是 worker 真收到的那一版。
-	const context = await promptContext(running).catch((): PromptContext => ({}));
+	const context = internal ? ({} as PromptContext) : await promptContext(running).catch((): PromptContext => ({}));
 	chat.prompt(taskPrompt(running, context), 'prompt').catch(async (error) => {
 		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
 		emitTask((await getTask(task.id)) ?? running, 'failed');
@@ -720,6 +722,29 @@ export async function spawnTask(
 			`${card.id} 已停用（status=inactive），不能开班：把 runtime/agents/${card.id}/CARD.md 的 status 改回 active（或让主脑改），` +
 				'或者 hub_status roster:true 换一张能开班的卡',
 		);
+	}
+
+	if (input.internal) {
+		// 系统内部班次：跳过工作区/交付校验与 maxLive（不占并发额度、不进工作区写锁）。
+		const task = await createTask({
+			goal: input.goal,
+			title: input.title,
+			agent: card.id,
+			parent: {
+				sessionId: caller.sessionId,
+				taskId: caller.taskId,
+				agent: caller.agent?.trim() || null,
+				domain: caller.domain?.trim() || null,
+			},
+			internal: true,
+			depth: 1,
+			delivery: 'shared',
+			stage: 'develop',
+			planId: null,
+			stepId: null,
+			isolation: { mode: 'shared', reason: 'internal 系统任务（不占 maxLive / 不占工作区写锁）', write: false, blockedBy: null },
+		});
+		return launchTask(task.id, card);
 	}
 
 	const callerTask = caller.taskId ? await getTask(caller.taskId) : undefined;
@@ -1192,9 +1217,6 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
 	chat?.setHubLocked?.(false);
-	// 取消也是「收尾」：卡自己的 journal 先补一条（D10：没交卷也要有）。
-	// 兄弟任务各自走 `cascade.ts` 的同一条路；重复调用的幂等靠 `(taskId, outcome)`。
-	await recordUnreportedEntry(cancelled, CANCELLED_DID);
 	const cascade = await cascadeCancel(cancelled, 'hub_cancel', {
 		stopSession: async (sessionId, abort) => {
 			const target = registry.find(sessionId);
@@ -1517,12 +1539,14 @@ export interface ReportInput {
 	pitfalls?: unknown;
 	tools?: unknown;
 	evidence?: unknown;
+	lessons?: unknown;
 	cost?: { tokens?: number; ms?: number };
 }
 
 function normalizeReport(input: ReportInput): TaskResult {
 	const outcomes: TaskOutcome[] = ['done', 'partial', 'blocked', 'failed'];
 	const outcome = outcomes.includes(input.outcome as TaskOutcome) ? (input.outcome as TaskOutcome) : 'done';
+	const lessons = memoryList(input.lessons, 8, 2000);
 	const result: TaskResult = {
 		outcome,
 		did: memoryText(input.did, 2000, '结论'),
@@ -1530,6 +1554,7 @@ function normalizeReport(input: ReportInput): TaskResult {
 		pitfalls: memoryList(input.pitfalls, 8, 200),
 		tools: memoryList(input.tools, 20, 60),
 		evidence: memoryEvidence(input.evidence),
+		...(lessons.length ? { lessons } : {}),
 	};
 	if (!result.did) throw hubError('E_REPORT', 'did 不能为空：写清这次交付了什么');
 	if (input.cost && (Number.isFinite(input.cost.tokens) || Number.isFinite(input.cost.ms))) {
@@ -1628,24 +1653,9 @@ export async function reportTask(
 
 	const next = await commitTask({
 		// 提交前必须成功的写入：失败时任务仍在 running，worker 可以重试。
-		// journal 按 taskId+outcome 去重，inbox 按 message id 去重，重试不会写两遍。
+		// inbox 按 message id 去重，重试不会写两遍。
 		beforeCommit: async () => {
-			// 记忆只记「真正结束」的失败/阻塞；正常交卷的记忆在验收通过时写（P4-5），
-			// 打回的稿子不该进岗位记忆。
-			if (result.outcome === 'blocked' || result.outcome === 'failed') await appendMemoryEntry({
-				v: 1,
-				ts: now,
-				taskId: task.id,
-				agent: task.agent,
-				workspaceId: task.workspaceId,
-				outcome: result.outcome,
-				did: result.did,
-				how: result.how,
-				pitfalls: result.pitfalls,
-				tools: result.tools,
-				evidence: result.evidence,
-				...(result.cost ? { cost: result.cost } : {}),
-			});
+			// 经验账本不在这里写：只由 `transition` 在 accept→done / failed 终态单写者落账（§D.2）。
 			await appendInbox(task.parent.sessionId, {
 				v: 2,
 				// report 用 task+outcome 拼 id：重投同一条时幂等，不会出现两份「done」。
@@ -1693,7 +1703,59 @@ export async function reportTask(
 			);
 		},
 	});
+	if (next.internal) {
+		return finishInternalReport(next, now, result);
+	}
 	return { taskId: next.id, status: next.status };
+}
+
+/**
+ * internal 任务（系统内部班次）的收尾：
+ *  - reported：校验压缩结果（hash / MEMORY.md）→ 成功推进水位线并 `system` 自动 accept → done；
+ *    校验失败还原旧 MEMORY.md、任务落 failed（不推进水位线）；
+ *  - blocked（waiting）：还原旧文件并落 failed（别停在那里等主脑）；
+ *  - failed：`transition` 已还原旧文件，直接返回。
+ */
+async function finishInternalReport(
+	task: Task,
+	now: number,
+	result: TaskResult,
+): Promise<{ taskId: string; status: TaskStatus; late?: boolean }> {
+	const emit = deps().emit;
+	if (task.status === 'waiting') {
+		await abortMemoryCompaction(task, 'internal 任务报告 blocked，放弃本轮');
+		const failed = await transition(task.id, 'failed', { error: 'internal 任务报告 blocked', waitingFor: null });
+		emit('hub_task', { type: 'failed', task: taskView(failed) });
+		return { taskId: failed.id, status: failed.status };
+	}
+	if (task.status !== 'reported') return { taskId: task.id, status: task.status };
+	const verdict = await finalizeMemoryCompaction(task, { now, success: result.outcome !== 'failed' });
+	if (!verdict.ok) {
+		const failed = await transition(
+			task.id,
+			'failed',
+			{ error: `记忆压缩校验失败：${clip(verdict.reason ?? '未知原因', 300)}` },
+			Date.now(),
+			{ by: 'system', ref: 'memory-compaction:invalid' },
+		);
+		emit('hub_task', { type: 'failed', task: taskView(failed) });
+		return { taskId: failed.id, status: failed.status };
+	}
+	try {
+		const { runClosing } = await import('./closing.ts');
+		const done = await runClosing(task.id, { historyBy: 'system' });
+		return { taskId: done.id, status: done.status };
+	} catch (error) {
+		const failed = await transition(
+			task.id,
+			'failed',
+			{ error: `internal 自动验收失败：${clip(error instanceof Error ? error.message : String(error), 300)}` },
+			Date.now(),
+			{ by: 'system', ref: 'memory-compaction:auto-accept' },
+		);
+		emit('hub_task', { type: 'failed', task: taskView(failed) });
+		return { taskId: failed.id, status: failed.status };
+	}
 }
 
 /**

@@ -533,18 +533,18 @@ const hubStatusMeta = {
 
 const REPORT_GUIDELINES = [
 	'hub_report 收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
-	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合。',
-	'hub_report 是交卷，不是完成：状态落在 reported 等主脑验收；被 reject 会带着反馈回到 running。',
+	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合；lessons 写可复用经验的候选条目。',
+	'hub_report 是交卷，不是完成：状态落在 reported 等主脑验收；被 reject 会带着反馈回到 running。lessons 只在验收通过（任务 done）或 failed 终态由服务端写进 experience.jsonl；reject / cancelled 不写。',
 	'hub_report 里不确定的事实不要写成结论；证据给文件路径、命令或链接，验收的人会核对。',
 	'hub_report 的证据支持 kind=file + line + contains：声明「第 12 行应该有 X」后，收尾时会真的打开文件核；行号错了/条款变了会被拦下来，比事后人工逐条读便宜。',
 ];
 
 const hubReportMeta = {
 	name: 'hub_report',
-	label: 'Report the task result and write agent memory',
+	label: 'Report the task result and propose lessons',
 	description:
-		'Close the task this session was given: outcome, what you delivered, how you did it, pitfalls, tools. Writes one memory line for this agent and queues the result for the orchestrator.',
-	promptSnippet: 'report the task result and write it to agent memory',
+		'Close the task this session was given: outcome, what you delivered, how you did it, pitfalls, tools, lessons. Lessons are queued for the server-side experience ledger and written only when the task is accepted (done) or ends failed. Queues the result for the orchestrator.',
+	promptSnippet: 'report the task result and propose reusable lessons',
 	promptGuidelines: REPORT_GUIDELINES,
 	parameters: Type.Object({
 		outcome: Type.Union(
@@ -555,6 +555,9 @@ const hubReportMeta = {
 		how: Type.String({ description: 'The reusable approach: what worked, in what order.' }),
 		pitfalls: Type.Optional(Type.Array(Type.String(), { description: 'What went wrong or would trip the next run.' })),
 		tools: Type.Optional(Type.Array(Type.String(), { description: 'Tool names actually used (the combo worth reusing).' })),
+		lessons: Type.Optional(
+			Type.Array(Type.String(), { description: 'Reusable lessons for this agent. Saved to experience.jsonl only on accept (done) or failed terminal.' }),
+		),
 		evidence: Type.Optional(
 			Type.Array(
 				Type.Object({
@@ -1138,13 +1141,14 @@ export function createHubTools(host: HubToolHost) {
 					pitfalls: params?.pitfalls,
 					tools: params?.tools,
 					evidence: params?.evidence,
+					lessons: params?.lessons,
 				},
 				{ sessionId: host.sessionId, taskId: task.id },
 			);
 			return text(
 				result.status === 'reported'
-					? `已交卷：${result.taskId}（reported）。主脑验收通过后才写记忆；被 reject 会收到反馈。`
-					: `已收尾：${result.taskId}（${result.status}）。记忆已写入本岗位。`,
+					? `已交卷：${result.taskId}（reported）。经验只在验收通过或 failed 终态由服务端落账；被 reject 会收到反馈。`
+					: `已收尾：${result.taskId}（${result.status}）。终态经验已落账本岗位。`,
 			);
 		},
 	};
@@ -1164,7 +1168,7 @@ export function createHubTools(host: HubToolHost) {
 			// 机检有出入但不拦收尾时，这里必须把它说出来：不然主脑只看到「已验收」，
 			// 把一条错证据当成核过的（以前失败直接进 blocked，现在改成警告）。
 			const warning = task.result?.warning ? `\n警告：${task.result.warning}` : '';
-			return text(`已验收：${task.id}（${task.status}）。记忆已写入本岗位。${warning}`);
+			return text(`已验收：${task.id}（${task.status}）。经验账本已落账本岗位。${warning}`);
 		},
 	};
 
