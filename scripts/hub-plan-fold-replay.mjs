@@ -15,10 +15,10 @@
  *    「按新口径解释」计数，不算差异；
  *  - **任何未解释差异、解析失败、计划缺失/多出都 exit 1**（不再像旧脚本那样 144 条差异还 exit 0）。
  */
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -26,16 +26,32 @@ const PLAN_ID_RE = /^p-[a-z0-9-]{4,40}$/;
 
 function parseArgs(argv) {
 	const args = { runtime: null, oldTree: null, work: null, keep: false };
+	const takeValue = (index, flag) => {
+		const value = argv[index];
+		if (value === undefined || value === '' || value.startsWith('--')) {
+			console.error(`${flag} 需要一个非空值`);
+			process.exit(2);
+		}
+		return value;
+	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
-		const next = () => argv[++i] ?? null;
-		if (arg === '--runtime') args.runtime = next();
-		else if (arg.startsWith('--runtime=')) args.runtime = arg.slice(10);
-		else if (arg === '--old-tree') args.oldTree = next();
-		else if (arg.startsWith('--old-tree=')) args.oldTree = arg.slice(11);
-		else if (arg === '--work') args.work = next();
-		else if (arg.startsWith('--work=')) args.work = arg.slice(7);
-		else if (arg === '--keep') args.keep = true;
+		if (arg === '--runtime') args.runtime = takeValue(++i, '--runtime');
+		else if (arg.startsWith('--runtime=')) {
+			const value = arg.slice(10);
+			if (!value) { console.error('--runtime 需要一个非空值'); process.exit(2); }
+			args.runtime = value;
+		} else if (arg === '--old-tree') args.oldTree = takeValue(++i, '--old-tree');
+		else if (arg.startsWith('--old-tree=')) {
+			const value = arg.slice(11);
+			if (!value) { console.error('--old-tree 需要一个非空值'); process.exit(2); }
+			args.oldTree = value;
+		} else if (arg === '--work') args.work = takeValue(++i, '--work');
+		else if (arg.startsWith('--work=')) {
+			const value = arg.slice(7);
+			if (!value) { console.error('--work 需要一个非空值'); process.exit(2); }
+			args.work = value;
+		} else if (arg === '--keep') args.keep = true;
 		else if (arg === '--help' || arg === '-h') {
 			console.log(
 				'用法：node scripts/hub-plan-fold-replay.mjs --runtime <PI_RUNTIME_DIR> --old-tree <P3 之前的 checkout> [--work <dir>] [--keep]',
@@ -57,6 +73,80 @@ const args = parseArgs(process.argv.slice(2));
 const runtimeDir = resolve(args.runtime);
 const oldTree = resolve(args.oldTree);
 const work = resolve(args.work ?? join(tmpdir(), 'pi-plan-replay'));
+const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+const overlaps = (a, b) => within(a, b) || within(b, a);
+for (const [label, other] of [
+	['--runtime 语料目录', runtimeDir],
+	['--old-tree', oldTree],
+	['代码树', root],
+]) {
+	if (overlaps(work, other)) {
+		console.error(`--work 沙箱不能与${label}重叠：${work} ↔ ${other}`);
+		process.exit(2);
+	}
+}
+
+/** 回放子进程只继承非 PI_* 环境（PI_REPLAY_STUB_PROJECTION 是回放夹具专用口），路径全由显式覆盖给。 */
+function childEnv(overrides = {}) {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (key.startsWith('PI_') && key !== 'PI_REPLAY_STUB_PROJECTION') continue;
+		env[key] = value;
+	}
+	return { ...env, ...overrides };
+}
+
+/* ---- 源文件清单：计划以语料目录里每个 plan 目录为真相；缺失/解析失败/两侧都缺都必须失败。 ---- */
+const sourcePlansDir = join(runtimeDir, 'hub', 'plans');
+const sourcePlanIds = [];
+const errors = [];
+let sourcePlanEntries = [];
+try {
+	sourcePlanEntries = readdirSync(sourcePlansDir, { withFileTypes: true });
+} catch (error) {
+	if (error?.code !== 'ENOENT') throw error;
+}
+for (const entry of sourcePlanEntries.sort((a, b) => a.name.localeCompare(b.name))) {
+	if (entry.name.startsWith('.')) continue;
+	if (!entry.isDirectory()) {
+		if (entry.name.endsWith('.json')) errors.push(`计划源文件不是目录布局（会漏读）：${entry.name}`);
+		continue;
+	}
+	const id = entry.name;
+	if (!PLAN_ID_RE.test(id)) {
+		errors.push(`计划目录名不合法：${id}`);
+		continue;
+	}
+	sourcePlanIds.push(id);
+	const planPath = join(sourcePlansDir, id, 'plan.json');
+	if (!existsSync(planPath)) {
+		errors.push(`${id}：缺少 plan.json`);
+		continue;
+	}
+	let raw;
+	try {
+		raw = JSON.parse(readFileSync(planPath, 'utf8'));
+	} catch (error) {
+		errors.push(`${id}：plan.json 解析失败（${error.message}）`);
+		continue;
+	}
+	if (raw && typeof raw === 'object' && raw.id !== undefined && raw.id !== id) {
+		errors.push(`${id}：plan.json 的 id=${raw.id} 与目录名不一致`);
+	}
+	const jpath = join(sourcePlansDir, id, 'judgments.jsonl');
+	if (existsSync(jpath)) {
+		const lines = readFileSync(jpath, 'utf8').split('\n');
+		for (let i = 0; i < lines.length; i += 1) {
+			if (!lines[i].trim()) continue;
+			try {
+				JSON.parse(lines[i]);
+			} catch (error) {
+				errors.push(`${id}：judgments.jsonl 第 ${i + 1} 行解析失败（${error.message}）`);
+			}
+		}
+	}
+}
+
 rmSync(work, { recursive: true, force: true });
 mkdirSync(join(work, 'old/hub'), { recursive: true });
 mkdirSync(join(work, 'new/hub'), { recursive: true });
@@ -74,17 +164,26 @@ for (const side of ['old', 'new']) {
 }
 
 // ② 新侧迁移（--yes 只落沙箱）：任务先迁到 v2（新 task-store 才 fold 得动），再迁计划到显式清单。
-const migrateEnv = { ...process.env, PI_RUNTIME_DIR: join(work, 'new'), PI_HUB_DIR: join(work, 'new/hub') };
-const taskMigrateOut = execFileSync(
-	process.execPath,
-	[join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', join(work, 'new'), '--yes'],
-	{ encoding: 'utf8', env: migrateEnv },
-);
-const planMigrateOut = execFileSync(
-	process.execPath,
-	[join(root, 'scripts/migrate-hub-minimal-plans.mjs'), '--runtime', join(work, 'new'), '--yes'],
-	{ encoding: 'utf8', env: migrateEnv },
-);
+const migrateEnv = childEnv({ PI_RUNTIME_DIR: join(work, 'new'), PI_HUB_DIR: join(work, 'new/hub') });
+const runMigrate = (script, label) => {
+	const result = spawnSync(process.execPath, [script, '--runtime', join(work, 'new'), '--yes'], {
+		encoding: 'utf8',
+		env: migrateEnv,
+		maxBuffer: 64 * 1024 * 1024,
+	});
+	const out = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+	if (result.status !== 0) {
+		const failedLines = out
+			.split('\n')
+			.map((line) => line.trim())
+			.filter((line) => line.startsWith('✗'));
+		if (failedLines.length) for (const line of failedLines) errors.push(`${label}失败：${line}`);
+		else errors.push(`${label}失败（exit ${result.status}）：${out.trim().split('\n').slice(-3).join(' / ')}`);
+	}
+	return out;
+};
+const taskMigrateOut = runMigrate(join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '任务迁移');
+const planMigrateOut = runMigrate(join(root, 'scripts/migrate-hub-minimal-plans.mjs'), '计划迁移');
 
 // ③ 两侧各跑同一段采集器（只是 import 的 plan-store 不同）。
 const collector = join(work, 'collect.mjs');
@@ -94,6 +193,8 @@ writeFileSync(
 const [tree, runtime, out] = process.argv.slice(2);
 process.env.PI_RUNTIME_DIR = runtime;
 process.env.PI_HUB_DIR = runtime + '/hub';
+process.env.PI_HUB_AUTO_RESUME = 'off';
+process.env.PI_HUB_STARTUP_RECOVER = 'off';
 const store = await import(tree + '/server/hub/plan-store.ts');
 const plans = await store.listPlanViews({ limit: 100000 });
 const projection = plans.map((plan) => {
@@ -137,31 +238,52 @@ console.log('collector ok', projection.length);
 
 const run = (tree, side) => {
 	const out = join(work, `${side}.json`);
-	execFileSync(process.execPath, [collector, tree, join(work, side), out], {
+	const result = spawnSync(process.execPath, [collector, tree, join(work, side), out], {
 		encoding: 'utf8',
-		env: { ...process.env, PI_RUNTIME_DIR: join(work, side), PI_HUB_DIR: join(work, side, 'hub') },
+		env: childEnv({
+			PI_RUNTIME_DIR: join(work, side),
+			PI_HUB_DIR: join(work, side, 'hub'),
+			PI_HUB_AUTO_RESUME: 'off',
+			PI_HUB_STARTUP_RECOVER: 'off',
+		}),
 	});
+	if (result.status !== 0) {
+		throw new Error(`${side} 侧采集失败（exit ${result.status}）：${(result.stderr || result.stdout || '').trim()}`);
+	}
 	return JSON.parse(readFileSync(out, 'utf8'));
 };
 
 const oldProjection = run(oldTree, 'old');
 const newProjection = run(root, 'new');
 
-const oldPlanIdsOnDisk = readdirSync(join(work, 'old/hub/plans'), { withFileTypes: true })
-	.filter((entry) => entry.isDirectory() && PLAN_ID_RE.test(entry.name) && existsSync(join(work, 'old/hub/plans', entry.name, 'plan.json')))
-	.map((entry) => entry.name)
-	.sort();
-const newPlanIdsOnDisk = readdirSync(join(work, 'new/hub/plans'), { withFileTypes: true })
-	.filter((entry) => entry.isDirectory() && PLAN_ID_RE.test(entry.name) && existsSync(join(work, 'new/hub/plans', entry.name, 'plan.json')))
-	.map((entry) => entry.name)
-	.sort();
+const planIdsOnDisk = (side) => {
+	const dir = join(work, side, 'hub', 'plans');
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir, { withFileTypes: true })
+		.filter((entry) => entry.isDirectory() && PLAN_ID_RE.test(entry.name) && existsSync(join(dir, entry.name, 'plan.json')))
+		.map((entry) => entry.name)
+		.sort();
+};
+const oldPlanIdsOnDisk = planIdsOnDisk('old');
+const newPlanIdsOnDisk = planIdsOnDisk('new');
 
-const errors = [];
-// 解析失败 / 被 plan-store 静默跳过 = 失败，不能拿「两边都少了同一份」当一致。
+const addError = (message) => {
+	if (!errors.includes(message)) errors.push(message);
+};
+// 解析失败 / 被 plan-store 静默跳过 / 两侧同时缺 = 失败，不能拿「两边都少了同一份」当一致。
 const oldIds = new Set(oldProjection.map((plan) => plan.id));
-for (const id of oldPlanIdsOnDisk) if (!oldIds.has(id)) errors.push(`旧树解析失败/跳过计划：${id}`);
 const newIds = new Set(newProjection.map((plan) => plan.id));
-for (const id of newPlanIdsOnDisk) if (!newIds.has(id)) errors.push(`新 fold 解析失败/跳过计划：${id}`);
+const oldById = new Map(oldProjection.map((plan) => [plan.id, plan]));
+const newById = new Map(newProjection.map((plan) => [plan.id, plan]));
+for (const id of oldPlanIdsOnDisk) if (!oldIds.has(id)) addError(`旧树解析失败/跳过计划：${id}`);
+for (const id of newPlanIdsOnDisk) if (!newIds.has(id)) addError(`新 fold 解析失败/跳过计划：${id}`);
+for (const id of sourcePlanIds) {
+	if (!oldById.has(id)) addError(`旧侧缺计划：${id}`);
+	if (!newById.has(id)) addError(`新侧缺计划：${id}`);
+}
+const sourceIdSet = new Set(sourcePlanIds);
+for (const plan of oldProjection) if (!sourceIdSet.has(plan.id)) addError(`旧侧多出计划：${plan.id}`);
+for (const plan of newProjection) if (!sourceIdSet.has(plan.id)) addError(`新侧多出计划：${plan.id}`);
 
 // ④ 按新口径核对：旧视图 → §G.2 迁移后应有的显式清单。
 const clip = (value, max) => {
@@ -228,9 +350,6 @@ const noteExplained = (planId, where, oldValue, newValue, why) => {
 const pushUnexplained = (planId, where, expected, actual) => {
 	unexplained.push({ planId, where, expected, actual });
 };
-
-const newById = new Map(newProjection.map((plan) => [plan.id, plan]));
-const oldById = new Map(oldProjection.map((plan) => [plan.id, plan]));
 
 for (const oldPlan of oldProjection) {
 	const newPlan = newById.get(oldPlan.id);

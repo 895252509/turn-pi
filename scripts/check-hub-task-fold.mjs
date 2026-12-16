@@ -537,6 +537,29 @@ const runMigrate = (extraArgs = []) => {
 	});
 	return { code: out.status, out: `${out.stdout ?? ''}${out.stderr ?? ''}` };
 };
+/** 新 CLI 回归一律先清掉继承的 PI_*（只留测试显式给的），避免宿主路径混进来。 */
+const cliEnv = (extra = {}) => {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) if (!key.startsWith('PI_')) env[key] = value;
+	return { ...env, ...extra };
+};
+const runCli = (script, args, extraEnv = {}) => {
+	const out = spawnSync(process.execPath, [script, ...args], { env: cliEnv(extraEnv), encoding: 'utf8' });
+	return { code: out.status, out: `${out.stdout ?? ''}${out.stderr ?? ''}` };
+};
+function hashTree(dir) {
+	const out = {};
+	const walk = (rel) => {
+		for (const entry of readdirSync(join(dir, rel), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+			const child = rel ? join(rel, entry.name) : entry.name;
+			const path = join(dir, child);
+			if (entry.isDirectory()) walk(child);
+			else if (entry.isFile()) out[child] = createHash('sha256').update(readFileSync(path)).digest('hex');
+		}
+	};
+	walk('');
+	return out;
+}
 
 await ok('C1 迁移默认 dry-run：一行都不写、备份目录都不建', () => {
 	const result = runMigrate();
@@ -960,6 +983,103 @@ await ok('C5 混合好坏任务 --yes：失败停——好任务不写、备份�
 	assert.equal(readFileSync(join(legacyTasks, 't-legacy-0000.jsonl'), 'utf8'), goodBefore, '失败时好任务也不许被写');
 	rmSync(fileOf('t-legacy-0005'), { force: true });
 	rmSync(fileOf('t-legacy-0000'), { force: true });
+});
+
+await ok('C5b 迁移路径隔离：显式 --runtime 不被 PI_HUB_DIR / PI_RUNTIME_DIR 等覆盖，诱饵树字节不变', () => {
+	const at = 1_700_000_000_000;
+	const seed = (dir, id) => {
+		const tasks = join(dir, 'hub/tasks');
+		mkdirSync(tasks, { recursive: true });
+		const events = [
+			{ kind: 'created', at, by: 'system', id, goal: '隔离夹具', agent: 'agent-dev', parentSessionId: 'web-main' },
+			{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+			{ kind: 'froze', at: at + 2, by: 'system', pauseReason: '暂停' },
+		];
+		writeFileSync(join(tasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	};
+	const explicit = join(sandbox, 'iso-explicit');
+	const decoy = join(sandbox, 'iso-decoy');
+	seed(explicit, 't-iso-expl-0001');
+	seed(decoy, 't-iso-decoy-0001');
+	const decoyEnv = {
+		PI_RUNTIME_DIR: decoy,
+		PI_HUB_DIR: join(decoy, 'hub'),
+		PI_AGENTS_DIR: join(decoy, 'agents'),
+		PI_MAIN_AGENT_DIR: join(decoy, 'mainAgent'),
+		PI_HUB_DECISIONS_DIR: join(decoy, 'hub/decisions'),
+	};
+	const decoyBefore = hashTree(decoy);
+	const customBackup = join(sandbox, 'iso-custom-backup');
+	const first = runCli(migrateScript, ['--runtime', explicit, '--yes', `--backup=${customBackup}`], decoyEnv);
+	assert.equal(first.code, 0, first.out);
+	assert.deepEqual(hashTree(decoy), decoyBefore, '诱饵树（环境指向的另一棵树）一个字节都不变');
+	const migrated = JSON.parse(readFileSync(join(explicit, 'hub/tasks/t-iso-expl-0001.jsonl'), 'utf8').split('\n')[0]);
+	assert.equal(migrated.v, 2, '显式目标树真的迁了');
+	assert.deepEqual(readdirSync(customBackup), ['t-iso-expl-0001.jsonl'], '备份只落指定备份目录');
+	assert.equal(readdirSync(explicit).filter((name) => name.startsWith('.migration-backup-')).length, 0, '指定备份目录时目标树不建默认备份');
+	const afterFirst = hashTree(explicit);
+	const redo = runCli(migrateScript, ['--runtime', explicit, '--yes', `--backup=${customBackup}`], decoyEnv);
+	assert.equal(redo.code, 0, redo.out);
+	assert.deepEqual(hashTree(explicit), afterFirst, '重跑幂等：目标树一字节不变');
+	assert.deepEqual(readdirSync(customBackup), ['t-iso-expl-0001.jsonl'], '重跑无变更不再写备份');
+
+	const explicit2 = join(sandbox, 'iso-explicit-default-backup');
+	seed(explicit2, 't-iso-expl-0002');
+	const second = runCli(migrateScript, ['--runtime', explicit2, '--yes'], decoyEnv);
+	assert.equal(second.code, 0, second.out);
+	const backups = readdirSync(explicit2).filter((name) => name.startsWith('.migration-backup-'));
+	assert.equal(backups.length, 1, '默认备份只落在显式 runtime 内');
+	assert.equal(readdirSync(join(explicit2, backups[0])).includes('t-iso-expl-0002.jsonl'), true);
+	assert.deepEqual(hashTree(decoy), decoyBefore, '第二次显式迁移也不动诱饵树');
+});
+
+await ok('C5c 显式路径为空/缺值必须失败（--runtime / --task / --backup=）', () => {
+	for (const args of [['--runtime'], ['--runtime='], ['--backup='], ['--task'], ['--task=']]) {
+		const result = runCli(migrateScript, args);
+		assert.notEqual(result.code, 0, `${args.join(' ')} 必须非零退出：${result.out}`);
+		assert.match(result.out, /非空|不合法/, `要说明哪里缺值：${result.out}`);
+	}
+});
+
+await ok('C5d 文件名≠created.id（含 v:2）/ 解析错误 / 非法文件名：整批预检失败、--yes 不写不备份', () => {
+	const runtime = join(sandbox, 'task-invalid');
+	const tasks = join(runtime, 'hub/tasks');
+	mkdirSync(tasks, { recursive: true });
+	const at = 1_700_000_000_000;
+	const good = [
+		{ kind: 'created', at, by: 'system', id: 't-good-0001', goal: '需要迁移的好任务', agent: 'agent-dev', parentSessionId: 'web-main' },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: 's-good' },
+		{ kind: 'froze', at: at + 2, by: 'system', pauseReason: '暂停' },
+	];
+	writeFileSync(join(tasks, 't-good-0001.jsonl'), `${good.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	writeFileSync(
+		join(tasks, 't-old-mismatch-0001.jsonl'),
+		`${JSON.stringify({ kind: 'created', at, by: 'system', id: 't-other-0001', goal: '旧日志 id 对不上', agent: 'agent-dev', parentSessionId: 'web-main' })}\n`,
+		'utf8',
+	);
+	writeFileSync(
+		join(tasks, 't-v2-mismatch-0001.jsonl'),
+		`${JSON.stringify({ kind: 'created', at, by: 'system', v: 2, id: 't-other-0002', goal: 'v2 id 对不上', agent: 'agent-dev', parentSessionId: 'web-main' })}\n`,
+		'utf8',
+	);
+	writeFileSync(
+		join(tasks, 't-parse-bad-0001.jsonl'),
+		`${JSON.stringify({ kind: 'created', at, by: 'system', id: 't-parse-bad-0001', goal: 'x', agent: 'agent-dev', parentSessionId: 'web-main' })}\n{坏 JSON\n`,
+		'utf8',
+	);
+	writeFileSync(
+		join(tasks, 'bad-name.jsonl'),
+		`${JSON.stringify({ kind: 'created', at, by: 'system', id: 'bad-name', goal: '非法文件名', agent: 'agent-dev', parentSessionId: 'web-main' })}\n`,
+		'utf8',
+	);
+	const before = hashTree(runtime);
+	const result = runCli(migrateScript, ['--runtime', runtime, '--yes'], { PI_HUB_DIR: '/nonexistent' });
+	assert.equal(result.code, 1, result.out);
+	for (const token of ['t-old-mismatch-0001', 't-v2-mismatch-0001', 't-parse-bad-0001', 'bad-name.jsonl', '整批没有写盘']) {
+		assert.ok(result.out.includes(token), `报错要点名 ${token}：${result.out}`);
+	}
+	assert.deepEqual(hashTree(runtime), before, '整批预检失败：--yes 一个字节都不写');
+	assert.equal(readdirSync(runtime).filter((name) => name.startsWith('.migration-backup-')).length, 0, '失败不建备份');
 });
 
 await ok('C6 BFS 穷举回放：基线全部旧合法情形路径（created 后 ≤6 步）都能迁，语义断言不只比 status', () => {

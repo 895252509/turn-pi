@@ -38,14 +38,30 @@ const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function parseArgs(argv) {
 	const args = { yes: false, runtime: null, task: null, help: false };
+	const missing = (flag) => {
+		console.error(`${flag} 需要一个非空值`);
+		process.exit(2);
+	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		if (arg === '--yes' || arg === '--write') args.yes = true;
-		else if (arg === '--runtime') args.runtime = argv[++i] ?? null;
-		else if (arg.startsWith('--runtime=')) args.runtime = arg.slice('--runtime='.length) || null;
-		else if (arg === '--task') args.task = argv[++i] ?? null;
-		else if (arg.startsWith('--task=')) args.task = arg.slice('--task='.length) || null;
-		else if (arg === '--help' || arg === '-h') args.help = true;
+		else if (arg === '--runtime') {
+			const value = argv[++i];
+			if (value === undefined || value === '' || value.startsWith('--')) missing('--runtime');
+			args.runtime = value;
+		} else if (arg.startsWith('--runtime=')) {
+			const value = arg.slice('--runtime='.length);
+			if (!value) missing('--runtime');
+			args.runtime = value;
+		} else if (arg === '--task') {
+			const value = argv[++i];
+			if (value === undefined || value === '' || value.startsWith('--')) missing('--task');
+			args.task = value;
+		} else if (arg.startsWith('--task=')) {
+			const value = arg.slice('--task='.length);
+			if (!value) missing('--task');
+			args.task = value;
+		} else if (arg === '--help' || arg === '-h') args.help = true;
 		else {
 			console.error(`未知参数：${arg}`);
 			process.exit(2);
@@ -60,7 +76,8 @@ if (args.help) {
 	process.exit(0);
 }
 const runtimeDir = resolve(args.runtime ?? process.env.PI_RUNTIME_DIR ?? join(root, 'runtime'));
-const hubDir = process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(runtimeDir, 'hub');
+// 显式 --runtime 时只认它，环境变量不能把读/写带偏。
+const hubDir = args.runtime ? join(runtimeDir, 'hub') : process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(runtimeDir, 'hub');
 const tasksDir = join(hubDir, 'tasks');
 const TASK_ID_RE = /^t-[a-z0-9-]{4,40}$/;
 

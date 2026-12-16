@@ -64,6 +64,10 @@ const { foldTask } = await import(join(root, 'server/hub/task-fold.ts'));
 
 function parseArgs(argv) {
 	const args = { yes: false, backupDir: null, runtime: null, task: null, help: false };
+	const missing = (flag) => {
+		console.error(`${flag} 需要一个非空值`);
+		process.exit(2);
+	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		if (arg === '--yes' || arg === '--write') args.yes = true;
@@ -72,12 +76,27 @@ function parseArgs(argv) {
 		// 备份本来就是 --yes 写盘的固定动作（没有「不备份就写」的选项）；--backup 显式声明意图，
 		// 可选带目录：--backup[=<dir>] 把整批原文备份到指定目录（相对路径按 runtime 目录解析）。
 		else if (arg === '--backup') args.backupDir = '';
-		else if (arg.startsWith('--backup=')) args.backupDir = arg.slice('--backup='.length);
-		else if (arg === '--runtime') args.runtime = argv[++i] ?? null;
-		else if (arg.startsWith('--runtime=')) args.runtime = arg.slice('--runtime='.length) || null;
-		else if (arg === '--task') args.task = argv[++i] ?? null;
-		else if (arg.startsWith('--task=')) args.task = arg.slice('--task='.length) || null;
-		else if (arg === '--help' || arg === '-h') args.help = true;
+		else if (arg.startsWith('--backup=')) {
+			const value = arg.slice('--backup='.length);
+			if (!value) missing('--backup=<dir>');
+			args.backupDir = value;
+		} else if (arg === '--runtime') {
+			const value = argv[++i];
+			if (value === undefined || value === '' || value.startsWith('--')) missing('--runtime');
+			args.runtime = value;
+		} else if (arg.startsWith('--runtime=')) {
+			const value = arg.slice('--runtime='.length);
+			if (!value) missing('--runtime');
+			args.runtime = value;
+		} else if (arg === '--task') {
+			const value = argv[++i];
+			if (value === undefined || value === '' || value.startsWith('--')) missing('--task');
+			args.task = value;
+		} else if (arg.startsWith('--task=')) {
+			const value = arg.slice('--task='.length);
+			if (!value) missing('--task');
+			args.task = value;
+		} else if (arg === '--help' || arg === '-h') args.help = true;
 		else {
 			console.error(`未知参数：${arg}`);
 			process.exit(2);
@@ -95,9 +114,14 @@ if (args.help) {
 	process.exit(0);
 }
 const runtimeDir = resolve(args.runtime ?? process.env.PI_RUNTIME_DIR ?? join(root, 'runtime'));
-const hubDir = process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(runtimeDir, 'hub');
+// 显式 --runtime 是唯一目标：PI_HUB_DIR 等环境变量只能在未显式指定时兜底，不能把读/写/备份带偏。
+const hubDir = args.runtime ? join(runtimeDir, 'hub') : process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(runtimeDir, 'hub');
 const tasksDir = join(hubDir, 'tasks');
 const TASK_ID_RE = /^t-[a-z0-9-]{4,40}$/;
+if (args.task && !TASK_ID_RE.test(args.task)) {
+	console.error(`任务 id 不合法：${args.task}`);
+	process.exit(2);
+}
 
 /**
  * 新格式的版本标记：`created` 事件上的 `v: 2`。只有两个地方会写它：
@@ -399,13 +423,26 @@ try {
 	entries = await readdir(tasksDir);
 } catch (error) {
 	if (error?.code === 'ENOENT') {
+		if (args.task) {
+			console.error(`找不到任务 ${args.task}（${tasksDir} 不存在）`);
+			process.exit(1);
+		}
 		console.log(`没有任务目录（${tasksDir}），无事可做。`);
 		process.exit(0);
 	}
 	throw error;
 }
-const files = entries
-	.filter((name) => name.endsWith('.jsonl') && TASK_ID_RE.test(name.slice(0, -'.jsonl'.length)))
+const jsonlNames = entries.filter((name) => name.endsWith('.jsonl')).sort();
+const preErrors = [];
+for (const name of jsonlNames) {
+	const id = name.slice(0, -'.jsonl'.length);
+	if (!TASK_ID_RE.test(id)) preErrors.push(`${name}：任务文件名不合法（期望 t-[a-z0-9-]{4,40}.jsonl）`);
+}
+if (args.task && !jsonlNames.includes(`${args.task}.jsonl`)) {
+	preErrors.push(`找不到任务 ${args.task}（${tasksDir} 中没有 ${args.task}.jsonl）`);
+}
+const files = jsonlNames
+	.filter((name) => TASK_ID_RE.test(name.slice(0, -'.jsonl'.length)))
 	.filter((name) => !args.task || name === `${args.task}.jsonl`)
 	.sort();
 
@@ -414,18 +451,38 @@ const ts = new Date().toISOString().replace(/[:.]/g, '-');
 const backupDir = args.backupDir !== null ? resolve(runtimeDir, args.backupDir || `.migration-backup-${ts}`) : join(runtimeDir, `.migration-backup-${ts}`);
 
 /* ---- 第一遍：全量读 + 翻译 + fold 校验。**一个 error 都不写**（备份目录也不建）。 ---- */
-const plan = { changed: [], unchanged: 0, errors: [] };
+const plan = { changed: [], unchanged: 0, errors: [...preErrors] };
 for (const name of files) {
 	const id = name.slice(0, -'.jsonl'.length);
 	const path = join(tasksDir, name);
 	let source;
 	try {
-		source = (await readFile(path, 'utf8'))
-			.split('\n')
-			.filter((line) => line.trim())
-			.map((line) => JSON.parse(line));
+		const text = await readFile(path, 'utf8');
+		const lines = text.split('\n');
+		source = [];
+		for (let i = 0; i < lines.length; i += 1) {
+			if (!lines[i].trim()) continue;
+			try {
+				source.push(JSON.parse(lines[i]));
+			} catch (error) {
+				throw new Error(`第 ${i + 1} 行不是 JSON（${error.message}）`);
+			}
+		}
 	} catch (error) {
 		plan.errors.push(`${id}：读不出来（${error.message}）`);
+		continue;
+	}
+	if (!source.length) {
+		plan.errors.push(`${id}：空日志（缺少 created 事件）`);
+		continue;
+	}
+	const first = source[0];
+	if (!first || typeof first !== 'object' || Array.isArray(first) || first.kind !== 'created') {
+		plan.errors.push(`${id}：首条事件不是 created（无法校验 created.id）`);
+		continue;
+	}
+	if (first.id !== id) {
+		plan.errors.push(`${id}：created.id=${JSON.stringify(first.id ?? null)} 与文件名不一致`);
 		continue;
 	}
 	// 版本标记判定新旧：`created` 带 `v:2` = 新代码写的（或迁移过的）日志，原样 skip；

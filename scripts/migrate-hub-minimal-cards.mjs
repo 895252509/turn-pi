@@ -30,15 +30,28 @@ const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function parseArgs(argv) {
 	const args = { yes: false, backupDir: null, runtime: null, help: false };
+	const missing = (flag) => {
+		console.error(`${flag} 需要一个非空值`);
+		process.exit(2);
+	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		if (arg === '--yes' || arg === '--write') args.yes = true;
 		else if (arg === '--dry-run') args.yes = false;
 		else if (arg === '--backup') args.backupDir = '';
-		else if (arg.startsWith('--backup=')) args.backupDir = arg.slice('--backup='.length);
-		else if (arg === '--runtime') args.runtime = argv[++i] ?? null;
-		else if (arg.startsWith('--runtime=')) args.runtime = arg.slice('--runtime='.length) || null;
-		else if (arg === '--help' || arg === '-h') args.help = true;
+		else if (arg.startsWith('--backup=')) {
+			const value = arg.slice('--backup='.length);
+			if (!value) missing('--backup=<dir>');
+			args.backupDir = value;
+		} else if (arg === '--runtime') {
+			const value = argv[++i];
+			if (value === undefined || value === '' || value.startsWith('--')) missing('--runtime');
+			args.runtime = value;
+		} else if (arg.startsWith('--runtime=')) {
+			const value = arg.slice('--runtime='.length);
+			if (!value) missing('--runtime');
+			args.runtime = value;
+		} else if (arg === '--help' || arg === '-h') args.help = true;
 		else {
 			console.error(`未知参数：${arg}`);
 			process.exit(2);

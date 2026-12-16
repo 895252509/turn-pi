@@ -21,27 +21,45 @@
  * 差异**不自动判对错**：脚本按规则分类（见 `classifyField`），逐条打印；报告里逐条解释。
  * `迁移翻译遗漏必须修` 与 `需人工判断` 会非零退出。
  */
-import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function parseArgs(argv) {
 	const args = { runtime: null, oldTree: null, work: null, keep: false, limit: null };
+	const takeValue = (index, flag) => {
+		const value = argv[index];
+		if (value === undefined || value === '' || value.startsWith('--')) {
+			console.error(`${flag} 需要一个非空值`);
+			process.exit(2);
+		}
+		return value;
+	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
-		const next = () => argv[++i] ?? null;
-		if (arg === '--runtime') args.runtime = next();
-		else if (arg.startsWith('--runtime=')) args.runtime = arg.slice(10);
-		else if (arg === '--old-tree') args.oldTree = next();
-		else if (arg.startsWith('--old-tree=')) args.oldTree = arg.slice(11);
-		else if (arg === '--work') args.work = next();
-		else if (arg.startsWith('--work=')) args.work = arg.slice(7);
-		else if (arg === '--limit') args.limit = Number(next());
-		else if (arg === '--keep') args.keep = true;
+		if (arg === '--runtime') args.runtime = takeValue(++i, '--runtime');
+		else if (arg.startsWith('--runtime=')) {
+			const value = arg.slice(10);
+			if (!value) { console.error('--runtime 需要一个非空值'); process.exit(2); }
+			args.runtime = value;
+		} else if (arg === '--old-tree') args.oldTree = takeValue(++i, '--old-tree');
+		else if (arg.startsWith('--old-tree=')) {
+			const value = arg.slice(11);
+			if (!value) { console.error('--old-tree 需要一个非空值'); process.exit(2); }
+			args.oldTree = value;
+		} else if (arg === '--work') args.work = takeValue(++i, '--work');
+		else if (arg.startsWith('--work=')) {
+			const value = arg.slice(7);
+			if (!value) { console.error('--work 需要一个非空值'); process.exit(2); }
+			args.work = value;
+		} else if (arg === '--limit') {
+			const value = takeValue(++i, '--limit');
+			args.limit = Number(value);
+		} else if (arg === '--keep') args.keep = true;
 		else if (arg === '--help' || arg === '-h') {
 			console.log(
 				'用法：node scripts/hub-task-fold-replay.mjs --runtime <PI_RUNTIME_DIR> --old-tree <base HEAD 的 checkout> [--work <dir>] [--limit N] [--keep]',
@@ -56,6 +74,10 @@ function parseArgs(argv) {
 		console.error('需要 --runtime 与 --old-tree');
 		process.exit(2);
 	}
+	if (args.limit !== null && (!Number.isFinite(args.limit) || args.limit < 0)) {
+		console.error(`--limit 不合法：${args.limit}`);
+		process.exit(2);
+	}
 	return args;
 }
 
@@ -63,6 +85,84 @@ const args = parseArgs(process.argv.slice(2));
 const runtimeDir = resolve(args.runtime);
 const oldTree = resolve(args.oldTree);
 const work = resolve(args.work ?? join(tmpdir(), 'pi-task-replay'));
+const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+const overlaps = (a, b) => within(a, b) || within(b, a);
+for (const [label, other] of [
+	['--runtime 语料目录', runtimeDir],
+	['--old-tree', oldTree],
+	['代码树', root],
+]) {
+	if (overlaps(work, other)) {
+		console.error(`--work 沙箱不能与${label}重叠：${work} ↔ ${other}`);
+		process.exit(2);
+	}
+}
+
+/** 回放子进程只继承非 PI_* 环境（PI_REPLAY_STUB_PROJECTION 是回放夹具专用口），路径全由显式覆盖给。 */
+function childEnv(overrides = {}) {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (key.startsWith('PI_') && key !== 'PI_REPLAY_STUB_PROJECTION') continue;
+		env[key] = value;
+	}
+	return { ...env, ...overrides };
+}
+
+/* ---- 源文件清单：回放完整性以语料目录里的任务文件为真相，不拿两边输出集合互相抵消。 ---- */
+const sourceTasksDir = join(runtimeDir, 'hub', 'tasks');
+const sourceManifest = [];
+const errors = [];
+let sourceTaskEntries = [];
+try {
+	sourceTaskEntries = readdirSync(sourceTasksDir, { withFileTypes: true });
+} catch (error) {
+	if (error?.code !== 'ENOENT') throw error;
+}
+for (const entry of sourceTaskEntries.sort((a, b) => a.name.localeCompare(b.name))) {
+	if (entry.name.startsWith('.')) continue;
+	const ext = entry.name.endsWith('.jsonl') ? '.jsonl' : entry.name.endsWith('.json') ? '.json' : null;
+	if (!ext) continue;
+	const name = entry.name;
+	const id = name.slice(0, -ext.length);
+	if (!/^t-[a-z0-9-]{4,40}$/.test(id)) {
+		errors.push(`任务文件名不合法：${name}`);
+		continue;
+	}
+	sourceManifest.push({ id, name });
+	if (!entry.isFile()) {
+		errors.push(`${id}：${name} 不是普通文件`);
+		continue;
+	}
+	let source;
+	try {
+		const lines = readFileSync(join(sourceTasksDir, name), 'utf8').split('\n');
+		source = [];
+		for (let i = 0; i < lines.length; i += 1) {
+			if (!lines[i].trim()) continue;
+			try {
+				source.push(JSON.parse(lines[i]));
+			} catch (error) {
+				throw new Error(`第 ${i + 1} 行不是 JSON（${error.message}）`);
+			}
+		}
+	} catch (error) {
+		errors.push(`${id}：解析失败（${error.message}）`);
+		continue;
+	}
+	if (!source.length) {
+		errors.push(`${id}：空日志（缺少 created 事件）`);
+		continue;
+	}
+	const first = source[0];
+	if (!first || typeof first !== 'object' || Array.isArray(first) || first.kind !== 'created') {
+		errors.push(`${id}：首条事件不是 created（无法校验 created.id）`);
+		continue;
+	}
+	if (first.id !== id) {
+		errors.push(`${id}：created.id=${JSON.stringify(first.id ?? null)} 与文件名不一致`);
+	}
+}
+
 rmSync(work, { recursive: true, force: true });
 mkdirSync(join(work, 'old/hub'), { recursive: true });
 mkdirSync(join(work, 'new/hub'), { recursive: true });
@@ -78,19 +178,22 @@ for (const side of ['old', 'new']) {
 
 // ② 新侧迁移（--yes 落盘到沙箱；旧侧保持 12 情形旧事件日志）。
 // 旧树读得动 12 情形日志；新 fold 只认 7 状态 11 事件，所以新侧先按 §G.1 翻译（带 v:2 标记、幂等）。
-const migrateOut = execFileSync(
+const migrateEnv = childEnv({ PI_RUNTIME_DIR: join(work, 'new'), PI_HUB_DIR: join(work, 'new/hub') });
+const migrateRun = spawnSync(
 	process.execPath,
 	[join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', join(work, 'new'), '--yes'],
-	{
-		encoding: 'utf8',
-		env: { ...process.env, PI_RUNTIME_DIR: join(work, 'new'), PI_HUB_DIR: join(work, 'new/hub') },
-	},
+	{ encoding: 'utf8', env: migrateEnv, maxBuffer: 64 * 1024 * 1024 },
 );
+const migrateOut = `${migrateRun.stdout ?? ''}${migrateRun.stderr ?? ''}`;
 const migratedSummary = (migrateOut.match(/已写 (\d+) 个任务/) ?? [])[1] ?? '0';
 const migrateErrors = migrateOut
 	.split('\n')
 	.filter((line) => line.trim().startsWith('✗'))
 	.map((line) => line.trim());
+if (migrateRun.status !== 0) {
+	if (migrateErrors.length) for (const line of migrateErrors) errors.push(`迁移失败：${line}`);
+	else errors.push(`迁移失败（exit ${migrateRun.status}）：${migrateOut.trim().split('\n').slice(-3).join(' / ')}`);
+}
 
 // ③ 两侧各跑一个采集器（同一段代码，只是 import 的 store 不同）。
 const collector = join(work, 'collect.mjs');
@@ -153,27 +256,50 @@ console.log('collector ok', rows.length, 'missing', missing.length);
 
 const run = (tree, side) => {
 	const out = join(work, `${side}.json`);
-	execFileSync(process.execPath, [collector, tree, join(work, side), out], {
+	const result = spawnSync(process.execPath, [collector, tree, join(work, side), out], {
 		encoding: 'utf8',
-		env: { ...process.env, PI_RUNTIME_DIR: join(work, side), PI_HUB_DIR: join(work, side, 'hub') },
+		env: childEnv({
+			PI_RUNTIME_DIR: join(work, side),
+			PI_HUB_DIR: join(work, side, 'hub'),
+			PI_HUB_AUTO_RESUME: 'off',
+			PI_HUB_STARTUP_RECOVER: 'off',
+		}),
 	});
+	if (result.status !== 0) {
+		throw new Error(`${side} 侧采集失败（exit ${result.status}）：${(result.stderr || result.stdout || '').trim()}`);
+	}
 	return JSON.parse(readFileSync(out, 'utf8'));
 };
 
 const oldSide = run(oldTree, 'old');
 const newSide = run(root, 'new');
 const oldRaw = new Map();
-for (const name of readdirSync(join(work, 'old/hub/tasks'))) {
-	if (!name.endsWith('.json')) continue;
-	const id = name.slice(0, -'.json'.length);
-	try {
-		oldRaw.set(id, JSON.parse(readFileSync(join(work, 'old/hub/tasks', name), 'utf8')));
-	} catch {
-		/* 旧侧坏文件由旧实现自己吵，这里不管 */
+if (existsSync(join(work, 'old/hub/tasks'))) {
+	for (const name of readdirSync(join(work, 'old/hub/tasks'))) {
+		if (!name.endsWith('.json')) continue;
+		const id = name.slice(0, -'.json'.length);
+		try {
+			oldRaw.set(id, JSON.parse(readFileSync(join(work, 'old/hub/tasks', name), 'utf8')));
+		} catch {
+			/* 旧侧坏文件由旧实现自己吵，这里不管 */
+		}
 	}
 }
 const oldById = new Map(oldSide.rows.map((row) => [row.id, row]));
 const newById = new Map(newSide.rows.map((row) => [row.id, row]));
+const addError = (message) => {
+	if (!errors.includes(message)) errors.push(message);
+};
+// 完整性以源文件清单为准：任何一侧没读到 / 两侧同时缺 / 多出来都点名。
+const sourceIds = new Set(sourceManifest.map((item) => item.id));
+for (const { id } of sourceManifest) {
+	if (!oldById.has(id)) addError(`旧侧缺任务：${id}`);
+	if (!newById.has(id)) addError(`新侧缺任务：${id}`);
+}
+for (const id of oldSide.missing ?? []) addError(`旧侧缺任务：${id}`);
+for (const id of newSide.missing ?? []) addError(`新侧缺任务：${id}`);
+for (const row of oldSide.rows) if (!sourceIds.has(row.id)) addError(`旧侧多出任务：${row.id}`);
+for (const row of newSide.rows) if (!sourceIds.has(row.id)) addError(`新侧多出任务：${row.id}`);
 
 /** 旧 12 情形 → 新 7 公开状态（§G.1 / task-fold.ts 的并入规则）。 */
 const OLD_TO_NEW_STATUS = {
@@ -371,14 +497,21 @@ const answerable = newSide.rows.filter((row) => (row.why?.lines?.length ?? 0) > 
 const oldFold = await import(`${oldTree}/server/hub/task-fold.ts`);
 const newFold = await import(`${root}/server/hub/task-fold.ts`);
 const resumedSince = [];
-for (const name of readdirSync(join(work, 'new/hub/tasks'))) {
+const newTasksDir = join(work, 'new/hub/tasks');
+for (const name of existsSync(newTasksDir) ? readdirSync(newTasksDir) : []) {
 	if (!name.endsWith('.jsonl')) continue;
 	const id = name.slice(0, -'.jsonl'.length);
-	const events = readFileSync(join(work, 'new/hub/tasks', name), 'utf8')
-		.split('\n')
-		.filter(Boolean)
-		.map((line) => JSON.parse(line));
-	if (!events.some((event) => event.kind === 'session_lost') || !events.some((event) => event.kind === 'resumed')) continue;
+	let events;
+	try {
+		events = readFileSync(join(work, 'new/hub/tasks', name), 'utf8')
+			.split('\n')
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+	} catch (error) {
+		addError(`${id}：中间态回放解析失败（${error.message}）`);
+		continue;
+	}
+	if (!Array.isArray(events) || !events.some((event) => event.kind === 'session_lost') || !events.some((event) => event.kind === 'resumed')) continue;
 	events.forEach((event, index) => {
 		if (event.kind !== 'resumed') return;
 		const prefix = events.slice(0, index + 1);
@@ -433,6 +566,10 @@ for (const row of resumedSince) {
 	);
 }
 const bad = rows.filter((row) => row.category === '迁移翻译遗漏必须修' || row.category === '需人工判断');
+if (errors.length) {
+	console.error(`\n回放完整性校验失败 ${errors.length} 条：`);
+	for (const error of errors) console.error(`  ✗ ${error}`);
+}
 console.log(
 	`\nSUMMARY ${JSON.stringify({
 		oldTasks: oldSide.rows.length,
@@ -441,9 +578,10 @@ console.log(
 		diff: rows.length,
 		byCategory: Object.fromEntries(byCategory),
 		mustFix: bad.length,
+		errors: errors.length,
 	})}`,
 );
 writeFileSync(join(work, 'diff.json'), JSON.stringify(rows, null, 2));
 console.log(`（逐条明细：${join(work, 'diff.json')}）`);
 if (!args.keep) console.log('（沙箱保留在 --work 目录，便于复看；不需要就删掉）');
-process.exit(bad.length ? 1 : 0);
+process.exit(bad.length || errors.length ? 1 : 0);

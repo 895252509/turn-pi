@@ -31,6 +31,8 @@ const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-minimal-migrations-'));
 const memoryScript = join(root, 'scripts/migrate-hub-minimal-memory.mjs');
 const cardsScript = join(root, 'scripts/migrate-hub-minimal-cards.mjs');
 const decisionsScript = join(root, 'scripts/migrate-hub-minimal-decisions.mjs');
+const plansScript = join(root, 'scripts/migrate-hub-minimal-plans.mjs');
+const tasksScript = join(root, 'scripts/migrate-hub-minimal-tasks.mjs');
 const replayScript = join(root, 'scripts/hub-plan-fold-replay.mjs');
 const taskReplayScript = join(root, 'scripts/hub-task-fold-replay.mjs');
 
@@ -52,6 +54,20 @@ function runScript(script, args, env = {}) {
 	return spawnSync(process.execPath, [script, ...args], {
 		encoding: 'utf8',
 		env: { ...process.env, ...env },
+	});
+}
+
+/** 新 CLI 回归先把继承的 PI_* 清干净（只留显式给的），防止宿主 runtime 路径渗进被测脚本。 */
+function cleanEnv(extra = {}) {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) if (!key.startsWith('PI_')) env[key] = value;
+	return { ...env, ...extra };
+}
+
+function runCli(script, args, env = {}) {
+	return spawnSync(process.execPath, [script, ...args], {
+		encoding: 'utf8',
+		env: cleanEnv(env),
 	});
 }
 
@@ -755,6 +771,151 @@ await ok('E1 task replay：旧 12 状态经 minimal-tasks 迁到 7 状态 + wait
 	assert.match(result.stdout, /"mustFix":0/);
 	assert.equal(result.stdout.includes('迁移翻译遗漏必须修：'), false, '回放不应有迁移遗漏');
 	assert.deepEqual(hashTree(runtime), before, '回放只读语料副本');
+});
+
+await ok('E2 task replay：文件名≠created.id / 解析错误 / 两侧同时缺任务必须非零并点名', () => {
+	const oldTree = existsSync(join(sandbox, 'old-tree')) ? join(sandbox, 'old-tree') : buildOldTree();
+	const cases = [
+		{
+			name: 'mismatch',
+			file: 't-test-mismatch.jsonl',
+			content: `${JSON.stringify({ kind: 'created', at: 1_700_000_000_000, by: 'system', id: 't-other-9999', goal: 'id 对不上', agent: 'agent-dev', parentSessionId: 'web-main' })}\n`,
+			id: 't-test-mismatch',
+		},
+		{
+			name: 'parse',
+			file: 't-test-parsebad.jsonl',
+			content: `${JSON.stringify({ kind: 'created', at: 1_700_000_000_000, by: 'system', id: 't-test-parsebad', goal: '解析坏', agent: 'agent-dev', parentSessionId: 'web-main' })}\n{坏 JSON\n`,
+			id: 't-test-parsebad',
+		},
+		{
+			name: 'both-missing',
+			file: 't-test-unread-0001.jsonl',
+			content: `${[
+				{ kind: 'created', at: 1_700_000_000_000, by: 'system', v: 2, id: 't-test-unread-0001', goal: '两侧都读不动', agent: 'agent-dev', parentSessionId: 'web-main' },
+				{ kind: 'bogus-kind', at: 1_700_000_000_001, by: 'system' },
+			].map((event) => JSON.stringify(event)).join('\n')}\n`,
+			id: 't-test-unread-0001',
+		},
+	];
+	for (const item of cases) {
+		const runtime = join(sandbox, `task-replay-${item.name}`);
+		const tasks = join(runtime, 'hub/tasks');
+		mkdirSync(tasks, { recursive: true });
+		writeFileSync(join(tasks, item.file), item.content, 'utf8');
+		const before = hashTree(runtime);
+		const result = runCli(
+			taskReplayScript,
+			['--runtime', runtime, '--old-tree', oldTree, '--work', join(sandbox, `task-replay-work-${item.name}`)],
+			{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+		);
+		assert.notEqual(result.status, 0, `${item.name} 必须非零退出：${result.stdout}${result.stderr}`);
+		assert.match(`${result.stdout}${result.stderr}`, new RegExp(item.id), `${item.name} 要点名 ${item.id}`);
+		assert.deepEqual(hashTree(runtime), before, `${item.name} 回放只读语料`);
+	}
+});
+
+await ok('E3 plan replay：源文件清单里的计划缺 plan.json / 两侧同时缺必须非零并点名', () => {
+	const oldTree = existsSync(join(sandbox, 'old-tree')) ? join(sandbox, 'old-tree') : buildOldTree();
+	const runtime = join(sandbox, 'plan-replay-missing-file');
+	mkdirSync(join(runtime, 'hub/plans/p-test-missing'), { recursive: true });
+	const before = hashTree(runtime);
+	const result = runCli(
+		replayScript,
+		['--runtime', runtime, '--old-tree', oldTree, '--work', join(sandbox, 'plan-replay-work-missing-file')],
+		{ PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+	);
+	assert.notEqual(result.status, 0, `缺 plan.json 必须非零退出：${result.stdout}${result.stderr}`);
+	assert.match(`${result.stdout}${result.stderr}`, /p-test-missing/);
+	assert.match(`${result.stdout}${result.stderr}`, /缺少 plan\.json/);
+	assert.deepEqual(hashTree(runtime), before, '回放只读语料');
+});
+
+/* ============================== F. 路径隔离与显式参数 ============================== */
+
+function seedIsolationTask(runtime, id) {
+	const tasks = join(runtime, 'hub/tasks');
+	mkdirSync(tasks, { recursive: true });
+	const at = 1_700_000_000_000;
+	const events = [
+		{ kind: 'created', at, by: 'system', id, goal: '隔离夹具', agent: 'agent-dev', parentSessionId: 'web-main' },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+		{ kind: 'froze', at: at + 2, by: 'system', pauseReason: '暂停' },
+	];
+	writeFileSync(join(tasks, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+}
+
+await ok('F1 五种迁移：显式 --runtime 不被环境变量覆盖，诱饵树字节完全不变', () => {
+	const cases = [
+		{ name: 'memory', script: memoryScript, seed: seedMemoryRuntime },
+		{ name: 'cards', script: cardsScript, seed: seedCardsRuntime },
+		{ name: 'decisions', script: decisionsScript, seed: seedDecisionsRuntime },
+		{ name: 'plans', script: plansScript, seed: seedReplayRuntime },
+		{ name: 'tasks', script: tasksScript, seed: (runtime) => seedIsolationTask(runtime, 't-iso-task-0001') },
+	];
+	for (const item of cases) {
+		const explicit = join(sandbox, `iso-${item.name}-explicit`);
+		const decoy = join(sandbox, `iso-${item.name}-decoy`);
+		item.seed(explicit);
+		item.seed(decoy);
+		const decoyBefore = hashTree(decoy);
+		const result = runCli(item.script, ['--runtime', explicit, '--yes'], {
+			PI_RUNTIME_DIR: decoy,
+			PI_HUB_DIR: join(decoy, 'hub'),
+			PI_AGENTS_DIR: join(decoy, 'agents'),
+			PI_MAIN_AGENT_DIR: join(decoy, 'mainAgent'),
+			PI_HUB_DECISIONS_DIR: join(decoy, 'hub/decisions'),
+		});
+		assert.equal(result.status, 0, `${item.name}: ${result.stderr || result.stdout}`);
+		assert.deepEqual(hashTree(decoy), decoyBefore, `${item.name}：环境指向的另一棵树一个字节都不许变`);
+		assert.ok(backupDirs(explicit).length >= 1, `${item.name}：备份/写盘只落在显式目标 runtime 内`);
+	}
+});
+
+await ok('F2 五种迁移与两个回放器：显式路径为空/缺值必须失败', () => {
+	const migrationScripts = [memoryScript, cardsScript, decisionsScript, plansScript, tasksScript];
+	for (const script of migrationScripts) {
+		const cases = [['--runtime'], ['--runtime='], ['--backup=']];
+		if (script === tasksScript) cases.push(['--task'], ['--task=']);
+		if (script === plansScript) cases.push(['--plan'], ['--plan=']);
+		for (const args of cases) {
+			const result = runCli(script, args);
+			assert.notEqual(result.status, 0, `${script} ${args.join(' ')} 必须非零退出`);
+			assert.match(`${result.stdout}${result.stderr}`, /非空|不合法/, `${script} ${args.join(' ')} 要点名缺值`);
+		}
+	}
+	const dummyOld = join(sandbox, 'dummy-old-tree');
+	for (const script of [replayScript, taskReplayScript]) {
+		const cases = [
+			['--runtime'],
+			['--runtime='],
+			['--runtime', '/tmp/unused', '--old-tree'],
+			['--runtime', '/tmp/unused', '--old-tree='],
+			['--runtime', '/tmp/unused', '--old-tree', dummyOld, '--work='],
+			['--runtime', '/tmp/unused', '--old-tree', dummyOld, '--work'],
+		];
+		for (const args of cases) {
+			const result = runCli(script, args);
+			assert.notEqual(result.status, 0, `${script} ${args.join(' ')} 必须非零退出`);
+			assert.match(`${result.stdout}${result.stderr}`, /非空|需要 --runtime/, `${script} ${args.join(' ')} 要点名缺值`);
+		}
+	}
+});
+
+await ok('F3 回放只写自身沙箱：--work 与语料/旧树/代码树重叠必须拒绝，语料字节不变', () => {
+	const oldTree = existsSync(join(sandbox, 'old-tree')) ? join(sandbox, 'old-tree') : buildOldTree();
+	for (const script of [replayScript, taskReplayScript]) {
+		const runtime = join(sandbox, `replay-overlap-${script === replayScript ? 'plan' : 'task'}`);
+		seedReplayRuntime(runtime);
+		const before = hashTree(runtime);
+		const result = runCli(script, ['--runtime', runtime, '--old-tree', oldTree, '--work', runtime], {
+			PI_RUNTIME_DIR: '/nonexistent',
+			PI_HUB_DIR: '/nonexistent',
+		});
+		assert.notEqual(result.status, 0, `${script}：--work 指到语料目录必须拒绝`);
+		assert.match(`${result.stdout}${result.stderr}`, /重叠/);
+		assert.deepEqual(hashTree(runtime), before, '拒绝时语料一个字节都不动');
+	}
 });
 
 rmSync(sandbox, { recursive: true, force: true });
