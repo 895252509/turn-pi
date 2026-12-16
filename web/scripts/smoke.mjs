@@ -761,6 +761,14 @@ let todoRequests = 0;
 let providerSaveBody = null;
 let providerToggleBody = null;
 let providerCustomEnabled = true;
+/** 手动刷新额度联动模型回归：各供应商模拟新增/失败/重复刷新。 */
+let providerBuiltinRefreshApplied = false;
+let providerGoRefreshApplied = false;
+let providerCustomRefreshApplied = false;
+let providerModelRefreshFailure = false;
+let providerQuotaFailure = false;
+const providerQuotaCalls = [];
+const providerModelRefreshCalls = [];
 const chatCalls = [];
 const queueCalls = [];
 /** Agent 模块：预览 / 保存的请求体 */
@@ -835,8 +843,8 @@ const providerBuiltinCards = () => [
 		kind: 'builtin',
 		apis: ['openai-completions', 'anthropic-messages'],
 		auth: { configured: true, source: 'environment', label: 'OPENCODE_API_KEY' },
-		modelCount: 2,
-		modelTotal: 83,
+		modelCount: providerBuiltinRefreshApplied ? 3 : 2,
+		modelTotal: providerBuiltinRefreshApplied ? 84 : 83,
 		enabled: true,
 	},
 	{
@@ -845,8 +853,8 @@ const providerBuiltinCards = () => [
 		kind: 'builtin',
 		apis: ['openai-completions', 'anthropic-messages'],
 		auth: { configured: true, source: 'environment', label: 'OPENCODE_API_KEY' },
-		modelCount: 2,
-		modelTotal: 29,
+		modelCount: providerGoRefreshApplied ? 3 : 2,
+		modelTotal: providerGoRefreshApplied ? 30 : 29,
 		enabled: true,
 	},
 ];
@@ -1161,12 +1169,21 @@ globalThis.fetch = async (url, options = {}) => {
 	if (path === '/api/credentials' && method === 'POST')
 		return json({ ok: true, credentials: [], leases: 0, sessionGrants: 0, envHydrated: [], importableEnv: [], keySource: 'file' });
 	if (path === '/api/credentials/decision') return json({ ok: true });
-	if (path === '/api/models')
-		return json([
+	if (path === '/api/models') {
+		const list = [
 			{ key: 'opencode/beam-free', provider: 'opencode', id: 'beam-free', name: 'Beam Free', contextWindow: 100000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'], defaultThinking: 'medium' },
 			{ key: 'opencode/basic', provider: 'opencode', id: 'basic', name: 'Basic', contextWindow: 8000, reasoning: false, supportsImages: true, thinkingLevels: ['off'], defaultThinking: 'off' },
 			{ key: 'opencode-go/claude-haiku-5-5', provider: 'opencode-go', id: 'claude-haiku-5-5', name: 'Go Haiku', contextWindow: 200000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'low', 'medium', 'high'], defaultThinking: 'medium' },
-		]);
+		];
+		if (providerBuiltinRefreshApplied)
+			list.push({ key: 'opencode/new-builtin', provider: 'opencode', id: 'new-builtin', name: 'New Builtin', contextWindow: 64000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'low', 'medium', 'high'], defaultThinking: 'medium' });
+		if (providerGoRefreshApplied)
+			list.push({ key: 'opencode-go/new-go', provider: 'opencode-go', id: 'new-go', name: 'New Go', contextWindow: 128000, reasoning: false, supportsImages: false, thinkingLevels: ['off'], defaultThinking: 'off' });
+		if (providerCustomRefreshApplied && providerSaveBody?.models?.some((model) => model.id === 'custom-new')) {
+			list.push({ key: `${providerSaveBody.id}/custom-new`, provider: providerSaveBody.id, id: 'custom-new', name: 'Custom New', contextWindow: 32000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'low', 'medium', 'high'], defaultThinking: 'medium' });
+		}
+		return json(list);
+	}
 	if (path === '/api/providers' && method === 'POST') {
 		providerSaveBody = body;
 		providerCustomEnabled = true;
@@ -1178,7 +1195,13 @@ globalThis.fetch = async (url, options = {}) => {
 		return json({ ok: true, providers: providerCardsMock(providerCustomEnabled) });
 	}
 	if (path === '/api/providers/quota') {
-		const providerId = new URL(raw, 'http://localhost').searchParams.get('id') ?? '';
+		const quotaUrl = new URL(raw, 'http://localhost');
+		const providerId = quotaUrl.searchParams.get('id') ?? '';
+		const force = quotaUrl.searchParams.get('refresh') === '1';
+		providerQuotaCalls.push({ providerId, force });
+		if (force && providerQuotaFailure && providerId === 'opencode-go') {
+			return json({ error: '额度探测失败' }, 502);
+		}
 		const balance = providerId === 'opencode';
 		return json({
 			providerId,
@@ -1202,6 +1225,40 @@ globalThis.fetch = async (url, options = {}) => {
 			sources: ['https://mock.example/v1/models'],
 			warnings: [],
 		});
+	}
+	if (path === '/api/providers/models/refresh' && method === 'POST') {
+		const providerId = String(body?.id ?? '');
+		providerModelRefreshCalls.push(providerId);
+		if (providerId === 'opencode') {
+			const added = providerBuiltinRefreshApplied ? [] : ['new-builtin'];
+			providerBuiltinRefreshApplied = true;
+			return json({ ok: true, providerId, kind: 'builtin', added, total: 84 });
+		}
+		if (providerId === 'opencode-go') {
+			if (providerModelRefreshFailure) {
+				return json({
+					ok: false,
+					providerId,
+					kind: 'builtin',
+					added: [],
+					total: 29,
+					error: '远端目录刷新失败：HTTP 500',
+				});
+			}
+			const added = providerGoRefreshApplied ? [] : ['new-go'];
+			providerGoRefreshApplied = true;
+			return json({ ok: true, providerId, kind: 'builtin', added, total: 30 });
+		}
+		if (providerSaveBody && providerId === providerSaveBody.id) {
+			let added = [];
+			if (!providerCustomRefreshApplied) {
+				providerCustomRefreshApplied = true;
+				providerSaveBody.models.push({ id: 'custom-new', name: 'Custom New', reasoning: true, supportsImages: false });
+				added = ['custom-new'];
+			}
+			return json({ ok: true, providerId, kind: 'custom', added, total: providerSaveBody.models.length });
+		}
+		return json({ ok: false, providerId, added: [], total: 0, error: '供应商不存在' });
 	}
 	if (path === '/api/providers/test')
 		return json({
@@ -2298,6 +2355,104 @@ assert($$('.provider-card[data-provider-id="opencode-go"] .provider-quota-chip.w
 assert(text('.provider-card[data-provider-id="opencode-go"] .provider-quota-chip.window').includes('4%'), 'OpenCode Go 显示使用百分比');
 assert($('.provider-card[data-provider-id="opencode-go"] .provider-quota-meter-fill') !== null, 'OpenCode Go 额度带进度条');
 assert(text('.provider-card[data-provider-id="opencode"] .provider-connectivity').includes('42ms'), '卡片显示连接延迟');
+// ---------- 手动刷新额度联动供应商模型 ----------
+assert(
+	providerQuotaCalls.length >= 3 && providerQuotaCalls.every((call) => !call.force),
+	'自动加载额度不带 refresh=1，不触发模型刷新',
+);
+assert(providerModelRefreshCalls.length === 0, '自动加载不调用模型刷新 POST');
+const opencodeRefreshButton = () => $('.provider-card[data-provider-id="opencode"] .provider-quota-refresh');
+opencodeRefreshButton()?.click();
+await waitFor(
+	'手动刷新内置供应商后卡片计数更新',
+	() => text('.provider-card[data-provider-id="opencode"]').includes('3 可用 / 84 总计'),
+);
+assert(providerQuotaCalls.some((call) => call.providerId === 'opencode' && call.force), '手动刷新额度请求带 refresh=1');
+assert(providerModelRefreshCalls.includes('opencode'), '手动刷新并行发出独立的模型刷新 POST');
+assert(text('#model-switch .composer-model-switch-name') === 'Beam Free', '刷新供应商模型不会切换当前模型');
+$('#model-switch')?.click();
+await waitFor(
+	'手动刷新后聊天模型选择器立即出现新增模型',
+	() => $$('#model-switch-menu .composer-model-option').some((node) => node.textContent?.includes('New Builtin')),
+);
+assert(text('#model-switch-menu .composer-model-option.selected').includes('Beam Free'), '选择器仍选中当前模型');
+$('#model-switch')?.click();
+await waitFor('关闭刷新后的模型菜单', () => $('#model-switch-menu') === null);
+
+const opencodeForceBeforeRepeat = providerQuotaCalls.filter(
+	(call) => call.providerId === 'opencode' && call.force,
+).length;
+opencodeRefreshButton()?.click();
+await waitFor(
+	'重复刷新内置供应商完成',
+	() =>
+		providerQuotaCalls.filter((call) => call.providerId === 'opencode' && call.force).length ===
+			opencodeForceBeforeRepeat + 1 && opencodeRefreshButton()?.disabled === false,
+);
+assert(
+	text('.provider-card[data-provider-id="opencode"]').includes('3 可用 / 84 总计'),
+	'重复刷新内置供应商不会重复累加计数',
+);
+
+const customBeforeRefresh = providerQuotaCalls.filter(
+	(call) => call.providerId === providerSaveBody?.id && call.force,
+).length;
+$('.provider-card.custom .provider-quota-refresh')?.click();
+await waitFor(
+	'手动刷新自定义供应商后卡片计数更新',
+	() => text('.provider-card.custom').includes('3 个'),
+);
+assert(providerQuotaCalls.some((call) => call.providerId === providerSaveBody?.id && call.force), '自定义手动刷新同样带 refresh=1');
+assert(providerModelRefreshCalls.includes(providerSaveBody?.id), '自定义手动刷新同样发出模型刷新 POST');
+assert(providerCustomRefreshApplied, '自定义刷新启用了新增模型');
+assert(providerSaveBody?.models?.length === 3, '自定义刷新只新增未重复持久化模型');
+$('#model-switch')?.click();
+await waitFor(
+	'自定义刷新后聊天模型选择器出现新增模型',
+	() => $$('#model-switch-menu .composer-model-option').some((node) => node.textContent?.includes('Custom New')),
+);
+$('#model-switch')?.click();
+await waitFor('关闭自定义刷新后的模型菜单', () => $('#model-switch-menu') === null);
+$('.provider-card.custom .provider-quota-refresh')?.click();
+await waitFor(
+	'重复刷新自定义供应商完成',
+	() =>
+		providerQuotaCalls.filter((call) => call.providerId === providerSaveBody?.id && call.force).length ===
+			customBeforeRefresh + 2 && $('.provider-card.custom .provider-quota-refresh')?.disabled === false,
+);
+assert(text('.provider-card.custom').includes('3 个'), '重复刷新自定义供应商不重复增加模型计数');
+assert(providerSaveBody?.models?.length === 3, '重复刷新自定义供应商不重复写入模型');
+
+providerModelRefreshFailure = true;
+$('.provider-card[data-provider-id="opencode-go"] .provider-quota-refresh')?.click();
+await waitFor('模型刷新失败提示', () => text('.toast').includes('模型刷新失败'));
+assert(
+	text('.provider-card[data-provider-id="opencode-go"]').includes('2 可用 / 29 总计'),
+	'模型刷新失败不清空旧模型计数',
+);
+assert(
+	text('.provider-card[data-provider-id="opencode-go"] .provider-quota-chip.window').includes('4%'),
+	'模型刷新失败仍保留并显示额度结果',
+);
+providerModelRefreshFailure = false;
+
+providerQuotaFailure = true;
+$('.provider-card[data-provider-id="opencode-go"] .provider-quota-refresh')?.click();
+await waitFor(
+	'额度刷新失败但模型计数仍更新',
+	() => text('.provider-card[data-provider-id="opencode-go"]').includes('3 可用 / 30 总计'),
+);
+assert(text('.provider-card[data-provider-id="opencode-go"]').includes('探测失败'), '额度刷新失败在卡片上显示错误');
+assert(text('.toast').includes('额度刷新失败'), '额度刷新失败显示简短提示');
+$('#model-switch')?.click();
+await waitFor(
+	'额度失败时模型选择器仍更新',
+	() => $$('#model-switch-menu .composer-model-option').some((node) => node.textContent?.includes('New Go')),
+);
+$('#model-switch')?.click();
+await waitFor('关闭额度失败后的模型菜单', () => $('#model-switch-menu') === null);
+providerQuotaFailure = false;
+
 const customEnable = $('.provider-card.custom .provider-enable input');
 customEnable?.click();
 await waitFor('停用自定义供应商', () => text('.provider-card.custom .provider-badge') === '已停用');

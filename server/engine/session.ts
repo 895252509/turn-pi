@@ -105,6 +105,7 @@ export type {
 	RetryState,
 	SearchSourcesEvent,
 	ToolCallEvent,
+	TurnOutcome,
 } from './session-types.ts';
 
 

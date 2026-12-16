@@ -358,7 +358,7 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
  *
  * 只认本轮 `settled.outcome === 'error' | 'aborted'` 且任务仍在 running；不记 nudgedAt、
  * 不催 hub_report（那不是「忘了收尾」）。为了避免超时死循环：连续失败按指数退避，
- * 超过上限就转 waiting{by:'main', action:'decide'} 并在 `error` 留痕，等主脑 / 人决定。
+ * 超过上限就转 waiting{by:'main', action:'decide'} 并在 `error` 留痕，等主脑 / 人决定，而不是逼 worker 报完成。
  */
 const RESUME_AFTER_ERROR_PROMPT = '继续工作：上一轮因 API 失败或异常中断，请从中断处继续完成任务。';
 
@@ -500,7 +500,7 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 	chat.on?.('settled', syncUsage);
 	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
 	// 只在**正常答完（completed）**且未收尾时催 hub_report；API 失败/异常中断（error/aborted）
-	// 不是「忘了收尾」，走自动续跑（带退避与连续失败上限），不记 nudgedAt、不催报。
+	// 不是「忘了收尾」，走自动续跑（带退避与连续失败上限），不记 nudgedAt、不催报、不因此转 waiting。
 	let settling = false;
 	chat.on?.('settled', (payload) => {
 		const outcome = payload?.outcome ?? 'completed';

@@ -9,7 +9,7 @@
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { getRuntime } from './model-runtime.ts';
+import { getRuntime, refreshRuntimeProviderModels } from './model-runtime.ts';
 import { RUNTIME_DIR } from './paths.ts';
 import { resolveSecret } from './credentials.ts';
 
@@ -75,6 +75,23 @@ export interface ProviderCard {
 }
 
 const CONFIG_PATH = process.env.PI_PROVIDER_CONFIG ?? join(RUNTIME_DIR, 'providers.json');
+
+/**
+ * 模型没有声明上下文窗口 / 最大输出时的运行时兜底。
+ * 注意：这只是「占位默认」，不是模型的真实能力 —— 设置页会把它显示为
+ * 「未声明（运行时默认 128k / 16k）」，用户可以在模型行里改成真实值。
+ */
+export const FALLBACK_CONTEXT_WINDOW = 128_000;
+export const FALLBACK_MAX_TOKENS = 16_384;
+
+/** 保存时的合法范围：上下文窗口 1k–10M tokens，最大输出 1–1M tokens。 */
+const CONTEXT_WINDOW_MIN = 1_000;
+const CONTEXT_WINDOW_MAX = 10_000_000;
+const MAX_TOKENS_MIN = 1;
+const MAX_TOKENS_MAX = 1_000_000;
+
+const CONTEXT_WINDOW_KEYS = ['contextWindow', 'context_window', 'context_length', 'max_context_length', 'max_input_tokens'];
+const MAX_TOKENS_KEYS = ['maxTokens', 'max_output_tokens', 'output_token_limit'];
 
 const API_SET = new Set<string>(PROVIDER_APIS);
 const registered = new Set<string>();
@@ -146,6 +163,28 @@ function toNumber(value: unknown): number | undefined {
 function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === 'boolean' ? value : undefined;
 }
+
+/** 按别名顺序取第一个「有值」的原始字段（空串 / null / undefined 视为未提供）。 */
+function pickRawField(item: any, keys: string[]): unknown {
+	for (const key of keys) {
+		const value = item?.[key];
+		if (value !== undefined && value !== null && String(value).trim() !== '') return value;
+	}
+	return undefined;
+}
+
+/**
+ * 保存路径专用校验：提供了就必须是范围内的正整数；没提供（undefined）= 未声明。
+ * 读旧配置的路径不走这里 —— 那边宽容丢弃坏值，不能让一条坏数据把整个供应商吞掉。
+ */
+function normalizeModelLimitStrict(raw: unknown, label: string, min: number, max: number): number | undefined {
+	if (raw === undefined) return undefined;
+	const n = Number(raw);
+	if (!Number.isInteger(n) || n < min || n > max) {
+		fail(`${label}需要 ${min}–${max} 之间的正整数（收到：${String(raw).slice(0, 40)}）`);
+	}
+	return n;
+}
 /** 尽量识别各家 /models 的能力字段；没有声明就留给用户在设置页手动指定。 */
 function remoteCapabilities(item: any): Pick<ProviderModelRecord, 'reasoning' | 'supportsImages'> {
 	const reasoning =
@@ -170,7 +209,8 @@ function remoteCapabilities(item: any): Pick<ProviderModelRecord, 'reasoning' | 
 	return { ...(reasoning !== undefined ? { reasoning } : {}), ...(supportsImages !== undefined ? { supportsImages } : {}) };
 }
 
-function normalizeModels(value: unknown): ProviderModelRecord[] {
+/** strict=true 用于保存路径（校验并报错）；缺省宽松，用于读取旧 providers.json。 */
+function normalizeModels(value: unknown, strict = false): ProviderModelRecord[] {
 	if (!Array.isArray(value)) return [];
 	const seen = new Set<string>();
 	const models: ProviderModelRecord[] = [];
@@ -183,11 +223,13 @@ function normalizeModels(value: unknown): ProviderModelRecord[] {
 		const name = String(item.name ?? item.displayName ?? item.display_name ?? '').trim();
 		const model: ProviderModelRecord = { id };
 		if (name && name !== id) model.name = name;
-		const contextWindow = toNumber(
-			item.contextWindow ?? item.context_window ?? item.context_length ?? item.max_context_length ?? item.max_input_tokens,
-		);
+		const contextWindow = strict
+			? normalizeModelLimitStrict(pickRawField(item, CONTEXT_WINDOW_KEYS), '上下文窗口', CONTEXT_WINDOW_MIN, CONTEXT_WINDOW_MAX)
+			: toNumber(pickRawField(item, CONTEXT_WINDOW_KEYS));
 		if (contextWindow) model.contextWindow = contextWindow;
-		const maxTokens = toNumber(item.maxTokens ?? item.max_output_tokens ?? item.output_token_limit);
+		const maxTokens = strict
+			? normalizeModelLimitStrict(pickRawField(item, MAX_TOKENS_KEYS), '最大输出 tokens', MAX_TOKENS_MIN, MAX_TOKENS_MAX)
+			: toNumber(pickRawField(item, MAX_TOKENS_KEYS));
 		if (maxTokens) model.maxTokens = maxTokens;
 		Object.assign(model, remoteCapabilities(item));
 		models.push(model);
@@ -241,9 +283,11 @@ async function readConfig(): Promise<CustomProviderRecord[]> {
 	}
 }
 
+let configWriteSeq = 0;
+
 async function writeConfig(records: CustomProviderRecord[]): Promise<void> {
 	await mkdir(dirname(CONFIG_PATH), { recursive: true });
-	const tmp = `${CONFIG_PATH}.tmp`;
+	const tmp = `${CONFIG_PATH}.${process.pid}.${++configWriteSeq}.tmp`;
 	await writeFile(
 		tmp,
 		JSON.stringify({ version: 1, providers: records }, null, 2) + '\n',
@@ -252,7 +296,24 @@ async function writeConfig(records: CustomProviderRecord[]): Promise<void> {
 	await rename(tmp, CONFIG_PATH);
 }
 
-function toRuntimeConfig(record: CustomProviderRecord) {
+let configMutation: Promise<void> = Promise.resolve();
+
+/**
+ * providers.json 的读-改-写串行化：不同卡片并发刷新或与保存/启停/删除同时发生时，
+ * 拿到锁后必须重读最新配置再合并，避免各自持有旧快照相互覆盖。
+ * 网络探测放在锁外执行，不能占着配置锁等远端。
+ */
+function withConfigLock<T>(task: () => Promise<T>): Promise<T> {
+	const run = configMutation.then(task, task);
+	configMutation = run.then(
+		() => undefined,
+		() => undefined,
+	);
+	return run;
+}
+
+/** 导出给门禁回归（scripts/check-provider-models.mjs）钉住兜底常量与透传行为。 */
+export function toRuntimeConfig(record: CustomProviderRecord) {
 	return {
 		name: record.name,
 		baseUrl: record.baseUrl,
@@ -266,8 +327,9 @@ function toRuntimeConfig(record: CustomProviderRecord) {
 						id: model.id,
 						name: model.name ?? model.id,
 						input: model.supportsImages ? (['text', 'image'] as ('text' | 'image')[]) : (['text'] as ('text' | 'image')[]),
-						contextWindow: model.contextWindow ?? 128_000,
-						maxTokens: model.maxTokens ?? 16_384,
+						// 兜底常量不是模型真实值，只是运行时占位；用户可在设置页改。
+						contextWindow: model.contextWindow ?? FALLBACK_CONTEXT_WINDOW,
+						maxTokens: model.maxTokens ?? FALLBACK_MAX_TOKENS,
 						reasoning: Boolean(model.reasoning),
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 					})),
@@ -410,69 +472,76 @@ export async function saveCustomProvider(input: unknown): Promise<{ provider: Cu
 	if (!input || typeof input !== 'object') fail('供应商配置不能为空');
 	const body = input as any;
 	const id = normalizeProviderId(body.id);
-	const records = await readConfig();
-	const index = records.findIndex((record) => record.id === id);
 	const runtime = await getRuntime();
-	const existing = index >= 0 ? records[index] : undefined;
-	const registeredIds = new Set(runtime.getRegisteredProviderIds());
-	const hasBuiltinCatalog =
-		runtime.getProviders().some((provider) => provider.id === id) && !registeredIds.has(id);
-
 	const api = normalizeApi(body.api);
-	const models = normalizeModels(body.models);
-	const inheritBuiltinModels =
-		!models.length && (hasBuiltinCatalog || Boolean(existing?.useBuiltinModels));
-	if (!models.length && !inheritBuiltinModels) {
-		fail('自定义供应商至少需要一个模型：请先获取模型列表并勾选，或手动添加模型 ID');
-	}
+	const models = normalizeModels(body.models, true);
 
-	const now = Date.now();
-	const record: CustomProviderRecord = {
-		id,
-		name: String(body.name ?? '').trim() || id,
-		api,
-		baseUrl: normalizeBaseUrl(body.baseUrl, api),
-		apiKeyEnv: normalizeEnvName(body.apiKeyEnv),
-		models,
-		enabled: body.enabled === undefined ? (existing?.enabled ?? true) : body.enabled !== false,
-		useBuiltinModels: inheritBuiltinModels,
-		createdAt: index >= 0 ? records[index].createdAt : now,
-		updatedAt: now,
-	};
+	const record = await withConfigLock(async () => {
+		const records = await readConfig();
+		const index = records.findIndex((item) => item.id === id);
+		const existing = index >= 0 ? records[index] : undefined;
+		const registeredIds = new Set(runtime.getRegisteredProviderIds());
+		const hasBuiltinCatalog =
+			runtime.getProviders().some((provider) => provider.id === id) && !registeredIds.has(id);
+		const inheritBuiltinModels =
+			!models.length && (hasBuiltinCatalog || Boolean(existing?.useBuiltinModels));
+		if (!models.length && !inheritBuiltinModels) {
+			fail('自定义供应商至少需要一个模型：请先获取模型列表并勾选，或手动添加模型 ID');
+		}
 
-	if (index >= 0) records[index] = record;
-	else records.push(record);
-	await writeConfig(records);
-	// 编辑一个已停用的供应商时，保存配置不能把它偷偷重新注册。
-	if (record.enabled !== false) await registerRecord(record);
-	else await unregisterRecord(record.id);
+		const now = Date.now();
+		const nextRecord: CustomProviderRecord = {
+			id,
+			name: String(body.name ?? '').trim() || id,
+			api,
+			baseUrl: normalizeBaseUrl(body.baseUrl, api),
+			apiKeyEnv: normalizeEnvName(body.apiKeyEnv),
+			models,
+			enabled: body.enabled === undefined ? (existing?.enabled ?? true) : body.enabled !== false,
+			useBuiltinModels: inheritBuiltinModels,
+			createdAt: index >= 0 ? existing!.createdAt : now,
+			updatedAt: now,
+		};
+
+		if (index >= 0) records[index] = nextRecord;
+		else records.push(nextRecord);
+		await writeConfig(records);
+		// 编辑一个已停用的供应商时，保存配置不能把它偷偷重新注册。
+		if (nextRecord.enabled !== false) await registerRecord(nextRecord);
+		else await unregisterRecord(nextRecord.id);
+		return nextRecord;
+	});
 	return { provider: record, providers: await listProviders() };
 }
 
 export async function deleteCustomProvider(id: unknown): Promise<ProviderCard[]> {
 	await initCustomProviders();
 	const providerId = normalizeProviderId(id);
-	const records = await readConfig();
-	const next = records.filter((record) => record.id !== providerId);
-	if (next.length === records.length) fail(`自定义供应商「${providerId}」不存在`);
-	await writeConfig(next);
-	await unregisterRecord(providerId);
+	await withConfigLock(async () => {
+		const records = await readConfig();
+		const next = records.filter((record) => record.id !== providerId);
+		if (next.length === records.length) fail(`自定义供应商「${providerId}」不存在`);
+		await writeConfig(next);
+		await unregisterRecord(providerId);
+	});
 	return listProviders();
 }
 
 export async function setCustomProviderEnabled(id: unknown, enabled: unknown): Promise<ProviderCard[]> {
 	await initCustomProviders();
 	const providerId = normalizeProviderId(id);
-	const records = await readConfig();
-	const record = records.find((item) => item.id === providerId);
-	if (!record) fail(`自定义供应商「${providerId}」不存在`);
-	const next = enabled !== false;
-	if (record.enabled === next) return listProviders();
-	record.enabled = next;
-	record.updatedAt = Date.now();
-	await writeConfig(records);
-	if (next) await registerRecord(record);
-	else await unregisterRecord(providerId);
+	await withConfigLock(async () => {
+		const records = await readConfig();
+		const record = records.find((item) => item.id === providerId);
+		if (!record) fail(`自定义供应商「${providerId}」不存在`);
+		const next = enabled !== false;
+		if (record.enabled === next) return;
+		record.enabled = next;
+		record.updatedAt = Date.now();
+		await writeConfig(records);
+		if (next) await registerRecord(record);
+		else await unregisterRecord(providerId);
+	});
 	return listProviders();
 }
 
@@ -669,6 +738,285 @@ export async function fetchProviderModels(input: unknown) {
 		ok: true as const,
 		...result,
 	};
+}
+
+/* ------------------------------------------------------------------ *
+ * 手动刷新供应商远端模型
+ * ------------------------------------------------------------------ */
+
+export interface ProviderModelsRefreshResult {
+	ok: boolean;
+	providerId: string;
+	kind?: 'builtin' | 'custom';
+	/** 本次新增并已启用的模型 ID。 */
+	added: string[];
+	/** 刷新后的模型总数（失败时为保留的旧总数）。 */
+	total: number;
+	endpoint?: string;
+	error?: string;
+}
+
+const refreshingModels = new Map<string, Promise<ProviderModelsRefreshResult>>();
+
+function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** 把远端模型条目转成持久化形状；远端未声明的能力/限制不凭空补值。 */
+function storedModelFromRemote(model: ProviderModelOption): ProviderModelRecord {
+	const stored: ProviderModelRecord = { id: model.id };
+	if (model.name && model.name !== model.id) stored.name = model.name;
+	if (model.contextWindow) stored.contextWindow = model.contextWindow;
+	if (model.maxTokens) stored.maxTokens = model.maxTokens;
+	if (model.reasoning !== undefined) stored.reasoning = model.reasoning;
+	if (model.supportsImages !== undefined) stored.supportsImages = model.supportsImages;
+	return stored;
+}
+
+/** 把运行时里的内置模型（含能力/限制）转成可持久化的模型记录。 */
+function runtimeModelToRecord(model: any): ProviderModelRecord | null {
+	const id = String(model?.id ?? '').trim();
+	if (!id) return null;
+	const stored: ProviderModelRecord = { id };
+	const name = String(model?.name ?? '').trim();
+	if (name && name !== id) stored.name = name;
+	const contextWindow = toNumber(model?.contextWindow);
+	if (contextWindow) stored.contextWindow = contextWindow;
+	const maxTokens = toNumber(model?.maxTokens);
+	if (maxTokens) stored.maxTokens = maxTokens;
+	const reasoning = toBoolean(model?.reasoning);
+	if (reasoning !== undefined) stored.reasoning = reasoning;
+	const supportsImages =
+		toBoolean(model?.supportsImages) ??
+		(Array.isArray(model?.input)
+			? model.input.some((item: unknown) => String(item).toLowerCase() === 'image')
+			: undefined);
+	if (supportsImages !== undefined) stored.supportsImages = supportsImages;
+	return stored;
+}
+
+async function refreshCustomProviderModels(record: CustomProviderRecord): Promise<ProviderModelsRefreshResult> {
+	const providerId = record.id;
+	let discovered: Awaited<ReturnType<typeof discoverModels>>;
+	try {
+		// 远端探测在配置锁之外执行，不能占着锁等网络。
+		discovered = await discoverModels({
+			api: record.api,
+			baseUrl: record.baseUrl,
+			apiKeyEnv: record.apiKeyEnv,
+		});
+	} catch (error) {
+		const latest = await getCustomProviderRecord(providerId).catch(() => undefined);
+		return {
+			ok: false,
+			providerId,
+			kind: 'custom',
+			added: [],
+			total: latest?.models.length ?? record.models.length,
+			error: describeError(error),
+		};
+	}
+
+	try {
+		return await withConfigLock(async () => {
+			const records = await readConfig();
+			const index = records.findIndex((item) => item.id === providerId);
+			if (index < 0) {
+				return {
+					ok: false,
+					providerId,
+					kind: 'custom',
+					added: [],
+					total: record.models.length,
+					error: `自定义供应商「${providerId}」不存在`,
+				};
+			}
+			const target = records[index];
+			if (target.enabled === false) {
+				return {
+					ok: false,
+					providerId,
+					kind: 'custom',
+					added: [],
+					total: target.models.length,
+					error: '供应商已停用，跳过模型刷新',
+				};
+			}
+			// 网络探测期间连接配置被改掉时，不能把旧地址的远端结果写进新配置。
+			if (
+				target.api !== record.api ||
+				target.baseUrl !== record.baseUrl ||
+				target.apiKeyEnv !== record.apiKeyEnv
+			) {
+				return {
+					ok: false,
+					providerId,
+					kind: 'custom',
+					added: [],
+					total: target.models.length,
+					error: '刷新期间供应商连接配置已变更，放弃本次远端模型结果',
+				};
+			}
+
+			// useBuiltinModels（models=[]）沿用内置目录时，先把当前内置模型作为基线；
+			// 否则远端不完整的 /models 会把继承目录里没返回的旧模型替掉。
+			let baseModels = target.models;
+			if (target.useBuiltinModels && baseModels.length === 0) {
+				const runtime = await getRuntime();
+				const seen = new Set<string>();
+				const seeded: ProviderModelRecord[] = [];
+				for (const model of runtime.getModels(providerId) ?? []) {
+					const converted = runtimeModelToRecord(model);
+					if (!converted || seen.has(converted.id)) continue;
+					seen.add(converted.id);
+					seeded.push(converted);
+				}
+				baseModels = seeded;
+			}
+
+			// 增量合并：已有模型（含内置继承基线与手动覆盖）原样保留，只追加远端新 ID。
+			const existing = new Set(baseModels.map((model) => model.id));
+			const additions = discovered.models.filter((model) => !existing.has(model.id)).map(storedModelFromRemote);
+			if (!additions.length) {
+				return {
+					ok: true,
+					providerId,
+					kind: 'custom',
+					added: [],
+					total: baseModels.length,
+					endpoint: discovered.endpoint,
+				};
+			}
+			const added = additions.map((model) => model.id);
+			target.models = [...baseModels, ...additions];
+			target.useBuiltinModels = false;
+			target.updatedAt = Date.now();
+			await writeConfig(records);
+			if (target.enabled !== false) {
+				try {
+					await registerRecord(target);
+				} catch (error) {
+					return {
+						ok: false,
+						providerId,
+						kind: 'custom',
+						added,
+						total: target.models.length,
+						endpoint: discovered.endpoint,
+						error: `新模型已保存但注册到运行时失败：${describeError(error)}`,
+					};
+				}
+			}
+			return {
+				ok: true,
+				providerId,
+				kind: 'custom',
+				added,
+				total: target.models.length,
+				endpoint: discovered.endpoint,
+			};
+		});
+	} catch (error) {
+		const latest = await getCustomProviderRecord(providerId).catch(() => undefined);
+		return {
+			ok: false,
+			providerId,
+			kind: 'custom',
+			added: [],
+			total: latest?.models.length ?? record.models.length,
+			error: describeError(error),
+		};
+	}
+}
+
+async function refreshBuiltinProviderModels(providerId: string): Promise<ProviderModelsRefreshResult> {
+	const runtime = await getRuntime();
+	const before = new Set((runtime.getModels(providerId) ?? []).map((model: any) => String(model.id)));
+	try {
+		const result = await refreshRuntimeProviderModels(providerId);
+		const failure = result?.errors?.get(providerId);
+		const models = runtime.getModels(providerId) ?? [];
+		const added = models.map((model: any) => String(model.id)).filter((id: string) => !before.has(id));
+		if (failure) {
+			return {
+				ok: false,
+				providerId,
+				kind: 'builtin',
+				added,
+				total: models.length,
+				error: describeError(failure),
+			};
+		}
+		return {
+			ok: true,
+			providerId,
+			kind: 'builtin',
+			added,
+			total: models.length,
+		};
+	} catch (error) {
+		const models = runtime.getModels(providerId) ?? [];
+		return {
+			ok: false,
+			providerId,
+			kind: 'builtin',
+			added: [],
+			total: models.length,
+			error: describeError(error),
+		};
+	}
+}
+
+async function performRefreshProviderModels(providerId: string): Promise<ProviderModelsRefreshResult> {
+	await initCustomProviders();
+	const record = await getCustomProviderRecord(providerId);
+	if (record) {
+		if (record.enabled === false) {
+			return {
+				ok: false,
+				providerId,
+				kind: 'custom',
+				added: [],
+				total: record.models.length,
+				error: '供应商已停用，跳过模型刷新',
+			};
+		}
+		return refreshCustomProviderModels(record);
+	}
+	const runtime = await getRuntime();
+	if (!runtime.getProvider(providerId)) {
+		return { ok: false, providerId, added: [], total: 0, error: `供应商「${providerId}」不存在` };
+	}
+	return refreshBuiltinProviderModels(providerId);
+}
+
+/**
+ * 刷新单个供应商的远端模型（手动触发；自动额度加载不会走这里）。
+ *
+ * - 内置：走 SDK 的真实运行时目录刷新，不建自定义配置；新模型随可用目录自动启用。
+ * - 自定义：用保存的配置拉远端 /models，增量去重写回 providers.json；旧模型和手动覆盖保留。
+ * - 同供应商并发刷新共享同一个 Promise；失败不写配置、不清空旧列表。
+ */
+export function refreshProviderModels(providerId: unknown): Promise<ProviderModelsRefreshResult> {
+	const id = String(providerId ?? '').trim();
+	if (!id) {
+		return Promise.resolve({ ok: false, providerId: '', added: [], total: 0, error: '供应商 ID 不能为空' });
+	}
+	const running = refreshingModels.get(id);
+	if (running) return running;
+	let task: Promise<ProviderModelsRefreshResult>;
+	const failure = performRefreshProviderModels(id).catch((error) => ({
+		ok: false,
+		providerId: id,
+		added: [],
+		total: 0,
+		error: describeError(error),
+	}));
+	task = failure.finally(() => {
+		if (refreshingModels.get(id) === task) refreshingModels.delete(id);
+	});
+	refreshingModels.set(id, task);
+	return task;
 }
 
 export async function testProviderConnection(input: unknown) {

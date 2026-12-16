@@ -696,6 +696,16 @@ export interface ProviderQuotaWindow {
 	limited?: boolean;
 }
 
+export interface ProviderModelsRefreshResult {
+	ok: boolean;
+	providerId: string;
+	kind?: 'builtin' | 'custom';
+	added: string[];
+	total: number;
+	endpoint?: string;
+	error?: string;
+}
+
 export interface ProviderQuota {
 	providerId: string;
 	status: 'ok' | 'unsupported' | 'error' | 'unconfigured';

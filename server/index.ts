@@ -16,6 +16,7 @@ import {
 	fetchProviderModels,
 	initCustomProviders,
 	listProviders,
+	refreshProviderModels,
 	saveCustomProvider,
 	setCustomProviderEnabled,
 	testProviderConnection,
@@ -1280,11 +1281,23 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const providerId = url.searchParams.get('id')?.trim() ?? '';
 			if (!providerId) return json(res, 400, { error: 'id required' });
 			try {
+				// 额度 GET 只读探测；设置页手动刷新模型走独立的 POST，两者并行互不阻断。
 				return json(
 					res,
 					200,
 					await providerQuota(providerId, { force: url.searchParams.get('refresh') === '1' }),
 				);
+			} catch (error) {
+				return json(res, 502, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/providers/models/refresh') {
+			const body = await readBody(req);
+			const providerId = String(body?.id ?? '').trim();
+			if (!providerId) return json(res, 400, { error: 'id required' });
+			try {
+				return json(res, 200, await refreshProviderModels(providerId));
 			} catch (error) {
 				return json(res, 502, { error: error instanceof Error ? error.message : String(error) });
 			}
