@@ -6,12 +6,15 @@
  * 调用方自己查好资源事实（任务 / 计划 / 决策），把事实交给这个函数。
  *
  * 允许矩阵（spec §F）：
- *  - `main`：全部允许（问用户的决策除外：agent 身份不能代答 / 代转）；
+ *  - `main`：除普通任务 `accept` 外全部允许（问用户的决策除外：agent 身份不能代答 / 代转）；
  *  - `worker`：自己会话派生的任务（`task.parent.sessionId`：send / cancel / pause / accept /
  *    status）、自己当前执行的任务（`task.sessionId`：report / ask / status）、自己拥有的计划
  *    （`plan.ownerTaskId` 属于自己 task 或自己会话任务）、问/答/转交指向自己的决策；
  *    不能替别人问用户（`to=user`）；
- *  - `system`：只允许 `internal`（internal 任务与自动清理）。
+ *  - `system`：只允许 `internal`（internal 任务与自动清理）；
+ *  - 普通任务的 `accept`（hub_accept 通过与打回）只允许任务的直接派发会话（main 或 worker，
+ *    `caller.sessionId === task.parent.sessionId`）；无归属、跨会话、跨级、自己验自己一律拒绝。
+ *    internal 任务只走平台系统自动收尾，不走 hub_accept，普通 caller 不能冒充。
  */
 import type { Task } from './task-store.ts';
 
@@ -52,6 +55,8 @@ export interface CanTask {
 	id?: string | null;
 	sessionId?: string | null;
 	parent?: { sessionId?: string | null; taskId?: string | null } | null;
+	/** 系统内部班次（如记忆压缩）：只走平台 system 自动收尾，不走 hub_accept。 */
+	internal?: boolean;
 	/** 班次当前任务所属计划归属（spawn 校验「在自己正在执行的 step 下派活」）。 */
 	planId?: string | null;
 	stepId?: string | null;
@@ -124,6 +129,19 @@ function canDecision(principal: Principal, decision: CanDecision): boolean {
 export function can(principal: Principal, action: CanAction, resource: CanResource = {}): boolean {
 	// 问用户的决策只能由用户通道回答 / 转交，agent 身份（含主脑会话）一律不能代答。
 	if (resource.decision?.to === 'user' && (action === 'answer' || action === 'forward')) return false;
+	// 普通任务的验收（hub_accept 的通过 / 打回）：在 main 通配之前单独收敛。
+	// 只认可信 caller 的 sessionId 与 task.parent.sessionId 直接相等；internal 任务走系统自动收尾，不能由普通 caller 接管。
+	if (action === 'accept') {
+		const task = resource.task;
+		if (!task || task.internal === true) return false;
+		if (principal.kind !== 'main' && principal.kind !== 'worker') return false;
+		const callerSession = typeof principal.sessionId === 'string' ? principal.sessionId : '';
+		const parentSession = typeof task.parent?.sessionId === 'string' ? task.parent.sessionId : '';
+		if (!callerSession || !parentSession) return false;
+		// 自己验自己：执行者会话不能验收自己正在执行的任务（即使畸形数据把 parent 指向自己）。
+		if (task.sessionId && task.sessionId === callerSession) return false;
+		return parentSession === callerSession;
+	}
 	if (principal.kind === 'main') return true;
 	if (principal.kind === 'system') return action === 'internal';
 
@@ -162,11 +180,6 @@ export function can(principal: Principal, action: CanAction, resource: CanResour
 	if (action === 'report') {
 		if (!task) return false;
 		return ownsCurrentTask(principal, task);
-	}
-
-	if (action === 'accept') {
-		if (!task) return false;
-		return ownsDerivedTask(principal, task);
 	}
 
 	if (action === 'status') {

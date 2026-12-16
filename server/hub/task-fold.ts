@@ -515,7 +515,7 @@ export function occupiesSlot(task: FactInput): boolean {
  *  - `running` 且收尾中 → 系统欠 `merge/cleanup`；
  *  - `running` → 执行者自己欠 `execute`；
  *  - `waiting` → `waitingFor.by` 欠 `waitingFor.action`；
- *  - `reported` → 主脑欠 `accept`；
+ *  - `reported` → 直接派发会话欠 `accept`；
  *  - 其余（queued / 终态）→ null。
  */
 export function obligation(task: FactInput): { owedBy: WaitingBy | 'executor'; actions: string[] } | null {

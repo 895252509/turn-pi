@@ -76,7 +76,7 @@ const RULES: Rule[] = [
 	{
 		mode: 'grant',
 		tool: 'hub_accept',
-		// 验收权限走 can(principal, 'accept', task)：主脑全部允许；领了任务的班次可以验收自己派生的子任务。
+		// 验收权限走 can(principal, 'accept', task)：普通任务只允许直接派发会话（main 或领任务的 worker）验收。
 		when: (facts) => Boolean(facts.taskId) || facts.cardKind === 'orchestrator',
 		reason: 'no-task',
 	},

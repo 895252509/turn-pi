@@ -5,9 +5,11 @@
  *   node scripts/check-hub-can.mjs
  *
  * 锁住：
- *  - main 全部允许；system 只允许 internal；
+ *  - main 除普通任务 accept 外全部允许；system 只允许 internal；
  *  - worker 可操作自己派生的任务（parent.sessionId）/ 当前执行任务（sessionId）/ 自己拥有的计划
  *    （ownerTaskId / createdBy / parentSessionId 等价字段）；
+ *  - 普通任务 accept 只允许直接派发会话（main 或领任务的 worker）：
+ *    拒绝无归属 / 跨会话 / 跨级 / 自己验自己 / internal 任务冒充；
  *  - 决策：worker ask/forward 不能 to=user；answer/forward 只认 to 指向自己的决策，
  *    问用户的决策 agent 不能代答；
  *  - 缺 kind 的调用方按 worker 处理（旧守卫口径）。
@@ -59,13 +61,14 @@ const ownDecision = { to: 'parent', toSessionId: 's-worker', from: { sessionId: 
 const foreignDecision = { to: 'parent', toSessionId: 's-other', from: { sessionId: 's-other', taskId: 't-foreign' } };
 const userDecision = { to: 'user', toSessionId: null, from: { sessionId: 's-child', taskId: 't-child' } };
 
-await ok('main：全部动作允许', () => {
-	const actions = ['spawn', 'status', 'send', 'cancel', 'pause', 'report', 'accept', 'plan', 'ask', 'answer', 'forward', 'decide', 'internal'];
+await ok('main：除普通任务 accept 外全部动作允许', () => {
+	const actions = ['spawn', 'status', 'send', 'cancel', 'pause', 'report', 'plan', 'ask', 'answer', 'forward', 'decide', 'internal'];
 	for (const action of actions) {
 		assert.equal(can(main, action, { task: foreign, plan: foreignPlan }), true, `main 应允许 ${action}`);
 	}
 	assert.equal(can(main, 'cancel', { task: foreign }), true);
 	assert.equal(can(main, 'forward', { decision: ownDecision }), true);
+	assert.equal(can(main, 'accept', { task: foreign }), false, 'main 不能验收不是自己派发的任务');
 });
 
 await ok('system：只允许 internal', () => {
@@ -74,6 +77,36 @@ await ok('system：只允许 internal', () => {
 		assert.equal(can(system, action, { task: current, plan: ownPlan }), false, `system 不许 ${action}`);
 	}
 	assert.equal(can(system, 'internal', { task: foreign }), true);
+});
+
+await ok('accept：只有直接派发会话可验收（main A 派 B、B 派 C；拒绝无归属/跨会话/跨级/自验/internal）', () => {
+	// A（主脑 web-main）派 B；B（worker 会话 s-worker）派 C。
+	const taskB = { id: 't-b', sessionId: 's-b', parent: { sessionId: 'web-main', taskId: null } };
+	const taskC = { id: 't-c', sessionId: 's-c', parent: { sessionId: 's-worker', taskId: 't-current' } };
+	const orphan = { id: 't-orphan', sessionId: 's-orphan', parent: { sessionId: null, taskId: null } };
+	const noParent = { id: 't-no-parent', sessionId: 's-no-parent' };
+	const selfParent = { id: 't-self', sessionId: 's-self', parent: { sessionId: 's-self', taskId: 't-self' } };
+	const internalTask = { id: 't-internal', sessionId: 's-internal', parent: { sessionId: 'system', taskId: null }, internal: true };
+	// 正向：A 可验 B，B 可验 C。
+	assert.equal(can(main, 'accept', { task: taskB }), true, 'A 主脑可验自己派的 B');
+	assert.equal(can(worker, 'accept', { task: taskC }), true, 'B worker 可验自己派的 C');
+	// 跨级：A 不能验 C。
+	assert.equal(can(main, 'accept', { task: taskC }), false, 'A 不能越级验 C');
+	assert.equal(can(worker, 'accept', { task: taskB }), false, 'B 不能验 A 派的 B');
+	// 跨会话：另一主脑 / 同卡不同会话不能验。
+	assert.equal(can({ kind: 'main', sessionId: 'web-other' }, 'accept', { task: taskB }), false, '另一主脑不能验 B');
+	assert.equal(can({ kind: 'worker', sessionId: 's-other-worker' }, 'accept', { task: taskC }), false, '同卡不同会话不能验 C');
+	// 无归属 / 自己验自己 / internal 冒充。
+	assert.equal(can(main, 'accept', { task: orphan }), false, '无归属任务不能验');
+	assert.equal(can(worker, 'accept', { task: noParent }), false, '没有 parent 的任务不能验');
+	assert.equal(can({ kind: 'worker', sessionId: 's-self' }, 'accept', { task: selfParent }), false, '自己不能验自己');
+	assert.equal(can({ kind: 'worker', sessionId: 's-b' }, 'accept', { task: taskB }), false, '执行者不能验自己正在执行的任务');
+	assert.equal(can(main, 'accept', { task: internalTask }), false, '普通 main 不能接管 internal 任务');
+	assert.equal(can({ kind: 'worker', sessionId: 'system' }, 'accept', { task: internalTask }), false, '普通 caller 不能冒充 internal 系统通路');
+	assert.equal(can(system, 'accept', { task: internalTask }), false, 'system 仍只允许 internal，不走 accept');
+	// 其他动作权限不受影响（main 通配仍然成立）。
+	assert.equal(can(main, 'cancel', { task: taskC }), true, 'main 的 cancel 不被验收收窄影响');
+	assert.equal(can(main, 'send', { task: taskC }), true, 'main 的 send 不被验收收窄影响');
 });
 
 await ok('worker：自己派生的任务 / 当前执行的任务可操作，别人的不行', () => {

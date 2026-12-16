@@ -243,7 +243,7 @@ unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --str
 | `queued` | — | — | — | — | 等系统起会话：没有欠账，也没人在跑 |
 | `running` | — | — | — | — | 干活的那班该动手；`closing=true` 时是「收尾中」（公开仍是 running） |
 | `waiting` | `{by, action}` | — | 可置位 | — | 等某方发话；细分见下面的旧状态映射 |
-| `reported` | — | — | — | — | 已交卷待验收（欠主脑 `accept`） |
+| `reported` | — | — | — | — | 已交卷待验收（欠直接派发会话 `accept`） |
 | `done` / `failed` / `cancelled` | — | — | — | 同名 | 落地（`done` 只能从收尾标记置位后来） |
 
 `waitingFor.action`：`send`（等主脑 `hub_send` 恢复）/ `answer`（等答案，`ref`=决策批次）/ `decide`（等决定）/ `fix`（等补齐）/ `resume`（等系统续跑）；`by`：`main` / `user` / `system` / `executor` / `worker`。
@@ -332,7 +332,7 @@ unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --str
 | `waiting` + `decide` | 等决定 · 等你决定 / 等主脑决定 | 给出决定后解挂 |
 | `waiting` + `fix` | 等补齐 · 等你补齐 | 补齐材料后解挂 |
 | `waiting` + `interrupted` | 已中断 · 等系统续跑 | 重启后自动续跑或补记账 |
-| `reported` | 待验收 · 等主脑验收 | 主脑验收通过后进收尾 |
+| `reported` | 待验收 · 等直接派发会话验收 | 验收通过后进收尾 |
 | `done` / `failed` / `cancelled` | 完成 / 失败 / 已取消 | —（不欠任何人） |
 
 #### 3. 未知就显示未知
@@ -386,7 +386,7 @@ unset PI_SESSION_DIR; node scripts/check-hub-clean.mjs --workspace turn-pi --str
 - 取消级联（`server/hub/cascade.ts` 的 `cascadeCancel` / `cascadeTasksAndPlans`）：从根任务沿 `parent.taskId` 后代 + `plan.ownerTaskId` 归属双向递归；任务终态只写 `cancelled`，计划只写 `closed=cancelled`；step 保留不动；`hub_plan cancel` / `close cancelled` 同样级联取消未终态任务并递归关闭子计划。
 - 会话归档保护（`server/chat/archive-guard.ts`）：归档只是 UI marker，不暂停不取消；按 7 公开状态 + `waitingFor` 判——`running`、`reported`、`waiting+action=answer`、`waiting+action=send`（未 interrupted）拦截 409；`queued`、`waiting+decide/fix`、终态不拦。会话 `busy` / 队列 `queued` 与任务档判定顺序 `busy > queued > task`，`applySessionArchive` 先判后写；409 body 只给 `error`/`reason`/`queue`/`task`，没有 `hint`；回归 `check-session-archive-guard.mjs`。
 - `hub_pause`（新语义）：立即 `chat.abort()` 当前轮并转 `waiting{by:'main',action:'send'}`（会话与模型上下文保留）；级联暂停 `running/queued` 后代（`waitingFor.ref=pausedBy=<根任务 id>`），已 `waiting` 后代不动；恢复不自动级联，由父任务决定 `send`/`accept`/`cancel`。旧的 `paused` 状态 / `pausedMs` / `pauseRequestedAt` / 三态回执 / 120s 超时已退休（retired）。
-- 主脑工作模式：公开状态只有 7 个，停在哪看 `status`、等谁/等什么看 `waitingFor{by,action}`；`reported` 等主脑 `accept`；父任务有未答子决策时不能 `hub_report`/`hub_accept`；决策在请求方任务终局/取消/会话丢失时自动 clear；aging 仅对活着的 pending 发 `system` 提醒，不叫醒。
+- 主脑工作模式：公开状态只有 7 个，停在哪看 `status`、等谁/等什么看 `waitingFor{by,action}`；`reported` 等直接派发会话 `accept`（主脑或领任务的 worker，不接受跨会话/越级/自验）；父任务有未答子决策时不能 `hub_report`/`hub_accept`；决策在请求方任务终局/取消/会话丢失时自动 clear；aging 仅对活着的 pending 发 `system` 提醒，不叫醒。
 - 工作流 playbook：五步与角色 = 派活(`dispatch`/main)→开发(`develop`/worker，worktree)→验收(`accept`/main)→合并(`merge`/worker，base 中 push+PR+合并+同步+验证)→清理(`cleanup`/main，`hub-clean`)；develop 不 push/不开 PR；merge 在 base 跑；cleanup 不手敲 git（裸 `git worktree remove` 会留幽灵条目 K13）。派活 goal 模板必须写目标/现状/可机检验收/纪律/验证命令/交卷格式；退出码用 `cmd > /tmp/o 2>&1; echo "exit=$?"; tail -5 /tmp/o`（`cmd | tail; echo $?` 取到 tail 的退出码）；并行判据用 `comm -12` 文件交集为空。档位与流转以 `skills/pr-delivery/SKILL.md` 为单一真相。常见坑：`hub-clean` 不读 git config（P1）、cred proxy 目标只走 `x-pi-target` 头（P2）、分支名写全限定 refs（P3）、未 push 的 `ls-remote` 假空（P4）、`--strict` exit=3 不是失败（P5）、前端改动合并后必须 `npm run build:web:swap`（P11）、合并后验进程启动时刻（P12）、合并类任务在 merge 前写好 `hub_report` 结论。
 
 ### Agent 装配 / 模板 / 预览 / UI 协议（原 docs/agent-spec.md、agent-templates.md、agent-preview-deferred.md、agent-ui-protocols.md）

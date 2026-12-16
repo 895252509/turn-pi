@@ -68,7 +68,7 @@ export interface ClosingOptions {
 	steps: ClosingStep[];
 	/** 决策答完后的重跑：把答案带进来，让步骤知道人选了什么。 */
 	answer?: { optionIds: string[]; text?: string };
-	/** 谁在推进这次收尾（写进事实层 history）：hub_accept 传 main，其余默认 system。 */
+	/** 谁在推进这次收尾（写进事实层 history）：hub_accept 按调用方身份传 main / worker，其余默认 system。 */
 	historyBy?: 'main' | 'worker' | 'system';
 	/** 事实层的 reason：主脑/人推进时必须给（见 `transition` 的 meta）。 */
 	historyReason?: string;
@@ -210,7 +210,7 @@ async function probeEvidenceFile(abs: string): Promise<Probe> {
  *
  * 失败**不拦收尾**：只把一条 `warning` 写到 `task.result`（和 `closing.data`），任务照常往 done 走。
  * 以前失败落 `blocked`，整个任务从「已交卷」掉进 blocked，主脑又被预算/状态机卡住，
- * 最后只能 cancel 一个已经干完的活（实跑里一天两次）。活是不是真白干，归主脑验收时判断。
+ * 最后只能 cancel 一个已经干完的活（实跑里一天两次）。活是不是真白干，归验收者判断。
  * 两者区别要保住：`verify` 命令跑失败仍然是真失败（挂决策卡），不跟这里混。
  *
  * ref 不是只对一个根：绝对路径 → 任务自己的 worktree → base / 仓库根 → 工作区根，命中即通过
@@ -534,7 +534,7 @@ export async function runClosing(taskId: string, options: Partial<ClosingOptions
 		task = await transition(task.id, 'running', {}, Date.now(), { by: 'system', ref: 'closing-resume' });
 		emitTask(task, 'resumed');
 	}
-	// 等验收的欠账（`reported` = 主脑验收）能直接进收尾：问 fold 的 `accept`，不列状态字面量。
+	// 等验收的欠账（`reported` = 等直接派发会话验收）能直接进收尾：问 fold 的 `accept`，不列状态字面量。
 	if (awaitsAcceptance(task) || acceptableAfterResume) {
 		task = await transition(task.id, 'closing', {}, undefined, history);
 		emitTask(task, 'closing');

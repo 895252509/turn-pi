@@ -37,7 +37,7 @@ import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
 import { listRequests, pendingDecisionsForTaskTree } from './decisions.ts';
 import { can, principalOf } from './can.ts';
-import type { CanCaller } from './can.ts';
+import type { CanCaller, Principal } from './can.ts';
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	const { registry, wire } = deps();
@@ -64,11 +64,19 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	return chat;
 }
 
-function assertCanAccept(task: Task, caller: CanCaller): void {
-	// 权限收敛到 can()：main 全部允许；worker 只能验收自己会话派生的任务（派活者视角）。
-	if (!can(principalOf(caller), 'accept', { task })) {
-		throw hubError('E_FORBIDDEN', '只有派活者能验收这个任务');
+function assertCanAccept(task: Task, caller: CanCaller): Principal {
+	// 权限收敛到 can()：普通任务只允许直接派发会话（main 或领任务的 worker）验收；
+	// 无归属 / 跨会话 / 跨级 / 自己验自己都拒绝；internal 任务不走 hub_accept（系统自动收尾）。
+	const principal = principalOf(caller);
+	if (!can(principal, 'accept', { task })) {
+		throw hubError('E_FORBIDDEN', '只有这个任务的直接派发会话能验收（不支持跨会话、越级或自己验自己）');
 	}
+	return principal;
+}
+
+/** 收尾事实层归因：按可信 caller 的 kind 记 main / worker（system 不经过 hub_accept）。 */
+function acceptHistoryBy(principal: Principal): 'main' | 'worker' {
+	return principal.kind === 'main' ? 'main' : 'worker';
 }
 
 /**
@@ -137,7 +145,7 @@ async function assertNoPendingChildDecisions(task: Task): Promise<void> {
 export async function acceptTask(taskId: string, caller: CanCaller): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	assertCanAccept(task, caller);
+	const principal = assertCanAccept(task, caller);
 	if (isTerminal(task)) return task;
 	// 任务拥有计划（ownerTaskId=task.id）时，accept 前必须已 close，否则拒绝并列出。
 	const ownedOpen = (await listPlans({ ownerTaskId: task.id, limit: 1000 })).filter((plan) => !plan.isClosed);
@@ -157,10 +165,10 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 	}
 	try {
 		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。
-		// 验收是主脑的动作：事实层（history）记 by=main + reason；步骤终态由主脑显式 hub_plan done。
+		// 验收事实层（history）按可信 caller 如实归因（main / worker），并带 reason；步骤终态由计划拥有者显式 hub_plan done。
 		const done = await runClosing(task.id, {
 			delegate: delegateClosingWorker,
-			historyBy: 'main',
+			historyBy: acceptHistoryBy(principal),
 			historyReason: `hub_accept：验收通过（${caller.sessionId}）`,
 		});
 		if (done.status === 'done') {
@@ -184,7 +192,7 @@ export async function acceptTask(taskId: string, caller: CanCaller): Promise<Tas
 export async function rejectTask(taskId: string, caller: CanCaller, note?: string): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	assertCanAccept(task, caller);
+	const principal = assertCanAccept(task, caller);
 	if (task.status !== 'reported') {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能打回`);
 	}
@@ -199,7 +207,14 @@ export async function rejectTask(taskId: string, caller: CanCaller, note?: strin
 	}
 	const rejects = (task.rejects ?? 0) + 1;
 	// 打回即新一轮：旧稿子不再算本轮结论（旧日志的轮次有效性由 fold 按事件先后判）。
-	const running = await transition(task.id, 'running', { error: null, result: null, rejects });
+	// 事实层按可信 caller 如实归因，并保留打回理由。
+	const running = await transition(
+		task.id,
+		'running',
+		{ error: null, result: null, rejects },
+		Date.now(),
+		{ by: acceptHistoryBy(principal), ref: 'hub_accept:reject', reason },
+	);
 	emitTask(running, 'resumed');
 	const text = `验收未通过（第 ${rejects} 次打回）：${reason}\n按反馈改完再调用 hub_report，写清楚这次改了什么。`;
 	const chat = await openTaskChat(task);

@@ -273,7 +273,7 @@ export function applyToolFacts(
 		{ name: 'hub_ask', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_answer', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_forward', allow: Boolean(facts.taskId) || isOrchestrator },
-		// 验收权限走 can(principal, 'accept', task)：主脑全部允许；领了任务的班次可以验收自己派生的子任务。
+		// 验收权限走 can(principal, 'accept', task)：普通任务只允许直接派发会话（main 或领任务的 worker）验收。
 		{ name: 'hub_accept', allow: Boolean(facts.taskId) || isOrchestrator },
 	];
 	for (const { name, allow } of taskFacts) {

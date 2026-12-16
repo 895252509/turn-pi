@@ -47,6 +47,7 @@ const closePlan = (id, input) => hubPlans.closePlan(id, input);
 
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
 const hubStore = await import(join(root, 'server/hub/task-store.ts'));
+const hubTools = await import(join(root, 'server/hub-tools.ts'));
 
 const failures = [];
 let passed = 0;
@@ -191,7 +192,7 @@ await ok('accept：legacy-exhausted（迁移别名）也能直接验收并跑完
 	// 还是不让别的人验收。
 	const other = await runningTask('别人的任务', 's-accept-exhausted-2');
 	await hubStore.transition(other.id, 'waiting', { waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } });
-	await assert.rejects(() => hubAccept.acceptTask(other.id, { sessionId: 'web-someone-else' }), /只有派活者/);
+	await assert.rejects(() => hubAccept.acceptTask(other.id, { sessionId: 'web-someone-else' }), /只有这个任务的直接派发会话/);
 });
 
 await ok('reject：回 running、rejects++、反馈投递给 worker', async () => {
@@ -437,19 +438,90 @@ await ok('lessons 落账：failed 终态写、blocked/cancelled 不写', async (
 	assert.equal(await memoryCount(cancelled.id), 0, 'reported 后取消也不写');
 });
 
-await ok('非派活者不能验收', async () => {
+await ok('非直接派发会话不能验收', async () => {
 	const task = await runningTask('越权', 's-accept-5');
 	await hubSpawn.reportTask({ outcome: 'done', did: 'x' }, { sessionId: 's-accept-5', taskId: task.id });
-	await assert.rejects(() => hubAccept.acceptTask(task.id, { sessionId: 'web-someone-else' }), /只有派活者/);
+	await assert.rejects(() => hubAccept.acceptTask(task.id, { sessionId: 'web-someone-else' }), /只有这个任务的直接派发会话/);
 });
 
-await ok('验收权限走 can()：main 全部允许 / system 拒绝 / 派活者不能替执行者交卷', async () => {
-	// main：不是派活会话也能验收（can main 全部）。
-	const mainTask = await runningTask('主脑代验收', 's-main-accept');
-	await hubSpawn.reportTask({ outcome: 'done', did: '主脑验收' }, { sessionId: 's-main-accept', taskId: mainTask.id });
-	const doneByMain = await hubAccept.acceptTask(mainTask.id, { sessionId: 'web-other-main', kind: 'main' });
-	assert.equal(doneByMain.status, 'done');
+await ok('验收授权：A 主脑派 B、B 派 C，只能直接派发会话验收；跨级/跨会话/自验拒绝且无副作用', async () => {
+	const snap = (t) => ({ status: t.status, rejects: t.rejects, result: t.result, history: t.history.length });
+	const sessionA = 'web-a-main';
+	const sessionB = 's-b-worker';
+	const sessionC = 's-c-worker';
+	const callerA = { sessionId: sessionA, kind: 'main' };
+	const callerB = { sessionId: sessionB, kind: 'worker', taskId: null };
+	const callerOtherMain = { sessionId: 'web-other-main', kind: 'main' };
+	const callerSameCardOther = { sessionId: 's-b-same-card-other', kind: 'worker' };
 
+	// A（主脑会话 web-a-main）派 B；B（worker 会话 s-b-worker）派 C；两单都已交卷等验收。
+	const taskB = await hubStore.createTask({ goal: 'B：主脑派的任务', agent: 'agent-accept', parent: { sessionId: sessionA, taskId: null } });
+	await hubStore.transition(taskB.id, 'running', { sessionId: sessionB });
+	await hubSpawn.reportTask({ outcome: 'done', did: 'B 交卷', lessons: ['B 经验'] }, { sessionId: sessionB, taskId: taskB.id });
+	const taskC = await hubStore.createTask({ goal: 'C：B 派的任务', agent: 'agent-accept', parent: { sessionId: sessionB, taskId: taskB.id } });
+	await hubStore.transition(taskC.id, 'running', { sessionId: sessionC });
+	await hubSpawn.reportTask({ outcome: 'done', did: 'C 交卷', lessons: ['C 经验'] }, { sessionId: sessionC, taskId: taskC.id });
+
+	const beforeB = snap(await hubStore.getTask(taskB.id));
+	const beforeC = snap(await hubStore.getTask(taskC.id));
+	const deliveredBefore = delivered.length;
+
+	// 越级：A 不能验 C（accept / reject 两条入口都拒，且 C 无副作用）。
+	for (const attempt of [
+		() => hubAccept.acceptTask(taskC.id, callerA),
+		() => hubAccept.rejectTask(taskC.id, callerA, '越级打回'),
+	]) {
+		await assert.rejects(attempt, /只有这个任务的直接派发会话/);
+	}
+	// 跨会话：另一主脑 / 同卡不同会话不能验 B（两条入口都拒）。
+	for (const caller of [callerOtherMain, callerSameCardOther]) {
+		for (const attempt of [
+			() => hubAccept.acceptTask(taskB.id, caller),
+			() => hubAccept.rejectTask(taskB.id, caller, '跨会话打回'),
+		]) {
+			await assert.rejects(attempt, /只有这个任务的直接派发会话/);
+		}
+	}
+	// 自己不能验自己：执行 B 的 worker 会话不能验收 B（两条入口都拒）。
+	for (const attempt of [
+		() => hubAccept.acceptTask(taskB.id, { sessionId: sessionB, kind: 'worker' }),
+		() => hubAccept.rejectTask(taskB.id, { sessionId: sessionB, kind: 'worker' }, '自验打回'),
+	]) {
+		await assert.rejects(attempt, /只有这个任务的直接派发会话/);
+	}
+	assert.deepEqual(snap(await hubStore.getTask(taskB.id)), beforeB, '被拒绝的 accept / reject 不能改 B 的状态/稿子/history');
+	assert.deepEqual(snap(await hubStore.getTask(taskC.id)), beforeC, '被拒绝的 accept / reject 不能改 C 的状态/稿子/history');
+	assert.equal(delivered.length, deliveredBefore, '被拒绝的 reject 不能投递反馈');
+	assert.equal(await memoryCount(taskB.id), 0, '被拒绝的验收不落经验');
+	assert.equal(await memoryCount(taskC.id), 0, '被拒绝的验收不落经验');
+
+	// 正向：A 可验 B（收尾归因 main）；B 可验 C（收尾归因 worker）。
+	const doneB = await hubAccept.acceptTask(taskB.id, callerA);
+	assert.equal(doneB.status, 'done', 'A 主脑可验自己直接派的 B');
+	assert.ok(
+		doneB.history.some((entry) => entry.by === 'main' && /hub_accept：验收通过/.test(entry.reason ?? '')),
+		'B 的收尾记录要如实归因 main',
+	);
+	const doneC = await hubAccept.acceptTask(taskC.id, callerB);
+	assert.equal(doneC.status, 'done', 'B worker 可验自己直接派的 C');
+	assert.ok(
+		doneC.history.some((entry) => entry.by === 'worker' && /hub_accept：验收通过/.test(entry.reason ?? '')),
+		'C 的收尾记录要如实归因 worker',
+	);
+
+	// 打回入口同样归因如实：A 打回自己直接派的 D → started 事件 by=main + ref/reason。
+	const taskD = await hubStore.createTask({ goal: 'D：待打回', agent: 'agent-accept', parent: { sessionId: sessionA, taskId: null } });
+	await hubStore.transition(taskD.id, 'running', { sessionId: 's-d-worker' });
+	await hubSpawn.reportTask({ outcome: 'done', did: 'D 交卷' }, { sessionId: 's-d-worker', taskId: taskD.id });
+	const rejectedD = await hubAccept.rejectTask(taskD.id, callerA, 'A 主脑打回：补证据');
+	assert.equal(rejectedD.status, 'running');
+	const rejectEntry = rejectedD.history.at(-1);
+	assert.equal(rejectEntry?.by, 'main', '打回记录要如实归因 main');
+	assert.equal(rejectEntry?.ref, 'hub_accept:reject');
+	assert.match(rejectEntry?.reason ?? '', /A 主脑打回：补证据/);
+});
+
+await ok('验收权限：system 拒绝 / 派活者不能替执行者交卷 / internal 任务不能由普通 caller 冒充', async () => {
 	// system：只允许 internal，验收一律拒绝。
 	const systemTask = await runningTask('system 不能验收', 's-system-accept');
 	await hubSpawn.reportTask({ outcome: 'done', did: 'x' }, { sessionId: 's-system-accept', taskId: systemTask.id });
@@ -464,6 +536,84 @@ await ok('验收权限走 can()：main 全部允许 / system 拒绝 / 派活者�
 		() => hubSpawn.reportTask({ outcome: 'done', did: '替交' }, { sessionId: 'web-accept-parent', taskId: childTask.id }),
 		(error) => error?.code === 'E_FORBIDDEN',
 	);
+
+	// internal 任务：即使 caller 传 sessionId='system' 也不能通过 hub_accept 接管，状态无副作用。
+	const internal = await hubStore.createTask({
+		goal: 'internal 压缩夹具',
+		agent: 'agent-accept',
+		parent: { sessionId: 'system', taskId: null },
+		internal: true,
+	});
+	await hubStore.transition(internal.id, 'running', { sessionId: 's-internal-accept' });
+	await hubStore.transition(internal.id, 'reported', {
+		result: { outcome: 'done', did: '内部稿', how: '', pitfalls: [], tools: [], evidence: [] },
+	});
+	const before = await hubStore.getTask(internal.id);
+	const beforeSnap = { status: before.status, rejects: before.rejects, result: before.result, history: before.history.length };
+	for (const caller of [
+		{ sessionId: 'system', kind: 'main' },
+		{ sessionId: 'system', kind: 'worker' },
+		{ sessionId: 'hub-system', kind: 'system' },
+		{ sessionId: 's-internal-accept', kind: 'worker' },
+	]) {
+		await assert.rejects(() => hubAccept.acceptTask(internal.id, caller), /只有这个任务的直接派发会话/);
+		await assert.rejects(() => hubAccept.rejectTask(internal.id, caller, '冒充 internal'), /只有这个任务的直接派发会话/);
+	}
+	const after = await hubStore.getTask(internal.id);
+	assert.deepEqual(
+		{ status: after.status, rejects: after.rejects, result: after.result, history: after.history.length },
+		beforeSnap,
+		'internal 任务的普通 caller 冒充 acceptor 不能产生副作用',
+	);
+});
+
+await ok('hub_accept 工具两种 decision：走可信 host 身份（忽略跨会话冒充），拒绝无副作用', async () => {
+	const toolAccept = hubTools.createHubTools({ sessionId: 'web-tool-main', cardKind: 'orchestrator', agentId: 'main' })
+		.find((tool) => tool.name === 'hub_accept');
+	const otherAccept = hubTools.createHubTools({ sessionId: 'web-tool-other', cardKind: 'orchestrator', agentId: 'main' })
+		.find((tool) => tool.name === 'hub_accept');
+	assert.ok(toolAccept && otherAccept, '找不到 hub_accept 工具');
+
+	const makeReported = async (goal, workerSession) => {
+		const task = await hubStore.createTask({ goal, agent: 'agent-accept', parent: { sessionId: 'web-tool-main', taskId: null } });
+		await hubStore.transition(task.id, 'running', { sessionId: workerSession });
+		await hubSpawn.reportTask({ outcome: 'done', did: `${goal} 交卷` }, { sessionId: workerSession, taskId: task.id });
+		return hubStore.getTask(task.id);
+	};
+	const snap = (t) => ({ status: t.status, rejects: t.rejects, result: t.result, history: t.history.length });
+
+	const t1 = await makeReported('工具验收', 's-tool-1');
+	const before1 = snap(t1);
+	const deliveredBefore = delivered.length;
+	// 另一主脑会话通过工具走 accept / reject 两条 decision 都被拒，且没有副作用。
+	for (const params of [
+		{ task: t1.id, decision: 'accept' },
+		{ task: t1.id, decision: 'reject', note: '冒充打回' },
+	]) {
+		await assert.rejects(
+			() => otherAccept.execute('tool-deny', params),
+			(error) => error?.code === 'E_FORBIDDEN' || /只有这个任务的直接派发会话/.test(error?.message ?? ''),
+		);
+	}
+	assert.deepEqual(snap(await hubStore.getTask(t1.id)), before1, '工具入口被拒绝也不能改状态');
+	assert.equal(delivered.length, deliveredBefore, '工具入口被拒绝的 reject 不能投递反馈');
+	// 直接派发会话通过工具 accept。
+	const acceptedText = (await toolAccept.execute('tool-accept', { task: t1.id, decision: 'accept' })).content[0].text;
+	assert.match(acceptedText, /已验收/);
+	assert.equal((await hubStore.getTask(t1.id)).status, 'done');
+
+	// 同一工具入口的 reject 分支：直接派发会话可打回并如实归因。
+	const t2 = await makeReported('工具打回', 's-tool-2');
+	const rejectedText = (await toolAccept.execute('tool-reject', { task: t2.id, decision: 'reject', note: '工具打回：补测试' }))
+		.content[0].text;
+	assert.match(rejectedText, /已打回/);
+	const afterReject = await hubStore.getTask(t2.id);
+	assert.equal(afterReject.status, 'running');
+	assert.equal(afterReject.rejects, 1);
+	const last = afterReject.history.at(-1);
+	assert.equal(last?.by, 'main');
+	assert.equal(last?.ref, 'hub_accept:reject');
+	assert.match(last?.reason ?? '', /工具打回：补测试/);
 });
 
 await ok('不在 reported 的任务不能验收 / 打回', async () => {

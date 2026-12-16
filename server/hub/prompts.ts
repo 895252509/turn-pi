@@ -10,7 +10,7 @@ type PromptTask = Pick<Task, 'id' | 'title' | 'goal'> &
 	Partial<Pick<Task, 'delivery' | 'stage' | 'planId' | 'stepId'>>;
 
 export interface PromptContext {
-	/** 计划里这一步骤的验收判据（主脑写的）：worker 看不到计划，必须拼进来。 */
+	/** 计划里这一步骤的验收判据（派活者/计划写的）：worker 看不到计划，必须拼进来。 */
 	acceptance?: readonly string[];
 	/** 派活当时读到的现场（base / worktree / 上游）；见 handoff.ts。 */
 	handoff?: readonly string[];
@@ -36,7 +36,7 @@ export function taskPrompt(task: PromptTask, context: PromptContext = {}): strin
 	}
 
 	if (context.acceptance?.length) {
-		lines.push('', '验收判据（主脑定的，交卷前按这几条自查）：');
+		lines.push('', '验收判据（派活者定的，交卷前按这几条自查）：');
 		for (const item of context.acceptance.slice(0, 10)) lines.push(`- ${item}`);
 	}
 
@@ -79,7 +79,7 @@ export function taskPrompt(task: PromptTask, context: PromptContext = {}): strin
 
 	lines.push(
 		'收尾必须调用 hub_report：写下结论、做法、踩过的坑和用到的工具组合；不调用任务会一直停在 running。',
-		'证据给能核对的东西（`文件:行号`、命令、PR 链接）；写了 `文件:行号` 就要保证那一行真是你说的内容——主脑会按内容核对，不只是看行号在不在范围里。',
+		'证据给能核对的东西（`文件:行号`、命令、PR 链接）；写了 `文件:行号` 就要保证那一行真是你说的内容——验收的派活会话会按内容核对，不只是看行号在不在范围里。',
 		'如果这次学到可复用的做法/坑，写进 hub_report 的 how / pitfalls。',
 	);
 	return lines.join('\n');

@@ -110,7 +110,7 @@ node server/index.ts          # 需要 Node >= 22.18（原生跑 TypeScript）
 | worktree | 新会话可开在隔离 worktree 里；共享依赖用符号链接，装依赖会写穿到主工作区时直接拦住 |
 | Git | 每个仓库一个 tab：分支泳道图、本地/远端分支筛选、未提交改动、提交详情、提交/工作区 diff |
 | 右栏 | 文件树（多 root，含只读 `/tmp`）+ Markdown / 代码 / 图片 / SVG / PDF 预览；检索面板按批次列出 `web_search` 来源 |
-| 中枢 | 主脑 `main` 派活给岗位（11 个中枢工具：`hub_spawn / hub_status / hub_send / hub_cancel / hub_pause / hub_report / hub_accept / hub_plan / hub_ask / hub_answer / hub_forward`）；任务 7 公开状态 + `waitingFor`；worker 交卷（`hub_report` → `reported`）后由主脑验收（`hub_accept`）：accept 走收尾流水线（验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。记忆为 `MEMORY.md` + `experience.jsonl`，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/known-issues.md`](docs/known-issues.md)「中枢语义 / 工具 / 状态机」 |
+| 中枢 | 主脑 `main` 派活给岗位（11 个中枢工具：`hub_spawn / hub_status / hub_send / hub_cancel / hub_pause / hub_report / hub_accept / hub_plan / hub_ask / hub_answer / hub_forward`）；任务 7 公开状态 + `waitingFor`；worker 交卷（`hub_report` → `reported`）后由任务的直接派发会话验收（`hub_accept`，主脑或领任务的 worker；不支持跨会话 / 越级 / 自己验自己）：accept 走收尾流水线（验证 / 合并 / 清理 / 记忆 / 归档），reject 带回反馈重做。记忆为 `MEMORY.md` + `experience.jsonl`，结果进父会话收件箱；「中枢」页按任务 / 团队 / 决策 / 收件箱分区。见 [`docs/known-issues.md`](docs/known-issues.md)「中枢语义 / 工具 / 状态机」 |
 | 定时任务 | 进程内调度器，状态落 `runtime/jobs/` |
 | codemode | `codemode` 工具让模型写一段 JS 在 QuickJS 沙箱里批量调工具，中间结果不进上下文；脚本内每次工具调用在工具行下实时展开 |
 

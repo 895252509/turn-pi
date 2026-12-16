@@ -81,7 +81,7 @@
 | 4 | `hub_cancel` | `task` | 任务 + `cascade:{tasks,plans,skipped}` | `can(worker, cancel, task)` | 删 `orphanOf` 判定；倾斜级联见 §C/§F |
 | 5 | `hub_pause` | `task,reason?` | `{taskId,status:'waiting',waitingFor,cascade?}` | `can(worker, pause, task)` | 删三态回执 `PauseStatus/PauseResult`；立即 abort 转 `waiting`，级联暂停后代（§A.4） |
 | 6 | `hub_report` | `outcome,did,how,pitfalls?,tools?,evidence?,lessons?` | `{taskId,status,late?}` | 仅任务自己的班次（`sessionId===task.sessionId`） | `outcome` 保留 4 值：`done/partial→reported`，`blocked→waiting(by=main,action=decide)`，`failed→failed`；`lessons[]` 由服务端单写者只在 accept→done 或 failed 终态落账（§D.2） |
-| 7 | `hub_accept` | `task,decision:'accept'\|'reject',note?` | 任务 | `can(worker, accept, task)` | 不变；accept 前置加：子计划已关、无未答子决策、无非终态子任务；verify 取 `plan.step.verify` |
+| 7 | `hub_accept` | `task,decision:'accept'\|'reject',note?` | 任务 | `can(principal, accept, task)`：普通任务只允许直接派发会话（main 或领任务的 worker，`caller.sessionId === task.parent.sessionId`） | 不变；accept 前置加：子计划已关、无未答子决策、无非终态子任务；verify 取 `plan.step.verify`；无归属 / 跨会话 / 跨级 / 自己验自己拒绝；internal 任务不走 hub_accept（系统自动收尾） |
 | 8 | `hub_plan` | `op:'create'\|'read'\|'update'\|'done'\|'reopen'\|'cancel'\|'close'`, `plan?,goal?,delivery?,steps?,step?,outcome?,reason?,note?,verify?,dependsOn?,owner?` | plan 视图/文本 | `can(worker, plan, plan)`：main 全允许；否则 `plan.ownerTaskId` 属自己会话的任务 | 删 `acceptance/waived/criteria/rev/dryRun/resourcesWaived/parentPlan/parentStep/status/planStatus/taskId/evidence/addStep/dropStep`；`op` 改为显式 `done/reopen/cancel/close` 语义 |
 | 9 | `hub_ask` | `to?,questions[],evidence?,defaultOptionId?` | `{batchId,ids,to}` | 任务班次或 main；worker `to` 只能 `parent`，main 可 `user` | 删 `expiresAt`（不自动答）；`defaultOptionId` 保留为推荐建议（校验 option id 存在，不自动生效） |
 | 10 | `hub_answer` | `ids,optionIds?,text?` | `{ids,batches}` | 被问到的会话（`assertCanAnswer` 收敛到 `can`） | 删 `defer`；`text` 覆盖 `optionIds`（不变） |
@@ -155,7 +155,8 @@
 ## F. 权限：一个 `can(principal, action, resource)`
 
 - 新模块（如 `server/hub/can.ts`）：`principal = { kind: 'main'|'worker'|'system', sessionId, taskId?, agent? }`；`resource` 为任务/计划/决策；纯函数零 IO。
-- 允许矩阵：`main` 全部允许；`worker` 仅允许——自己会话派生的任务（`task.parent.sessionId === principal.sessionId`）、`plan.ownerTaskId` 属于自己会话任务（或自己 task）的计划、自己当前正在执行的任务（`task.sessionId === principal.sessionId`，如 `report/ask/answer/forward`）；`system` 仅用于 internal 任务与自动清理。
+- 允许矩阵：`main` 除普通任务的 `accept` 外全部允许；`worker` 仅允许——自己会话派生的任务（`task.parent.sessionId === principal.sessionId`）、`plan.ownerTaskId` 属于自己会话任务（或自己 task）的计划、自己当前正在执行的任务（`task.sessionId === principal.sessionId`，如 `report/ask/answer/forward`）；`system` 仅用于 internal 任务与自动清理。
+- 验收收窄（`accept`，即 `hub_accept` 的通过与打回）：在 `main` 通配之前判定，普通任务只认可信 caller 的 `caller.sessionId === task.parent.sessionId`（main 或领任务的 worker 直接派发会话）；拒绝无归属（parent.sessionId 缺失/为空）、跨会话（含另一主脑/同卡不同会话）、跨级（主脑验孙任务）、自己验自己（`task.sessionId === caller.sessionId`）。internal 任务仍由平台系统自动收尾专用通路处理，`accept` 判定拒绝普通 caller 冒充；收尾事实层按 caller 身份归因 `main` / `worker`。
 - 动作表：`spawn / status / send / cancel / pause / report / accept / plan / ask / answer / forward / decide / internal`。
 - 旧守卫 → `can()` 对照：`spawn.ts` 的 `sendToTask`（`task.parent.sessionId`）、`pauseTask`、`cancelTask` + `orphanOf`（`ORCHESTRATOR_AGENT`/`PARENT_STOPPED`/`parentStopped`/`orphanNote`）、`accept.ts` 的 `assertParent`、`plan-store.ts` 的 `closePlan`/`updatePlan` 所有权校验（`parentPlanId` + `parentSessionId` + `createdBy.taskId`）；`hub-tools.ts` 不再有独立的 orchestrator 入口判断，`spawn`/`plan` 与其余工具统一走 `can()`。级联取消/完成门规覆盖原孤儿清理，删 `orphanOf` 特例与散落的 `parent.sessionId` 比较。
 

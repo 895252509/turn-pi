@@ -421,9 +421,9 @@ const hubStatusMeta = {
 } satisfies ToolMeta;
 
 const REPORT_GUIDELINES = [
-	'hub_report 收尾必须调用：不调用任务会一直停在 running，主脑也收不到结果。',
+	'hub_report 收尾必须调用：不调用任务会一直停在 running，派活者也收不到结果。',
 	'hub_report 的 did 写交付了什么；how 写下次能复用的做法；pitfalls 写踩过的坑；tools 写实际用到的工具组合；lessons 写可复用经验的候选条目。',
-	'hub_report 是交卷，不是完成：状态落在 reported 等主脑验收；被 reject 会带着反馈回到 running。lessons 只在验收通过（任务 done）或 failed 终态由服务端写进 experience.jsonl；reject / cancelled 不写。',
+	'hub_report 是交卷，不是完成：状态落在 reported 等直接派发会话验收；被 reject 会带着反馈回到 running。lessons 只在验收通过（任务 done）或 failed 终态由服务端写进 experience.jsonl；reject / cancelled 不写。',
 	'hub_report 里不确定的事实不要写成结论；证据给文件路径、命令或链接，验收的人会核对。',
 	'hub_report 的证据支持 kind=file + line + contains：声明「第 12 行应该有 X」后，收尾时会真的打开文件核；行号错了/条款变了会被拦下来，比事后人工逐条读便宜。',
 ];
@@ -470,6 +470,7 @@ const hubReportMeta = {
 
 const ACCEPT_GUIDELINES = [
 	'hub_accept：worker 交卷后是 reported，不是完成；accept 才收尾，reject 要写清楚改什么。',
+	'hub_accept 只能由这个任务的直接派发会话调用（主脑或领任务的 worker）：不能越级验孙任务、跨会话、或自己验自己；internal 任务由系统自动收尾。',
 	'hub_accept 要看证据：报告里的文件、命令、链接要能对上目标；对不上就 reject，不要替它补结论。',
 	'hub_accept 收尾会自动跑 verify（步骤里写了 verify 才有）和 evidence 机检；verify 不过转 waiting 等决策并给出原因，evidence 对不上只记 warning 不拦收尾。要让 worker 改完再交卷用 hub_send。',
 	'hub_accept 打回有上限（默认 3 次，PI_HUB_MAX_REJECTS）：到上限还不过说明目标写错了，改目标重派比再返修一轮便宜。',
@@ -480,7 +481,7 @@ const hubAcceptMeta = {
 	name: 'hub_accept',
 	label: 'Accept or reject a reported task',
 	description:
-		'Review a task that a worker reported: accept to run the closing pipeline (memory, cleanup, done), or reject with a note to send it back to running.',
+		'Review a task that a worker reported (only the task\'s direct dispatcher session may do this): accept to run the closing pipeline (memory, cleanup, done), or reject with a note to send it back to running.',
 	promptSnippet: 'accept or reject a reported task',
 	promptGuidelines: ACCEPT_GUIDELINES,
 	parameters: Type.Object({
