@@ -31,6 +31,11 @@
  *            因此先补合成 started{ref:'migrated-leave-closing'} 离开待验收位再 waiting；
  *            waiting→closing→blocked（如 blocked→closing→blocked）则补合成
  *            resumed{ref:'migrated-rewait'} 再落新的 waiting，保留最新责任与原因。
+ *            旧 closing 里的等待（closing.ts 用 patched.waitingOn 写入，可被后续 patched 清除或
+ *            覆盖）按日志末尾最终有效值与最终 closing.step 迁移：保留 closing 内部标记与实际
+ *            步骤，decision → waiting(main,answer,ref,at=since)，worker →
+ *            waiting(worker,decide,ref,reason=closing:<step>,at=since)；已清 / 被覆盖的不复活；
+ *            缺 kind/ref/since/有效 step 等无法可靠表达时整批写前失败并点名任务。
  *            这样旧合法边 reported→closing→blocked[→unblocked→reported]、
  *            blocked→closing→blocked→unblocked→reported、
  *            closing→session_lost→[resumed→]reported 都能翻成新 fold 认识的序列。
@@ -151,6 +156,57 @@ const REMOVED_PATCH_FIELDS = new Set([
 /** 旧 created 上带、新模型不再认的字段。 */
 const REMOVED_CREATED_FIELDS = new Set(['budget', 'budgetFlags']);
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+/** 旧 closing 游标上真正可用的步骤名：旧 fold 对缺 stage 的 closing 会写成字符串 'undefined'。 */
+function legacyClosingStep(closing) {
+	if (!isPlainObject(closing) || typeof closing.step !== 'string') return null;
+	const step = closing.step.trim();
+	if (!step || step === 'undefined') return null;
+	return step;
+}
+
+/**
+ * 旧 closing 里等决策 / 等子任务的 `waitingOn` → 新模型 `waitingFor`。
+ * 不能可靠表达（缺 kind / ref / since、owner 对不上、缺实际步骤）就抛错，由调用方整批写前失败并点名。
+ */
+function legacyClosingWait(waitingOn, step) {
+	if (!isPlainObject(waitingOn)) throw new Error('旧收尾等待 waitingOn 不是对象，无法可靠迁移');
+	if (!step) throw new Error('旧收尾等待缺少有效的 closing.step，无法可靠迁移');
+	const kind = waitingOn.kind;
+	const ref = waitingOn.ref;
+	if (!Number.isFinite(waitingOn.since) || waitingOn.since < 0) {
+		throw new Error(`旧收尾等待 since=${JSON.stringify(waitingOn.since)} 无效，无法保留等待时间`);
+	}
+	if (typeof ref !== 'string' || !ref.trim()) {
+		throw new Error(`旧收尾等待（${String(kind)}）缺少 ref，无法保留等待对象`);
+	}
+	const owner = waitingOn.owner;
+	if (kind === 'decision') {
+		if (owner !== undefined && owner !== null && owner !== 'main') {
+			throw new Error(`旧收尾 decision 等待的 owner=${JSON.stringify(owner)} 不能可靠映射为 main/answer`);
+		}
+		return {
+			kind,
+			step,
+			since: waitingOn.since,
+			waitingFor: { by: 'main', action: 'answer', ref },
+		};
+	}
+	if (kind === 'worker') {
+		if (owner !== undefined && owner !== null && owner !== 'worker') {
+			throw new Error(`旧收尾 worker 等待的 owner=${JSON.stringify(owner)} 不能可靠映射为 worker/decide`);
+		}
+		return {
+			kind,
+			step,
+			since: waitingOn.since,
+			waitingFor: { by: 'worker', action: 'decide', ref, reason: `closing:${step}` },
+		};
+	}
+	throw new Error(`旧收尾等待 kind=${JSON.stringify(kind)} 不能可靠迁移（只认 decision / worker）`);
+}
+
 /**
  * 旧事件序列 → 新事件序列。**纯函数**：同样的输入永远得到同样的输出。
  * 只有旧格式日志会走到这里（新格式靠 `created.v === 2` 在上层 skip，见 `hasVersionMark`）。
@@ -164,6 +220,9 @@ function translateEvents(source) {
 	let closingSeen = false;
 	/** closingSeen 之后又 came blocked/session_lost/reported = 已离开收尾流水线（标记该丢）。 */
 	let leftClosing = false;
+	/** 旧 fold 里最终有效的收尾游标 / waitingOn（含 closing 清空、patched 清除与覆盖）。 */
+	let legacyClosing = null;
+	let legacyWaitingOn = null;
 	/**
 	 * 当前是不是「翻译出来的等待」（froze/asked/blocked/budget_exhausted/session_lost 之后）。
 	 * 旧模型里 waiting/blocked/exhausted 直接进 closing 是合法边；新 fold 的 waiting 不认
@@ -341,12 +400,22 @@ function translateEvents(source) {
 				situation = 'queued';
 				closingSeen = false;
 				leftClosing = false;
+				legacyClosing = null;
+				legacyWaitingOn = null;
 				waitingOpen = false;
 				errorNow = null;
 				break;
 			}
 			case 'patched': {
 				const fields = event.fields && typeof event.fields === 'object' ? event.fields : {};
+				// 先按旧 fold 口径记下最终有效的 closing 游标 / waitingOn，再删已删模型字段。
+				// 这两步不能省：旧 closing.ts 的等待是 patchTask（patched.waitingOn），清除/覆盖也是 patched。
+				if (Object.hasOwn(fields, 'closing')) {
+					legacyClosing = fields.closing === null ? null : fields.closing;
+				}
+				if (Object.hasOwn(fields, 'waitingOn')) {
+					legacyWaitingOn = fields.waitingOn ?? null;
+				}
 				const kept = Object.fromEntries(Object.entries(fields).filter(([key]) => !REMOVED_PATCH_FIELDS.has(key)));
 				const removed = Object.keys(fields).filter((key) => REMOVED_PATCH_FIELDS.has(key));
 				if (!Object.keys(kept).length) {
@@ -365,6 +434,9 @@ function translateEvents(source) {
 				// 说明离开了流水线，标记直接丢。（新格式日志轮不到这里：带 `v:2` 的在上层就 skip 了。）
 				closingSeen = true;
 				leftClosing = false;
+				// 旧 fold：closing 事件重置游标（stage → step）、清空 waitingOn。
+				legacyClosing = { step: event.stage === undefined || event.stage === null ? undefined : String(event.stage) };
+				legacyWaitingOn = null;
 				notes.push('closing 事件不原样翻译（新模型是内部标记；需要时在 closed(done) / 日志末尾合成）');
 				break;
 			case 'closed': {
@@ -372,12 +444,13 @@ function translateEvents(source) {
 				// closing 事件被延迟丢弃，done 前**总是**合成（waiting 在前时先补 resumed）——
 				// 哪怕中途离开过流水线（blocked→closed(done) 这类旧合法边），done 也要有标记。
 				if (event.outcome === 'done') {
+					const doneStage = legacyClosingStep(legacyClosing) ?? 'merge';
 					if (waitingOpen) {
 						events.push({ kind: 'resumed', at: Math.max(0, event.at - 1), by: 'migrated', ref: 'migrated-resume-for-closing' });
 						notes.push('closed(done) 前补合成 resumed（旧模型允许 waiting/blocked/exhausted 直接进收尾）');
-						events.push({ kind: 'closing', at: event.at, by: 'migrated', stage: 'merge', ref: 'migrated-done' });
+						events.push({ kind: 'closing', at: event.at, by: 'migrated', stage: doneStage, ref: 'migrated-done' });
 					} else {
-						events.push({ kind: 'closing', at: Math.max(0, event.at - 1), by: 'migrated', stage: 'merge', ref: 'migrated-done' });
+						events.push({ kind: 'closing', at: Math.max(0, event.at - 1), by: 'migrated', stage: doneStage, ref: 'migrated-done' });
 					}
 					notes.push('closed(done) 前补合成 closing（缺验收标记）');
 				}
@@ -385,6 +458,7 @@ function translateEvents(source) {
 				situation = String(event.outcome ?? 'failed');
 				closingSeen = false;
 				leftClosing = false;
+				legacyWaitingOn = null;
 				waitingOpen = false;
 				break;
 			}
@@ -449,14 +523,32 @@ function translateEvents(source) {
 		// 终态里不补（正常到不了这——closed 会清 closingSeen）。
 		if (!['running', 'reported', 'waiting'].includes(situation)) {
 			notes.push(`日志末尾不补 closing（当前情形 ${situation} 不认收尾）`);
-		} else if (waitingOpen) {
-			events.push({ kind: 'resumed', at: lastAt + 1, by: 'migrated', ref: 'migrated-resume-for-closing' });
-			notes.push('日志末尾补合成 resumed（还停在收尾流水线里）');
-			events.push({ kind: 'closing', at: lastAt + 2, by: 'migrated', stage: 'merge', ref: 'migrated-closing-still-open' });
-			notes.push('日志末尾补合成 closing（任务还停在收尾流水线里）');
 		} else {
-			events.push({ kind: 'closing', at: lastAt + 1, by: 'migrated', stage: 'merge', ref: 'migrated-closing-still-open' });
+			const legacyStep = legacyClosingStep(legacyClosing);
+			const stage = legacyStep ?? 'merge';
+			let closeAt = lastAt + 1;
+			if (waitingOpen) {
+				events.push({ kind: 'resumed', at: closeAt, by: 'migrated', ref: 'migrated-resume-for-closing' });
+				notes.push('日志末尾补合成 resumed（还停在收尾流水线里）');
+				closeAt += 1;
+			}
+			// 旧 closing 里的等待（closing.ts 用 patched.waitingOn 表达）不是 blocked：最终有效值仍在
+			// 就保留内部 closing 标记 + 实际步骤（closing.stage）+ 开账时间（waiting 事件 at = since）与 ref；
+			// 中间清掉 / 覆盖过则以最后一次为准，已清的等待不复活。
+			const legacyWait =
+				legacyWaitingOn !== null && legacyWaitingOn !== undefined
+					? legacyClosingWait(legacyWaitingOn, legacyStep)
+					: null;
+			events.push({ kind: 'closing', at: closeAt, by: 'migrated', stage, ref: 'migrated-closing-still-open' });
 			notes.push('日志末尾补合成 closing（任务还停在收尾流水线里）');
+			if (legacyWait) {
+				events.push({ kind: 'waiting', at: legacyWait.since, by: 'migrated', waitingFor: legacyWait.waitingFor });
+				notes.push(
+					legacyWait.kind === 'decision'
+						? `旧 closing 等决策 → waiting(main,answer,ref=${legacyWait.waitingFor.ref})，保留 since=${legacyWait.since}、步骤=${legacyWait.step}`
+						: `旧 closing 等子任务 → waiting(worker,decide,ref=${legacyWait.waitingFor.ref},reason=${legacyWait.waitingFor.reason})，保留 since=${legacyWait.since}、步骤=${legacyWait.step}`,
+				);
+			}
 		}
 	}
 	return { events, notes };

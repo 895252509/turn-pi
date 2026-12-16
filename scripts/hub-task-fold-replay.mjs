@@ -16,7 +16,11 @@
  *  - 两侧共有事实：sessionId / startedAt / endedAt / activeMs / turn 计时 / usage / rejects /
  *    result / error；新侧还带 `why`（依据行 = `.jsonl` 的行号），每条差异都能指回具体几行事件；
  *  - 新模型已删字段（pausedAt / pausedMs / pauseRequestedAt / budget / waitingOn / closing.step）
- *    不再逐字段比较（pauseReason / blocked reason 归到 waitingFor.reason，closing 游标归成布尔）。
+ *    不再逐字段比较（pauseReason / blocked reason 归到 waitingFor.reason，closing 游标归成布尔）；
+ *  - 旧 closing 的等待（patched.waitingOn）由旧 fold 最终视图独立推出期望：公开 status=waiting、
+ *    closing=true、waitingFor{by,action,ref} 与 reason（worker 的 closing:<step>）、since 逐毫秒
+ *    对齐，并核对新旧最终 closing.step 一致；漏掉 / 篡改都归「迁移翻译遗漏必须修」并非零退出，
+ *    不读取迁移器自身输出的任何预期投影。
  *
  * 差异**不自动判对错**：脚本按规则分类（见 `classifyField`），逐条打印；报告里逐条解释。
  * `迁移翻译遗漏必须修` 与 `需人工判断` 会非零退出。
@@ -247,7 +251,7 @@ if (migrateRun.status !== 0) {
 const collector = join(work, 'collect.mjs');
 writeFileSync(
 	collector,
-	`import { readdirSync, writeFileSync } from 'node:fs';
+	`import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 const [tree, runtime, out] = process.argv.slice(2);
 process.env.PI_RUNTIME_DIR = runtime;
 process.env.PI_HUB_DIR = runtime + '/hub';
@@ -263,6 +267,19 @@ const missing = [];
 for (const id of ids) {
 	const task = await store.getTask(id);
 	if (!task) { missing.push(id); continue; }
+	let closingStage = null;
+	if (task.closing) {
+		try {
+			const raw = readFileSync(dir + '/' + id + '.jsonl', 'utf8')
+				.split('\\n')
+				.filter(Boolean)
+				.map((line) => JSON.parse(line));
+			const lastClosing = [...raw].reverse().find((event) => event.kind === 'closing');
+			closingStage = typeof lastClosing?.stage === 'string' ? lastClosing.stage : null;
+		} catch {
+			/* 读不到原始事件时由声明字段 / 完整性清单报错 */
+		}
+	}
 	rows.push({
 		id: task.id,
 		status: task.status,
@@ -277,6 +294,7 @@ for (const id of ids) {
 		budget: task.budget ?? null,
 		waitingOn: task.waitingOn ? { kind: task.waitingOn.kind, owner: task.waitingOn.owner, ref: task.waitingOn.ref ?? null, since: task.waitingOn.since ?? null } : null,
 		closingCursor: task.closing && typeof task.closing === 'object' ? { step: task.closing.step, retries: task.closing.retries } : null,
+		closingStage,
 		// 两侧共有事实。
 		sessionId: task.sessionId ?? null,
 		startedAt: task.startedAt ?? null,
@@ -391,6 +409,50 @@ function expectedWaitingFor(oldRow) {
 	}
 }
 
+/**
+ * 旧 closing 里的等待语义（closing.ts:646/662 的 patched.waitingOn）独立从**旧 fold 最终视图**推期望，
+ * 绝不读迁移器输出 / 迁移器自己的预期投影。返回 null 表示旧最终不是「收尾中等谁」。
+ */
+function expectedClosingWait(oldRow) {
+	if (oldRow.status !== 'closing' || !oldRow.waitingOn) return null;
+	const waitingOn = oldRow.waitingOn;
+	const step = oldRow.closingCursor?.step;
+	if (typeof step !== 'string' || !step.trim() || step === 'undefined') {
+		return { error: `${oldRow.id}：旧 closing 等待缺少有效的 closing.step（${JSON.stringify(step ?? null)}）` };
+	}
+	if (typeof waitingOn.ref !== 'string' || !waitingOn.ref.trim()) {
+		return { error: `${oldRow.id}：旧 closing 等待（${String(waitingOn.kind)}）缺少 ref` };
+	}
+	if (typeof waitingOn.since !== 'number' || !Number.isFinite(waitingOn.since) || waitingOn.since < 0) {
+		return { error: `${oldRow.id}：旧 closing 等待缺少有效 since（${JSON.stringify(waitingOn.since ?? null)}）` };
+	}
+	if (waitingOn.kind === 'decision') {
+		if (waitingOn.owner !== undefined && waitingOn.owner !== null && waitingOn.owner !== 'main') {
+			return { error: `${oldRow.id}：旧 closing decision 等待的 owner=${JSON.stringify(waitingOn.owner)} 不能映射为 main` };
+		}
+		return {
+			status: 'waiting',
+			closing: true,
+			waitingFor: { by: 'main', action: 'answer', ref: waitingOn.ref, reason: null },
+			since: waitingOn.since,
+			step: null,
+		};
+	}
+	if (waitingOn.kind === 'worker') {
+		if (waitingOn.owner !== undefined && waitingOn.owner !== null && waitingOn.owner !== 'worker') {
+			return { error: `${oldRow.id}：旧 closing worker 等待的 owner=${JSON.stringify(waitingOn.owner)} 不能映射为 worker` };
+		}
+		return {
+			status: 'waiting',
+			closing: true,
+			waitingFor: { by: 'worker', action: 'decide', ref: waitingOn.ref, reason: `closing:${step}` },
+			since: waitingOn.since,
+			step,
+		};
+	}
+	return { error: `${oldRow.id}：旧 closing 等待 kind=${JSON.stringify(waitingOn.kind)} 不能可靠映射（只认 decision / worker）` };
+}
+
 function normWaitingFor(waitingFor) {
 	if (!waitingFor) return null;
 	return {
@@ -442,11 +504,13 @@ for (const oldRow of oldSide.rows) {
 		push(oldRow.id, 'task', '存在', '缺失', '迁移翻译遗漏必须修');
 		continue;
 	}
-	const expectedStatus = OLD_TO_NEW_STATUS[oldRow.status] ?? null;
+	const closingWait = expectedClosingWait(oldRow);
+	if (closingWait?.error) addError(closingWait.error);
+	const expectedStatus = closingWait?.status ?? OLD_TO_NEW_STATUS[oldRow.status] ?? null;
 	if (expectedStatus !== newRow.status) {
 		push(oldRow.id, 'status', `${oldRow.status}→${expectedStatus}`, newRow.status, classifyStatus(oldRow.id, oldRow));
 	}
-	const expectedClosing = oldRow.status === 'closing';
+	const expectedClosing = closingWait?.closing ?? oldRow.status === 'closing';
 	if (expectedClosing !== newRow.closing) {
 		push(oldRow.id, 'closing', expectedClosing, newRow.closing, '迁移翻译遗漏必须修');
 	}
@@ -454,16 +518,32 @@ for (const oldRow of oldSide.rows) {
 	if (expectedInterrupted !== newRow.interrupted) {
 		push(oldRow.id, 'interrupted', expectedInterrupted, newRow.interrupted, '迁移翻译遗漏必须修');
 	}
-	const oldWaiting = normWaitingFor(expectedWaitingFor(oldRow));
+	const oldWaiting = normWaitingFor(closingWait?.waitingFor ?? expectedWaitingFor(oldRow));
 	const newWaiting = normWaitingFor(newRow.waitingFor);
 	if (JSON.stringify(oldWaiting) !== JSON.stringify(newWaiting)) {
 		push(oldRow.id, 'waitingFor', oldWaiting, newWaiting, '迁移翻译遗漏必须修');
 	}
-	// `waitingFor.since` = 开账时刻（本次修的重启语义）：不参与上面的 by/action 对表，单独比。
+	// `waitingFor.since` = 开账时刻：旧 closing 的等待必须逐毫秒对齐（漏 / 篡改都算迁移遗漏，red）；
+	// 其它情形沿用历史语料口径（两边都有且不同记「新 fold 更准」）。
 	const oldSince = oldRow.waitingOn?.since ?? oldRow.debt?.since ?? null;
 	const newSince = newRow.waitingFor?.since ?? null;
-	if (oldSince !== null && newSince !== null && oldSince !== newSince) {
+	if (closingWait) {
+		if (closingWait.since !== newSince) {
+			push(oldRow.id, 'waitingFor.since', closingWait.since, newSince, '迁移翻译遗漏必须修');
+		}
+	} else if (oldSince !== null && newSince !== null && oldSince !== newSince) {
 		push(oldRow.id, 'waitingFor.since', oldSince, newSince, '新 fold 更准');
+	}
+	// 旧 closing 最终有效的实际步骤：新日志 closing 事件带回来（决策等待只能在这里验；worker 的 reason 也会验）。
+	if (oldRow.status === 'closing') {
+		const oldStep = oldRow.closingCursor?.step;
+		const meaningfulStep = typeof oldStep === 'string' && oldStep.trim() && oldStep !== 'undefined' ? oldStep : null;
+		if (meaningfulStep && newRow.closing && newRow.closingStage !== meaningfulStep) {
+			push(oldRow.id, 'closing.stage', meaningfulStep, newRow.closingStage ?? null, '迁移翻译遗漏必须修');
+		}
+		if (closingWait?.step && closingWait.step !== meaningfulStep) {
+			addError(`${oldRow.id}：旧 worker 收尾等待的步骤 ${JSON.stringify(closingWait.step)} 与 closing.step ${JSON.stringify(meaningfulStep)} 不一致`);
+		}
 	}
 	// `why.summary` 是给人看的那句话：只比文案，依据行在 ③.6 里另验。
 	if ((oldRow.why?.summary ?? null) !== (newRow.why?.summary ?? null)) {

@@ -831,6 +831,316 @@ await ok('E3 plan replay：源文件清单里的计划缺 plan.json / 两侧同�
 	assert.deepEqual(hashTree(runtime), before, '回放只读语料');
 });
 
+/* ============================== E4. 旧 closing 等待迁移 / 回放反例 ============================== */
+
+function legacyClosingHead(id, at) {
+	return [
+		{ kind: 'created', at, by: 'system', id, goal: '旧收尾等待回放夹具', agent: 'agent-dev', parentSessionId: 'web-main' },
+		{ kind: 'started', at: at + 1, by: 'system', sessionId: `s-${id}` },
+		{
+			kind: 'reported',
+			at: at + 2,
+			by: 'worker',
+			outcome: 'done',
+			did: '旧稿',
+			how: 'h',
+			pitfalls: [],
+			tools: [],
+			evidence: [],
+		},
+	];
+}
+
+function seedLegacyClosingWaitRuntime(runtime) {
+	const dir = join(runtime, 'hub/tasks');
+	mkdirSync(dir, { recursive: true });
+	const at = 1_700_000_000_000;
+	const since = at + 20;
+	const head = (id) => legacyClosingHead(id, at);
+	const fixtures = {
+		't-legacy-decision': [
+			...head('t-legacy-decision'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'freeze' },
+			{
+				kind: 'patched',
+				at: since,
+				by: 'system',
+				fields: { waitingOn: { kind: 'decision', owner: 'main', since, ref: 'batch-legacy-1' } },
+			},
+		],
+		't-legacy-worker': [
+			...head('t-legacy-worker'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+			{
+				kind: 'patched',
+				at: since,
+				by: 'system',
+				fields: { waitingOn: { kind: 'worker', owner: 'worker', since, ref: 't-child-legacy' } },
+			},
+		],
+		't-legacy-clear': [
+			...head('t-legacy-clear'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'freeze' },
+			{
+				kind: 'patched',
+				at: since,
+				by: 'system',
+				fields: { waitingOn: { kind: 'decision', owner: 'main', since, ref: 'batch-clear' } },
+			},
+			{ kind: 'patched', at: since + 1, by: 'system', fields: { waitingOn: null } },
+		],
+		't-legacy-reclose': [
+			...head('t-legacy-reclose'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'freeze' },
+			{
+				kind: 'patched',
+				at: since,
+				by: 'system',
+				fields: { waitingOn: { kind: 'decision', owner: 'main', since, ref: 'batch-reclose' } },
+			},
+			// 旧 closing 事件自己会清空 waitingOn：后续步骤重开时已清的等待不能复活。
+			{ kind: 'closing', at: since + 2, by: 'system', stage: 'merge' },
+		],
+		't-legacy-replace': [
+			...head('t-legacy-replace'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+			{
+				kind: 'patched',
+				at: since,
+				by: 'system',
+				fields: { waitingOn: { kind: 'decision', owner: 'main', since, ref: 'batch-old' } },
+			},
+			// 覆盖成 worker + patched.closing 推进实际步骤：最终只保留最后一次等待与最终步骤。
+			{
+				kind: 'patched',
+				at: since + 2,
+				by: 'system',
+				fields: { waitingOn: { kind: 'worker', owner: 'worker', since: since + 3, ref: 't-child-new' } },
+			},
+			{ kind: 'patched', at: since + 4, by: 'system', fields: { closing: { step: 'verify', retries: 0 } } },
+		],
+	};
+	for (const [id, events] of Object.entries(fixtures)) {
+		writeFileSync(join(dir, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	}
+	return { at, since };
+}
+
+await ok('E4 task replay + 迁移：旧 closing 的 decision/worker 等待保留 status/closing/by/action/ref/since/步骤，清除与覆盖不复活', () => {
+	const runtime = join(sandbox, 'task-replay-legacy-closing');
+	const { since } = seedLegacyClosingWaitRuntime(runtime);
+	const before = hashTree(runtime);
+	const oldTree = buildOldTree('9753478', 'old-tree-task-legacy');
+	const clean = { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' };
+	const result = runCli(
+		taskReplayScript,
+		['--runtime', runtime, '--old-tree', oldTree, '--work', join(sandbox, 'task-replay-work-legacy')],
+		clean,
+	);
+	assert.equal(result.status, 0, result.stderr || result.stdout);
+	assert.match(result.stdout, /旧侧 5 个任务（缺 0） · 新侧 5 个任务（缺 0） · 迁移 5 个/);
+	assert.match(result.stdout, /"mustFix":0/);
+	assert.match(result.stdout, /"errors":0/);
+	assert.deepEqual(hashTree(runtime), before, '回放只读语料副本');
+
+	const migrated = runCli(tasksScript, ['--runtime', runtime, '--yes'], clean);
+	assert.equal(migrated.status, 0, migrated.stderr || migrated.stdout);
+	const eventsOf = (id) =>
+		readFileSync(join(runtime, 'hub/tasks', `${id}.jsonl`), 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => JSON.parse(line));
+	for (const id of ['t-legacy-decision', 't-legacy-worker', 't-legacy-clear', 't-legacy-reclose', 't-legacy-replace']) {
+		assert.equal(eventsOf(id)[0].v, 2, `${id}：迁移产物带 v:2`);
+	}
+	{
+		const events = eventsOf('t-legacy-decision');
+		const closing = events.filter((event) => event.kind === 'closing');
+		const waits = events.filter((event) => event.kind === 'waiting');
+		assert.equal(closing.length, 1);
+		assert.equal(closing[0].stage, 'freeze', '决策等待也保留实际步骤');
+		assert.equal(waits.length, 1);
+		assert.equal(waits[0].at, since, '等待时间（since）保留为 waiting 事件 at');
+		assert.deepEqual(waits[0].waitingFor, { by: 'main', action: 'answer', ref: 'batch-legacy-1' });
+	}
+	{
+		const events = eventsOf('t-legacy-worker');
+		const closing = events.filter((event) => event.kind === 'closing');
+		const waits = events.filter((event) => event.kind === 'waiting');
+		assert.equal(closing.length, 1);
+		assert.equal(closing[0].stage, 'merge');
+		assert.equal(waits.length, 1);
+		assert.equal(waits[0].at, since);
+		assert.deepEqual(waits[0].waitingFor, {
+			by: 'worker',
+			action: 'decide',
+			ref: 't-child-legacy',
+			reason: 'closing:merge',
+		});
+	}
+	{
+		const events = eventsOf('t-legacy-clear');
+		assert.equal(events.filter((event) => event.kind === 'waiting').length, 0, 'patched.waitingOn=null 已清掉，不能复活');
+		const closing = events.filter((event) => event.kind === 'closing');
+		assert.equal(closing.length, 1);
+		assert.equal(closing[0].stage, 'freeze');
+	}
+	{
+		const events = eventsOf('t-legacy-reclose');
+		assert.equal(events.filter((event) => event.kind === 'waiting').length, 0, '后续 closing 清掉的等待不能复活');
+		const closing = events.filter((event) => event.kind === 'closing');
+		assert.equal(closing.length, 1);
+		assert.equal(closing[0].stage, 'merge');
+	}
+	{
+		const events = eventsOf('t-legacy-replace');
+		const waits = events.filter((event) => event.kind === 'waiting');
+		assert.equal(waits.length, 1, 'decision 被 worker 覆盖后只留最终等待');
+		assert.equal(waits[0].at, since + 3);
+		assert.deepEqual(waits[0].waitingFor, {
+			by: 'worker',
+			action: 'decide',
+			ref: 't-child-new',
+			reason: 'closing:verify',
+		});
+		const closing = events.filter((event) => event.kind === 'closing');
+		assert.equal(closing.length, 1);
+		assert.equal(closing[0].stage, 'verify', 'patched.closing 的实际步骤保留');
+	}
+});
+
+await ok('E5 迁移：旧 closing 等待不能可靠表达时整批写前失败、点名任务、不写不备份', () => {
+	const runtime = join(sandbox, 'task-closing-invalid');
+	const dir = join(runtime, 'hub/tasks');
+	mkdirSync(dir, { recursive: true });
+	const at = 1_700_000_000_000;
+	const head = (id) => legacyClosingHead(id, at);
+	const cases = {
+		't-legacy-good0001': [
+			...head('t-legacy-good0001'),
+			{ kind: 'froze', at: at + 3, by: 'system', pauseReason: '好任务待迁移' },
+		],
+		't-legacy-bad-kind': [
+			...head('t-legacy-bad-kind'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+			{
+				kind: 'patched',
+				at: at + 4,
+				by: 'system',
+				fields: { waitingOn: { kind: 'budget', owner: 'main', since: at + 4, ref: 'b-1' } },
+			},
+		],
+		't-legacy-bad-step': [
+			...head('t-legacy-bad-step'),
+			{ kind: 'closing', at: at + 3, by: 'system' }, // 缺 stage：旧 fold 会把步骤记成 'undefined'
+			{
+				kind: 'patched',
+				at: at + 4,
+				by: 'system',
+				fields: { waitingOn: { kind: 'decision', owner: 'main', since: at + 4, ref: 'b-2' } },
+			},
+		],
+		't-legacy-bad-since': [
+			...head('t-legacy-bad-since'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+			{
+				kind: 'patched',
+				at: at + 4,
+				by: 'system',
+				fields: { waitingOn: { kind: 'worker', owner: 'worker', since: 'not-a-time', ref: 't-child' } },
+			},
+		],
+		't-legacy-bad-ref': [
+			...head('t-legacy-bad-ref'),
+			{ kind: 'closing', at: at + 3, by: 'system', stage: 'merge' },
+			{
+				kind: 'patched',
+				at: at + 4,
+				by: 'system',
+				fields: { waitingOn: { kind: 'decision', owner: 'main', since: at + 4 } },
+			},
+		],
+	};
+	for (const [id, events] of Object.entries(cases)) {
+		writeFileSync(join(dir, `${id}.jsonl`), `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+	}
+	const before = hashTree(runtime);
+	const result = runCli(tasksScript, ['--runtime', runtime, '--yes'], { PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' });
+	assert.notEqual(result.status, 0, '不能可靠表达时必须整批失败');
+	for (const id of ['t-legacy-bad-kind', 't-legacy-bad-step', 't-legacy-bad-since', 't-legacy-bad-ref']) {
+		assert.ok(`${result.stdout}${result.stderr}`.includes(id), `报错要点名 ${id}：${result.stdout}${result.stderr}`);
+	}
+	assert.deepEqual(hashTree(runtime), before, '整批写前失败：好任务也不能被写');
+	assert.deepEqual(backupDirs(runtime), [], '失败不建备份目录');
+});
+
+await ok('E6 task replay 负例：迁移丢失/篡改旧 closing 等待事实必须 exit 非零（含 ref/since/步骤/清除）', () => {
+	const runtime = join(sandbox, 'task-replay-tamper-source');
+	seedLegacyClosingWaitRuntime(runtime);
+	const oldTree = buildOldTree('9753478', 'old-tree-task-tamper');
+	const tamperTree = join(sandbox, 'tamper-tree');
+	mkdirSync(join(tamperTree, 'scripts'), { recursive: true });
+	symlinkSync(join(root, 'server'), join(tamperTree, 'server'), 'dir');
+	symlinkSync(join(root, 'node_modules'), join(tamperTree, 'node_modules'), 'dir');
+	writeFileSync(
+		join(tamperTree, 'scripts/hub-task-fold-replay.mjs'),
+		readFileSync(taskReplayScript, 'utf8'),
+		'utf8',
+	);
+	writeFileSync(
+		join(tamperTree, 'scripts/migrate-hub-minimal-tasks.mjs'),
+		`import { spawnSync } from 'node:child_process';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const run = spawnSync(process.execPath, [${JSON.stringify(tasksScript)}, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+process.stdout.write(run.stdout ?? '');
+process.stderr.write(run.stderr ?? '');
+if (run.status !== 0) process.exit(run.status ?? 1);
+const mode = process.env.TAMPER_MODE || '';
+if (!mode) process.exit(0);
+let runtime = process.env.PI_RUNTIME_DIR || '';
+const idx = args.indexOf('--runtime');
+if (idx >= 0) runtime = args[idx + 1] || runtime;
+const dir = runtime + '/hub/tasks';
+for (const name of readdirSync(dir)) {
+	if (!name.endsWith('.jsonl')) continue;
+	const path = dir + '/' + name;
+	const events = readFileSync(path, 'utf8').split('\\n').filter(Boolean).map((line) => JSON.parse(line));
+	if (!events.some((event) => event.kind === 'waiting')) continue;
+	let next = events;
+	if (mode === 'drop') next = events.filter((event) => event.kind !== 'waiting');
+	else if (mode === 'by') next = events.map((event) => event.kind === 'waiting' ? { ...event, waitingFor: { ...event.waitingFor, by: 'system' } } : event);
+	else if (mode === 'action') next = events.map((event) => event.kind === 'waiting' ? { ...event, waitingFor: { ...event.waitingFor, action: 'send' } } : event);
+	else if (mode === 'ref') next = events.map((event) => event.kind === 'waiting' ? { ...event, waitingFor: { ...event.waitingFor, ref: 'tampered-ref' } } : event);
+	else if (mode === 'since') next = events.map((event) => event.kind === 'waiting' ? { ...event, at: (Number(event.at) || 0) + 7777 } : event);
+	else if (mode === 'reason') next = events.map((event) => event.kind === 'waiting' ? { ...event, waitingFor: { ...event.waitingFor, reason: 'tampered-reason' } } : event);
+	else if (mode === 'stage') {
+		const lastClosing = events.map((event) => event.kind).lastIndexOf('closing');
+		next = events.map((event, index) => index === lastClosing ? { ...event, stage: 'tampered-stage' } : event);
+	}
+	writeFileSync(path, next.map((event) => JSON.stringify(event)).join('\\n') + '\\n', 'utf8');
+}
+`,
+		'utf8',
+	);
+	for (const mode of ['drop', 'by', 'action', 'ref', 'since', 'reason', 'stage']) {
+		const result = runCli(
+			join(tamperTree, 'scripts/hub-task-fold-replay.mjs'),
+			[
+				'--runtime',
+				runtime,
+				'--old-tree',
+				oldTree,
+				'--work',
+				join(sandbox, `tamper-work-${mode}`),
+			],
+			{ TAMPER_MODE: mode, PI_RUNTIME_DIR: '/nonexistent', PI_HUB_DIR: '/nonexistent' },
+		);
+		assert.notEqual(result.status, 0, `${mode}：迁移丢失/篡改必须让回放 exit 非零：${result.stdout}${result.stderr}`);
+		assert.equal(/"mustFix":0/.test(result.stdout), false, `${mode}：回放必须报 mustFix 非零：${result.stdout}`);
+	}
+});
+
 /* ============================== F. 路径隔离与显式参数 ============================== */
 
 function seedIsolationTask(runtime, id) {

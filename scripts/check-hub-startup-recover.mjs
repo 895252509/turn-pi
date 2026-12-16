@@ -66,6 +66,9 @@ const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubContracts = await import(join(root, 'server/hub/contracts.ts'));
 const hubClosing = await import(join(root, 'server/hub/closing.ts'));
 const hubSpawn = await import(join(root, 'server/hub/spawn.ts'));
+const hubDecisions = await import(join(root, 'server/hub/decisions.ts'));
+const hubFlow = await import(join(root, 'server/hub/decisions-flow.ts'));
+const hubAccept = await import(join(root, 'server/hub/accept.ts'));
 
 /* --------------------- 假会话层（只记调用，不建真会话） --------------------- */
 
@@ -688,7 +691,19 @@ async function runStartupSequence() {
 	const auto = await hubStore.autoResumeInterrupted();
 	const reconciled = await hubStore.reconcileTasks(undefined, { except: auto.resumed });
 	for (const id of reconciled.closing) await hubClosing.runClosing(id);
-	return { recovered, auto, reconciled };
+	const swept = await hubFlow.sweepDecisions();
+	return { recovered, auto, reconciled, swept };
+}
+
+function migrateLegacyRuntime() {
+	return spawnSync(
+		process.execPath,
+		[join(root, 'scripts/migrate-hub-minimal-tasks.mjs'), '--runtime', process.env.PI_RUNTIME_DIR, '--yes'],
+		{
+			encoding: 'utf8',
+			env: { ...process.env, PI_RUNTIME_DIR: process.env.PI_RUNTIME_DIR, PI_HUB_DIR: process.env.PI_HUB_DIR },
+		},
+	);
 }
 
 function writeLegacyTask(id, events) {
@@ -983,6 +998,212 @@ await ok('P7③ 迁移 → 启动：旧合法 reported→closing→blocked 落�
 		}
 		assert.deepEqual(sideEffects, [], '不自动执行任何收尾步骤');
 		assert.equal(opened.length, 0, '不唤醒会话');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('P7④ 迁移 → 启动：旧 closing 等决策保留 waiting+closing+since，两次启动不推收尾/不误清决策，答完只推进一次', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const now = Date.now();
+	const id = 't-p7-closing-decision';
+	const asked = await hubDecisions.askBatch(
+		{ to: 'parent', questions: [{ question: '旧收尾冲突怎么处理？', options: [{ id: 'retry', label: '重试' }] }] },
+		{
+			sessionId: `s-${id}`,
+			taskId: id,
+			agent: 'agent-recover',
+			depth: 1,
+			parentSessionId: 's-p7-parent',
+		},
+	);
+	const requestId = asked.requests[0].id;
+	const waitSince = now - 2_300;
+	writeLegacyTask(id, [
+		{
+			kind: 'created',
+			at: now - 5_000,
+			by: 'system',
+			ref: 'created',
+			id,
+			goal: '旧收尾等决策夹具',
+			agent: 'agent-recover',
+			parent: { sessionId: 's-p7-parent', taskId: null, agent: 'main' },
+			parentSessionId: 's-p7-parent',
+			depth: 1,
+			sessionId: `s-${id}`,
+			delivery: 'shared',
+			stage: 'develop',
+		},
+		{ kind: 'started', at: now - 4_900, by: 'system', sessionId: `s-${id}` },
+		legacyReport(now - 4_000, '旧稿'),
+		{ kind: 'closing', at: now - 3_000, by: 'system', stage: 'freeze' },
+		{
+			kind: 'patched',
+			at: waitSince,
+			by: 'system',
+			fields: { waitingOn: { kind: 'decision', owner: 'main', since: waitSince, ref: asked.batchId } },
+		},
+	]);
+	const migration = migrateLegacyRuntime();
+	assert.equal(migration.status, 0, `${migration.stdout ?? ''}${migration.stderr ?? ''}`);
+	await hubStore.reloadTasks();
+	const migrated = await hubStore.getTask(id);
+	assert.equal(migrated.status, 'waiting', '旧 closing 等决策迁成公开 waiting');
+	assert.equal(migrated.closing, true, '内部 closing 标记保留');
+	assert.deepEqual(
+		migrated.waitingFor,
+		{ by: 'main', action: 'answer', ref: asked.batchId, since: waitSince },
+		'责任 / 动作 / ref / since 全保留',
+	);
+	const beforeEvents = await hubStore.getTaskEvents(id);
+	const closingEvent = beforeEvents.filter((event) => event.kind === 'closing').at(-1);
+	assert.equal(closingEvent?.stage, 'freeze', '实际步骤保留在 closing 事件');
+	assert.equal(beforeEvents.at(-1)?.kind, 'waiting');
+
+	const sideEffects = [];
+	hubClosing.setClosingSteps(() => [
+		{
+			name: 'effect',
+			async run({ task }) {
+				sideEffects.push(task.id);
+				return { kind: 'done' };
+			},
+		},
+	]);
+	try {
+		for (let index = 0; index < 2; index += 1) {
+			const out = await runStartupSequence();
+			assert.equal(out.recovered.reported.includes(id), false, '旧 closing 等待不补成 reported');
+			assert.equal(out.auto.resumed.includes(id), false, '旧 closing 等待不归自动续跑');
+			assert.equal(out.reconciled.closing.includes(id), false, '在等决策的 closing 不该被收尾对账推着跑');
+			const after = await hubStore.getTask(id);
+			assert.equal(after.status, 'waiting');
+			assert.equal(after.closing, true);
+			assert.deepEqual(after.waitingFor, { by: 'main', action: 'answer', ref: asked.batchId, since: waitSince });
+			assert.equal((await hubDecisions.getRequest(requestId)).status, 'pending', '仍然在等这批答案的决策不能被误清');
+		}
+		assert.deepEqual(sideEffects, [], '重复启动零收尾副作用');
+		assert.equal((await hubStore.getTaskEvents(id)).length, beforeEvents.length, '重复启动不写事件');
+
+		await hubFlow.answerDecisions({ ids: [requestId], optionIds: ['retry'] }, { sessionId: 'web-main', kind: 'user' });
+		const done = await hubStore.getTask(id);
+		assert.equal(done.status, 'done');
+		assert.equal(done.closing, false);
+		assert.equal(done.waitingFor, null);
+		assert.deepEqual(sideEffects, [id], '答案解除后收尾只推进一次');
+		assert.equal((await hubDecisions.getRequest(requestId)).status, 'answered');
+
+		for (let index = 0; index < 2; index += 1) await runStartupSequence();
+		assert.deepEqual(sideEffects, [id], '落地后重复启动不重复收尾副作用');
+		assert.equal((await hubStore.getTask(id)).status, 'done');
+	} finally {
+		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
+	}
+});
+
+await ok('P7⑤ 迁移 → 启动：旧 closing 等子任务保留 waiting(worker,decide,child,closing:step)+closing+since，两次启动不推收尾，子任务验收后父收尾只推进一次', async () => {
+	await settleLeftovers();
+	resetCalls();
+	hubStore.resetResumeNotice?.();
+	const now = Date.now();
+	const id = 't-p7-closing-worker';
+	const child = await hubStore.createTask({
+		goal: '解冲突子任务',
+		agent: 'agent-recover',
+		parent: { sessionId: 's-p7-parent', taskId: id, agent: 'main' },
+	});
+	await hubStore.transition(child.id, 'running', { sessionId: `s-${child.id}` });
+	await hubStore.transition(child.id, 'reported', {
+		result: { outcome: 'done', did: '冲突解决', how: 'h', pitfalls: [], tools: [], evidence: [] },
+	});
+	const waitSince = now - 1_700;
+	writeLegacyTask(id, [
+		{
+			kind: 'created',
+			at: now - 5_000,
+			by: 'system',
+			ref: 'created',
+			id,
+			goal: '旧收尾等子任务夹具',
+			agent: 'agent-recover',
+			parent: { sessionId: 's-p7-parent', taskId: null, agent: 'main' },
+			parentSessionId: 's-p7-parent',
+			depth: 1,
+			sessionId: `s-${id}`,
+			delivery: 'shared',
+			stage: 'merge',
+		},
+		{ kind: 'started', at: now - 4_900, by: 'system', sessionId: `s-${id}` },
+		legacyReport(now - 4_000, '旧稿'),
+		{ kind: 'closing', at: now - 3_000, by: 'system', stage: 'merge' },
+		{
+			kind: 'patched',
+			at: waitSince,
+			by: 'system',
+			fields: { waitingOn: { kind: 'worker', owner: 'worker', since: waitSince, ref: child.id } },
+		},
+	]);
+	const migration = migrateLegacyRuntime();
+	assert.equal(migration.status, 0, `${migration.stdout ?? ''}${migration.stderr ?? ''}`);
+	await hubStore.reloadTasks();
+	const migrated = await hubStore.getTask(id);
+	assert.equal(migrated.status, 'waiting', '旧 closing 等子任务迁成公开 waiting');
+	assert.equal(migrated.closing, true, '内部 closing 标记保留');
+	assert.deepEqual(
+		migrated.waitingFor,
+		{ by: 'worker', action: 'decide', ref: child.id, reason: 'closing:merge', since: waitSince },
+		'责任 / 动作 / 子任务 ref / 对应步骤 reason / since 全保留',
+	);
+	const beforeEvents = await hubStore.getTaskEvents(id);
+	const closingEvent = beforeEvents.filter((event) => event.kind === 'closing').at(-1);
+	assert.equal(closingEvent?.stage, 'merge', '实际步骤保留在 closing 事件');
+
+	const sideEffects = [];
+	hubClosing.setClosingSteps(() => [
+		{
+			name: 'effect',
+			async run({ task }) {
+				sideEffects.push(task.id);
+				return { kind: 'done' };
+			},
+		},
+	]);
+	try {
+		for (let index = 0; index < 2; index += 1) {
+			const out = await runStartupSequence();
+			assert.equal(out.recovered.reported.includes(id), false, '旧 closing 等待不补成 reported');
+			assert.equal(out.auto.resumed.includes(id), false, '旧 closing 等待不归自动续跑');
+			assert.equal(out.reconciled.closing.includes(id), false, '在等子任务的 closing 不该被收尾对账推着跑');
+			const after = await hubStore.getTask(id);
+			assert.equal(after.status, 'waiting');
+			assert.equal(after.closing, true);
+			assert.deepEqual(after.waitingFor, {
+				by: 'worker',
+				action: 'decide',
+				ref: child.id,
+				reason: 'closing:merge',
+				since: waitSince,
+			});
+		}
+		assert.deepEqual(sideEffects, [], '重复启动零收尾副作用');
+		assert.equal((await hubStore.getTaskEvents(id)).length, beforeEvents.length, '重复启动不写事件');
+
+		const accepted = await hubAccept.acceptTask(child.id, { sessionId: 's-p7-parent' });
+		assert.equal(accepted.status, 'done');
+		const parentDone = await hubStore.getTask(id);
+		assert.equal(parentDone.status, 'done', '子任务交卷验收后父任务恢复收尾落地');
+		assert.equal(parentDone.closing, false);
+		assert.equal(parentDone.waitingFor, null);
+		assert.deepEqual(sideEffects, [child.id, id], '解除后收尾只推进一次（子任务收尾 → 父收尾）');
+
+		// 幂等：再验收一次 / 再启动两次都不重复推进父任务收尾。
+		await hubAccept.acceptTask(child.id, { sessionId: 's-p7-parent' });
+		for (let index = 0; index < 2; index += 1) await runStartupSequence();
+		assert.deepEqual(sideEffects, [child.id, id], '落地后重复验收/启动不重复收尾副作用');
+		assert.equal((await hubStore.getTask(id)).status, 'done');
 	} finally {
 		hubClosing.setClosingSteps(() => hubClosing.DEFAULT_CLOSING_STEPS);
 	}
