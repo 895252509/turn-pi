@@ -183,7 +183,7 @@ export async function resolveApprovedSkill(ref: string): Promise<DeliverySkillRe
 			treeHash: onDisk.treeHash,
 		};
 	}
-	if (entry.specFields?.disableModelInvocation === true || parsed.fields.disableModelInvocation === true) {
+	if (parsed.fields.disableModelInvocation === true) {
 		return { status: 'manual-only', name, reason: '技能设置为仅手动调用（disable-model-invocation）' };
 	}
 	if (parsed.name && parsed.name !== name) {
