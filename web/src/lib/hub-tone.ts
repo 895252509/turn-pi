@@ -39,58 +39,20 @@ export function planStatusTone(status: string | null | undefined): HubTone {
 	}
 }
 
-/** 判断层（`acceptance.state`）→ 类别：接受=绿，驳回=红，豁免=灰，未判断=不上色。 */
-export function acceptanceTone(state: string | null | undefined): HubTone {
-	switch (String(state ?? '')) {
-		case 'accepted':
-			return 'ok';
-		case 'rejected':
-			return 'err';
-		case 'waived':
+/** 计划步骤（显式清单四态）→ 类别：未开始=灰，进行中=强调，完成=绿，已取消=橙。 */
+export function planStepTone(status: string | null | undefined): HubTone {
+	switch (String(status ?? '')) {
+		case 'todo':
 			return 'muted';
+		case 'doing':
+			return 'accent';
+		case 'done':
+			return 'ok';
+		case 'cancelled':
+			return 'warn';
 		default:
 			return 'none';
 	}
-}
-
-/** 事实层 `progress` 的最小形状（`HubStepProgress` 的子集）。 */
-export interface StepProgressLike {
-	phase?: string | null;
-	counts?: {
-		done?: number | null;
-		running?: number | null;
-		awaitingAccept?: number | null;
-		failed?: number | null;
-		cancelledAfterReport?: number | null;
-		cancelledBare?: number | null;
-	} | null;
-}
-
-function count(value: unknown): number {
-	const n = Number(value ?? 0);
-	return Number.isFinite(n) && n > 0 ? n : 0;
-}
-
-/**
- * 事实层（「已结算 · 完成 1 / 取消 1」）→ 类别。
- *
- * 优先级是刻意的：**异常先于正常**。有失败先红，有取消先橙，
- * 都轮不到才说「在跑（强调）/ 完成（绿）/ 未开始（灰）」——
- * 一张结算过的卡里只要有一个取消，就不该整行染成成功绿。
- */
-export function stepProgressTone(progress: StepProgressLike | null | undefined): HubTone {
-	if (!progress) return 'none';
-	const counts = progress.counts ?? {};
-	const failed = count(counts.failed);
-	const cancelled = count(counts.cancelledAfterReport) + count(counts.cancelledBare);
-	const done = count(counts.done);
-	const running = count(counts.running) + count(counts.awaitingAccept);
-	if (failed > 0) return 'err';
-	if (cancelled > 0) return 'warn';
-	if (progress.phase === 'active' || running > 0) return 'accent';
-	if (done > 0) return 'ok';
-	if (progress.phase === 'settled' || progress.phase === 'idle') return 'muted';
-	return 'none';
 }
 
 /** 任务（fold 的公开状态 + 内部标记）的最小形状。 */

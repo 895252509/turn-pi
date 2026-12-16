@@ -218,6 +218,60 @@ export function canCancelTask(task: {
 	return true;
 }
 
+/** 显式清单步骤的展示状态：未开始 / 进行中 / 完成 / 已取消。 */
+export type PlanChecklistStatus = 'todo' | 'doing' | 'done' | 'cancelled';
+
+/** 步骤状态词：显式清单的四个展示档位。 */
+export const PLAN_STEP_STATUS_LABELS: Record<PlanChecklistStatus, string> = {
+	todo: '未开始',
+	doing: '进行中',
+	done: '完成',
+	cancelled: '已取消',
+};
+
+/** 判定步骤展示状态需要的最小输入（P3 显式清单：doneAt / cancelledAt + 任务侧事实）。 */
+export interface PlanStepChecklistInput {
+	doneAt?: number | null;
+	cancelledAt?: number | null;
+	taskIds?: readonly string[];
+}
+
+/** 步骤上任务事实的最小形状（TaskView 的两栏：公开状态 + fold 落地结果）。 */
+export interface PlanStepTaskFact {
+	status?: string | null;
+	final?: string | null;
+}
+
+const TERMINAL_STEP_TASK_STATUSES = new Set(['done', 'failed', 'cancelled']);
+
+/**
+ * 步骤展示状态：`doneAt` → 完成，`cancelledAt` → 已取消；否则看这一步绑定的任务事实
+ * （`task.planId` + `task.stepId` 投影出的 taskIds）—— 只要还有未落地任务，这一步就是「进行中」，
+ * 没有绑定/已经全是终态但还没显式 done 的就是「未开始」。不再读旧的派生 `status` / judgments。
+ */
+export function planStepStatus(
+	step: PlanStepChecklistInput | null | undefined,
+	linkedTasks: readonly PlanStepTaskFact[] = [],
+): PlanChecklistStatus {
+	if (!step) return 'todo';
+	if (step.doneAt) return 'done';
+	if (step.cancelledAt) return 'cancelled';
+	const active = linkedTasks.some((task) => {
+		if (!task) return false;
+		if (task.final) return false;
+		if (task.status && TERMINAL_STEP_TASK_STATUSES.has(task.status)) return false;
+		return Boolean(task.status);
+	});
+	return active ? 'doing' : 'todo';
+}
+
+/** 步骤状态的中文词；未知值不把机器 token 直接放屏。 */
+export function planStepStatusLabel(status: string | null | undefined): string {
+	return status && status in PLAN_STEP_STATUS_LABELS
+		? PLAN_STEP_STATUS_LABELS[status as PlanChecklistStatus]
+		: '未识别状态';
+}
+
 /** fold 的任务公开形状（服务端 `taskClaim` / `TaskView` 原样下发的字段）。 */
 export interface HubTaskProjection {
 	status?: string | null;
