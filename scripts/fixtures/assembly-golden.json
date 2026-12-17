@@ -77,6 +77,162 @@
 					"to": "[\"bash\",\"browser_click\",\"browser_fill\",\"browser_fill_secret\",\"browser_scroll\",\"browser_snapshot\",\"codemode\",\"cred_list\",\"cred_use\",\"edit\",\"find\",\"grep\",\"ls\",\"read\",\"read_fetched\",\"report_files\",\"todo\",\"web_fetch\",\"web_search\",\"write\"]"
 				}
 			]
+		},
+		{
+			"at": "2026-12-16T03:22:49.866Z",
+			"baseCommit": "b5708e6",
+			"reason": "P2a 工具面收敛为 11 个：删 hub_say/hub_roster/hub_memory（hub_budget 已在 P1 删），roster 并入 hub_status；golden 夹具里的旧工具名按 unknown 摘掉",
+			"changed": [
+				{
+					"case": "domain",
+					"key": "omitted",
+					"from": "[\"no_such_tool:unknown\"]",
+					"to": "[\"hub_memory:unknown\",\"no_such_tool:unknown\"]"
+				},
+				{
+					"case": "domain",
+					"key": "systemSha",
+					"from": "\"70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae\"",
+					"to": "\"f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e\""
+				},
+				{
+					"case": "domain",
+					"key": "tools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_memory\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"read\",\"write\"]"
+				},
+				{
+					"case": "orchestrator",
+					"key": "omitted",
+					"from": "[\"hub_report:no-task\",\"hub_say:no-task\"]",
+					"to": "[\"hub_report:no-task\",\"hub_say:unknown\"]"
+				},
+				{
+					"case": "preview",
+					"key": "activeTools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_memory\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"read\",\"write\"]"
+				},
+				{
+					"case": "preview",
+					"key": "omitted",
+					"from": "[\"no_such_tool:unknown\"]",
+					"to": "[\"hub_memory:unknown\",\"no_such_tool:unknown\"]"
+				},
+				{
+					"case": "preview",
+					"key": "systemSha",
+					"from": "\"70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae\"",
+					"to": "\"f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e\""
+				},
+				{
+					"case": "task",
+					"key": "omitted",
+					"from": "[\"no_such_tool:unknown\"]",
+					"to": "[\"hub_memory:unknown\",\"no_such_tool:unknown\"]"
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"3745a273953419b89a60526f0455cc278b1f8d05608af3183d8f3aeb920dc919\"",
+					"to": "\"5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50\""
+				},
+				{
+					"case": "task",
+					"key": "tools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_memory\",\"hub_report\",\"hub_say\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]"
+				}
+			]
+		},
+		{
+			"at": "2026-12-16T03:59:53.753Z",
+			"baseCommit": "0c6143f",
+			"reason": "P2b：决策工具指南/schema（hub_ask/hub_forward/hub_answer/hub_send/hub_pause）删除 expiresAt/defer/optionIds 收窄并补 parent/user 路由与 defaultOptionId 推荐；orchestrator 与 task 的 system prompt 文案随指南变化，tools/specHash/omitted 未变；收件箱旧 say 夹具改 system 见 chat-golden",
+			"changed": [
+				{
+					"case": "orchestrator",
+					"key": "systemSha",
+					"from": "\"dea7795630a965bcf228659e9a4e73087ee98deeb7feabe76ad45d1161fa8490\"",
+					"to": "\"13223d6ee81db74c498bf0acdc0da5d0ff8d95943eedc71d02282e1885bd0d36\""
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"5a97c55d961d57ba27b7226059b02550c1a3de0605f37f62cc976531ffb83d50\"",
+					"to": "\"a277230f4b217e26086e90fc59c7cb263eb93dd7dde4337a735a5da8dcd19a02\""
+				}
+			]
+		},
+		{
+			"at": "2026-12-16T05:11:09.868Z",
+			"baseCommit": "0b3c956",
+			"reason": "P2c 权限收敛：can() 接管 accept/plan；hub_accept 注入领了任务的班次（worker/task 装配多一个 hub_accept，由 can 判自己派生任务）；hub_plan schema/CARD 指南同步",
+			"changed": [
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"a277230f4b217e26086e90fc59c7cb263eb93dd7dde4337a735a5da8dcd19a02\"",
+					"to": "\"564a714f2d3f63254d749bbd2bdfe6cbefa0d4c2cad59dd17c46d2ae603d01b4\""
+				},
+				{
+					"case": "task",
+					"key": "tools",
+					"from": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]",
+					"to": "[\"cred_list\",\"cred_use\",\"grep\",\"hub_accept\",\"hub_answer\",\"hub_ask\",\"hub_forward\",\"hub_report\",\"read\",\"write\"]"
+				}
+			]
+		},
+		{
+			"at": "2026-12-16T08:03:16.027Z",
+			"baseCommit": "10c2734",
+			"reason": "P4b 合入主干：hub_report 增加 lessons 参数/说明（经验账本候选，只在 accept/failed 终态落账），与主线 P2c/P3 11 工具（task 带 hub_accept）合并后 task system prompt 变化；tools/specHash/omitted 未变",
+			"changed": [
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"564a714f2d3f63254d749bbd2bdfe6cbefa0d4c2cad59dd17c46d2ae603d01b4\"",
+					"to": "\"c6cec452658b807a504decf853367a2bb47a80379df83cf9f9f75351357d3941\""
+				}
+			]
+		},
+		{
+			"at": "2026-12-16T09:22:42.282Z",
+			"baseCommit": "0f2109e",
+			"reason": "P6 提示词/指南收敛到最小核心：server/hub-tools.ts 的 SPAWN/ASK/ANSWER/PLAN/ACCEPT guidelines 与 runtime/mainAgent/CARD.md 去除旧工具/状态/流程描述并同步 7 状态/11 工具/单层记忆口径；仅 systemSha 变，tools/specHash/omitted 未变",
+			"changed": [
+				{
+					"case": "orchestrator",
+					"key": "systemSha",
+					"from": "\"13223d6ee81db74c498bf0acdc0da5d0ff8d95943eedc71d02282e1885bd0d36\"",
+					"to": "\"41b694c112a0933b5b8f21b6ec41666c256c4d026ec7eb11ac0acdfbb4aa0081\""
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"c6cec452658b807a504decf853367a2bb47a80379df83cf9f9f75351357d3941\"",
+					"to": "\"858aab6ed38d2b92ad3191f910423c5115a513bc357343c54004afb79fb2a418\""
+				}
+			]
+		},
+		{
+			"at": "2026-12-16T11:46:34.044Z",
+			"baseCommit": "46fcd1b",
+			"reason": "P7 普通任务 hub_accept 授权收窄到直接派发会话：hub_report/hub_accept 指南与任务模板把「主脑验收」改为直接派发会话（无 tools/specHash/omitted 变化）",
+			"changed": [
+				{
+					"case": "orchestrator",
+					"key": "systemSha",
+					"from": "\"41b694c112a0933b5b8f21b6ec41666c256c4d026ec7eb11ac0acdfbb4aa0081\"",
+					"to": "\"2a0458f37ab9d075b833b12b815547f3274ac03b0893d09d905ff0ddc92626df\""
+				},
+				{
+					"case": "task",
+					"key": "systemSha",
+					"from": "\"858aab6ed38d2b92ad3191f910423c5115a513bc357343c54004afb79fb2a418\"",
+					"to": "\"74a892e416ac060a26c38907ea0a7df65796bb391bd7df3fcf8967a6ac90e506\""
+				}
+			]
 		}
 	],
 	"cases": {
@@ -112,13 +268,13 @@
 				"cred_list",
 				"cred_use",
 				"grep",
-				"hub_memory",
 				"read",
 				"write"
 			],
-			"systemSha": "70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae",
+			"systemSha": "f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
+				"hub_memory:unknown",
 				"no_such_tool:unknown"
 			]
 		},
@@ -132,11 +288,11 @@
 				"hub_forward",
 				"read"
 			],
-			"systemSha": "dea7795630a965bcf228659e9a4e73087ee98deeb7feabe76ad45d1161fa8490",
+			"systemSha": "2a0458f37ab9d075b833b12b815547f3274ac03b0893d09d905ff0ddc92626df",
 			"specHash": "06bbb04990850cb80ef23e1941f6b5f91040668b436780c7431a8dc8bcf0e6e8",
 			"omitted": [
 				"hub_report:no-task",
-				"hub_say:no-task"
+				"hub_say:unknown"
 			]
 		},
 		"task": {
@@ -144,18 +300,18 @@
 				"cred_list",
 				"cred_use",
 				"grep",
+				"hub_accept",
 				"hub_answer",
 				"hub_ask",
 				"hub_forward",
-				"hub_memory",
 				"hub_report",
-				"hub_say",
 				"read",
 				"write"
 			],
-			"systemSha": "3745a273953419b89a60526f0455cc278b1f8d05608af3183d8f3aeb920dc919",
+			"systemSha": "74a892e416ac060a26c38907ea0a7df65796bb391bd7df3fcf8967a6ac90e506",
 			"specHash": "fbec89356ea379445899cfda1a1206ba24faf21af8874b358667072f0b893bfa",
 			"omitted": [
+				"hub_memory:unknown",
 				"no_such_tool:unknown"
 			]
 		},
@@ -164,13 +320,13 @@
 				"cred_list",
 				"cred_use",
 				"grep",
-				"hub_memory",
 				"read",
 				"write"
 			],
-			"systemSha": "70da3eee1df03911dbe1d87bd0562045709bb694da9413b8047791f1846f77ae",
+			"systemSha": "f361674024a9c7bd6c108fb9e57c90a221e55f0a3f0975d63b1768592ff9696e",
 			"sections": [],
 			"omitted": [
+				"hub_memory:unknown",
 				"no_such_tool:unknown"
 			]
 		}

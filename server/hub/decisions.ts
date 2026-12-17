@@ -19,9 +19,11 @@ import { SECRET_RE } from '../secrets.ts';
 export { DECISIONS_DIR } from '../paths.ts';
 import { DECISIONS_DIR } from '../paths.ts';
 import { serialQueue } from './util.ts';
+import { can, principalOf } from './can.ts';
+import type { PrincipalKind } from './can.ts';
 
-export type DecisionTo = 'parent' | 'user' | `session:${string}`;
-export type DecisionStatus = 'pending' | 'answered' | 'deferred' | 'expired' | 'stale';
+export type DecisionTo = 'parent' | 'user';
+export type DecisionStatus = 'pending' | 'answered' | 'cleared';
 
 export interface DecisionOption {
 	id: string;
@@ -54,13 +56,14 @@ export interface DecisionEvidence {
  *
  * 为什么单独一个字段而不是只写 `path`：`path` 是转交流水，`note` 是自由文本；
  * 要回答「这条是谁、因为什么、什么时候清掉的」，结构化字段才查得动（脚本 / 页面 / 审计）。
- * `status` 仍然是 `deferred` —— 所有「还在等答案」的读侧都按 pending 过滤，清掉的卡不再复现。
+ * `status` 落 `cleared` —— 所有「还在等答案」的读侧只认 pending，清掉的卡不再复现。
  */
+export type DecisionClearCause = 'task-ended' | 'session-gone' | 'stale';
 export interface DecisionClearRecord {
 	at: number;
-	cause: 'expired' | 'task-ended' | 'session-gone' | 'requester-retracted';
+	cause: DecisionClearCause;
 	reason: string;
-	by: { kind: 'user' | 'agent' | 'script'; sessionId: string };
+	by: { kind: 'user' | 'agent' | 'script' | 'system'; sessionId: string };
 }
 
 export interface DecisionRequest {
@@ -76,7 +79,6 @@ export interface DecisionRequest {
 	options: DecisionOption[];
 	multi: boolean;
 	defaultOptionId?: string;
-	expiresAt?: number;
 	status: DecisionStatus;
 	answer?: DecisionAnswer;
 	answeredBy?: { kind: 'user' | 'agent' | 'auto'; sessionId?: string; at: number };
@@ -151,7 +153,6 @@ export interface AskQuestionInput {
 export interface AskBatchInput {
 	to?: DecisionTo;
 	questions: AskQuestionInput[];
-	expiresAt?: number;
 	evidence?: unknown;
 }
 
@@ -238,13 +239,16 @@ async function save(request: DecisionRequest): Promise<DecisionRequest> {
 /** 磁盘上的清除记录：字段缺一个就整段丢掉（宁可不显示留痕，也不显示半条）。 */
 function normalizeClear(raw: any): DecisionClearRecord | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
-	const causes = ['expired', 'task-ended', 'session-gone', 'requester-retracted'];
-	if (!causes.includes(raw.cause)) return undefined;
+	const causes = ['task-ended', 'session-gone', 'stale'];
+	// 旧文件里的 expired / requester-retracted 归到 stale（删除旧语义后的只读兼容）。
+	const legacy = ['expired', 'requester-retracted'];
+	const cause = causes.includes(raw.cause) ? raw.cause : legacy.includes(raw.cause) ? 'stale' : null;
+	if (!cause) return undefined;
 	const by = raw.by && typeof raw.by === 'object' ? raw.by : {};
-	const kinds = ['user', 'agent', 'script'];
+	const kinds = ['user', 'agent', 'script', 'system'];
 	return {
 		at: Number(raw.at) || 0,
-		cause: raw.cause,
+		cause,
 		reason: String(raw.reason ?? ''),
 		by: {
 			kind: kinds.includes(by.kind) ? by.kind : 'script',
@@ -257,8 +261,13 @@ function normalizeRequest(raw: any): DecisionRequest | undefined {
 	if (!raw || typeof raw !== 'object' || !isRequestId(raw.id)) return undefined;
 	const from = raw.from && typeof raw.from === 'object' ? raw.from : {};
 	if (typeof from.sessionId !== 'string') return undefined;
-	const status: DecisionStatus[] = ['pending', 'answered', 'deferred', 'expired', 'stale'];
-	if (!status.includes(raw.status)) return undefined;
+	const statuses: DecisionStatus[] = ['pending', 'answered', 'cleared'];
+	const status = statuses.includes(raw.status)
+		? raw.status
+		: ['deferred', 'expired', 'stale'].includes(raw.status)
+			? 'cleared'
+			: null;
+	if (!status) return undefined;
 	const cleared = normalizeClear(raw.cleared);
 	return {
 		v: 1,
@@ -270,7 +279,7 @@ function normalizeRequest(raw: any): DecisionRequest | undefined {
 			agent: typeof from.agent === 'string' ? from.agent : null,
 			depth: Number.isFinite(from.depth) ? Number(from.depth) : 1,
 		},
-		to: raw.to === 'parent' || raw.to === 'user' || String(raw.to).startsWith('session:') ? raw.to : 'parent',
+		to: raw.to === 'user' ? 'user' : 'parent',
 		toSessionId: typeof raw.toSessionId === 'string' ? raw.toSessionId : null,
 		question: String(raw.question ?? ''),
 		...(raw.details ? { details: String(raw.details) } : {}),
@@ -281,8 +290,7 @@ function normalizeRequest(raw: any): DecisionRequest | undefined {
 			: [],
 		multi: raw.multi === true,
 		...(raw.defaultOptionId ? { defaultOptionId: String(raw.defaultOptionId) } : {}),
-		...(Number.isFinite(raw.expiresAt) ? { expiresAt: Number(raw.expiresAt) } : {}),
-		status: raw.status,
+		status,
 		...(raw.answer && typeof raw.answer === 'object'
 			? {
 					answer: {
@@ -325,17 +333,11 @@ export async function askBatch(
 	caller: AskCaller,
 ): Promise<{ batchId: string; requests: DecisionRequest[] }> {
 	const questions = normalizeQuestions(input.questions);
-	const to: DecisionTo = input.to === 'user' ? 'user' : input.to && String(input.to).startsWith('session:') ? input.to : 'parent';
+	const to: DecisionTo = input.to === 'user' ? 'user' : 'parent';
 	let toSessionId: string | null = null;
 	if (to === 'parent') {
 		toSessionId = caller.parentSessionId ?? null;
-		if (!toSessionId) throw fail('E_NO_PARENT', '这个会话没有派活者，问不上去：用 to:"user" 直接问用户');
-	} else if (to !== 'user') {
-		toSessionId = to.slice('session:'.length);
-	}
-	const expiresAt = Number(input.expiresAt);
-	if (input.expiresAt != null && (!Number.isFinite(expiresAt) || expiresAt <= Date.now())) {
-		throw fail('E_EXPIRES', 'expiresAt 必须是未来的时间戳（毫秒）');
+		if (!toSessionId) throw fail('E_NO_PARENT', '这个会话没有派活者，问不上去：需要用户决定请由主脑 hub_ask(to:"user")');
 	}
 	const batchId = newId('batch');
 	const evidence = normalizeEvidence(input.evidence);
@@ -359,7 +361,6 @@ export async function askBatch(
 				options: question.options,
 				multi: question.multi,
 				...(question.defaultOptionId ? { defaultOptionId: question.defaultOptionId } : {}),
-				...(input.expiresAt != null ? { expiresAt } : {}),
 				status: 'pending',
 				path: [],
 				...(evidence.length ? { evidence } : {}),
@@ -427,15 +428,16 @@ function assertPending(request: DecisionRequest, action: string): void {
 /** ACL：只有 `to` 指向的会话（或用户通道）能答/转发。 */
 export function assertCanAnswer(
 	request: DecisionRequest,
-	caller: { sessionId: string; kind?: 'user' | 'agent' | 'auto' },
+	caller: { sessionId: string; kind?: 'user' | 'agent' | 'auto'; role?: PrincipalKind },
+	action: 'answer' | 'forward' = 'answer',
 ): void {
 	if (caller.kind === 'user' || caller.kind === 'auto') return;
-	if (request.to === 'user' && caller.kind !== 'user') {
+	const principal = principalOf({ sessionId: caller.sessionId, kind: caller.role ?? 'worker' });
+	if (can(principal, action, { decision: request })) return;
+	if (request.to === 'user') {
 		throw fail('E_FORBIDDEN', '这条决策是问用户的，agent 只能 hub_forward，不能代答');
 	}
-	if (request.toSessionId && request.toSessionId !== caller.sessionId) {
-		throw fail('E_FORBIDDEN', '这条决策不是问你的：只能答 to 指向的那个会话');
-	}
+	throw fail('E_FORBIDDEN', '这条决策不是问你的：只能答 to 指向的那个会话');
 }
 
 export function normalizeAnswer(
@@ -448,7 +450,7 @@ export function normalizeAnswer(
 	if (unknown.length) throw fail('E_OPTION', `选项不存在：${unknown.join('、')}`);
 	if (!request.multi && optionIds.length > 1) throw fail('E_OPTION', '这道题是单选：只能给一个选项');
 	const text = input.text == null ? '' : safeText(input.text, DECISION_LIMITS.answerTextChars, '回答');
-	if (!optionIds.length && !text) throw fail('E_ANSWER', '要么选一个选项，要么写一句回答；都不给就显式 defer');
+	if (!optionIds.length && !text) throw fail('E_ANSWER', '要么选一个选项，要么写一句回答');
 	return {
 		optionIds,
 		...(text ? { text } : {}),
@@ -465,21 +467,13 @@ export async function markRequestNudged(id: string, at = Date.now()): Promise<De
 
 export async function answerRequest(
 	id: string,
-	input: { optionIds?: unknown; text?: unknown; defer?: boolean },
-	by: { sessionId: string; kind: 'user' | 'agent' | 'auto'; agent?: string | null },
+	input: { optionIds?: unknown; text?: unknown },
+	by: { sessionId: string; kind: 'user' | 'agent' | 'auto'; agent?: string | null; role?: PrincipalKind },
 ): Promise<DecisionRequest> {
 	const request = await getRequest(id);
 	if (!request) throw fail('E_NOT_FOUND', `决策不存在：${id}`);
-	assertCanAnswer(request, by);
-	assertPending(request, input.defer ? 'defer' : 'answer');
-
-	if (input.defer) {
-		return save({
-			...request,
-			status: 'deferred',
-			path: [...request.path, { sessionId: by.sessionId, ...(by.agent ? { agent: by.agent } : {}), at: Date.now(), note: 'defer：不决定' }],
-		});
-	}
+	assertCanAnswer(request, by, 'answer');
+	assertPending(request, 'answer');
 
 	const answer = normalizeAnswer(request, input);
 	return save({
@@ -491,17 +485,17 @@ export async function answerRequest(
 }
 
 /**
- * 清除 = 留痕的「不回答」：状态落 `deferred`（所有「还在等」的读侧都不再返回它），
+ * 清除 = 留痕的「不回答」：状态落 `cleared`（所有「还在等」的读侧只认 pending），
  * 另外记一条结构化的 `cleared`（谁 / 因为什么 / 什么时候）+ 一条 `path`。
  *
  * **只落盘**：不改任何任务状态、不唤醒任何会话（答案投递是 `answerDecisions` 的事，这里不碰）。
- * 资格（过期 / 任务终态 / 会话不在）由调用方用 `decision-clear.ts` 判好再进来；
+ * 资格（任务终态 / 丢失 / 会话不在 / 不再等这批答案）由调用方用 `decision-clear.ts` 判好再进来；
  * 本函数只保证「这条现在还是 pending，且清完不会再被清一次」。
  */
 export async function clearRequest(
 	id: string,
 	input: { cause: DecisionClearRecord['cause']; reason: string },
-	by: { sessionId: string; kind: 'user' | 'agent' | 'script' },
+	by: { sessionId: string; kind: 'user' | 'agent' | 'script' | 'system' },
 ): Promise<DecisionRequest> {
 	const request = await getRequest(id);
 	if (!request) throw fail('E_NOT_FOUND', `决策不存在：${id}`);
@@ -510,42 +504,38 @@ export async function clearRequest(
 	const reason = safeText(input.reason, DECISION_LIMITS.noteChars, '清除理由');
 	return save({
 		...request,
-		status: 'deferred',
+		status: 'cleared',
 		cleared: { at, cause: input.cause, reason, by: { kind: by.kind, sessionId: by.sessionId } },
 		path: [...request.path, { sessionId: by.sessionId, at, note: `清除（不回答）：${reason}` }],
 	});
 }
 
-/** 原样上浮：不换 id、记 path、可加 note、可收窄选项（不可新增）。 */
+/** 原样上浮：不换 id、记 path、可加 note、可给推荐默认项（defaultOptionId 必须是原问题已有选项；不自动生效）。 */
 export async function forwardRequest(
 	id: string,
-	input: { to?: DecisionTo; note?: string; optionIds?: string[] },
-	by: { sessionId: string; kind: 'user' | 'agent'; agent?: string | null; parentSessionId?: string | null },
+	input: { to?: DecisionTo; note?: string; defaultOptionId?: string },
+	by: {
+		sessionId: string;
+		kind: 'user' | 'agent';
+		agent?: string | null;
+		parentSessionId?: string | null;
+		role?: PrincipalKind;
+	},
 ): Promise<DecisionRequest> {
 	const request = await getRequest(id);
 	if (!request) throw fail('E_NOT_FOUND', `决策不存在：${id}`);
-	assertCanAnswer(request, by);
+	assertCanAnswer(request, by, 'forward');
 	assertPending(request, 'forward');
 
-	const to: DecisionTo = input.to === 'user' ? 'user' : input.to === 'parent' || !input.to ? 'parent' : input.to;
+	const to: DecisionTo = input.to === 'user' ? 'user' : 'parent';
 	let toSessionId: string | null = null;
 	if (to === 'parent') {
 		toSessionId = by.parentSessionId ?? null;
-		if (!toSessionId) throw fail('E_NO_PARENT', '这个会话没有派活者：用 to:"user" 上浮给用户');
-	} else if (to !== 'user') {
-		toSessionId = to.slice('session:'.length);
+		if (!toSessionId) throw fail('E_NO_PARENT', '这个会话没有派活者，上浮不了：需要用户决定请由主脑 hub_forward(to:"user")');
 	}
-
-	let options = request.options;
-	if (Array.isArray(input.optionIds) && input.optionIds.length) {
-		const wanted = new Set(input.optionIds.map(String));
-		const kept = request.options.filter((option) => wanted.has(option.id));
-		if (!kept.length) throw fail('E_OPTION', '收窄后的选项一个都不剩');
-		// 只能减，不能加：不在原选项里的 id 直接忽略，不报错也不创造新选项。
-		options = kept;
-	}
-	if (request.defaultOptionId && !options.some((option) => option.id === request.defaultOptionId)) {
-		// 默认值被收窄掉了：宁可不猜，也不拿一个不存在的选项自动应答。
+	const defaultOptionId = input.defaultOptionId == null ? request.defaultOptionId : String(input.defaultOptionId);
+	if (defaultOptionId && !request.options.some((option) => option.id === defaultOptionId)) {
+		throw fail('E_OPTION', `defaultOptionId 不在原问题的选项里：${defaultOptionId}`);
 	}
 
 	const note = input.note ? safeText(input.note, DECISION_LIMITS.noteChars, '转发说明') : '';
@@ -553,7 +543,7 @@ export async function forwardRequest(
 		...request,
 		to,
 		toSessionId,
-		options,
+		...(defaultOptionId ? { defaultOptionId } : {}),
 		path: [
 			...request.path,
 			{ sessionId: by.sessionId, ...(by.agent ? { agent: by.agent } : {}), at: Date.now(), ...(note ? { note } : {}) },
@@ -562,55 +552,33 @@ export async function forwardRequest(
 }
 
 /**
- * 关掉一批还没人答的卡：主脑用 `hub_budget` 自己把额度加了，这张卡就不再需要答案。
- *
- * 标 `deferred` 而不是 `stale`：`stale` 的语义是「过期了但没人答，沉默不等于同意」，
- * 会继续挂在页面上等人处理；`deferred` 才是「这条不用答了」。两种状态都不会再触发恢复——
- * 决策流程只在任务仍是 `exhausted` 时才走 `resumeExhausted`（decisions-flow），
- * 所以调用方必须先 transition 成 `running` 再关卡，顺序反了就会二次加预算。
+ * 父任务/祖先任务还有多少「未答子决策」：沿 `parent.taskId` 找后代，只认请求方任务
+ * 仍在 `waiting{action:'answer'}` 的 pending 请求（孤儿/陈旧由 ticker + 启动自动 clear）。
  */
-export async function closeBatch(
-	batchId: string,
-	by: { sessionId: string; note?: string },
-): Promise<DecisionRequest[]> {
-	const requests = await batchRequests(batchId);
-	const closed: DecisionRequest[] = [];
-	for (const request of requests) {
-		if (request.status !== 'pending') continue;
-		closed.push(
-			await save({
-				...request,
-				status: 'deferred',
-				path: [
-					...request.path,
-					{ sessionId: by.sessionId, at: Date.now(), note: by.note ?? '已由主脑直接处理，不再需要答案' },
-				],
-			}),
-		);
-	}
-	return closed;
-}
-
-/** 到点的请求：有默认值按默认答（textBy=auto），没有就标 stale —— 沉默不等于同意。 */
-export async function expireDue(now = Date.now()): Promise<DecisionRequest[]> {
-	const pending = await listRequests({ status: 'pending', limit: 200 });
-	const changed: DecisionRequest[] = [];
-	for (const request of pending) {
-		if (!request.expiresAt || request.expiresAt > now) continue;
-		if (request.defaultOptionId && request.options.some((option) => option.id === request.defaultOptionId)) {
-			changed.push(
-				await save({
-					...request,
-					status: 'answered',
-					answer: { optionIds: [request.defaultOptionId], textBy: 'auto' },
-					answeredBy: { kind: 'auto', at: now },
-				}),
-			);
-		} else {
-			changed.push(await save({ ...request, status: 'stale' }));
+export function pendingDecisionsForTaskTree(
+	taskId: string,
+	tasks: readonly { id: string; parent: { taskId?: string | null }; status: string; waitingFor?: { action?: string } | null }[],
+	requests: readonly DecisionRequest[],
+): DecisionRequest[] {
+	const tree = new Set<string>([taskId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const task of tasks) {
+			const parentId = task.parent?.taskId;
+			if (!parentId || tree.has(task.id) || !tree.has(parentId)) continue;
+			tree.add(task.id);
+			grew = true;
 		}
 	}
-	return changed;
+	const byId = new Map(tasks.map((task) => [task.id, task] as const));
+	return requests.filter((request) => {
+		if (request.status !== 'pending') return false;
+		const fromTaskId = request.from.taskId;
+		if (!fromTaskId || !tree.has(fromTaskId)) return false;
+		const requester = byId.get(fromTaskId);
+		return Boolean(requester && requester.status === 'waiting' && requester.waitingFor?.action === 'answer');
+	});
 }
 
 /** 这一批是不是都落定了（没有 pending 就算）。 */
@@ -629,12 +597,7 @@ export function renderDecisionResume(requests: readonly DecisionRequest[]): stri
 			request.status === 'answered'
 				? [picked?.length ? picked.join('、') : '', answer?.text ? `补充：${answer.text}` : '']
 						.filter(Boolean)
-						.join('；')
-				: request.status === 'deferred'
-					? '对方选择暂不决定（defer）'
-					: request.status === 'stale'
-						? '过期且没有默认值（stale）：不要自己假设答案'
-						: '已过期';
+				: '已清除（未回答）：不要自己假设答案';
 		const by = request.answeredBy?.kind === 'auto' ? '（按默认值自动回答）' : '';
 		return `${index + 1}. ${request.question}\n   → ${status}${by}`;
 	});

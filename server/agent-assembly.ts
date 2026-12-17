@@ -2,7 +2,7 @@
  * 装配：把「一张卡 + 一组事实」变成「一个 pi 会话」的唯一路径。
  *
  * 以前这条路在 `Session.init` 和 `agents.ts:previewAgent` 各写一遍，输入有 8 处不同
- * （knownTools、readonly、cardKind、memoryAgentId、段表、MCP、customTools host、审计），
+ * （knownTools、readonly、cardKind、段表、MCP、customTools host、审计），
  * 结果就是预览页显示的「生效工具集」不等于真会话。
  *
  * 分两段，因为调用方的时序不同：

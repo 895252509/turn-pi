@@ -88,30 +88,30 @@ const chinese = /[\u4e00-\u9fa5]/;
 /**
  * 夹具：一句话摆出「某个情形」的 fold 投影。
  *
- * 2026-12 起归档保护**不再读状态字面量**：判定只看 `exec`（在跑 / 冻结）与 `debt`（欠谁什么）。
- * 这张小表让用例能摆出现场，判定本身在 `archiveBlockingTask`（生产代码）里。
+ * P1 起归档保护读的是**公开状态 + `waitingFor` + 内部标记**（exec / debt 投影已删）：
+ * 这张小表让用例能摆出现场（键名沿用旧情形词，值是新投影），判定本身在
+ * `archiveBlockingTask`（生产代码）里。
  */
 const PROJ = {
-	running: { exec: 'running', debt: { owedBy: 'executor', actions: ['execute'] } },
-	paused: { exec: 'frozen', debt: { owedBy: 'main', actions: ['send'] } },
-	waiting: { exec: 'frozen', debt: { owedBy: 'main', actions: ['answer'] } },
-	reported: { exec: 'none', debt: { owedBy: 'main', actions: ['accept'] } },
-	closing: { exec: 'none', debt: { owedBy: 'system', actions: ['merge'] } },
-	interrupted: { exec: 'none', debt: { owedBy: 'system', actions: ['resume'] } },
-	blocked: { exec: 'none', debt: { owedBy: 'user', actions: ['decide'] } },
-	exhausted: { exec: 'frozen', debt: { owedBy: 'budget', actions: ['budget'] } },
-	queued: { exec: 'none', debt: null },
-	done: { exec: 'none', debt: null },
-	failed: { exec: 'none', debt: null },
-	cancelled: { exec: 'none', debt: null },
+	running: { status: 'running', waitingFor: null },
+	paused: { status: 'waiting', waitingFor: { by: 'main', action: 'send', reason: '暂停' } },
+	waiting: { status: 'waiting', waitingFor: { by: 'main', action: 'answer', ref: 'batch-1' } },
+	reported: { status: 'reported', waitingFor: null },
+	interrupted: { status: 'waiting', waitingFor: { by: 'system', action: 'resume' }, interrupted: true },
+	blocked: { status: 'waiting', waitingFor: { by: 'user', action: 'decide' } },
+	exhausted: { status: 'waiting', waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } },
+	queued: { status: 'queued', waitingFor: null },
+	done: { status: 'done', waitingFor: null },
+	failed: { status: 'failed', waitingFor: null },
+	cancelled: { status: 'cancelled', waitingFor: null },
 };
-const taskOf = (id, status) => ({ id, exec: PROJ[status].exec, debt: PROJ[status].debt });
+const taskOf = (id, status) => ({ id, ...PROJ[status] });
 
 await ok('① 判定入口存在（archiveBlock / applySessionArchive / archiveBlockingTask）', () => {
 	assert.equal(typeof guard.archiveBlock, 'function', `缺少 server/chat/archive-guard.ts 的 archiveBlock：${guard.__error ?? ''}`);
 	assert.equal(typeof guard.applySessionArchive, 'function', '缺少 applySessionArchive（HTTP 分支的唯一实现）');
 	// 判定入口按 fold 的投影分类，**没有状态清单**：旧常量（ARCHIVE_BLOCKING_TASK_STATUSES）已删。
-	assert.equal('ARCHIVE_BLOCKING_TASK_STATUSES' in guard, false, '不再维护状态清单：判定问 fold 的 exec / debt');
+	assert.equal('ARCHIVE_BLOCKING_TASK_STATUSES' in guard, false, '不再维护状态清单：判定问 status + waitingFor');
 	assert.equal(typeof guard.archiveBlockingTask, 'function', '缺少 archiveBlockingTask（命中哪一类的唯一入口）');
 	assert.deepEqual(
 		['running', 'paused', 'waiting', 'reported'].map((status) => guard.archiveBlockingTask(taskOf('t-a', status))),
@@ -140,7 +140,7 @@ await ok('③ busy=false 但 queue.followUp 非空 → reason=queued，并带队
 	assert.deepEqual(both.queue, { steering: 1, followUp: 1 });
 });
 
-await ok('④ 队列空但任务等答案 → reason=task（id + exec / debt 都要给）', () => {
+await ok('④ 队列空但任务等答案 → reason=task（id + 状态 + waitingFor 都要给）', () => {
 	const block = guard.archiveBlock({
 		busy: false,
 		queue: { steering: [], followUp: [] },
@@ -148,7 +148,11 @@ await ok('④ 队列空但任务等答案 → reason=task（id + exec / debt 都
 	});
 	assert.ok(block, 'waiting 任务必须命中');
 	assert.equal(block.reason, 'task');
-	assert.deepEqual(block.task, { id: 't-wait-1', exec: 'frozen', debt: { owedBy: 'main', actions: ['answer'] } });
+	// P1：body 给的是公开状态 + waitingFor（exec / debt 投影已删）。
+	assert.equal(block.task.id, 't-wait-1');
+	assert.equal(block.task.status, 'waiting');
+	assert.equal(block.task.waitingFor.action, 'answer', 'body 要说得出在等什么');
+	assert.equal(block.task.waitingFor.by, 'main');
 	assert.match(block.error, /等决策/, `error 要说明任务在等什么：${block.error}`);
 });
 
@@ -159,8 +163,9 @@ await ok('⑤ 队列空但任务在跑 / 冻结 / 等验收 → reason=task；�
 		assert.equal(block.reason, 'task');
 		assert.equal(block.task.id, `t-${status}`);
 	}
-	// 真终态（done / cancelled / failed）与「停下来等人、不答就不动」的不拦。
-	for (const status of ['done', 'cancelled', 'failed', 'blocked', 'exhausted', 'queued', 'closing', 'interrupted']) {
+// 真终态（done / cancelled / failed）与「停下来等人、不答就不动」的不拦。
+	// P1：'closing' 不再是情形（收尾中的任务公开是 running，走「在跑」那档照拦）。
+	for (const status of ['done', 'cancelled', 'failed', 'blocked', 'exhausted', 'queued', 'interrupted']) {
 		assert.equal(guard.archiveBlock({ task: taskOf('t-x', status) }), null, `${status} 不该拦`);
 	}
 });
@@ -267,7 +272,7 @@ await ok('⑩ 前端本地半边：busy / running / waiting / paused / reported 
 		{ busy: true },
 		...['running', 'waiting', 'paused', 'reported'].map((status) => ({
 			busy: false,
-			task: { exec: PROJ[status].exec, debt: PROJ[status].debt },
+			task: taskOf(`t-${status}`, status),
 		})),
 	];
 	for (const input of inputs) {
@@ -275,18 +280,14 @@ await ok('⑩ 前端本地半边：busy / running / waiting / paused / reported 
 		assert.ok(hint, `${JSON.stringify(input)} 要有禁用说明`);
 		assert.match(hint, chinese, '禁用说明要是中文');
 	}
-	for (const status of ['done', 'cancelled', 'failed', 'blocked', 'exhausted', 'queued', 'closing', 'interrupted']) {
-		assert.equal(
-			webStatus.archiveBlockedHint({ busy: false, task: { exec: PROJ[status].exec, debt: PROJ[status].debt } }),
-			null,
-			`${status} 不该置灰`,
-		);
+	for (const status of ['done', 'cancelled', 'failed', 'blocked', 'exhausted', 'queued', 'interrupted']) {
+		assert.equal(webStatus.archiveBlockedHint({ busy: false, task: taskOf('t-x', status) }), null, `${status} 不该置灰`);
 	}
 	assert.equal(webStatus.archiveBlockedHint({}), null);
-	// 与服务端同一口径：**没有状态清单**，四类命中由同一份 fold 投影推出（两边都问 `debt`）。
+	// 与服务端同一口径：**没有状态清单**，四类命中由同一份投影推出（两边都问 status + waitingFor）。
 	assert.equal('ARCHIVE_BLOCKING_TASK_STATUSES' in webStatus, false, '前端也不许再维护状态清单');
 	for (const status of ['running', 'waiting', 'paused', 'reported']) {
-		const task = { id: `t-${status}`, exec: PROJ[status].exec, debt: PROJ[status].debt };
+		const task = taskOf(`t-${status}`, status);
 		assert.ok(guard.archiveBlockingTask(task), `服务端要拦 ${status}`);
 		assert.ok(webStatus.archiveBlockingTask(task), `前端要拦 ${status}`);
 	}
@@ -351,11 +352,12 @@ function writeSession(sessionId) {
 }
 
 /** 盘上的最小任务文件：`normalizeTask` 只要求 id/status/sessionId/parent.sessionId。 */
-async function writeTask(taskId, status, sessionId) {
-	// 夹具 = 一条事件日志（新布局）：服务端读它 fold 出 `exec` / `debt`，归档保护只读这两个投影。
+async function writeTask(taskId, status, sessionId, extra = {}) {
+	// 夹具 = 一条事件日志（新布局）：服务端读它 fold 出公开状态 + waitingFor，归档保护只读这些。
 	await writeTaskFixture(join(HUB, 'tasks'), {
 		id: taskId,
 		status,
+		...extra,
 		goal: '归档保护夹具',
 		sessionId,
 		parent: { sessionId: 'web-fixture' },
@@ -381,8 +383,8 @@ const fixture = {
 	cancelled: writeSession('bbbbbbbb-1111-2222-3333-000000000006'),
 	failed: writeSession('bbbbbbbb-1111-2222-3333-000000000007'),
 };
-await writeTask('t-fixture-paused', 'paused', fixture.paused);
-await writeTask('t-fixture-waiting', 'waiting', fixture.waiting);
+await writeTask('t-fixture-paused', 'waiting', fixture.paused);
+await writeTask('t-fixture-waiting', 'waiting', fixture.waiting, { waitingFor: { by: 'main', action: 'answer', ref: 'batch-fixture' } });
 await writeTask('t-fixture-done', 'done', fixture.done);
 await writeTask('t-fixture-reported', 'reported', fixture.reported);
 await writeTask('t-fixture-cancelled', 'cancelled', fixture.cancelled);
@@ -471,11 +473,9 @@ try {
 		assert.notEqual(out.status, 200, `必须不是 200：${out.text}`);
 		assert.equal(out.status, 409);
 		assert.equal(out.body.reason, 'task', out.text);
-		assert.deepEqual(
-			out.body.task,
-			{ id: 't-fixture-paused', exec: 'frozen', debt: { owedBy: 'main', actions: ['send'] } },
-			out.text,
-		);
+		assert.equal(out.body.task?.id, 't-fixture-paused', out.text);
+		assert.equal(out.body.task?.status, 'waiting', out.text);
+		assert.equal(out.body.task?.waitingFor?.action, 'send', `body 要说得出在等什么：${out.text}`);
 		assert.match(out.body.error, /已暂停/, `409 的原因要说明任务状态：${out.text}`);
 		assert.match(out.body.error, /中枢/, `班次会话要说状态由中枢决定：${out.text}`);
 		assert.ok(out.body.error.includes('t-fixture-paused'), `文案要点名任务 id：${out.text}`);
@@ -489,11 +489,9 @@ try {
 		const row = rows.find((item) => item.id === fixture.paused);
 		assert.ok(row, '列表里要有 paused 夹具会话');
 		assert.equal(row.archiveBlock?.reason, 'task', JSON.stringify(row.archiveBlock));
-		assert.deepEqual(row.archiveBlock?.task, {
-			id: 't-fixture-paused',
-			exec: 'frozen',
-			debt: { owedBy: 'main', actions: ['send'] },
-		});
+		assert.equal(row.archiveBlock?.task?.id, 't-fixture-paused');
+		assert.equal(row.archiveBlock?.task?.status, 'waiting');
+		assert.equal(row.archiveBlock?.task?.waitingFor?.action, 'send', 'body 要说得出在等什么');
 		assert.match(row.archiveBlock?.error ?? '', /中枢/, '列表行也要点明归属（班次会话由中枢决定）');
 		assert.ok((row.archiveBlock?.error ?? '').includes('t-fixture-paused'), '列表行要点名任务 id');
 		assert.equal('hint' in (row.archiveBlock ?? {}), false, '列表行不许下发出路');
@@ -505,11 +503,9 @@ try {
 		const out = await archive(fixture.waiting);
 		assert.equal(out.status, 409, out.text);
 		assert.equal(out.body.reason, 'task', out.text);
-		assert.deepEqual(
-			out.body.task,
-			{ id: 't-fixture-waiting', exec: 'frozen', debt: { owedBy: 'main', actions: ['answer'] } },
-			out.text,
-		);
+		assert.equal(out.body.task?.id, 't-fixture-waiting', out.text);
+		assert.equal(out.body.task?.status, 'waiting', out.text);
+		assert.equal(out.body.task?.waitingFor?.action, 'answer', `body 要说得出在等什么：${out.text}`);
 		assert.match(out.body.error, /中枢/, `waiting 也要说归属：${out.text}`);
 		assert.equal('hint' in out.body, false, `409 body 不许带 hint：${out.text}`);
 		assert.equal(existsSync(marker(fixture.waiting)), false, '命中时 marker 一次都不许写');
@@ -519,11 +515,8 @@ try {
 		const blocked = await archive(fixture.reported);
 		assert.equal(blocked.status, 409, blocked.text);
 		assert.equal(blocked.body.reason, 'task', blocked.text);
-		assert.deepEqual(
-			blocked.body.task,
-			{ id: 't-fixture-reported', exec: 'none', debt: { owedBy: 'main', actions: ['accept'] } },
-			blocked.text,
-		);
+		assert.equal(blocked.body.task?.id, 't-fixture-reported', blocked.text);
+		assert.equal(blocked.body.task?.status, 'reported', blocked.text);
 		assert.equal('hint' in blocked.body, false, `reported 也不给验收按钮：${blocked.text}`);
 		assert.equal(existsSync(marker(fixture.reported)), false, '被拦时不写 marker');
 	});

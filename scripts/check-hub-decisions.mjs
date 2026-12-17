@@ -4,9 +4,14 @@
  *
  *   node scripts/check-hub-decisions.mjs
  *
- * 为什么要它：决策是「一问一答」，但答案要走 ACL、要能被转发、要能被收窄、
- * 要能过期自动答或标 stale。这些都是纯逻辑（落盘 + 校验），错了就是「替用户拍板」
- * 或者「答案丢了」，所以放离线检查。
+ * 为什么要它：决策是「一问一答」，答案要走 ACL、要能被转发。这些是纯逻辑（落盘 + 校验），
+ * 错了就是「替用户拍板」或者「答案丢了」，所以放离线检查。
+ *
+ * P2b 语义：
+ *  - 决策只留 `pending / answered / cleared`（删 deferred/expired/stale）；
+ *  - 删 expiresAt 自动答、defer、optionIds 收窄、retract；
+ *  - `defaultOptionId` 只是推荐（ask 校验选项存在；forward 可带且必须是原问题已有 option id）；
+ *  - 只有 `parent` / `user` 两个去向。
  *
  * 退出码：任何断言失败 → 1。
  */
@@ -42,7 +47,7 @@ async function ok(name, fn) {
 const worker = { sessionId: 's-worker', taskId: 't-1', agent: 'agent-ci', depth: 2, parentSessionId: 's-parent' };
 const parent = { sessionId: 's-parent', taskId: null, agent: 'main', depth: 1 };
 
-await ok('批量是信封：一题一条 request，共享 batchId', async () => {
+await ok('批量是信封：一题一条 request，共享 batchId；不再落 expiresAt', async () => {
 	const { batchId, requests } = await decisions.askBatch(
 		{
 			to: 'parent',
@@ -57,6 +62,7 @@ await ok('批量是信封：一题一条 request，共享 batchId', async () => 
 	assert.equal(requests[0].batchId, batchId);
 	assert.notEqual(requests[0].id, requests[1].id, '每題自己的 id');
 	assert.equal(requests[0].toSessionId, 's-parent', 'to=parent 解析成派活者会话');
+	assert.equal('expiresAt' in requests[0], false, 'expiresAt 已删，不落盘');
 	assert.equal((await decisions.getRequest(requests[0].id)).question, '用哪个分支？', '要真的落盘');
 });
 
@@ -83,11 +89,14 @@ await ok('校验：题数 / 选项数 / 默认值 / 空选项 label / 密钥', a
 	);
 });
 
-await ok('路由：没有派活者的会话只能问用户', async () => {
+await ok('路由：to 只留 parent / user；没有派活者的会话只能问用户', async () => {
 	await assert.rejects(() => decisions.askBatch({ questions: [{ question: 'q' }] }, parent), (error) => error.code === 'E_NO_PARENT');
 	const { requests } = await decisions.askBatch({ to: 'user', questions: [{ question: 'q' }] }, parent);
 	assert.equal(requests[0].to, 'user');
 	assert.equal(requests[0].toSessionId, null);
+	// 旧的 session:<id> 去向已删：落到 parent/user，不再认 session 前缀。
+	const legacy = await decisions.askBatch({ to: 'session:s-x', questions: [{ question: 'q' }] }, worker);
+	assert.equal(legacy.requests[0].to, 'parent');
 });
 
 await ok('回答：选项回显、文字永不改写、textBy 留出处', async () => {
@@ -123,13 +132,18 @@ await ok('ACL：只有 to 指向的会话能答；问用户的三方不能代答
 	assert.equal(byUser.answer.textBy, 'user');
 });
 
-await ok('回答有效性：空答案无效、单选不能给两个、未知选项拒绝', async () => {
+await ok('回答有效性：空答案无效（没有 defer）、单选不能给两个、未知选项拒绝', async () => {
 	const { requests } = await decisions.askBatch(
 		{ to: 'parent', questions: [{ question: 'q', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }] },
 		worker,
 	);
 	const id = requests[0].id;
 	await assert.rejects(() => decisions.answerRequest(id, {}, { sessionId: 's-parent', kind: 'agent' }), (error) => error.code === 'E_ANSWER');
+	await assert.rejects(
+		() => decisions.answerRequest(id, { defer: true }, { sessionId: 's-parent', kind: 'agent' }),
+		(error) => error.code === 'E_ANSWER',
+		'defer 已删：传了也不认，按空答案拒绝',
+	);
 	await assert.rejects(
 		() => decisions.answerRequest(id, { optionIds: ['a', 'b'] }, { sessionId: 's-parent', kind: 'agent' }),
 		(error) => error.code === 'E_OPTION',
@@ -138,52 +152,37 @@ await ok('回答有效性：空答案无效、单选不能给两个、未知选�
 		() => decisions.answerRequest(id, { optionIds: ['zzz'] }, { sessionId: 's-parent', kind: 'agent' }),
 		(error) => error.code === 'E_OPTION',
 	);
-	// defer 是明确「不决定」，不是空回答。
-	const deferred = await decisions.answerRequest(id, { defer: true }, { sessionId: 's-parent', kind: 'agent' });
-	assert.equal(deferred.status, 'deferred');
-	assert.equal(deferred.answer, undefined);
 });
 
-await ok('forward：不换 id、记 path、可收窄选项、不能新增', async () => {
+await ok('forward：不换 id、记 path + note、defaultOptionId 只推荐且必须已有；不收窄选项', async () => {
 	const { requests } = await decisions.askBatch(
 		{ to: 'parent', questions: [{ question: 'q', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }] }] },
 		worker,
 	);
 	const id = requests[0].id;
+	await assert.rejects(
+		() =>
+			decisions.forwardRequest(
+				id,
+				{ to: 'user', defaultOptionId: 'zzz' },
+				{ sessionId: 's-parent', kind: 'agent', agent: 'main' },
+			),
+		(error) => error.code === 'E_OPTION',
+		'defaultOptionId 不能瞎编',
+	);
 	const forwarded = await decisions.forwardRequest(
 		id,
-		{ to: 'user', note: '这个得用户拍板', optionIds: ['a', 'c', 'zzz'] },
+		{ to: 'user', note: '这个得用户拍板', defaultOptionId: 'c', optionIds: ['a'] },
 		{ sessionId: 's-parent', kind: 'agent', agent: 'main' },
 	);
 	assert.equal(forwarded.id, id, 'id 不能换');
 	assert.equal(forwarded.to, 'user');
-	assert.deepEqual(forwarded.options.map((option) => option.id), ['a', 'c'], '只能减，不认识的 id 直接忽略');
+	assert.deepEqual(forwarded.options.map((option) => option.id), ['a', 'b', 'c'], '不再支持 optionIds 收窄');
+	assert.equal(forwarded.defaultOptionId, 'c', '只作推荐，原样记下');
+	assert.equal(forwarded.status, 'pending', '不会自动生效');
 	assert.equal(forwarded.path.length, 1);
 	assert.equal(forwarded.path[0].sessionId, 's-parent');
 	assert.equal(forwarded.path[0].note, '这个得用户拍板');
-});
-
-await ok('过期：有默认值自动答（textBy=auto），没默认标 stale', async () => {
-	const withDefault = await decisions.askBatch(
-		{
-			to: 'parent',
-			expiresAt: Date.now() + 1000,
-			questions: [{ question: '超时怎么办', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], defaultOptionId: 'b' }],
-		},
-		worker,
-	);
-	const noDefault = await decisions.askBatch(
-		{ to: 'parent', expiresAt: Date.now() + 1000, questions: [{ question: '超时怎么办' }] },
-		worker,
-	);
-	const changed = await decisions.expireDue(Date.now() + 5000);
-	const auto = changed.find((request) => request.id === withDefault.requests[0].id);
-	const stale = changed.find((request) => request.id === noDefault.requests[0].id);
-	assert.equal(auto.status, 'answered');
-	assert.deepEqual(auto.answer.optionIds, ['b']);
-	assert.equal(auto.answer.textBy, 'auto');
-	assert.equal(stale.status, 'stale');
-	assert.equal(stale.answer, undefined, '沉默不等于同意');
 });
 
 await ok('批量落定与交棒文案', async () => {

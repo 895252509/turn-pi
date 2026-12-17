@@ -12,7 +12,6 @@ forkedAt: null
 forkOffset: 0
 expiresAt: null
 external: false
-maxActive: 0
 status: active
 ---
 # 岗位基线

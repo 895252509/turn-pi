@@ -39,95 +39,62 @@ export function planStatusTone(status: string | null | undefined): HubTone {
 	}
 }
 
-/** 判断层（`acceptance.state`）→ 类别：接受=绿，驳回=红，豁免=灰，未判断=不上色。 */
-export function acceptanceTone(state: string | null | undefined): HubTone {
-	switch (String(state ?? '')) {
-		case 'accepted':
-			return 'ok';
-		case 'rejected':
-			return 'err';
-		case 'waived':
+/** 计划步骤（显式清单四态）→ 类别：未开始=灰，进行中=强调，完成=绿，已取消=橙。 */
+export function planStepTone(status: string | null | undefined): HubTone {
+	switch (String(status ?? '')) {
+		case 'todo':
 			return 'muted';
+		case 'doing':
+			return 'accent';
+		case 'done':
+			return 'ok';
+		case 'cancelled':
+			return 'warn';
 		default:
 			return 'none';
 	}
 }
 
-/** 事实层 `progress` 的最小形状（`HubStepProgress` 的子集）。 */
-export interface StepProgressLike {
-	phase?: string | null;
-	counts?: {
-		done?: number | null;
-		running?: number | null;
-		awaitingAccept?: number | null;
-		failed?: number | null;
-		cancelledAfterReport?: number | null;
-		cancelledBare?: number | null;
-	} | null;
-}
-
-function count(value: unknown): number {
-	const n = Number(value ?? 0);
-	return Number.isFinite(n) && n > 0 ? n : 0;
-}
-
-/**
- * 事实层（「已结算 · 完成 1 / 取消 1」）→ 类别。
- *
- * 优先级是刻意的：**异常先于正常**。有失败先红，有取消先橙，
- * 都轮不到才说「在跑（强调）/ 完成（绿）/ 未开始（灰）」——
- * 一张结算过的卡里只要有一个取消，就不该整行染成成功绿。
- */
-export function stepProgressTone(progress: StepProgressLike | null | undefined): HubTone {
-	if (!progress) return 'none';
-	const counts = progress.counts ?? {};
-	const failed = count(counts.failed);
-	const cancelled = count(counts.cancelledAfterReport) + count(counts.cancelledBare);
-	const done = count(counts.done);
-	const running = count(counts.running) + count(counts.awaitingAccept);
-	if (failed > 0) return 'err';
-	if (cancelled > 0) return 'warn';
-	if (progress.phase === 'active' || running > 0) return 'accent';
-	if (done > 0) return 'ok';
-	if (progress.phase === 'settled' || progress.phase === 'idle') return 'muted';
-	return 'none';
-}
-
-/** 任务（fold 的 `exec` / `debt` / `outcome`）的最小形状。 */
+/** 任务（fold 的公开状态 + 内部标记）的最小形状。 */
 export interface TaskToneLike {
-	exec?: string | null;
-	debt?: { owedBy?: string | null; actions?: readonly string[] | null } | null;
-	outcome?: string | null;
+	status?: string | null;
+	waitingFor?: { by?: string | null; action?: string | null } | null;
+	closing?: boolean | null;
+	interrupted?: boolean | null;
 }
 
 /**
  * 任务徽标 → 类别。
  *
  * 语义分档与计划侧同一套（进行中=强调 / 完成=绿 / 失败=红 / 要人动手=橙 / 停着不动=灰 /
- * 未知不上色），但**依据是 fold 的投影**（`exec` / `debt` / `outcome`），不是状态词：
- * 同一个 `warn` 既包括「冻结着等主脑」也包括「等人决定加不加时」—— 它们都是「要人动手」。
+ * 未知不上色），但**依据是 fold 的公开状态 + waitingFor**，不是状态词猜归属：
+ * 同一个 `warn` 既包括「暂停着等主脑」也包括「等人决定」—— 它们都是「要人动手」。
  *
- * `debt` / `exec` / `outcome` 缺失（旧服务）→ `none`：未知就保持中性，不假装它是某种结论。
+ * `status` 缺失或认不出（旧服务）→ `none`：未知就保持中性，不假装它是某种结论。
  */
 export function taskTone(task: TaskToneLike | null | undefined): HubTone {
 	if (!task) return 'none';
-	switch (String(task.outcome ?? '')) {
+	switch (String(task.status ?? '')) {
 		case 'done':
 			return 'ok';
 		case 'failed':
 			return 'err';
+		case 'cancelled':
+			return 'warn';
+		case 'queued':
+			return 'muted';
 		default:
 			break;
 	}
-	const exec = String(task.exec ?? '');
-	if (exec === 'running') return 'accent';
-	// 冻结：会话还在，等人发话（恢复 / 答题 / 定预算）。
-	if (exec === 'frozen') return 'warn';
-	if (!task.debt) return exec === 'none' ? 'muted' : 'none';
-	const actions = task.debt.actions ?? [];
-	// 会话丢了等系统续跑：这是故障（不是等人发话），与旧口径一致用 err。
-	if (actions.includes('resume')) return 'err';
-	if (actions.includes('decide') || actions.includes('fix')) return 'warn';
+	if (task.status === 'running') return 'accent';
+	if (task.status === 'reported') return 'accent';
+	if (task.status === 'waiting') {
+		// 会话丢了等系统续跑：这是故障（不是等人发话），用 err。
+		if (task.interrupted === true) return 'err';
+		if (task.waitingFor?.by === 'system' && task.waitingFor?.action === 'resume') return 'err';
+		// 等待中：会话还在，等人发话（恢复 / 答题 / 决定 / 补齐）。
+		return 'warn';
+	}
 	return 'none';
 }
 

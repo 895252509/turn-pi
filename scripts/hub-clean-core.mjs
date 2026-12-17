@@ -1,11 +1,9 @@
 /**
- * `hub-clean` / `check-hub-clean` 的共用核心（P2b；P4 起实现搬到 server 侧）。
+ * `hub-clean` / `check-hub-clean` 的共用核心（P2b）。
  *
- * P4 起**唯一实现**在 `server/hub/plan-resources.ts`：`hub_plan close` 与这里的 CLI 用的是
- * 同一份资源账 / 清理逻辑（归属三条路、远端现查、脏树不删、已并入才删 —— 例外：
- * cancelled / failed 任务的产物按放弃处理，未并入也删）。本文件只保留
- * CLI 专属的 `removeViaApi` 并 re-export，**不要在这里再写第二份**——
- * 两份实现不同步正是 K16 / P2c 反复踩的坑。
+ * P3b 显式清单后 `server/hub/plan-resources.ts`（close 资源账）已删；资源收集 / 清理实现
+ * 回到脚本侧 `scripts/hub-clean-resources.ts`，本文件 re-export 并保留 CLI 专属的 `removeViaApi`。
+ * 两边不再有「server 一份、脚本一份」的第二份真相——计划关闭本身已不做资源账。
  *
  * 约定（见 docs/known-issues.md「清理 / 取消级联 / 会话归档 / 暂停矩阵 / 主脑工作模式 / playbook」）：
  *   - worktree 只能走 `POST /api/worktrees/remove`，因为注册表要在当次更新；
@@ -48,7 +46,7 @@ export {
 	readBaseHead,
 	sessionState,
 	summarize,
-} from '../server/hub/plan-resources.ts';
+} from './hub-clean-resources.ts';
 
 /**
  * 走 API 删树：`POST /api/worktrees/remove`。

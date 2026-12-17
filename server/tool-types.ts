@@ -34,8 +34,6 @@ export interface ToolMeta {
 	requiresTask?: boolean;
 	/** 反过来：**没有**领任务的会话才有（班次的重启续跑归中枢，例如 wake_me）。 */
 	notForTask?: boolean;
-	/** 只有 domain / variant 岗位才有（resolver 按 facts.memoryAgentId 注入，不写进 CARD）。 */
-	requiresMemory?: boolean;
 	/** 只能从 codemode 脚本调用（含 toolExposure 里单工具覆盖成 codemode 的 MCP 服务器）。 */
 	requiresCodemode?: boolean;
 	/** 来源说明（扩展路径 / MCP server / builtin:codemode）。 */

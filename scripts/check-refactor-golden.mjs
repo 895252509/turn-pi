@@ -108,7 +108,6 @@ const domainCard = {
 	tools: ['read', 'grep', 'write', 'hub_memory', 'no_such_tool'],
 	skills: [],
 	prompt: 'GOLDEN DOMAIN PROMPT：这段正文必须逐字出现在 system prompt 里。',
-	maxActive: 1,
 };
 const orchestratorCard = {
 	id: 'golden-orchestrator',
@@ -118,7 +117,6 @@ const orchestratorCard = {
 	tools: ['read', 'hub_ask', 'hub_report', 'hub_say'],
 	skills: [],
 	prompt: 'GOLDEN ORCHESTRATOR PROMPT',
-	maxActive: 1,
 };
 
 const cases = [

@@ -78,31 +78,16 @@ import { getJobsSnapshot, registerJob, runJob, startScheduler, stopScheduler, up
 import { initHub } from './hub/contracts.ts';
 import { createAutoSyncJob } from './hub/auto-sync.ts';
 import { countPlans, listPlanViews, nudgeClosablePlans } from './hub/plan-store.ts';
-import { readPlanTree } from './hub/plan-tree.ts';
-import { ageDecisions, answerDecisions, clearDecisions, expireDecisions, forwardDecisions, listDecisionViews, roster } from './hub/decisions-flow.ts';
+import { ageDecisions, answerDecisions, clearDecisions, forwardDecisions, listDecisionViews, roster, sweepDecisions } from './hub/decisions-flow.ts';
 import { countInbox, inboxCounts } from './hub/inbox.ts';
+import { MEMORY_DOC_MAX, readMemoryDoc, readMemoryEntries, readMemoryState, writeMemoryDoc } from './hub/memory.ts';
+import { ageTasks, attachTaskLifecycle, cancelTask, pauseTask, sendToTask, spawnTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
 import {
-	MEMORY_DOC_MAX,
-	clearMemoryDoc,
-	readMemoryDoc,
-	readMemoryDocVersion,
-	readMemoryDocVersions,
-	readMemoryEntries,
-	rollbackMemoryDoc,
-	writeMemoryDoc,
-} from './hub/memory.ts';
-import { ageTasks, attachTaskLifecycle, cancelTask, sendToTask, spawnTask, startHubTicker, stopHubTicker, taskView } from './hub/spawn.ts';
-import {
-	buildIntegrationGoal,
-	createMemoryIntegrationJob,
-	integrationIncomingDir,
-	queuedIntegrationOnCard,
-	MEMORY_INTEGRATION_CALLER_SESSION,
-	MEMORY_INTEGRATION_TITLE_PREFIX,
-} from './hub/memory-integration.ts';
+	createMemoryCompactionJob,
+	MEMORY_COMPACTION_CALLER_SESSION,
+	MEMORY_COMPACTION_TITLE_PREFIX,
+} from './hub/memory-compaction.ts';
 import { runClosing } from './hub/closing.ts';
-import { STARTUP_RECONCILE_LIMIT, startupCardReconcile } from './hub/fork-merge.ts';
-import { TRASH_RETENTION_DAYS } from './agent/cards.ts';
 import { HUB_LIMITS, autoResumeInterrupted, countTasks, getTask, isTerminal, listTasks, occupiesSlot, reconcileTasks, recoverInterruptedTasks, taskClaim, taskForSession } from './hub/task-store.ts';
 import { applySessionArchive, archiveBlock } from './chat/archive-guard.ts';
 import { readMetrics, summarize } from './hub/metrics.ts';
@@ -136,18 +121,11 @@ import {
 	environmentCard,
 	forkAgent,
 	listAgents,
-	mergeApply,
-	mergeDiff,
-	patchCardMeta,
 	PINNED_TOOLS,
 	previewAgent,
 	promoteSectionToShared,
 	saveAgent,
 	toolRegistry,
-	trashCard,
-	deliverIncomingMemory,
-	scanOrphanCardDirs,
-	drainTrash,
 } from './agents.ts';
 import { BUILTIN_SECTION_NAMES } from './agent/spec.ts';
 import {
@@ -737,29 +715,6 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			}
 		}
 
-		if (req.method === 'POST' && path === '/api/agents/merge-diff') {
-			const body = await readBody(req);
-			try {
-				return json(res, 200, await mergeDiff(String(body.id ?? '')));
-			} catch (error) {
-				return json(res, Number((error as any)?.status) || 400, {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-
-		if (req.method === 'POST' && path === '/api/agents/merge') {
-			const body = await readBody(req);
-			try {
-				const fields = Array.isArray(body.fields) ? body.fields.map(String) : undefined;
-				return json(res, 200, await mergeApply(String(body.id ?? ''), fields));
-			} catch (error) {
-				return json(res, Number((error as any)?.status) || 400, {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-
 		/* --------------------------- 岗位记忆（MEMORY.md） --------------------------- */
 
 		/** 记忆只挂在岗位（domain / variant）上；其余卡没有记忆目录，也不该在这里写。 */
@@ -773,14 +728,15 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			return card;
 		};
 		const memorySnapshot = async (id: string) => {
-			const [doc, entries] = await Promise.all([readMemoryDoc(id), readMemoryEntries(id)]);
+			const [doc, entries, state] = await Promise.all([readMemoryDoc(id), readMemoryEntries(id), readMemoryState(id)]);
 			return {
 				id,
 				doc: doc ?? '',
 				chars: (doc ?? '').length,
 				max: MEMORY_DOC_MAX,
-				// 新条目在前：页面先看最近发生了什么；完整 journal 仍在磁盘上。
+				// 新条目在前：页面先看最近发生了什么；完整账本仍在 experience.jsonl。
 				entries: entries.slice(-20).reverse(),
+				state,
 			};
 		};
 
@@ -802,57 +758,12 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				const doc = String(body.doc ?? '');
 				// 空正文 = 清空。写入走 hub 的同一道门（长度 / 密钥校验、版本树记账、tmp+rename）。
 				// `by` 记「谁改的」：页面保存是人在改，不是整合会话。
-				if (doc.trim()) await writeMemoryDoc(card.id, doc, { reason: 'manual', agent: card.id });
-				else await clearMemoryDoc(card.id, { reason: 'clear', agent: card.id });
+				// 空正文会被 writeMemoryDoc 的 E_EMPTY 拒绝（清空入口随版本树一起删了）。
+				await writeMemoryDoc(card.id, doc);
 				return json(res, 200, await memorySnapshot(card.id));
 			} catch (error) {
 				return json(res, Number((error as any)?.status) || 400, {
 					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
-
-		/**
-		 * 记忆版本树（Agent 页的「自演进」时间树用）。
-		 *
-		 * 岗位 id 走路径段（`/api/agents/<id>/memory/history`），同时也认 `?id=`——
-		 * 现有 `/api/agents/memory` 用的是查询参数，两种都收才不会让下一单的 UI 猜。
-		 * 鉴权沿用下面统一那一层（Cookie / token），这里不另开口子。
-		 */
-		const memoryVersionCard = async (raw: unknown) => memoryCard(String(raw ?? '').trim());
-		const memoryHistoryMatch = path.match(/^\/api\/agents\/([^/]+)\/memory\/history(?:\/([^/]+))?$/);
-		if (memoryHistoryMatch) {
-			try {
-				const card = await memoryVersionCard(decodeURIComponent(memoryHistoryMatch[1]) || url.searchParams.get('id'));
-				const versionId = memoryHistoryMatch[2] ? decodeURIComponent(memoryHistoryMatch[2]) : '';
-				if (req.method !== 'GET') throw Object.assign(new Error('method not allowed'), { status: 405 });
-				if (versionId) {
-					const version = await readMemoryDocVersion(card.id, versionId);
-					return json(res, 200, { id: card.id, versionId, text: version.text, bytes: version.bytes.length });
-				}
-				const limit = Number(url.searchParams.get('limit') ?? 50);
-				return json(res, 200, { id: card.id, versions: await readMemoryDocVersions(card.id, limit) });
-			} catch (error) {
-				return json(res, Number((error as any)?.status) || 400, {
-					error: error instanceof Error ? error.message : String(error),
-					code: (error as any)?.code ?? undefined,
-				});
-			}
-		}
-
-		/** 回滚：追加一版（`reason='rollback'`）并原子替换 `MEMORY.md`；历史永不改写。 */
-		const memoryRollbackMatch = path.match(/^\/api\/agents\/([^/]+)\/memory\/rollback$/);
-		if (memoryRollbackMatch) {
-			const body = await readBody(req);
-			try {
-				const card = await memoryVersionCard(decodeURIComponent(memoryRollbackMatch[1]) || body.id);
-				if (req.method !== 'POST') throw Object.assign(new Error('method not allowed'), { status: 405 });
-				const result = await rollbackMemoryDoc(card.id, String(body.versionId ?? ''), { reason: 'rollback', agent: card.id });
-				return json(res, 200, { ...(await memorySnapshot(card.id)), ...result });
-			} catch (error) {
-				return json(res, Number((error as any)?.status) || 400, {
-					error: error instanceof Error ? error.message : String(error),
-					code: (error as any)?.code ?? undefined,
 				});
 			}
 		}
@@ -1550,14 +1461,6 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			});
 		}
 
-		// 计划树（P1）：只读嵌套结构，派生状态；不写盘、不改任何状态。
-		if (req.method === 'GET' && path === '/api/hub/tree') {
-			const rootPlanId = (url.searchParams.get('rootPlanId') ?? '').trim() || undefined;
-			const flag = url.searchParams.get('includeDone');
-			const includeDone = flag === '1' || flag === 'true';
-			return json(res, 200, await readPlanTree({ rootPlanId, includeDone }));
-		}
-
 		// 效率统计（P5-1）：默认看最近 30 天，四维聚合一次给齐。
 		if (req.method === 'GET' && path === '/api/hub/metrics') {
 			const raw = Number.parseInt(url.searchParams.get('days') ?? '', 10);
@@ -1569,7 +1472,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 
 		if (req.method === 'GET' && path === '/api/hub/decisions') {
 			const status = url.searchParams.get('status');
-			const allowed = ['pending', 'answered', 'deferred', 'expired', 'stale'] as const;
+			const allowed = ['pending', 'answered', 'cleared'] as const;
 			const filter = allowed.find((item) => item === status);
 			return json(res, 200, { decisions: await listDecisionViews({ status: filter, limit: 100 }) });
 		}
@@ -1579,13 +1482,19 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			const body = await readBody(req);
 			const ids = Array.isArray(body.ids) ? body.ids.map(String) : body.id ? [String(body.id)] : [];
 			try {
-				// `clear` = 留痕的「不回答」：只对过期 / 请求方任务已终态 / 请求方会话已不在的卡开放。
+				// `clear` = 留痕的「不回答」：只对请求方任务已终态 / 不再等答案 / 会话已不在的卡开放。
 				// 不走 answerDecisions：那条路会把答案投递回 origin 并叫醒任务，清除不该叫醒任何人。
 				const result = body.clear === true
 					? await clearDecisions({ ids }, { sessionId: 'web', kind: 'user' })
 					: body.forward
 						? await forwardDecisions(
-								{ ids, to: 'user', note: typeof body.note === 'string' ? body.note : undefined },
+								{
+									ids,
+									to: 'user',
+									note: typeof body.note === 'string' ? body.note : undefined,
+									defaultOptionId:
+										typeof body.defaultOptionId === 'string' ? body.defaultOptionId : undefined,
+								},
 								{ sessionId: 'web', taskId: null },
 							)
 						: await answerDecisions(
@@ -1593,7 +1502,6 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 									ids,
 									optionIds: Array.isArray(body.optionIds) ? body.optionIds.map(String) : undefined,
 									text: typeof body.text === 'string' ? body.text : undefined,
-									defer: body.defer === true,
 								},
 								{ sessionId: 'web', kind: 'user' },
 							);
@@ -1603,12 +1511,30 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			}
 		}
 
+		if (req.method === 'POST' && path === '/api/hub/pause') {
+			const body = await readBody(req);
+			const id = String(body.id ?? body.task ?? '').trim();
+			if (!id) return json(res, 400, { error: 'id required' });
+			const task = await getTask(id);
+			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
+			try {
+				const result = await pauseTask(
+					{ task: id, reason: typeof body.reason === 'string' ? body.reason : undefined },
+					{ sessionId: task.parent.sessionId },
+				);
+				return json(res, 200, { ok: true, ...result });
+			} catch (error) {
+				const status = Number((error as { status?: unknown })?.status) || 409;
+				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
 		if (req.method === 'POST' && path === '/api/hub/cancel') {
 			const body = await readBody(req);
 			const id = String(body.id ?? '').trim();
 			const task = await getTask(id);
 			if (!task) return json(res, 404, { error: `任务不存在：${id}` });
-			const next = await cancelTask(id, { sessionId: task.parent.sessionId });
+			const next = await cancelTask(id, { sessionId: 'web', kind: 'main' });
 			return json(res, 200, { task: taskView(next) });
 		}
 
@@ -1621,7 +1547,7 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			try {
 				await sendToTask(
 					{ task: id, text: '继续：先检查已完成的部分，再决定下一步；如果已经做完，立即调用 hub_report 收尾。' },
-					{ sessionId: task.parent.sessionId },
+					{ sessionId: 'web', kind: 'main' },
 				);
 			} catch (error) {
 				return json(res, 409, { error: error instanceof Error ? error.message : String(error) });
@@ -1658,8 +1584,10 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 						// 队列那条这里看不到（未打开的会话没有 chat 对象），仍由 POST archive 的 409 兜底。
 						archiveBlock: archiveBlock({
 							busy,
-							// 归档保护只读 fold 的两个投影（`exec` / `debt`）：不再传状态字面量。
-							task: s.taskId ? { id: s.taskId, exec: s.taskExec ?? 'none', debt: s.taskDebt ?? null } : null,
+							// P1：传 fold 出来的公开状态 + waitingFor（exec / debt 投影已删）。
+							task: s.taskId
+								? { id: s.taskId, status: s.taskStatus, waitingFor: s.taskWaitingFor ?? null, interrupted: s.taskInterrupted === true }
+								: null,
 						}),
 					};
 				}),
@@ -1845,8 +1773,8 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 				archived: body.archived !== false,
 				busy: Boolean(chat?.busy),
 				queue: chat?.queue(),
-				// 只传 fold 的投影：判定在 `archive-guard.ts`，它不认识任务的状态字面量。
-				task: claimed ? { id: claimed.id, exec: claimed.exec, debt: claimed.debt } : null,
+				// 只传 fold 的公开状态与等待语义：判定在 `archive-guard.ts`。
+				task: claimed ? { id: claimed.id, status: claimed.status, waitingFor: claimed.waitingFor, interrupted: claimed.interrupted } : null,
 				save: setSessionArchived,
 			});
 			return json(res, out.status, out.body);
@@ -1954,12 +1882,6 @@ initHub({
 			description: input.description,
 			prompt: input.prompt,
 		}),
-	// 临时卡生命周期（fork / 合并）：只改 fork / 合并元数据，不碰正文 —— 见 `hub/fork-merge.ts`。
-	patchCardMeta: (id, patch) => patchCardMeta(id, patch),
-	// finalize 的三块拼图：配置差异（只有确证零差异才删）、回收站、`MEMORY.md` 送父卡 incoming/。
-	configChanges: async (id) => (await mergeDiff(id)).changes.map((change) => change.field),
-	trashCard: (id) => trashCard(id),
-	deliverIncomingMemory: (id) => deliverIncomingMemory(id),
 	countAgents: async () => (await listAgents()).filter((card) => card.kind !== 'environment').length,
 	workspaceInfo: (id) => {
 		const workspace = id ? getWorkspace(id) : defaultWorkspace();
@@ -2008,7 +1930,8 @@ await initWakeme({
 // 迁移函数随清理删除，这里不再有启动动作。
 // 决策过期扫描不在 hub/spawn.ts 里（那会与 decisions-flow 成环），从这里注入。
 startHubTicker(60_000, [
-	{ label: '决策过期扫描', run: () => expireDecisions() },
+	// 决策自动清理：请求方任务终态/取消/会话丢失/不再等答案的 pending 落 cleared。
+	{ label: '决策自动清理', run: () => sweepDecisions() },
 	// 挂满 30 分钟没答的决策：在派活者收件箱里留一条提醒（不叫醒）。
 	{ label: '决策 aging 提醒', run: () => ageDecisions() },
 	// 任务 aging：reported 等验收 / blocked 等续跑，卡久了在派活者收件箱留一条。
@@ -2019,33 +1942,31 @@ startHubTicker(60_000, [
 	createAutoSyncJob(),
 ]);
 registerJob(
-	// 记忆整合（S3c）：**默认关闭**（job 定义里 defaultEnabled:false）—— 一次整合 = 一整个班次的
-	// token，花钱的开关由人打开；手动跑一次走 scheduler 现成的 runJob（页面「立即运行」）。
-	createMemoryIntegrationJob({
-		cardBusy: async (agentId) => {
-			const tasks = await listTasks({ limit: 1000 });
-			// 两条合起来才是「这张卡没人在干」：在跑的（occupiesSlot）+ 还排着队的整合任务。
-			// 少了后一条：`occupiesSlot` 不认 queued，而整合自己就是 queue:true 派的 ——
-			// 落地的 queued 整合任务在 6h 后看起来像「父卡空闲」，同卡就会再起一个（多烧一个班次）。
-			return tasks.some((task) => occupiesSlot(task) && task.agent === agentId) || queuedIntegrationOnCard(tasks, agentId);
+	// 记忆压缩（P4b · §D.3）：默认开启；按卡扫描 experience.jsonl 水位线后的未压缩尾部。
+	// 触发后在目标卡派一个 internal 班次（system 身份、默认不列出、不占 maxLive、report 后自动 accept）。
+	createMemoryCompactionJob({
+		agentEligible: async (agentId) => {
+			const card = await cardById(agentId);
+			return Boolean(card && (card.kind === 'domain' || card.kind === 'variant') && card.status !== 'inactive');
 		},
-		spawnIntegration: async (agentId, candidates) => {
+		isBusy: async (agentId) => {
+			const tasks = await listTasks({ limit: 1000, includeInternal: true });
+			return tasks.some((task) => task.internal && task.agent === agentId && !isTerminal(task));
+		},
+		spawnCompaction: async (agentId, goal) => {
 			const result = await spawnTask(
 				{ direct: true },
 				{
-					goal: buildIntegrationGoal(agentId, candidates.map((item) => item.name), integrationIncomingDir(agentId)),
-					title: `${MEMORY_INTEGRATION_TITLE_PREFIX}：${agentId}`,
+					goal,
+					title: `${MEMORY_COMPACTION_TITLE_PREFIX}：${agentId}`,
 					agent: agentId,
-					// 卡忙时报错而不是排队？不：门槛已判过空闲，这里的排队只是竞态的兼容。
-					queue: true,
+					internal: true,
 				},
-				// 系统起的任务没有「派活者会话」：caller 用固定 sessionId，收尾叫醒找不到它也只是静默跳过。
-				// 这个 sessionId 同时是 hub_memory reason='integration' 徽章守卫的认据（只有平台侧 spawn 能写）。
-				{ sessionId: MEMORY_INTEGRATION_CALLER_SESSION, taskId: null, workspaceId: null, agent: null, domain: null },
+				{ sessionId: MEMORY_COMPACTION_CALLER_SESSION, taskId: null, workspaceId: null, agent: null, domain: null },
 			);
 			return { taskId: result.taskId };
 		},
-		log: (message) => process.stdout.write(`[hub] memory-integration ${message}\n`),
+		log: (message) => process.stdout.write(`[hub] memory-compaction ${message}\n`),
 	}),
 );
 registerJob(
@@ -2098,27 +2019,12 @@ for (const taskId of reconciled.closing) {
 if (reconciled.interrupted.length) {
 	process.stdout.write(`[hub] ${reconciled.interrupted.length} 个任务接不回来，记为会话丢失（欠 system 的 resume）\n`);
 }
-// 启动对账（第四步，卡层）：孤儿目录只报告不删、回收站超期的真删、每张临时卡跑一次对账（上限 20）。
-// 它兜的是「合并失败只写 stderr、不存在下一次收尾」那条泄漏（设计稿 §2.1 ③）。
-const cards = await startupCardReconcile();
-if (cards.orphans.length) {
-	process.stdout.write(
-		`[hub] 孤儿卡目录（有 memory 没 CARD.md）：${cards.orphans.length} 个 —— 不自动删：${cards.orphans.join('、')}\n`,
-	);
-}
-if (cards.drained.length) {
-	process.stdout.write(`[hub] 回收站清理：真删 ${cards.drained.length} 个（超过 ${TRASH_RETENTION_DAYS} 天）\n`);
-}
-if (cards.drainedIncoming.length) {
-	process.stdout.write(
-		`[hub] incoming/done 清理：真删 ${cards.drainedIncoming.length} 个（超过 ${TRASH_RETENTION_DAYS} 天）：${cards.drainedIncoming.join('、')}\n`,
-	);
-}
-if (cards.reconciled.length || cards.deferred) {
-	process.stdout.write(
-		`[hub] 临时卡对账：${cards.reconciled.length} 张${cards.deferred ? `，还有 ${cards.deferred} 张下次启动再说（上限 ${STARTUP_RECONCILE_LIMIT}）` : ''}\n`,
-	);
-}
+// 启动对账（决策层）：请求方任务终态/取消/会话丢失/不再等答案的 pending 决策自动 clear。
+const sweptDecisions = await sweepDecisions().catch((error) => {
+	process.stderr.write(`[hub] 决策自动清理失败：${error instanceof Error ? error.message : String(error)}\n`);
+	return [] as string[];
+});
+process.stdout.write(`[hub] 决策自动清理：cleared=${sweptDecisions.length}${sweptDecisions.length ? `（${sweptDecisions.join('、')}）` : ''}\n`);
 // 启动后台刷新工具发现：不阻塞 listen；失败会退回磁盘缓存 / 静态段。
 // 这样"能不能看见扩展工具"不再取决于有没有人打开过 Agent 页。
 void discoverToolSpecs(true).catch((error) => {

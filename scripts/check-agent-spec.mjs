@@ -72,7 +72,6 @@ function card(overrides = {}) {
 		forkOffset: 0,
 		expiresAt: null,
 		external: false,
-		maxActive: 1,
 		status: 'active',
 		prompt: '  你负责薪酬分摊域。  ',
 		path: '/tmp/CARD.md',
@@ -348,15 +347,15 @@ if (offline) {
 			agentDir: ctx.agentDir,
 			modelRuntime: runtime,
 			model,
-			// domain / variant 岗位有记忆事实：预览会授予 hub_memory，spec 侧必须同样授予才是公平对比。
-			tools: [...new Set([...spec.tools, ...TOOLS, ...registryNames, ...PINNED_CUSTOM_TOOLS, ...(card().kind === 'domain' || card().kind === 'variant' ? ['hub_memory'] : [])])],
+			// P2a：hub_memory 工具入口已删，装配不再按岗位记忆事实注入额外工具。
+			tools: [...new Set([...spec.tools, ...TOOLS, ...registryNames, ...PINNED_CUSTOM_TOOLS])],
 			customTools,
 			resourceLoader: loader,
 			sessionManager: SessionManager.inMemory(),
 		});
 		const session = created.session;
 		try {
-			session.setActiveToolsByName([...new Set([...specSessionInputs(spec, ctx).tools, ...(card().kind === 'domain' || card().kind === 'variant' ? ['hub_memory'] : [])])]);
+			session.setActiveToolsByName([...new Set(specSessionInputs(spec, ctx).tools)]);
 			const system = String(session.systemPrompt ?? '');
 			ok(
 				'逐字节：spec 的 systemPrompt 与 previewAgent 完全一致',

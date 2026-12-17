@@ -36,11 +36,13 @@ function usage(text: string): { kind: 'error'; message: string } {
 }
 
 /** 当前会话在列表快照里的那一行：`busy` 用 store 的实时值，任务状态只能来自快照。 */
-function currentSession(state: ChatStore): { busy: boolean; task: { exec?: string | null; debt?: { owedBy?: string | null; actions?: string[] | null } | null } | null } {
+function currentSession(state: ChatStore): { busy: boolean; task: { status?: string | null; waitingFor?: { by?: string; action?: string; reason?: string | null; ref?: string | null } | null; interrupted?: boolean | null } | null } {
 	const summary = state.sessions.find((item) => item.id === state.sessionId);
 	return {
 		busy: state.busy,
-		task: summary?.taskId ? { exec: summary.taskExec ?? null, debt: summary.taskDebt ?? null } : null,
+		task: summary?.taskId
+			? { status: summary.taskStatus ?? null, waitingFor: summary.taskWaitingFor ?? null, interrupted: summary.taskInterrupted ?? null }
+			: null,
 	};
 }
 
@@ -90,7 +92,7 @@ export const BUILTIN_COMMANDS: readonly CommandDefinition[] = [
 		description: '归档当前会话，可在「已归档」中恢复',
 		group: '会话',
 		order: 40,
-		// 归档保护：在跑、或会话挂着 running/waiting/paused 任务时不提供（与左侧列表同一个判据）。
+		// 归档保护：在跑、或会话挂着未落地的任务时不提供（与左侧列表同一个判据）。
 		available: (state) => Boolean(state.sessionId) && !archiveBlockedHint(currentSession(state)),
 		run: async (ctx) => {
 			const state = ctx.getState();

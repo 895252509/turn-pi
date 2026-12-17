@@ -17,11 +17,11 @@
  *   ⑤ 好卡里声明未注册工具 → `failed`（工具判据没被放宽）；
  *   ⑥ `CARD.md` 是目录（结构坏）→ `failed`；
  *   ⑦ 判据与 `readCards()` 一一对应：同一夹具下 `listAgents()` 读到的模板数 == 本脚本报的 templates；
- *   ⑧ `runtime/agents/.trash/`（回收站，`server/agent/cards.ts` 的 `TRASH_DIR`）里有文件、没 CARD.md
- *      → `passed`（回收站不是卡模板；点目录一律不参与模板判定）；
+ *   ⑧ `runtime/agents/.hidden/`（点目录）里有文件、没 CARD.md
+ *      → `passed`（点目录不是卡模板；点目录一律不参与模板判定）；
  *   ⑨ 【普通】目录（非点开头、无 CARD.md、里面还有东西）→ `failed` 且点名它
  *      （证明 ⑧ 不是把检查器改瞎：只放过点目录，普通目录缺卡照旧红）；
- *   ⑩ 同一夹具里 `.trash/` 与一个普通目录同时缺 CARD.md → 只点名普通目录（放过面精确到点目录）。
+ *   ⑩ 同一夹具里 `.hidden/` 与一个普通目录同时缺 CARD.md → 只点名普通目录（放过面精确到点目录）。
  *      ⑧⑨ 分开夹具是有意的：摸掉「跳点目录」那一行时，⑧⑩ 变红而 ⑨ 依旧绿 —— a/b 两条互不污染。
  *
  * 退出码：任何一项失败 → 1。
@@ -80,7 +80,7 @@ function writeCard(runtimeDir, { id, tools, kind = 'domain', model = 'probe/mode
 	mkdirSync(cardDir, { recursive: true });
 	writeFileSync(
 		join(cardDir, 'CARD.md'),
-		['---', `id: ${id}`, `kind: ${kind}`, 'description: card-templates fixture', `tools: ${tools.join(',')}`, `model: ${model}`, 'maxActive: 1', '---', '这是夹具的正文。', ''].join('\n'),
+		['---', `id: ${id}`, `kind: ${kind}`, 'description: card-templates fixture', `tools: ${tools.join(',')}`, `model: ${model}`, '---', '这是夹具的正文。', ''].join('\n'),
 		'utf8',
 	);
 	return cardDir;
@@ -90,7 +90,7 @@ function writeCard(runtimeDir, { id, tools, kind = 'domain', model = 'probe/mode
 function writeMemoryDir(runtimeDir, agentId) {
 	const dir = join(runtimeDir, 'agents', agentId, 'memory');
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(join(dir, 'journal.jsonl'), `${JSON.stringify({ taskId: 't-x', did: '记忆' })}\n`, 'utf8');
+	writeFileSync(join(dir, 'experience.jsonl'), `${JSON.stringify({ v: 1, taskId: 't-x', agent: agentId, at: Date.now(), outcome: 'done', index: 0, text: '记忆' })}\n`, 'utf8');
 	return join(runtimeDir, 'agents', agentId);
 }
 
@@ -204,31 +204,30 @@ await ok('⑦ 与 readCards() 一一对应：listAgents() 读到的模板数 == 
 	assert(JSON.stringify(loaderIds) === JSON.stringify(['probe-parity']), `记忆目录不该被读成模板：${JSON.stringify(loaderIds)}`);
 });
 
-/* ---------- ⑧ 正向：回收站 `.trash/`（点目录、无 CARD.md、里面有东西）→ 不红，也不算模板 */
+/* ---------- ⑧ 正向：点目录 `.hidden/`（无 CARD.md、里面有东西）→ 不红，也不算模板 */
 
-await ok('⑧ agents/.trash/ 回收站（无 CARD.md、含删一半的东西）→ passed（回收站不是卡模板）', () => {
+await ok('⑧ agents/.hidden/（点目录、无 CARD.md、里面有东西）→ passed（点目录不是卡模板）', () => {
 	const runtime = tempRuntime('trash-dir');
-	// 回收站的真实形状：`trashCard()` 把整个卡目录搬到 `<agents>/.trash/<id>-<ts>`，
-	// 而 `drainTrash()` 之前的半成品可能只剩 lineage.json / memory/（没有 CARD.md）。
-	const trash = join(runtime, 'agents', '.trash');
+	// 点目录里可能是任意遗留物（只剩 lineage.json / memory/，没有 CARD.md）。
+	const trash = join(runtime, 'agents', '.hidden');
 	mkdirSync(join(trash, 'probe-orphan-1760000000000', 'memory'), { recursive: true });
 	writeFileSync(join(trash, 'probe-orphan-1760000000000', 'lineage.json'), JSON.stringify({ id: 'probe-orphan' }), 'utf8');
 	writeFileSync(join(trash, 'half-done'), 'CARD.md 已经搬走、剩下的半拉子\n', 'utf8');
-	// 同夹具里一张好卡：既要证明 .trash 不红，也要证明没把卡校验一起关掉。
+	// 同夹具里一张好卡：既要证明 .hidden 不红，也要证明没把卡校验一起关掉。
 	writeCard(runtime, { id: 'probe-trash-ok', tools: ['read'] });
 	const result = agentCard(runtime);
 	assert(result.status === 'passed', `status 应该是 passed，实际 ${result.status}（${result.reason}）`);
 	assert(result.exitCode === 0, `passed 的退出码应该是 0，实际 ${result.exitCode}`);
-	assert(result.details?.templates === 1, `回收站不能算模板，应该只算 1 张卡，实际 ${JSON.stringify(result.details?.templates)}`);
+	assert(result.details?.templates === 1, `点目录不能算模板，应该只算 1 张卡，实际 ${JSON.stringify(result.details?.templates)}`);
 	const problems = JSON.stringify(result.details?.problems ?? []);
-	assert(problems === '[]', `回收站不该被当模板校验：${problems}`);
-	assert(!problems.includes('.trash'), `明细里不该出现 .trash：${problems}`);
+	assert(problems === '[]', `点目录不该被当模板校验：${problems}`);
+	assert(!problems.includes('.hidden'), `明细里不该出现 .hidden：${problems}`);
 });
 
 /* ---------- ⑨ 反向：普通目录（非点开头、无 CARD.md）仍须红，且点名它 */
 
 await ok('⑨ 普通目录（非点开头）缺 CARD.md → 仍 failed 且点名（证明 ⑧ 没把检查器改瞎）', () => {
-	// 夹具里故意不放 .trash：这条是纯粹的 b 用例，变异（去掉跳点目录那一行）时它必须依旧绿。
+	// 夹具里故意不放 .hidden：这条是纯粹的 b 用例，变异（去掉跳点目录那一行）时它必须依旧绿。
 	const runtime = tempRuntime('plain-dir');
 	const plain = join(runtime, 'agents', 'probe-plain-orphan');
 	mkdirSync(plain, { recursive: true });
@@ -240,11 +239,11 @@ await ok('⑨ 普通目录（非点开头）缺 CARD.md → 仍 failed 且点名
 	assert(/probe-plain-orphan/.test(problems) && /目录存在但没有 CARD\.md/.test(problems), `明细要点名那个普通目录：${problems}`);
 });
 
-/* ---------- ⑩ 两条判据共存：同一夹具里 .trash 绿、普通目录红 */
+/* ---------- ⑩ 两条判据共存：同一夹具里 .hidden 绿、普通目录红 */
 
-await ok('⑩ 同一夹具：.trash + 普通目录都缺 CARD.md → 只点名普通目录（放过面精确到点目录）', () => {
+await ok('⑩ 同一夹具：.hidden + 普通目录都缺 CARD.md → 只点名普通目录（放过面精确到点目录）', () => {
 	const runtime = tempRuntime('trash-and-plain');
-	const trash = join(runtime, 'agents', '.trash');
+	const trash = join(runtime, 'agents', '.hidden');
 	mkdirSync(join(trash, 'probe-orphan-1'), { recursive: true });
 	writeFileSync(join(trash, 'probe-orphan-1', 'lineage.json'), '{"id":"probe-orphan"}\n', 'utf8');
 	const plain = join(runtime, 'agents', 'probe-plain-orphan');
@@ -254,7 +253,7 @@ await ok('⑩ 同一夹具：.trash + 普通目录都缺 CARD.md → 只点名�
 	assert(result.status === 'failed', `普通目录在，就该是 failed：${result.status}（${result.reason}）`);
 	const problems = JSON.stringify(result.details?.problems ?? []);
 	assert(/probe-plain-orphan/.test(problems), `要点名普通目录：${problems}`);
-	assert(!problems.includes('.trash'), `.trash 不该被点名（只跳过点目录这一条生效）：${problems}`);
+	assert(!problems.includes('.hidden'), `.hidden 不该被点名（只跳过点目录这一条生效）：${problems}`);
 });
 
 rmSync(sandbox, { recursive: true, force: true });

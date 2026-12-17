@@ -37,14 +37,30 @@ const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function parseArgs(argv) {
 	const args = { yes: false, runtime: null, plan: null, help: false };
+	const missing = (flag) => {
+		console.error(`${flag} 需要一个非空值`);
+		process.exit(2);
+	};
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i];
 		if (arg === '--yes' || arg === '--write') args.yes = true;
-		else if (arg === '--runtime') args.runtime = argv[++i] ?? null;
-		else if (arg.startsWith('--runtime=')) args.runtime = arg.slice('--runtime='.length) || null;
-		else if (arg === '--plan') args.plan = argv[++i] ?? null;
-		else if (arg.startsWith('--plan=')) args.plan = arg.slice('--plan='.length) || null;
-		else if (arg === '--help' || arg === '-h') args.help = true;
+		else if (arg === '--runtime') {
+			const value = argv[++i];
+			if (value === undefined || value === '' || value.startsWith('--')) missing('--runtime');
+			args.runtime = value;
+		} else if (arg.startsWith('--runtime=')) {
+			const value = arg.slice('--runtime='.length);
+			if (!value) missing('--runtime');
+			args.runtime = value;
+		} else if (arg === '--plan') {
+			const value = argv[++i];
+			if (value === undefined || value === '' || value.startsWith('--')) missing('--plan');
+			args.plan = value;
+		} else if (arg.startsWith('--plan=')) {
+			const value = arg.slice('--plan='.length);
+			if (!value) missing('--plan');
+			args.plan = value;
+		} else if (arg === '--help' || arg === '-h') args.help = true;
 		else {
 			console.error(`未知参数：${arg}`);
 			process.exit(2);
@@ -59,7 +75,8 @@ if (args.help) {
 	process.exit(0);
 }
 const runtimeDir = resolve(args.runtime ?? process.env.PI_RUNTIME_DIR ?? join(root, 'runtime'));
-const hubDir = process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(hubDirOf(runtimeDir));
+// 显式 --runtime 时只认它，环境变量不能把读/写带偏。
+const hubDir = args.runtime ? join(hubDirOf(runtimeDir)) : process.env.PI_HUB_DIR ? resolve(process.env.PI_HUB_DIR) : join(hubDirOf(runtimeDir));
 const plansDir = join(hubDir, 'plans');
 
 function hubDirOf(runtime) {

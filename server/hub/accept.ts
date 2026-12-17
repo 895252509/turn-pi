@@ -18,7 +18,7 @@ import type { HubChat } from './contracts.ts';
 import { appendInbox } from './inbox.ts';
 import { deliverInBackground } from './deliver.ts';
 import { runClosing, setClosingDelegate } from './closing.ts';
-import { setStepAcceptance } from './plan-store.ts';
+import { listPlans } from './plan-store.ts';
 import { emitTask } from './task-view.ts';
 import {
 	HUB_LIMITS,
@@ -26,18 +26,18 @@ import {
 	awaitsAcceptance,
 	getTask,
 	inClosing,
-	owes,
+	isTerminal,
+	listTasks,
 	patchTask,
 	transition,
 } from './task-store.ts';
 import { spawnTask } from './spawn.ts';
 import type { SpawnBinding } from './spawn.ts';
-import { isTaskOverBudget } from './spawn.ts';
-import { budgetEnforceEnabled } from './budget.ts';
 import type { Task } from './task-store.ts';
 import { clip, hubError } from './util.ts';
-// 计量统一入口（K20）：报文里的用量也走同一个函数，不自己读 `task.usage.tokens`。
-import { renderUsage, usageSnapshot } from './usage.ts';
+import { listRequests, pendingDecisionsForTaskTree } from './decisions.ts';
+import { can, principalOf } from './can.ts';
+import type { CanCaller, Principal } from './can.ts';
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	const { registry, wire } = deps();
@@ -64,10 +64,19 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 	return chat;
 }
 
-function assertParent(task: Task, caller: { sessionId: string }): void {
-	if (task.parent.sessionId !== caller.sessionId) {
-		throw hubError('E_FORBIDDEN', '只有派活者能验收这个任务');
+function assertCanAccept(task: Task, caller: CanCaller): Principal {
+	// 权限收敛到 can()：普通任务只允许直接派发会话（main 或领任务的 worker）验收；
+	// 无归属 / 跨会话 / 跨级 / 自己验自己都拒绝；internal 任务不走 hub_accept（系统自动收尾）。
+	const principal = principalOf(caller);
+	if (!can(principal, 'accept', { task })) {
+		throw hubError('E_FORBIDDEN', '只有这个任务的直接派发会话能验收（不支持跨会话、越级或自己验自己）');
 	}
+	return principal;
+}
+
+/** 收尾事实层归因：按可信 caller 的 kind 记 main / worker（system 不经过 hub_accept）。 */
+function acceptHistoryBy(principal: Principal): 'main' | 'worker' {
+	return principal.kind === 'main' ? 'main' : 'worker';
 }
 
 /**
@@ -81,8 +90,9 @@ async function resumeParentOf(task: Task): Promise<void> {
 	if (!parentId) return;
 	const parent = await getTask(parentId);
 	if (!parent || !inClosing(parent)) return;
-	if (parent.waitingOn?.kind !== 'worker' || parent.waitingOn.ref !== task.id) return;
-	await patchTask(parent.id, { waitingOn: null });
+	if (parent.waitingFor?.by !== 'worker' || parent.waitingFor.action !== 'decide' || parent.waitingFor.ref !== task.id) return;
+	// 不先清 waitingFor：`reason: 'closing:<step>'` 是 runClosing 重跑那一步的依据
+	// （P1 游标不落盘，只能从 waitingFor 里读）；resume 事件自己会把等待清掉。
 	await runClosing(parent.id);
 }
 
@@ -90,12 +100,19 @@ async function resumeParentOf(task: Task): Promise<void> {
  * 收尾需要执行者时：在同一个 worktree 里派一个子任务，交卷后父任务接着收尾。
  *
  * 归属**继承**父任务的 `planId` / `stepId`（P0b）：解冲突是这个步骤下的活，不是新的一支，
- * 更不该替主脑新建计划。父任务是退役前派下的、没有计划归属时才退成 `{ direct: true }`。
+ * 更不该替主脑新建计划。父任务没有计划归属时走 `{ auto: true }` 自动建最简计划。
  */
-async function delegateClosingWorker(input: { task: Task; step: string; goal: string; agent?: string }): Promise<{ taskId: string }> {
+async function delegateClosingWorker(input: {
+	task: Task;
+	step: string;
+	goal: string;
+	agent?: string;
+	delegationId?: string;
+	onSpawned?: (childTaskId: string) => Promise<void>;
+}): Promise<{ taskId: string }> {
 	const { task } = input;
 	const binding: SpawnBinding =
-		task.planId && task.stepId ? { planId: task.planId, stepId: task.stepId } : { direct: true };
+		task.planId && task.stepId ? { planId: task.planId, stepId: task.stepId } : { auto: true };
 	const result = await spawnTask(
 		binding,
 		{
@@ -103,6 +120,10 @@ async function delegateClosingWorker(input: { task: Task; step: string; goal: st
 			agent: input.agent ?? task.agent,
 			intoWorktree: task.worktreeId ?? undefined,
 			workspaceId: task.workspaceId ?? undefined,
+			// 在子任务拿到首条 prompt 之前把它的 id 写回父任务的委托关联：父任务随后中断也能复用这个子任务。
+			onCreated: async (child) => {
+				await input.onSpawned?.(child.id);
+			},
 		},
 		{
 			sessionId: task.parent.sessionId,
@@ -118,28 +139,73 @@ async function delegateClosingWorker(input: { task: Task; step: string; goal: st
 /** 恢复路径（决策答完）也要能委托：注册一次，驱动自己取。 */
 setClosingDelegate(delegateClosingWorker);
 
+async function assertNoPendingChildDecisions(task: Task): Promise<void> {
+	const [tasks, requests] = await Promise.all([
+		listTasks({ limit: 1000 }),
+		listRequests({ status: 'pending', limit: 200 }),
+	]);
+	const pending = pendingDecisionsForTaskTree(task.id, tasks, requests);
+	if (!pending.length) return;
+	throw hubError(
+		'E_STATE',
+		`任务 ${task.id} 还有未答子决策：${pending.map((request) => `${request.id}（${request.question}）`).join('、')}；先用 hub_answer / hub_forward 处理再验收`,
+	);
+}
+
 /** 验收通过：reported → closing → done。重复调用直接返回已完成的任务（幂等）。 */
-export async function acceptTask(taskId: string, caller: { sessionId: string }): Promise<Task> {
+export async function acceptTask(taskId: string, caller: CanCaller): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	assertParent(task, caller);
-	if (task.outcome !== null) return task;
-	// 已经在收尾（欠 merge / cleanup）：接着跑流水线，幂等。
-	if (inClosing(task)) return runClosing(task.id);
-	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported` / `exhausted` 都欠 `accept`）。
+	const principal = assertCanAccept(task, caller);
+	if (isTerminal(task)) {
+		// 重入已 done 的子任务时补核一次指定父等待：崩溃在「子 done → 父恢复」之间时，
+		// 不需要重启或额外验收，且父已解除后这里无副作用。
+		if (task.status === 'done') await resumeParentOf(task);
+		return task;
+	}
+	// 任务拥有计划（ownerTaskId=task.id）时，accept 前必须已 close，否则拒绝并列出。
+	const ownedOpen = (await listPlans({ ownerTaskId: task.id, limit: 1000 })).filter((plan) => !plan.isClosed);
+	if (ownedOpen.length) {
+		throw hubError(
+			'E_PLAN_OPEN_CHILDREN',
+			`任务 ${task.id} 名下还有未关闭的计划：${ownedOpen.map((plan) => plan.id).join('、')}；先 hub_plan close 再 accept`,
+		);
+	}
+	// 父任务有未答子决策时不能验收：先让主脑处理子决策（spec §E）。
+	await assertNoPendingChildDecisions(task);
+	// 已经在收尾（closing 标记）：接着跑流水线，幂等。
+	// 人工处理（blocked）的等待只允许直接派发会话显式重新验收来解除（有步骤依据才生效）；
+	// 等子任务/未答决策/缺树核对仍由 runClosing 的守卫保持等待。
+	if (inClosing(task)) {
+		const manualWaiting = task.status === 'waiting' && task.waitingFor?.by === 'user' && task.waitingFor?.action === 'decide';
+		const manualPrefix = task.status === 'running' && !task.waitingFor;
+		const manualWait = Boolean(task.closingPending?.manual?.step) && (manualWaiting || manualPrefix);
+		const done = await runClosing(task.id, {
+			manualReaccept: manualWait,
+			...(manualWait
+				? {
+						historyBy: acceptHistoryBy(principal),
+						historyReason: `hub_accept：人工处理后重新验收（${caller.sessionId}）`,
+					}
+				: {}),
+		});
+		// 验收成功出口统一：人工重验走上面这条提前返回时也要放行指定父等待（等本子任务的父任务）。
+		if (done.status === 'done') await resumeParentOf(done);
+		return done;
+	}
+	// 能验收 ⇔ fold 说这笔账是「等验收」（`reported`；迁移期的 legacy-exhausted 也能直接验收）。
 	if (!awaitsAcceptance(task)) {
-		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported / exhausted 能验收`);
+		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能验收`);
 	}
 	try {
 		// 流水线自己负责 reported → closing、步骤游标、重试与终态（P4-3）。
-		// 验收是主脑的动作：事实层（history）记 by=main + reason，判断层写 step.acceptance。
+		// 验收事实层（history）按可信 caller 如实归因（main / worker），并带 reason；步骤终态由计划拥有者显式 hub_plan done。
 		const done = await runClosing(task.id, {
 			delegate: delegateClosingWorker,
-			historyBy: 'main',
+			historyBy: acceptHistoryBy(principal),
 			historyReason: `hub_accept：验收通过（${caller.sessionId}）`,
 		});
 		if (done.status === 'done') {
-			await markStepAccepted(done);
 			await resumeParentOf(done);
 		}
 		return done;
@@ -156,37 +222,15 @@ export async function acceptTask(taskId: string, caller: { sessionId: string }):
 	}
 }
 
-/**
- * 验收顺带写判断层：任务所属的 step 追加一条 `accepted` 判断（`by: 'main'`，
- * `plan-store.setStepAcceptance`）。状态不落盘：读的时候按判断 + 任务事实现算。
- *
- * 计划侧写失败**不能**把已经收完的任务打回去：任务是既成事实，判断可以补；
- * 这里只告警。没绑计划 / 计划已关闭也同样跳过。
- */
-async function markStepAccepted(task: Task): Promise<void> {
-	if (!task.planId || !task.stepId) return;
-	try {
-		await setStepAcceptance(task.planId, task.stepId, {
-			state: 'accepted',
-			by: 'main',
-			reason: `hub_accept：任务 ${task.id} 验收通过`,
-		});
-	} catch (error) {
-		process.stderr.write(
-			`[hub] 写计划步骤判断失败（${task.planId}/${task.stepId}）：${error instanceof Error ? error.message : String(error)}\n`,
-		);
-	}
-}
-
 /** 打回重做：report 的稿子不进记忆，任务回 running，反馈投递给 worker。 */
-export async function rejectTask(taskId: string, caller: { sessionId: string }, note?: string): Promise<Task> {
+export async function rejectTask(taskId: string, caller: CanCaller, note?: string): Promise<Task> {
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	assertParent(task, caller);
+	const principal = assertCanAccept(task, caller);
 	if (task.status !== 'reported') {
 		throw hubError('E_STATE', `任务在 ${task.status}，只有 reported 能打回`);
 	}
-	// 打回只认「已交卷、还没进收尾」：`exhausted` 也欠 `accept`，但它还没交卷（见 escalation 文案）。
+	// 打回只认「已交卷、还没进收尾」。
 	const reason = clip(String(note ?? '').trim() || '验收未通过，按原目标重做', 1_000);
 	if ((task.rejects ?? 0) >= HUB_LIMITS.maxRejects) {
 		// 打回是有成本的：每一轮都重新烧一次模型的上下文。到上限还不说「怎么办」，只会无限返修。
@@ -195,14 +239,16 @@ export async function rejectTask(taskId: string, caller: { sessionId: string }, 
 			`任务 ${task.id} 已经被打回 ${task.rejects} 次（上限 ${HUB_LIMITS.maxRejects}）：再打回只会再烧一轮。现在选一个：accept 收下当前版本 / hub_cancel 后把目标写清重派 / 用 hub_ask 让用户决定「按哪条判据继续」。`,
 		);
 	}
-	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
-		throw hubError(
-			'E_BUDGET',
-			`任务 ${task.id} 已超出 token 预算（${renderUsage(usageSnapshot({ task }), { detail: true })}，上限 ${task.budget.maxTokens}）：打回会再烧一轮。先加预算或 hub_cancel 后把目标写清重派。`,
-		);
-	}
 	const rejects = (task.rejects ?? 0) + 1;
-	const running = await transition(task.id, 'running', { error: null, waitingOn: null, rejects });
+	// 打回即新一轮：旧稿子不再算本轮结论（旧日志的轮次有效性由 fold 按事件先后判）。
+	// 事实层按可信 caller 如实归因，并保留打回理由。
+	const running = await transition(
+		task.id,
+		'running',
+		{ error: null, result: null, rejects },
+		Date.now(),
+		{ by: acceptHistoryBy(principal), ref: 'hub_accept:reject', reason },
+	);
 	emitTask(running, 'resumed');
 	const text = `验收未通过（第 ${rejects} 次打回）：${reason}\n按反馈改完再调用 hub_report，写清楚这次改了什么。`;
 	const chat = await openTaskChat(task);

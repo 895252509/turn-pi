@@ -12,6 +12,8 @@
  *  - 序列化只写事件字段，顺序固定，便于 diff。
  */
 import type {
+	ClosingPending,
+	ClosingPendingPick,
 	TaskEvent,
 	TaskEventBy,
 	TaskEventKind,
@@ -19,7 +21,7 @@ import type {
 	TaskIsolation,
 	TaskPatch,
 	TaskResult,
-	TaskWaitingOn,
+	TaskWaitingFor,
 } from './task-fold.ts';
 import { isTaskEventKind } from './task-fold.ts';
 import { clip, isTaskId, oneOf, parseJsonLines } from './util.ts';
@@ -45,17 +47,12 @@ const PATCH_FIELDS = [
 	'staleAt',
 	'timerAttached',
 	'timerTracked',
-	'pauseRequestedAt',
-	'pauseReason',
-	'budget',
-	'budgetFlags',
 	'isolation',
 	'worktreeId',
-	'waitingOn',
-	'closing',
+	'waitingFor',
+	'closingPending',
 	'result',
 	'activeMs',
-	'pausedMs',
 	'startedAt',
 ] as const;
 
@@ -63,8 +60,9 @@ const PATCH_FIELDS = [
  * `patched` **写侧**拒收的字段（`task-store.ts` 的 `appendTaskEvents` 见到就抛 `E_PATCH_FIELD`，**一行都不落盘**）。
  *
  * 两类：
- *  1. **语义事实**：`status` / `outcome` / `debt` / `exec`（情形与落地）/ `closed` / `closedAt`（落地这件事本身）
- *     —— 只能由 `started` / `froze` / `thawed` / `reported` / `closing` / `closed` 这些事件表达；
+ *  1. **语义事实**：`status`（情形）/ `closed` / `closedAt`（落地这件事本身）/ `closing` / `interrupted`
+ *     （内部标记，只能由 `waiting` / `closing` / `session_lost` 这些事件表达）
+ *     —— 只能由 `started` / `waiting` / `resumed` / `reported` / `closing` / `closed` / `session_lost` 表达；
  *  2. **身份越权**：`sessionId`（会话归属走 `started` 事件；`patched` 改它 = 悄悄换一个班次去续跑）。
  *
  * 为什么是「拒收」而不是「读的时候丢掉」：丢掉会把假事实留在日志里——下一个人照样读到
@@ -78,6 +76,15 @@ export const TASK_PATCH_FORBIDDEN: readonly string[] = [
 	'closed',
 	'closedAt',
 	'sessionId',
+	'closing',
+	'interrupted',
+	// P1 删除的模型字段：写进来只会留下「自己都说不通」的假事实（预算 / 暂停计时 / 旧等待语义）。
+	'budget',
+	'budgetFlags',
+	'pauseReason',
+	'pauseRequestedAt',
+	'pausedMs',
+	'waitingOn',
 ];
 
 /**
@@ -147,18 +154,63 @@ function isolationOf(raw: unknown): TaskIsolation | undefined {
 	};
 }
 
-function waitingOf(raw: unknown): TaskWaitingOn | undefined {
+/** `waitingFor` 的归一：`by` 必须是四个之一；`action` 缺省按 `send` 读（暂停恢复是最常见的等待）。 */
+function waitingForOf(raw: unknown): TaskWaitingFor | undefined {
 	if (!raw || typeof raw !== 'object') return undefined;
 	const got = raw as Record<string, unknown>;
-	const kinds: TaskWaitingOn['kind'][] = ['decision', 'approval', 'user', 'worker', 'queue', 'budget'];
-	const owners: TaskWaitingOn['owner'][] = ['main', 'user', 'worker', 'hub'];
-	if (!kinds.includes(got.kind as TaskWaitingOn['kind'])) return undefined;
-	const owner = owners.includes(got.owner as TaskWaitingOn['owner']) ? (got.owner as TaskWaitingOn['owner']) : 'main';
+	const bys: TaskWaitingFor['by'][] = ['main', 'user', 'system', 'worker'];
+	if (!bys.includes(got.by as TaskWaitingFor['by'])) return undefined;
+	const action = typeof got.action === 'string' && got.action.trim() ? clip(got.action, 60) : 'send';
 	return {
-		kind: got.kind as TaskWaitingOn['kind'],
-		ref: typeof got.ref === 'string' ? clip(got.ref, 200) : null,
-		owner,
-		since: num(got.since) ?? 0,
+		by: got.by as TaskWaitingFor['by'],
+		action,
+		...(typeof got.reason === 'string' && got.reason.trim() ? { reason: clip(got.reason, 200) } : {}),
+		...(typeof got.ref === 'string' && got.ref.trim() ? { ref: clip(got.ref, 200) } : {}),
+	};
+}
+
+/** 收尾持久控制语义的归一：只认步骤名 / 选项 / 人工标记 / develop merge 欠账；未知字段丢弃。 */
+function closingPendingOf(raw: unknown): ClosingPending | null | undefined {
+	if (raw === null) return null;
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+	const got = raw as Record<string, unknown>;
+	const picks: Record<string, ClosingPendingPick> = {};
+	const rawPicks = got.picks && typeof got.picks === 'object' && !Array.isArray(got.picks) ? (got.picks as Record<string, unknown>) : {};
+	for (const [rawStep, rawPick] of Object.entries(rawPicks)) {
+		const step = clip(String(rawStep ?? '').trim(), 40);
+		if (!step || !rawPick || typeof rawPick !== 'object' || Array.isArray(rawPick)) continue;
+		const pick = rawPick as Record<string, unknown>;
+		const optionIds = Array.isArray(pick.optionIds)
+			? pick.optionIds.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => clip(item, 60)).slice(0, 8)
+			: [];
+		const text = typeof pick.text === 'string' && pick.text.trim() ? clip(pick.text, 2000) : undefined;
+		if (!optionIds.length && !text) continue;
+		const batchId = typeof pick.batchId === 'string' && pick.batchId.trim() ? clip(pick.batchId, 200) : undefined;
+		picks[step] = { optionIds, ...(text ? { text } : {}), ...(batchId ? { batchId } : {}) };
+	}
+	let manual: { step: string; reason?: string } | undefined;
+	if (got.manual && typeof got.manual === 'object' && !Array.isArray(got.manual)) {
+		const rawManual = got.manual as Record<string, unknown>;
+		const step = clip(String(rawManual.step ?? '').trim(), 40);
+		if (step) {
+			const reason = typeof rawManual.reason === 'string' && rawManual.reason.trim() ? clip(rawManual.reason, 200) : undefined;
+			manual = { step, ...(reason ? { reason } : {}) };
+		}
+	}
+	let delegation: { step: string; id: string; childTaskId?: string | null } | undefined;
+	if (got.delegation && typeof got.delegation === 'object' && !Array.isArray(got.delegation)) {
+		const raw = got.delegation as Record<string, unknown>;
+		const step = clip(String(raw.step ?? '').trim(), 40);
+		const id = typeof raw.id === 'string' && raw.id.trim() ? clip(raw.id, 120) : '';
+		const childTaskId =
+			typeof raw.childTaskId === 'string' && raw.childTaskId.trim() ? clip(raw.childTaskId, 80) : undefined;
+		if (step && id) delegation = { step, id, ...(childTaskId ? { childTaskId } : {}) };
+	}
+	return {
+		picks,
+		...(manual ? { manual } : {}),
+		...(got.mergeRequired === true ? { mergeRequired: true } : {}),
+		...(delegation ? { delegation } : {}),
 	};
 }
 
@@ -184,6 +236,8 @@ function resultOf(raw: unknown): TaskResult | undefined {
 		if (Number.isFinite(Number(cost.ms))) entry.ms = Number(cost.ms);
 		if (Object.keys(entry).length) result.cost = entry;
 	}
+	const lessons = strings(got.lessons, 2000).slice(0, 8);
+	if (lessons.length) result.lessons = lessons;
 	if (typeof got.warning === 'string' && got.warning.trim()) result.warning = clip(got.warning, 2000);
 	if (got.late === true) result.late = true;
 	return result;
@@ -221,49 +275,16 @@ export function normalizePatch(raw: unknown): TaskPatch | undefined {
 	if (got.timerAttached === true || got.timerAttached === false || got.timerAttached === null)
 		patch.timerAttached = got.timerAttached;
 	if (typeof got.timerTracked === 'boolean') patch.timerTracked = got.timerTracked;
-	if ('pauseRequestedAt' in got) patch.pauseRequestedAt = optionalNum(got.pauseRequestedAt) ?? null;
-	if (got.pauseReason === null || typeof got.pauseReason === 'string')
-		patch.pauseReason = got.pauseReason === null ? null : clip(got.pauseReason, 200);
-	if (got.budget && typeof got.budget === 'object') {
-		const budget = got.budget as Record<string, unknown>;
-		const entry: { maxMs?: number; maxTokens?: number } = {};
-		if (Number.isFinite(Number(budget.maxMs))) entry.maxMs = Math.max(1, Math.round(Number(budget.maxMs)));
-		if (Number.isFinite(Number(budget.maxTokens))) entry.maxTokens = Math.max(1, Math.round(Number(budget.maxTokens)));
-		if (Object.keys(entry).length) patch.budget = entry as TaskPatch['budget'];
-	}
-	if (got.budgetFlags === null) patch.budgetFlags = null;
-	else if (got.budgetFlags && typeof got.budgetFlags === 'object') {
-		const flags = got.budgetFlags as Record<string, unknown>;
-		if (Number.isFinite(Number(flags.firstSeenAt))) {
-			patch.budgetFlags = {
-				...(flags.overTokens ? { overTokens: true } : {}),
-				...(flags.overTimes ? { overTimes: true } : {}),
-				firstSeenAt: Number(flags.firstSeenAt),
-			};
-		}
-	}
 	const isolation = isolationOf(got.isolation);
 	if (isolation) patch.isolation = isolation;
 	if ('worktreeId' in got) patch.worktreeId = typeof got.worktreeId === 'string' ? got.worktreeId : null;
-	if ('waitingOn' in got)
-		patch.waitingOn = got.waitingOn === null ? null : (waitingOf(got.waitingOn) ?? null);
-	if ('closing' in got) {
-		const raw = got.closing;
-		if (raw === null) patch.closing = null;
-		else if (raw && typeof raw === 'object') {
-			const cursor = raw as Record<string, unknown>;
-			if (typeof cursor.step === 'string' && cursor.step.trim()) {
-				patch.closing = {
-					step: clip(cursor.step, 60),
-					retries: Math.max(0, Math.floor(Number(cursor.retries) || 0)),
-					...(cursor.data && typeof cursor.data === 'object' ? { data: cursor.data as Record<string, unknown> } : {}),
-				};
-			}
-		}
+	if ('waitingFor' in got) patch.waitingFor = got.waitingFor === null ? null : (waitingForOf(got.waitingFor) ?? null);
+	if ('closingPending' in got) {
+		const pending = closingPendingOf(got.closingPending);
+		if (pending !== undefined) patch.closingPending = pending;
 	}
 	if ('result' in got) patch.result = got.result === null ? null : (resultOf(got.result) ?? null);
 	if (Number.isFinite(Number(got.activeMs))) patch.activeMs = Math.max(0, Number(got.activeMs));
-	if (Number.isFinite(Number(got.pausedMs))) patch.pausedMs = Math.max(0, Number(got.pausedMs));
 	if ('startedAt' in got) patch.startedAt = optionalNum(got.startedAt) ?? null;
 	// `sessionId` 不在这里：它走 `started` 事件（写侧见到会拒收，见 `TASK_PATCH_FORBIDDEN`）。
 	return Object.keys(patch).length ? patch : undefined;
@@ -292,6 +313,8 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 			return {
 				kind,
 				...base,
+				// 版本标记原样读回（迁移脚本靠它区分新旧日志；读丢标记 = 下次迁移把新日志当旧的翻）。
+				...(Number.isInteger(got.v) ? { v: got.v } : {}),
 				id: got.id,
 				goal,
 				...(typeof got.title === 'string' && got.title.trim() ? { title: clip(got.title, 120) } : {}),
@@ -302,56 +325,32 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 					agent: typeof parent.agent === 'string' ? parent.agent : null,
 					domain: typeof parent.domain === 'string' ? parent.domain : null,
 				},
+				...(got.internal === true ? { internal: true } : {}),
 				...(Number.isInteger(got.depth) ? { depth: Number(got.depth) } : {}),
 				...(got.delivery === 'git' || got.delivery === 'shared' ? { delivery: got.delivery } : {}),
+				...(got.deliveryExplicit === true ? { deliveryExplicit: true } : {}),
 				...(got.stage === 'develop' || got.stage === 'merge' || got.stage === 'cleanup' ? { stage: got.stage } : {}),
 				...(typeof got.planId === 'string' ? { planId: got.planId } : {}),
 				...(typeof got.stepId === 'string' ? { stepId: clip(got.stepId, 40) } : {}),
 				...(typeof got.workspaceId === 'string' ? { workspaceId: got.workspaceId } : {}),
 				...(typeof got.worktreeId === 'string' ? { worktreeId: got.worktreeId } : {}),
 				...(isolation ? { isolation } : {}),
-				...(got.budget && typeof got.budget === 'object'
-					? {
-							budget: {
-								...(Number.isFinite(Number(got.budget.maxMs)) ? { maxMs: Number(got.budget.maxMs) } : {}),
-								...(Number.isFinite(Number(got.budget.maxTokens)) ? { maxTokens: Number(got.budget.maxTokens) } : {}),
-							},
-						}
-					: {}),
 				...(typeof got.sessionId === 'string' ? { sessionId: got.sessionId } : {}),
 			};
 		}
 		case 'started':
 			return { kind, ...base, ...(typeof got.sessionId === 'string' ? { sessionId: got.sessionId } : {}) };
-		case 'froze':
+		case 'waiting': {
+			const waitingFor = waitingForOf(got.waitingFor);
+			if (!waitingFor) return undefined;
 			return {
 				kind,
 				...base,
-				...(typeof got.pauseReason === 'string' ? { pauseReason: clip(got.pauseReason, 200) } : {}),
-			};
-		case 'thawed':
-			return { kind, ...base, via: String(got.via ?? 'hub_send') };
-		case 'asked': {
-			const waitingOn = waitingOf(got.waitingOn);
-			return {
-				kind,
-				...base,
-				requestId: String(got.requestId ?? ''),
-				...(got.owedBy === 'user' || got.owedBy === 'main' ? { owedBy: got.owedBy } : {}),
-				...(waitingOn ? { waitingOn } : {}),
+				waitingFor,
+				...(typeof got.requestId === 'string' && got.requestId.trim() ? { requestId: clip(got.requestId, 200) } : {}),
+				...(Array.isArray(got.evidence) ? { evidence: evidenceList(got.evidence) } : {}),
 			};
 		}
-		case 'answered':
-			return { kind, ...base, requestId: String(got.requestId ?? '') };
-		case 'budget_exhausted':
-			return {
-				kind,
-				...base,
-				tokens: optionalNum(got.tokens) ?? null,
-				limit: Math.max(0, Math.round(Number(got.limit) || 0)),
-			};
-		case 'budget_granted':
-			return { kind, ...base, maxTokens: Math.max(0, Math.round(Number(got.maxTokens) || 0)) };
 		case 'reported': {
 			const result = resultOf({ ...got, outcome: got.outcome });
 			if (!result) return undefined;
@@ -364,24 +363,12 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 				pitfalls: result.pitfalls,
 				tools: result.tools,
 				evidence: result.evidence,
+				...(result.lessons?.length ? { lessons: result.lessons } : {}),
 				...(result.cost ? { cost: result.cost } : {}),
 				...(result.warning ? { warning: result.warning } : {}),
 				...(result.late ? { late: true } : {}),
 			};
 		}
-		case 'blocked': {
-			const waitingOn = waitingOf(got.waitingOn);
-			return {
-				kind,
-				...base,
-				reason: clip(String(got.reason ?? got.error ?? ''), 500),
-				...(got.owedBy === 'user' || got.owedBy === 'main' ? { owedBy: got.owedBy } : {}),
-				...(Array.isArray(got.actions) ? { actions: strings(got.actions, 40) } : {}),
-				...(waitingOn ? { waitingOn } : {}),
-			};
-		}
-		case 'unblocked':
-			return { kind, ...base };
 		case 'session_lost':
 			return { kind, ...base, ref: String(got.ref ?? 'process-restart') };
 		case 'resumed': {
@@ -391,7 +378,12 @@ export function normalizeTaskEvent(raw: unknown): TaskEvent | undefined {
 			// 0 会声称「这一轮没丢时间」，而日志里根本没有这个数。
 			const raw = got.lostMs;
 			const lostMs = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
-			return { kind, ...base, ...(raw === undefined ? {} : { lostMs }) };
+			return {
+				kind,
+				...base,
+				...(raw === undefined ? {} : { lostMs }),
+				...(typeof got.sessionId === 'string' && got.sessionId ? { sessionId: clip(got.sessionId, 120) } : {}),
+			};
 		}
 		case 'closing':
 			return { kind, ...base, stage: String(got.stage ?? 'merge') };

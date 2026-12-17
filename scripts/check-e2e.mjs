@@ -129,7 +129,6 @@ await cards.saveAgent({
 	description: 'e2e worker：按目标改文件，然后交卷',
 	prompt: '你是执行者。按目标改文件，做完用 hub_report 交卷，别做目标以外的事。',
 	tools: ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write'],
-	maxActive: 1,
 });
 
 const registered = await workspaces.ensureWorkspaceForCwd(repo);
@@ -202,7 +201,9 @@ assertMergeTiming(
 	},
 	'develop 步验收',
 );
-assert.equal(done.closing?.data?.remove, 'kept（未合并）', 'develop 步验收后 worktree 要保留（未合并）');
+// P1：remove 的 `kept` 只活在一次收尾调用的 handoff 里（游标不落盘）——断行为：树还在。
+assert.ok(worktreeAfterDevelop && worktreeAfterDevelop.state !== 'removed', 'develop 步验收后 worktree 要保留（未合并）');
+assert.ok(existsSync(worktreePath), 'develop 步验收后 worktree 目录要还在');
 const archivedAfterDevelop = [...archived];
 assert.deepEqual(archivedAfterDevelop, [done.sessionId], '收尾要归档会话');
 

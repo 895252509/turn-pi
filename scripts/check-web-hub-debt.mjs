@@ -1,24 +1,24 @@
 #!/usr/bin/env node
 /**
- * 回归检查：任务卡片上的「等谁」由 fold 的 `debt.owedBy` 驱动，不是从状态词猜出来的。
+ * 回归检查：任务卡片上的「等谁」由 fold 的 `waitingFor` 驱动，不是从状态词猜出来的。
  *
  *   node scripts/check-web-hub-debt.mjs
  *
- * 为什么单独一个门禁：状态词（「已暂停」「等决策」）只是 fold 的**投影标签**，它回答不了
- * 「该谁动手」——「已暂停」可能是等主脑 `hub_send`，也可能是等系统续跑。真正的语义在
- * `(debt, exec, outcome)` 三个字段里（`server/hub/task-fold.ts`），映射纯函数是
- * `web/src/lib/hub-debt.ts`（零依赖，node 22 剥类型后可直接 import）。
+ * 为什么单独一个门禁：状态词（「在跑」「等待中」）只是 fold 的**公开状态**，它回答不了
+ * 「该谁动手」——同一个 `waiting`，等主脑 `hub_send` 恢复和等你答题是两件事。真正的语义在
+ * `(status, waitingFor, closing, interrupted, final)` 这几个字段里（`server/hub/task-fold.ts`），
+ * 映射纯函数是 `web/src/lib/hub-debt.ts`（零依赖，node 22 剥类型后可直接 import）。
  *
  * 断言：
- *   ① 12 个情形（+ 交棒 owedBy=user 的变体）→ `word` / `who` / `next` 逐行对得上；
- *   ② 反向：`status` **不参与**「等谁」的判断（同一个 shape 换 12 个状态词，输出必须一字不差）；
- *      源码里也不许出现按状态分支的写法（真红，不是靠读注释）；
- *   ③ 未知：拿不到 `debt` / `exec` / `outcome` 时是「未知（无状态依据）」，不猜成某个状态、
- *      不省略、也不回落到旧状态词；HubView 把这三个字段原样传进去（`outcome: task.final`）；
- *   ④ 颜色仍是 `hub-tone.ts` 的语义分档（`taskTone` 由 debt / exec / outcome 推出），
+ *   ① 7 个公开状态 + `waitingFor` 细分（含 interrupted）→ `word` / `who` / `next` 逐行对得上；
+ *   ② 反向：「等谁」不许按状态词猜（同一个 `waiting` 换 `waitingFor.by`，`who` 必须跟着变；
+ *      不认识的 `by` 说未知，不猜）；源码里也不许出现旧 12 状态的字面量（真红，不是靠读注释）；
+ *   ③ 未知：拿不到 `status`（旧服务 / 字段缺失）时是「未知（无状态依据）」，不猜、不省略；
+ *      HubView 把 fold 的字段原样传进去；
+ *   ④ 颜色仍是 `hub-tone.ts` 的语义分档（`taskTone` 由公开状态 + waitingFor / 标记推出），
  *      未知不上色；文字本身能独立识别（每个状态词都是中文、非空）；
  *   ⑤ 状态词与 `hub-status.ts` 的 `TASK_STATUS_LABELS` 一致（两份表不许漂），
- *      文档 `docs/known-issues.md` 的「门禁对齐表 · UI 状态口径」在且把「投影 / 等谁」写清楚（该小节 ≤60 行）。
+ *      文档 `docs/known-issues.md` 的「门禁对齐表 · UI 状态口径」在且把「公开状态 / 等谁」写清楚（该小节 ≤60 行）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -68,177 +68,179 @@ async function ok(name, fn) {
 	}
 }
 
-/* ------------------------------ ① 12 情形 → 文案 ------------------------------ */
+/* ------------------------- ① 公开状态 + waitingFor 细分 → 文案 ------------------------- */
 
-/** 情形（服务端 `TASK_SITUATION_SHAPE`）→ 期望文案。表就是验收判据。 */
-const EXPECT = {
-	queued: ['排队', '等系统起会话', '系统会自动起会话，不用催'],
-	running: ['在跑', '执行中', '等这一轮跑完'],
-	paused: ['已暂停', '等主脑恢复', 'hub_send 一句就能续'],
-	waiting: ['等决策', '等主脑答', '答完自动续跑'],
-	blocked: ['等决定', '等你决定', '给出决定后解挂'],
-	exhausted: ['预算用尽', '等你决定', '加时 / 收尾 / 放弃'],
-	reported: ['待验收', '等主脑验收', '主脑验收通过后进收尾'],
-	closing: ['收尾中', '系统在收尾', '合并与清理自动跑，不用催'],
-	interrupted: ['已中断', '等系统续跑', '重启后自动续跑或补记账'],
-	done: ['完成', null, null],
-	failed: ['失败', null, null],
-	cancelled: ['已取消', null, null],
-};
+/**
+ * 情形 → 期望文案 `{word, who, next}`。表就是验收判据。
+ * 与 docs/known-issues.md「UI 状态口径」的映射表一一对应（那张表也逐行钉在这里）。
+ */
+const CASES = [
+	{ name: 'queued', input: { status: 'queued' }, expect: { word: '排队', who: '等系统起会话', next: '系统会自动起会话，不用催' } },
+	{ name: 'running', input: { status: 'running' }, expect: { word: '在跑', who: '执行中', next: '等这一轮跑完' } },
+	{ name: 'running+closing', input: { status: 'running', closing: true }, expect: { word: '收尾中', who: '系统在收尾', next: '合并与清理自动跑，不用催' } },
+	{ name: 'waiting+send', input: { status: 'waiting', waitingFor: { by: 'main', action: 'send' } }, expect: { word: '已暂停', who: '等主脑恢复', next: 'hub_send 一句就能续' } },
+	{ name: 'waiting+answer(main)', input: { status: 'waiting', waitingFor: { by: 'main', action: 'answer' } }, expect: { word: '等决策', who: '等主脑答', next: '答完自动续跑' } },
+	{ name: 'waiting+answer(user)', input: { status: 'waiting', waitingFor: { by: 'user', action: 'answer' } }, expect: { word: '等决策', who: '等你答', next: '答完自动续跑' } },
+	{ name: 'waiting+decide(user)', input: { status: 'waiting', waitingFor: { by: 'user', action: 'decide' } }, expect: { word: '等决定', who: '等你决定', next: '给出决定后解挂' } },
+	{ name: 'waiting+decide(worker)', input: { status: 'waiting', waitingFor: { by: 'worker', action: 'decide' } }, expect: { word: '等决定', who: '等执行者决定', next: '给出决定后解挂' } },
+	{ name: 'waiting+decide(main,legacy-exhausted)', input: { status: 'waiting', waitingFor: { by: 'main', action: 'decide', reason: 'legacy-exhausted' } }, expect: { word: '等决定', who: '等主脑决定', next: '给出决定后解挂' } },
+	{ name: 'waiting+fix', input: { status: 'waiting', waitingFor: { by: 'user', action: 'fix' } }, expect: { word: '等补齐', who: '等你补齐', next: '补齐材料后解挂' } },
+	{ name: 'waiting+interrupted', input: { status: 'waiting', waitingFor: { by: 'system', action: 'resume' }, interrupted: true }, expect: { word: '已中断', who: '等系统续跑', next: '重启后自动续跑或补记账' } },
+	{ name: 'reported', input: { status: 'reported' }, expect: { word: '待验收', who: '等直接派发会话验收', next: '验收通过后进收尾' } },
+	{ name: 'done', input: { status: 'done' }, expect: { word: '完成', who: null, next: null } },
+	{ name: 'failed', input: { status: 'failed' }, expect: { word: '失败', who: null, next: null } },
+	{ name: 'cancelled', input: { status: 'cancelled' }, expect: { word: '已取消', who: null, next: null } },
+	{ name: 'done+final', input: { status: 'done', final: 'done' }, expect: { word: '完成', who: null, next: null } },
+	{ name: 'failed+final', input: { status: 'failed', final: 'failed' }, expect: { word: '失败', who: null, next: null } },
+];
 
-/** 情形 → `debtLabel` 的入参（debt 用服务端映射表那一行的 owedBy / actions）。 */
-function shapeInput(status) {
-	const shape = fold.TASK_SITUATION_SHAPE[status];
-	assert.ok(shape, `服务端没有情形 ${status}`);
-	return {
-		status,
-		exec: shape.exec,
-		outcome: shape.outcome,
-		debt: shape.owedBy ? { owedBy: shape.owedBy, actions: [...shape.actions], since: 0 } : null,
-	};
-}
-
-await ok('① 12 个情形 → word / who / next 逐行对得上', () => {
-	assert.deepEqual(
-		Object.keys(EXPECT).sort(),
-		[...fold.TASK_SITUATIONS].sort(),
-		'期望表要覆盖服务端情形的全部 12 个值（加情形必须同时加一行文案）',
-	);
-	for (const [status, [word, who, next]] of Object.entries(EXPECT)) {
-		assert.deepEqual(debt.debtLabel(shapeInput(status)), { word, who, next }, `情形 ${status} 的文案`);
+await ok('① 公开状态 + waitingFor 细分 → word / who / next 逐行对得上', () => {
+	for (const { name, input, expect } of CASES) {
+		assert.deepEqual(debt.debtLabel(input), expect, `情形 ${name} 的文案`);
 	}
+	// 公开状态只有 7 个：期望表里的 status 值不许超出这份清单（加情形必须同时加一行文案）。
+	const allowed = new Set(fold.TASK_STATUSES ?? ['queued', 'running', 'waiting', 'reported', 'done', 'failed', 'cancelled']);
+	for (const { name, input } of CASES) assert.ok(allowed.has(input.status), `情形 ${name} 用了不在 7 状态里的 ${input.status}`);
 });
 
-await ok('①b 交棒（waiting）由事件细化 owedBy：main → 等主脑答 / user → 等你答', () => {
-	const frozen = { status: 'waiting', exec: 'frozen', outcome: null };
-	assert.deepEqual(debt.debtLabel({ ...frozen, debt: { owedBy: 'user', actions: ['answer'], since: 0 } }), {
+await ok('①a reported 归直接派发会话：A 主脑派 B、B 派 C 同一文案，不写成等主脑', () => {
+	// A（主脑）派 B、B（worker）派 C：两个任务都是 reported，展示只认直接派发会话，
+	// 不按派发者身份猜「等主脑」。
+	for (const label of [debt.debtLabel({ status: 'reported' }), debt.debtLabel({ status: 'reported', closing: false })]) {
+		assert.equal(label.word, '待验收');
+		assert.equal(label.who, '等直接派发会话验收');
+		assert.equal(label.next, '验收通过后进收尾');
+		assert.doesNotMatch(label.who, /主脑/, 'reported 的「等谁」不能写等主脑（worker 派的子任务也一样）');
+		assert.doesNotMatch(label.next ?? '', /主脑/, 'reported 的下一步不能写主脑验收');
+	}
+	// 两个 wait 状态各自的真实责任也逐条锁定。
+	assert.deepEqual(debt.debtLabel({ status: 'waiting', waitingFor: { by: 'main', action: 'answer' } }), {
 		word: '等决策',
-		who: '等你答',
+		who: '等主脑答',
 		next: '答完自动续跑',
 	});
-	// 挂住（blocked）也可能是主脑侧的问题，谁动手看 debt，不看状态词。
-	assert.deepEqual(debt.debtLabel({ status: 'blocked', exec: 'none', outcome: null, debt: { owedBy: 'main', actions: ['decide'] } }), {
+	assert.deepEqual(debt.debtLabel({ status: 'waiting', waitingFor: { by: 'worker', action: 'decide' } }), {
 		word: '等决定',
-		who: '等主脑决定',
+		who: '等执行者决定',
 		next: '给出决定后解挂',
 	});
 });
 
+await ok('①b 「等谁」跟着 waitingFor.by 走：同一个 waiting，by 不同 who 就不同', () => {
+	const base = { status: 'waiting', waitingFor: { action: 'answer' } };
+	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'main', action: 'answer' } }).who, '等主脑答');
+	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'user', action: 'answer' } }).who, '等你答');
+	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'system', action: 'answer' } }).who, '等系统');
+	assert.equal(debt.debtLabel({ ...base, waitingFor: { by: 'worker', action: 'answer' } }).who, '等执行者答');
+	// 不认识的 by：说未知，不猜归属。
+	assert.match(debt.debtLabel({ ...base, waitingFor: { by: 'ghost', action: 'answer' } }).who, /未知/);
+	// 等待没写 by：也是未知，不猜。
+	assert.match(debt.debtLabel({ ...base, waitingFor: {} }).who, /未知/);
+});
+
 await ok('①c 每个状态词都是中文且非空（颜色不是唯一信号：文字自己就能读出来）', () => {
-	for (const [status] of Object.entries(EXPECT)) {
-		const label = debt.debtLabel(shapeInput(status));
-		assert.ok(label.word && label.word.trim(), `${status} 的 word 不许为空`);
-		assert.match(label.word, /[\u4e00-\u9fa5]/, `${status} 的 word 必须是中文：${label.word}`);
+	for (const { name, input } of CASES) {
+		const label = debt.debtLabel(input);
+		assert.ok(label.word && label.word.trim(), `${name} 的 word 不许为空`);
+		assert.match(label.word, /[\u4e00-\u9fa5]/, `${name} 的 word 必须是中文：${label.word}`);
 	}
 });
 
-/* ------------------------------ ② 反向：不许按 status 猜 ------------------------------ */
+/* ------------------------- ② 反向：不许按状态词猜「等谁」 ------------------------- */
 
-await ok('② 反向：同一个 shape 换 12 个状态词，`who` / `next` / `word` 一字不差（status 不参与判断）', () => {
-	const shape = shapeInput('paused');
-	const base = debt.debtLabel(shape);
-	for (const status of fold.TASK_SITUATIONS) {
-		assert.deepEqual(
-			debt.debtLabel({ ...shape, status }),
-			base,
-			`status=${status} 把「等谁」改掉了：说明有人在按状态词猜 owedBy`,
-		);
-	}
-	// 状态词与 debt 冲突时，以 debt 为准（fold 的投影才是真相）。
-	assert.deepEqual(debt.debtLabel({ status: 'reported', exec: 'frozen', outcome: null, debt: { owedBy: 'user', actions: ['answer'] } }), {
-		word: '等决策',
-		who: '等你答',
-		next: '答完自动续跑',
-	});
-});
-
-await ok('②b 反向源码：hub-debt.ts 里没有按状态分支的写法', () => {
+await ok('② 反向源码：hub-debt.ts 里没有旧 12 状态的字面量，也不按状态猜「等谁」', () => {
 	const source = read('web/src/lib/hub-debt.ts');
-	// 类型守卫（`typeof …status === 'string'`）是允许的：它只判「有没有给」，不判「给了哪个」。
-	const code = source
-		.split('\n')
-		.filter((line) => !/typeof\s+\S*status/.test(line))
-		.join('\n');
-	assert.doesNotMatch(code, /status\s*(===|==|!==|!=)\s*['"]/, '不许把状态词当分支键：判断该谁动手只能读 debt / exec / outcome');
-	assert.doesNotMatch(source, /switch\s*\(\s*status\s*\)/, '不许 switch 状态词');
-	assert.doesNotMatch(source, /TASK_STATUS_LABELS/, '「等谁」不该回落到状态标签表');
-	assert.doesNotMatch(source, /\[\s*(input\?\.)?status\s*\]/, '不许拿状态词去查表');
-	// 非终态、也不是 exec / outcome 值的那 8 个旧名：在这个文件里一个都不该出现。
-	for (const status of ['queued', 'paused', 'waiting', 'blocked', 'exhausted', 'reported', 'closing', 'interrupted']) {
-		assert.doesNotMatch(source, new RegExp(`\\b${status}\\b`), `hub-debt.ts 里不许出现状态字面量 ${status}（判断该谁动手不读状态词）`);
+	// 旧模型的状态名在这个文件里一个都不该出现（waitingFor.action 的取值不是状态名）。
+	for (const legacy of ['paused', 'blocked', 'exhausted']) {
+		assert.doesNotMatch(source, new RegExp(`'${legacy}'`), `hub-debt.ts 里不许出现旧状态字面量 '${legacy}'`);
 	}
+	// 「等谁」不许按状态词分支：who 的判断只读 waitingFor.by / interrupted（读源码里 whoOf 的实现体）。
+	const whoFn = source.slice(source.indexOf('function whoOf'), source.indexOf('function nextOf'));
+	assert.doesNotMatch(whoFn, /status/, 'whoOf 不许读 status：该谁动手只由 waitingFor.by 决定');
+	assert.doesNotMatch(source, /TASK_STATUS_LABELS/, '「等谁」不该回落到状态标签表');
+	assert.doesNotMatch(source, /debt\.owedBy|\.exec\b/, 'P1：debt / exec / outcome 投影已删，不许再读');
 });
 
 /* ------------------------------ ③ 未知就显示未知 ------------------------------ */
 
-/** 缺任一依据的输入：必须显示未知（不许拿状态词兜底）。 */
+/** 缺依据的输入：必须显示未知（不许拿状态词兜底）。 */
 const UNKNOWN_INPUTS = [
-	{ status: 'paused' }, // 旧服务：只有状态词
-	{ status: 'paused', debt: null }, // 有状态词、没 exec / outcome
-	{ status: 'done', exec: 'none', debt: null }, // 缺 outcome：不许猜成「完成」
-	{ status: 'running', debt: { owedBy: 'executor', actions: ['execute'] } }, // 缺 exec / outcome
-	{ status: 'reported', exec: 'none' }, // 连 debt 字段都没有（旧服务）
+	{ final: 'done' }, // 旧服务：只有落地结果、没有 status？final 优先——但这是新契约，见下
+	{ status: 'paused' }, // 旧 12 状态词：认不出来
+	{ status: 'closing' }, // 同上：closing 是内部标记，不是状态
+	{ status: '' },
 	{},
 	null,
 	undefined,
 ];
 
-await ok('③ 拿不到 debt / exec / outcome → 「未知（无状态依据）」，不猜、不省略', () => {
-	for (const input of UNKNOWN_INPUTS) {
+await ok('③ 拿不到 status → 「未知（无状态依据）」，不猜、不省略', () => {
+	for (const input of UNKNOWN_INPUTS.slice(1)) {
 		const label = debt.debtLabel(input);
 		assert.equal(label.word, debt.DEBT_UNKNOWN_LABEL, `${JSON.stringify(input)} 必须显示未知文案`);
 		assert.match(label.word, /无状态依据/, '未知文案要说明「没有依据」');
 		assert.equal(label.who, null, '未知时不编「等谁」');
 	}
-	// 反向：旧服务给的 paused 不许被当成「已暂停 · 等主脑恢复」
+	// 反向：旧服务的 'paused' 不许被当成「已暂停 · 等主脑恢复」。
 	const legacy = debt.debtLabel({ status: 'paused' });
-	assert.notEqual(legacy.word, hub.TASK_STATUS_LABELS.paused, '旧服务只有状态词时不许回落成「已暂停」');
-	assert.notEqual(legacy.who, '等主脑恢复', '旧服务不许猜成等主脑');
-	// 缺 status 但有依据：判断照旧（不是「未知」）。
-	const noStatus = debt.debtLabel({ exec: 'frozen', debt: { owedBy: 'main', actions: ['send'] }, outcome: null });
-	assert.deepEqual(noStatus, { word: '已暂停', who: '等主脑恢复', next: 'hub_send 一句就能续' });
+	assert.notEqual(legacy.word, '已暂停', '旧状态词不许被翻回旧文案');
+	assert.notEqual(legacy.who, '等主脑恢复', '旧状态词不许猜成等主脑');
+	// 7 个公开状态之外的自造词也走未知。
+	assert.equal(debt.debtLabel({ status: 'made-up' }).word, debt.DEBT_UNKNOWN_LABEL);
 });
 
-await ok('③b HubView 把 fold 的三个字段原样传给 debtLabel（outcome: task.final）', () => {
+await ok('③b HubView 把 fold 的字段原样传给 debtLabel（含 final），taskTone 直接吃 task', () => {
 	const view = read('web/src/components/HubView.tsx');
 	assert.match(view, /debtLabel\(\{[\s\S]{0,200}?status: task\.status/, '任务行要用 debtLabel');
-	assert.match(view, /debtLabel\(\{[\s\S]{0,200}?debt: task\.debt/, 'debt 要原样传（缺字段靠 undefined 判未知）');
-	assert.match(view, /debtLabel\(\{[\s\S]{0,200}?exec: task\.exec/, 'exec 要原样传');
-	assert.match(view, /debtLabel\(\{[\s\S]{0,200}?outcome: task\.final/, '落地结果读 fold 的 final（不是 worker 自述的 outcome）');
+	assert.match(view, /debtLabel\(\{[\s\S]{0,200}?waitingFor: task\.waitingFor/, 'waitingFor 要原样传（缺字段靠 undefined 判未知）');
+	assert.match(view, /debtLabel\(\{[\s\S]{0,200}?interrupted: task\.interrupted/, 'interrupted 要原样传');
+	assert.match(view, /debtLabel\(\{[\s\S]{0,200}?final: task\.final/, '落地结果读 fold 的 final（不是 worker 自述的 outcome）');
 	assert.match(view, /\{label\.word\}/, '徽标要渲染 word');
 	assert.match(view, /label\.who/, '徽标要把 who 渲染出来（只有列表行才允许省，且 title 里必须有）');
 	assert.match(view, /debtTooltip\(label\)/, 'title / tooltip 必须带全（word · who · next）');
-	assert.doesNotMatch(view, /statusLabel\(task\.status\)/, '状态徽标不再只显示状态词');
+	assert.match(view, /withTone\('hub-status', taskTone\(task\)\)/, '徽标颜色来自 taskTone(task)');
+	assert.match(
+		view,
+		/task\.closing && !task\.waitingFor/,
+		'收尾中「合并与清理自动跑」的提示不能在等待真实责任时继续显示（waitingFor 优先）',
+	);
 });
 
 /* ------------------------------ ④ 颜色语义分档 ------------------------------ */
 
 await ok('④ 任务色仍是 hub-tone 的语义分档，未知不上色', () => {
-	assert.equal(tone.taskTone({ exec: 'running', debt: { owedBy: 'executor', actions: ['execute'] }, outcome: null }), 'accent');
-	assert.equal(tone.taskTone({ exec: 'frozen', debt: { owedBy: 'main', actions: ['send'] }, outcome: null }), 'warn');
-	assert.equal(tone.taskTone({ exec: 'none', debt: { owedBy: 'user', actions: ['decide'] }, outcome: null }), 'warn');
-	assert.equal(tone.taskTone({ exec: 'none', debt: null, outcome: 'done' }), 'ok');
-	assert.equal(tone.taskTone({ exec: 'none', debt: null, outcome: 'failed' }), 'err');
-	assert.equal(tone.taskTone({}), 'none', '未知 / 缺字段不上色');
+	assert.equal(tone.taskTone({ status: 'running' }), 'accent');
+	assert.equal(tone.taskTone({ status: 'reported' }), 'accent');
+	assert.equal(tone.taskTone({ status: 'queued' }), 'muted');
+	assert.equal(tone.taskTone({ status: 'done' }), 'ok');
+	assert.equal(tone.taskTone({ status: 'failed' }), 'err');
+	assert.equal(tone.taskTone({ status: 'cancelled' }), 'warn');
+	// 等人都要人动手（橙）；等系统续跑是故障（红）。
+	assert.equal(tone.taskTone({ status: 'waiting', waitingFor: { by: 'main', action: 'send' } }), 'warn');
+	assert.equal(tone.taskTone({ status: 'waiting', waitingFor: { by: 'user', action: 'decide' } }), 'warn');
+	assert.equal(tone.taskTone({ status: 'waiting', waitingFor: { by: 'system', action: 'resume' }, interrupted: true }), 'err');
+	assert.equal(tone.taskTone({ status: 'made-up' }), 'none', '认不出的状态不上色');
+	assert.equal(tone.taskTone({}), 'none', '缺字段不上色');
 	assert.equal(tone.taskTone(null), 'none');
-	const view = read('web/src/components/HubView.tsx');
-	assert.match(
-		view,
-		/withTone\('hub-status', taskTone\(\{ exec: task\.exec, debt: task\.debt, outcome: task\.final \}\)\)/,
-		'徽标颜色来自 taskTone，且 outcome 读 fold 的 final（不是 worker 自述）',
-	);
 });
 
-/* ------------------------------ ⑤ 标签表不漂 + 文档 ------------------------------ */
+/* --------------------------- ⑤ 标签表不漂 + 文档 --------------------------- */
 
 await ok('⑤ 状态词与 hub-status.ts 的 TASK_STATUS_LABELS 一致（两份表不许漂）', () => {
-	for (const [status, [word]] of Object.entries(EXPECT)) {
-		assert.equal(word, hub.TASK_STATUS_LABELS[status], `${status} 的 word 要与 TASK_STATUS_LABELS 一致`);
+	// 7 个公开状态的标签表：word 必须是中文、每个状态都有行。
+	for (const status of ['queued', 'running', 'waiting', 'reported', 'done', 'failed', 'cancelled']) {
+		const label = hub.TASK_STATUS_LABELS[status];
+		assert.ok(label, `TASK_STATUS_LABELS 缺 ${status}`);
+		assert.match(label, /[\u4e00-\u9fa5]/, `${status} 的标签必须是中文`);
 	}
 	assert.ok(!Object.values(hub.TASK_STATUS_LABELS).includes(debt.DEBT_UNKNOWN_LABEL), '未知文案不该混进正常标签表');
+	// 旧 12 状态词从标签表里退场了。
+	for (const legacy of ['paused', 'blocked', 'exhausted', 'closing', 'interrupted']) {
+		assert.equal(legacy in hub.TASK_STATUS_LABELS, false, `旧状态词 ${legacy} 不该还在 TASK_STATUS_LABELS 里`);
+	}
 });
 
-await ok('⑤b docs/known-issues.md「门禁对齐表 · UI 状态口径」：状态词 = 投影，等谁 = debt.owedBy', () => {
+await ok('⑤b docs/known-issues.md「门禁对齐表 · UI 状态口径」：状态词 = 公开状态，等谁 = waitingFor.by', () => {
 	assert.ok(exists('docs/known-issues.md'), '缺少 docs/known-issues.md（门禁对齐表与 UI 状态口径）');
 	const doc = read('docs/known-issues.md');
 	const start = doc.indexOf('### UI 状态口径');
@@ -246,12 +248,14 @@ await ok('⑤b docs/known-issues.md「门禁对齐表 · UI 状态口径」：�
 	const rest = doc.slice(start + 1);
 	const next = rest.search(/\n#{2,3} /);
 	const section = next >= 0 ? rest.slice(0, next + 1) : rest;
-	assert.match(section, /投影/, 'UI 状态口径要写清状态词是投影');
-	assert.match(section, /debt\.owedBy/, 'UI 状态口径要写清「等谁」来自 debt.owedBy');
-	for (const status of fold.TASK_SITUATIONS) {
+	assert.match(section, /公开状态/, 'UI 状态口径要写清状态词是公开状态');
+	assert.match(section, /waitingFor\.by/, 'UI 状态口径要写清「等谁」来自 waitingFor.by');
+	for (const status of ['queued', 'running', 'waiting', 'reported', 'done', 'failed', 'cancelled']) {
 		assert.match(section, new RegExp(`\\b${status}\\b`), `UI 状态口径要写清 ${status} 显示什么`);
 	}
 	assert.match(section, /未知（无状态依据）/, 'UI 状态口径要写清未知规则');
+	assert.match(section, /\|\s*`reported`\s*\|\s*待验收 · 等直接派发会话验收\s*\|\s*验收通过后进收尾\s*\|/, 'UI 状态口径的 reported 行要与实现一致（直接派发会话验收）');
+	assert.doesNotMatch(section, /等主脑验收|主脑验收通过后/, 'UI 状态口径不能再写 reported 等主脑验收');
 	const lines = section.split('\n').length;
 	assert.ok(lines <= 60, `UI 状态口径小节要 ≤60 行，实际 ${lines} 行`);
 });

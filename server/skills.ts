@@ -20,6 +20,7 @@ import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { parseFrontmatter as parsePiFrontmatter } from '@earendil-works/pi-coding-agent';
 import { listWorkspaces } from './workspaces.ts';
 
 const run = promisify(execFile);
@@ -52,6 +53,8 @@ export interface SkillSpecFields {
 	compatibility?: string;
 	allowedTools?: string[];
 	disableModelInvocation?: boolean;
+	/** Pi 同源 frontmatter 解析失败：保守记录，索引/装配都不得自动注入。 */
+	frontmatterError?: string;
 }
 
 export interface SkillAudit {
@@ -266,6 +269,12 @@ async function readIndex(): Promise<SkillIndex> {
 	}
 }
 
+/** 只读索引（不做本地来源刷新、不回写）：给任务开工时的只读核对用。 */
+export async function readSkillIndexReadonly(): Promise<{ entries: SkillEntry[]; selection: SkillSelection }> {
+	const index = await readIndex();
+	return { entries: index.entries, selection: index.selection };
+}
+
 async function writeIndex(index: SkillIndex): Promise<void> {
 	await mkdir(dirname(INDEX_FILE), { recursive: true });
 	const payload = JSON.stringify({ ...index, version: 1 }, null, 2) + '\n';
@@ -306,53 +315,68 @@ async function hashTree(root: string): Promise<{ treeHash: string; bytes: number
 	return { treeHash, bytes, files };
 }
 
-interface Frontmatter {
+export interface ParsedSkillFrontmatter {
+	ok: boolean;
+	error?: string;
 	name?: string;
+	description?: string;
 	fields: SkillSpecFields;
 	body: string;
-	raw: string;
 }
 
-/** 只解析 skill 规范用到的字段；不做完整 YAML，避免为了几个键引入依赖。 */
-function parseFrontmatter(text: string): Frontmatter {
-	const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-	if (!match) return { fields: {}, body: text, raw: '' };
-	const raw = match[1];
-	const fields: SkillSpecFields = {};
-	let name: string | undefined;
-	const lines = raw.split(/\r?\n/);
-	let current: string | undefined;
-	const list: string[] = [];
-	const flush = () => {
-		if (current === 'allowed-tools' || current === 'allowed_tools') fields.allowedTools = [...list];
-		current = undefined;
-		list.length = 0;
-	};
-	const unquote = (value: string) => value.trim().replace(/^(['"])(.*)\1$/, '$2');
-	for (const line of lines) {
-		const item = line.match(/^\s*-\s+(.+)$/);
-		if (item && current) {
-			list.push(unquote(item[1]));
-			continue;
+/**
+ * 技能 frontmatter 的唯一解析入口：与 Pi 自身同一份 `parseFrontmatter`（YAML 语义）。
+ * 索引（install/refresh）与装配（delivery-skill）都走这里，避免两套正则对手动限定
+ *（如 `disable-model-invocation: true # explicit only`）得出不同结论；解析异常由调用方保守拒绝。
+ */
+export function parseSkillFrontmatter(text: string): ParsedSkillFrontmatter {
+	let frontmatter: Record<string, unknown>;
+	let body: string;
+	try {
+		const parsed = parsePiFrontmatter<Record<string, unknown>>(text);
+		const raw = parsed.frontmatter;
+		if (raw !== null && (typeof raw !== 'object' || Array.isArray(raw))) {
+			throw new Error('frontmatter 不是 YAML 对象');
 		}
-		const pair = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
-		if (!pair) continue;
-		flush();
-		const key = pair[1].toLowerCase();
-		const value = unquote(pair[2]);
-		if (key === 'name') name = value;
-		else if (key === 'description') fields.description = value;
-		else if (key === 'license') fields.license = value;
-		else if (key === 'compatibility') fields.compatibility = value;
-		else if (key === 'allowed-tools' || key === 'allowed_tools') {
-			current = key;
-			if (value) list.push(value);
-		} else if (key === 'disable-model-invocation' || key === 'disable_model_invocation') {
-			fields.disableModelInvocation = /^(true|yes|1)$/i.test(value);
-		}
+		frontmatter = (raw ?? {}) as Record<string, unknown>;
+		body = parsed.body;
+	} catch (error) {
+		return {
+			ok: false,
+			error: error instanceof Error ? error.message : String(error),
+			fields: {},
+			body: text,
+		};
 	}
-	flush();
-	return { name, fields, body: text.slice(match[0].length), raw };
+
+	const fields: SkillSpecFields = {};
+	const name = typeof frontmatter.name === 'string' ? frontmatter.name.trim() : undefined;
+	const description = typeof frontmatter.description === 'string' ? frontmatter.description.trim() : undefined;
+	if (description) fields.description = description;
+	if (typeof frontmatter.license === 'string' && frontmatter.license.trim()) fields.license = frontmatter.license.trim();
+	if (typeof frontmatter.compatibility === 'string' && frontmatter.compatibility.trim()) {
+		fields.compatibility = frontmatter.compatibility.trim();
+	}
+	const allowedRaw = frontmatter['allowed-tools'] ?? frontmatter['allowed_tools'];
+	if (Array.isArray(allowedRaw)) {
+		const list = allowedRaw
+			.filter((item): item is string => typeof item === 'string')
+			.map((item) => item.trim())
+			.filter(Boolean);
+		if (list.length) fields.allowedTools = list;
+	} else if (typeof allowedRaw === 'string' && allowedRaw.trim()) {
+		fields.allowedTools = [allowedRaw.trim()];
+	}
+	const manualRaw =
+		frontmatter['disable-model-invocation'] ??
+		frontmatter['disable_model_invocation'] ??
+		frontmatter.disableModelInvocation;
+	const manual =
+		manualRaw === true ||
+		manualRaw === 1 ||
+		(typeof manualRaw === 'string' && /^(true|yes|1)$/i.test(manualRaw.trim()));
+	if (manual) fields.disableModelInvocation = true;
+	return { ok: true, name, description, fields, body };
 }
 
 async function readSkillMeta(dir: string): Promise<{
@@ -370,19 +394,23 @@ async function readSkillMeta(dir: string): Promise<{
 	} catch {
 		throw new SkillError(`目录里没有 SKILL.md：${dir}`, 400);
 	}
-	const parsed = parseFrontmatter(text);
+	const parsed = parseSkillFrontmatter(text);
 	const frontmatterName = parsed.name;
 	const dirName = basename(dir);
 	const name = frontmatterName || dirName;
 	const warnings: string[] = [];
-	if (!parsed.fields.description) warnings.push('frontmatter 缺少 description，模型不知道何时使用它');
+	if (!parsed.ok) warnings.push(`frontmatter 解析失败：${parsed.error ?? '未知错误'}`);
+	else if (!parsed.fields.description) warnings.push('frontmatter 缺少 description，模型不知道何时使用它');
 	if (frontmatterName && frontmatterName !== dirName) warnings.push(`目录名 ${dirName} 与 frontmatter.name ${frontmatterName} 不一致`);
 	const { treeHash, bytes, files } = await hashTree(dir);
 	const hasScripts = files.some((file) => {
 		const parts = file.rel.split('/');
 		return parts.includes('scripts') || SCRIPT_EXT.has(extname(file.rel).toLowerCase());
 	});
-	return { name, specFields: parsed.fields, hasScripts, warnings, treeHash, bytes };
+	const specFields: SkillSpecFields = parsed.ok
+		? parsed.fields
+		: { frontmatterError: parsed.error ?? 'frontmatter 解析失败' };
+	return { name, specFields, hasScripts, warnings, treeHash, bytes };
 }
 
 /** 在解包/克隆目录里找 skill 根：一个有 SKILL.md 的目录不再向下递归。 */
@@ -548,7 +576,8 @@ export function composeSkills(entries: SkillEntry[], selection: SkillSelection):
 			hasScripts: entry.hasScripts,
 			inPrompt:
 				(entry.trust === 'audited' || (entry.trust === 'unreviewed' && selection.policy.unreviewed === 'prompt')) &&
-				!entry.specFields.disableModelInvocation,
+				!entry.specFields.disableModelInvocation &&
+				!entry.specFields.frontmatterError,
 			specFields: entry.specFields,
 		};
 		kept.set(entry.name, item);
@@ -716,9 +745,8 @@ async function installFromRawUrl(url: string, temp: string): Promise<string[]> {
 	const bytes = Buffer.from(await response.arrayBuffer());
 	if (bytes.length > MAX_SOURCE_BYTES) throw new SkillError('SKILL.md 超过 2MB 上限', 413);
 	const text = bytes.toString('utf8');
-	const parsed = parseFrontmatter(text);
-	const nameMatch = parsed.raw.match(/^name:\s*(.+)$/m);
-	const name = nameMatch ? nameMatch[1].trim().replace(/^(['"])(.*)\1$/, '$2') : basename(new URL(url).pathname, '.md') || 'skill';
+	const parsed = parseSkillFrontmatter(text);
+	const name = parsed.name || basename(new URL(url).pathname, '.md') || 'skill';
 	const dir = join(temp, safeName(name));
 	await mkdir(dir, { recursive: true });
 	await writeFile(join(dir, 'SKILL.md'), text);

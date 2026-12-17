@@ -40,7 +40,8 @@ async function developTask(task: Task): Promise<Task | undefined> {
 	const plan = await getPlan(task.planId).catch(() => undefined);
 	if (!plan) return undefined;
 	// 任务归属只看任务侧（`task.planId` / `task.stepId`），fold 把它投影成 `step.taskIds`。
-	const bound = plan.steps.find((item) => item.kind === 'develop')?.taskIds[0];
+	const step = plan.steps.find((item) => item.id === 'develop') ?? plan.steps.find((item) => item.owner === 'worker');
+	const bound = step?.taskIds[0];
 	return bound ? getTask(bound).catch(() => undefined) : undefined;
 }
 

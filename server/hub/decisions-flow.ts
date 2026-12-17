@@ -11,7 +11,6 @@ import {
 	getTask,
 	inClosing,
 	isActive,
-	isTerminal,
 	listTasks,
 	owes,
 	patchTask,
@@ -22,6 +21,8 @@ import { SESSION_DIR } from '../paths.ts';
 // 计时四态 / 活动时长走纯函数入口（清单 #2/#3），不在渲染里各拼一套。
 import { TIMER_STATE_LABELS, activeMsOf, formatActiveMs, timerStateOf } from './timer.ts';
 import { clip, hubError } from './util.ts';
+import { can, principalOf } from './can.ts';
+import type { PrincipalKind } from './can.ts';
 // 计量统一入口（K20）：`hub_status` 不再自己读 `task.usage.tokens`。
 import { renderUsage, renderUsageGroup, usageSnapshot } from './usage.ts';
 import { deps } from './contracts.ts';
@@ -29,15 +30,12 @@ import type { HubChat } from './contracts.ts';
 import { readMemoryEntries } from './memory.ts';
 import { appendInbox } from './inbox.ts';
 import { emitTask, taskView, wakeSession } from './spawn.ts';
-import { budgetChoice, grantedBudget } from './budget.ts';
 import { deliverInBackground } from './deliver.ts';
 import { runClosing } from './closing.ts';
 import {
 	DECISIONS_DIR,
 	assertCanAnswer,
 	batchRequests,
-	batchSettled,
-	expireDue,
 	forwardRequest,
 	answerRequest,
 	getRequest,
@@ -68,9 +66,8 @@ export interface RosterEntry {
 	kind: string;
 	domain: string;
 	description: string;
-	maxActive: number;
 	tools: number;
-	/** 能不能接任务（domain/variant 且 maxActive>0 且未退役）。主脑/原型会带 false。 */
+	/** 能不能接任务（domain/variant 且 status 未停用）。主脑/原型会带 false。 */
 	spawnable: boolean;
 	active: number;
 	/**
@@ -79,15 +76,6 @@ export interface RosterEntry {
 	 * 两个数不一样是故意的：roster 回答「这张卡上还有几个活」，闸门回答「还能不能再塞一个」。
 	 */
 	lastMemory: { taskId: string; outcome: TaskOutcome; did: string; at: number } | null;
-	/** 临时卡（fork 出来的）：`ephemeral` + `forkOf` 让 roster 能标「临时（fork of 父卡）」。 */
-	ephemeral: boolean;
-	forkOf: string | null;
-	/** 已合并退役：卡留在 roster 可查，但派活报 `E_AGENT_RETIRED`。 */
-	retired: boolean;
-	mergedInto: string | null;
-	mergedAt: string | null;
-	/** 这张卡上最近一单的工作分钟数（`activeMsOf`，与预算/展示同一把尺子）；没有任务 = null。 */
-	workMinutes: number | null;
 }
 
 /** 团队目录：卡 + 最近一条记忆 + 在岗数。读盘但不建会话，Hub 面板和 hub_roster 共用。 */
@@ -104,38 +92,21 @@ export async function roster(query = ''): Promise<RosterEntry[]> {
 		if (needle && !haystack.includes(needle)) continue;
 		const memories = await readMemoryEntries(card.id);
 		const last = memories.at(-1);
-		// 工作分钟数取这张卡上最近的一单：临时卡就一个任务，已合并的卡也只需要一个能回看的数字。
-		const latest = tasks
-			.filter((task) => task.agent === card.id)
-			.sort((a, b) => b.createdAt - a.createdAt)[0];
 		entries.push({
 			id: card.id,
 			kind: card.kind,
 			domain: card.domain ?? '',
 			description: String((card as any).description ?? ''),
-			maxActive: card.maxActive,
 			tools: card.tools.length,
-			spawnable:
-				(card.kind === 'domain' || card.kind === 'variant') && card.maxActive > 0 && card.retired !== true,
+			spawnable: (card.kind === 'domain' || card.kind === 'variant') && card.status !== 'inactive',
 			active: active.filter((task) => task.agent === card.id).length,
 			lastMemory: last
-				? { taskId: last.taskId, outcome: last.outcome, did: last.did, at: last.ts }
+				? { taskId: last.taskId, outcome: last.outcome, did: last.text, at: last.at }
 				: null,
-			ephemeral: card.ephemeral === true,
-			forkOf: card.forkOf ?? null,
-			retired: card.retired === true,
-			mergedInto: card.mergedInto ?? null,
-			mergedAt: card.mergedAt ?? null,
-			workMinutes: latest ? Math.max(0, Math.round(activeMsOf(latest) / 60_000)) : null,
 		});
 	}
-	// 能派活的先、已退役的**排最后但不隐藏**（设计要「留在 roster 可查」）。
-	return entries.sort(
-		(a, b) =>
-			Number(b.spawnable) - Number(a.spawnable) ||
-			Number(a.retired) - Number(b.retired) ||
-			a.id.localeCompare(b.id),
-	);
+	// 能派活的先，其余按 id 稳定排序。
+	return entries.sort((a, b) => Number(b.spawnable) - Number(a.spawnable) || a.id.localeCompare(b.id));
 }
 
 /** 只看有没有，不消费；叫醒前先探一下，避免为空的 inbox 起一轮。 */
@@ -167,7 +138,6 @@ export interface DecisionView {
 	options: { id: string; label: string; hint?: string }[];
 	multi: boolean;
 	defaultOptionId?: string;
-	expiresAt?: number;
 	status: DecisionStatus;
 	from: { taskId: string | null; agent: string | null; sessionId: string };
 	path: { sessionId: string; agent?: string | null; at: number; note?: string }[];
@@ -182,15 +152,15 @@ export interface DecisionView {
 }
 
 /**
- * 单条视图。`facts` 不给时只算「时间上能确定」的那一条（过期）：
+ * 单条视图。`facts` 不给时不清算（不知道任务/会话事实就不给 clear 资格）：
  * 任务 / 会话的 IO 由 `listDecisionViews` / `clearDecisions` 查好再传，
  * 免得 SSE 推一条新卡也去扫目录。
  */
 export function decisionView(request: DecisionRequest, facts?: DecisionClearFacts): DecisionView {
 	const clearFacts: DecisionClearFacts = {
 		status: request.status,
-		expiresAt: request.expiresAt ?? null,
 		taskId: request.from.taskId,
+		batchId: request.batchId,
 		sessionId: request.from.sessionId,
 		...(facts ?? {}),
 	};
@@ -204,7 +174,6 @@ export function decisionView(request: DecisionRequest, facts?: DecisionClearFact
 		options: request.options.map((option) => ({ ...option })),
 		multi: request.multi,
 		...(request.defaultOptionId ? { defaultOptionId: request.defaultOptionId } : {}),
-		...(request.expiresAt ? { expiresAt: request.expiresAt } : {}),
 		status: request.status,
 		from: { taskId: request.from.taskId, agent: request.from.agent, sessionId: request.from.sessionId },
 		path: request.path.map((step) => ({ ...step })),
@@ -255,11 +224,11 @@ async function clearFactsFor(request: DecisionRequest): Promise<DecisionClearFac
 	const names = request.status === 'pending' ? await sessionFileNames() : null;
 	return {
 		status: request.status,
-		expiresAt: request.expiresAt ?? null,
 		taskId: request.from.taskId,
-		taskStatus: task?.status ?? null,
-		// 任务记录查不到 ≠ 任务结束了：不知道就不给清除。
-		taskTerminal: request.from.taskId ? (task ? isTerminal(task) : null) : null,
+		// 有 taskId 但记录查不到 = 'missing'（孤儿任务），由 clear 规则判 task-ended。
+		taskStatus: request.from.taskId ? (task ? task.status : 'missing') : null,
+		taskWaitingFor: task?.waitingFor ?? null,
+		batchId: request.batchId,
 		sessionId: request.from.sessionId,
 		sessionAlive: sessionAliveFrom(names, request.from.sessionId),
 	};
@@ -281,10 +250,20 @@ export async function listDecisionViews(options: { status?: DecisionStatus; limi
 		if (aPending !== bPending) return aPending ? -1 : 1;
 		return aPending ? a.createdAt - b.createdAt : b.createdAt - a.createdAt;
 	});
-	const page = ordered.slice(0, Math.max(1, options.limit ?? 50));
-	return Promise.all(
-		page.map(async (request) => (request.status === 'pending' ? decisionView(request, await clearFactsFor(request)) : decisionView(request))),
-	);
+	const limit = Math.max(1, options.limit ?? 50);
+	const views: DecisionView[] = [];
+	for (const request of ordered) {
+		if (request.status === 'pending') {
+			const facts = await clearFactsFor(request);
+			// 决策 tab 只返回活着的 pending：请求方任务已结束/不再等答案的，等 ticker 落 cleared。
+			if (decisionClearCause(facts) !== null) continue;
+			views.push(decisionView(request, facts));
+		} else {
+			views.push(decisionView(request));
+		}
+		if (views.length >= limit) break;
+	}
+	return views;
 }
 
 async function openTaskChat(task: Task): Promise<HubChat | undefined> {
@@ -313,74 +292,11 @@ async function openTaskChat(task: Task): Promise<HubChat | undefined> {
 }
 
 /**
- * 能不能把球交回去：每一条都必须是 answered / deferred。
- * `stale` 不行——过期且没有默认值就是「没人答」，沉默不等于同意，任务继续等。
+ * 能不能把球交回去：每一条都必须是 answered。
+ * 被清除（cleared）不算答案——沉默不等于同意，任务继续等或由人另行处理。
  */
 function batchReadyToResume(requests: readonly DecisionRequest[]): boolean {
-	return requests.length > 0 && requests.every((request) => request.status === 'answered' || request.status === 'deferred');
-}
-
-/**
- * 预算决策回来了（任务在 exhausted）：三条路都能接着走。
- *
- * - 加时：把 budget 加上去，回 running，续跑；
- * - 收尾：回 running，但只让它 hub_report，不再做别的；
- * - 放弃：直接 cancelled，并给派活者一条系统消息。
- *
- * 不写成决策钩子：这里是**显式操作**的提交效果（docs/known-issues.md「中枢语义 / 工具 / 状态机」）。
- */
-async function resumeExhausted(task: Task, requests: readonly DecisionRequest[]): Promise<void> {
-	const choice = budgetChoice(requests[0].answer?.optionIds);
-	if (choice === 'abandon') {
-		const cancelled = await transition(task.id, 'cancelled', { error: 'budget', waitingOn: null }).catch(() => undefined);
-		if (!cancelled) return;
-		emitTask(cancelled, 'cancelled');
-		const chat = await openTaskChat(task);
-		chat?.setHubLocked?.(false);
-		await chat?.abort?.().catch(() => undefined);
-		await appendInbox(task.parent.sessionId, {
-			v: 2,
-			id: `msg-budget-abandon-${task.id}`,
-			kind: 'system',
-			seq: 0,
-			at: Date.now(),
-			taskId: task.id,
-			agent: task.agent,
-			text: `任务「${task.title || task.id}」预算用尽，用户选择放弃。`,
-		}).catch(() => undefined);
-		return;
-	}
-	// 加什么由 budget.ts 按「这次超的是哪个维度」决定，这里不再自己算 maxMs（token 超支加分钟是空操作）。
-	// wrap 也加一点余量：不加的话 worker 还没跑完 hub_report，下一跳 sweep 又把它停回 exhausted。
-	const grant = grantedBudget(task, choice === 'extend' ? 'extend' : 'wrap');
-	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null, budget: grant.budget }).catch(() => undefined);
-	if (!resumed) return;
-	emitTask(resumed, 'resumed');
-	const chat = await openTaskChat(task);
-	chat?.setAwaitingDecision?.(false);
-	// 话术说清实际加了什么：不能无条件再说「加时 30 分钟」。
-	const text =
-		choice === 'extend'
-			? `预算已${grant.summary}（token 上限 ${grant.budget.maxTokens}，时间上限 ${Math.round(grant.budget.maxMs / 60_000)} 分钟；只算真正在跑的 active time）。继续这个任务。`
-			: `预算已用尽：立刻调用 hub_report 收尾，写下结论、做法、踩过的坑和用到的工具组合；不要再做别的。` +
-				(grant.summary
-					? `（只${grant.summary}的收尾余量：token 上限 ${grant.budget.maxTokens}，时间上限 ${Math.round(grant.budget.maxMs / 60_000)} 分钟，刚好够跑完这一轮）`
-					: '');
-	if (!chat) {
-		await appendInbox(task.parent.sessionId, {
-			v: 2,
-			id: `msg-budget-resume-${task.id}`,
-			kind: 'system',
-			seq: 0,
-			at: Date.now(),
-			taskId: task.id,
-			agent: task.agent,
-			text: `预算决策已回，但班次会话打不开：任务回 running 等续跑。${text}`,
-		}).catch(() => undefined);
-		return;
-	}
-	// 投递不 await：await = 等 worker 跑完整轮，主脑的 tool call 会被挂住几分钟（server/hub/deliver.ts）。
-	deliverInBackground(chat, text, '预算决策', task.id);
+	return requests.length > 0 && requests.every((request) => request.status === 'answered');
 }
 
 /** 一批都能交回去了才投递；只 resume 一次（状态守卫在 waiting → running）。 */
@@ -396,7 +312,7 @@ async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void>
 			await appendInbox(step.sessionId, {
 				v: 2,
 				id: `msg-answer-${request.id}`,
-				kind: 'answer',
+				kind: 'system',
 				seq: 0,
 				at: Date.now(),
 				taskId: task.id,
@@ -406,7 +322,7 @@ async function deliverBatch(requests: readonly DecisionRequest[]): Promise<void>
 		}
 	}
 	if (!owes(task, 'answer')) return;
-	const resumed = await transition(task.id, 'running', { error: null, waitingOn: null });
+	const resumed = await transition(task.id, 'running', { error: null });
 	emitTask(resumed, 'resumed');
 	const chat = await openTaskChat(task);
 	chat?.setAwaitingDecision?.(false);
@@ -457,6 +373,46 @@ async function deliverToSession(sessionId: string, agent: string | null, text: s
 	deliverInBackground(chat, text, '决策答复', sessionId);
 }
 
+/** 决策路由统一判定（ask / forward）：按 principal.kind + input.to 决定落 parent 还是 user。
+ *  - main 才可 to=user（带任务时也一样，不能因为 taskId 在就强行问派活者）；
+ *  - worker 只能 to=parent（无任务时的 to=user 同样拒绝）；
+ *  - to=parent 必须有父会话，没有就报 E_NO_PARENT（不静默改问用户）。
+ */
+function resolveDecisionTo(
+	principal: ReturnType<typeof principalOf>,
+	task: Task | undefined,
+	requested: 'parent' | 'user' | undefined,
+	action: 'ask' | 'forward',
+): 'parent' | 'user' {
+	if (principal.kind === 'system') {
+		throw hubError('E_FORBIDDEN', `system 班次不能 ${action} 决策`);
+	}
+	const explicit = requested === 'user' || requested === 'parent' ? requested : undefined;
+	const fallback: 'parent' | 'user' = principal.kind === 'main' ? (task ? 'parent' : 'user') : 'parent';
+	const to = explicit ?? fallback;
+	if (to === 'user') {
+		if (principal.kind !== 'main') {
+			throw hubError(
+				'E_FORBIDDEN',
+				action === 'ask'
+					? 'worker 的 hub_ask 只能 to=parent，不能直接问用户；需要用户拍板请交给主脑 hub_forward'
+					: 'worker 的 hub_forward 只能上浮给 parent，不能直接给用户',
+			);
+		}
+		return 'user';
+	}
+	const parentSessionId = task?.parent.sessionId ?? null;
+	if (!parentSessionId) {
+		throw hubError(
+			'E_NO_PARENT',
+			action === 'ask'
+				? '这个会话没有派活者（父会话）：要问用户请用 hub_ask(to:"user")'
+				: '这个会话没有派活者（父会话），上浮不了：需要用户决定请由主脑 hub_forward(to:"user")',
+		);
+	}
+	return 'parent';
+}
+
 export interface AskInput {
 	to?: 'parent' | 'user';
 	questions: {
@@ -466,7 +422,6 @@ export interface AskInput {
 		multi?: boolean;
 		defaultOptionId?: string;
 	}[];
-	expiresAt?: number;
 	evidence?: unknown;
 }
 
@@ -476,20 +431,25 @@ export interface AskInput {
  */
 export async function askDecisions(
 	input: AskInput,
-	caller: { sessionId: string; taskId: string | null },
+	caller: { sessionId: string; taskId: string | null; role?: PrincipalKind; agent?: string | null },
 ): Promise<{ batchId: string; ids: string[]; to: string }> {
 	const { registry } = deps();
 	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
 	if (caller.taskId && !task) throw hubError('E_NOT_FOUND', `任务不存在：${caller.taskId}`);
-	if (task && task.sessionId && task.sessionId !== caller.sessionId) {
+	const principal = principalOf(
+		{ sessionId: caller.sessionId, kind: caller.role, taskId: caller.taskId, agent: caller.agent ?? task?.agent ?? null },
+		task ? 'worker' : 'main',
+	);
+	if (task && task.sessionId && !can(principal, 'ask', { task })) {
 		throw hubError('E_FORBIDDEN', '只能替自己的班次提问');
 	}
-	if (task && task.exec !== 'running') {
+	if (task && task.status !== 'running') {
 		throw hubError('E_STATE', `任务在 ${task.status}，现在不能提问（只有 running 能交棒）`);
 	}
-	const to = task ? (input.to ?? 'parent') : 'user';
+	// 决策路由：按 principal.kind + input.to 统一判定（main 才能 to=user；to=parent 必须有父会话）。
+	const to = resolveDecisionTo(principal, task, input.to, 'ask');
 	const { batchId, requests } = await askBatch(
-		{ to, questions: input.questions, expiresAt: input.expiresAt, evidence: input.evidence },
+		{ to, questions: input.questions, evidence: input.evidence },
 		{
 			sessionId: caller.sessionId,
 			taskId: caller.taskId,
@@ -500,11 +460,10 @@ export async function askDecisions(
 	);
 	if (task) {
 		const waiting = await transition(task.id, 'waiting', {
-			waitingOn: {
-				kind: 'decision',
+			waitingFor: {
+				by: to === 'parent' ? 'main' : 'user',
+				action: 'answer',
 				ref: batchId,
-				owner: requests[0].toSessionId ? 'main' : 'user',
-				since: Date.now(),
 			},
 		});
 		emitTask(waiting, 'waiting');
@@ -540,7 +499,6 @@ export interface AnswerInput {
 	ids: string[];
 	optionIds?: string[];
 	text?: string;
-	defer?: boolean;
 	/** 'user' = 用户通道（非模型），不受会话 ACL 限制。 */
 	kind?: 'user' | 'agent';
 }
@@ -548,7 +506,7 @@ export interface AnswerInput {
 /** 回答：逐题 ACLL 校验 → 落定 → 一批全落定才投递回 origin。 */
 export async function answerDecisions(
 	input: AnswerInput,
-	caller: { sessionId: string; kind?: 'user' | 'agent' },
+	caller: { sessionId: string; kind?: 'user' | 'agent'; role?: PrincipalKind },
 ): Promise<{ ids: string[]; batches: string[] }> {
 	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要回答的决策 id');
 	const kind = caller.kind ?? 'agent';
@@ -557,8 +515,8 @@ export async function answerDecisions(
 		answered.push(
 			await answerRequest(
 				id,
-				{ optionIds: input.optionIds, text: input.text, defer: input.defer },
-				{ sessionId: caller.sessionId, kind },
+				{ optionIds: input.optionIds, text: input.text },
+				{ sessionId: caller.sessionId, kind, role: caller.role },
 			),
 		);
 	}
@@ -567,14 +525,10 @@ export async function answerDecisions(
 		const requests = await batchRequests(batchId);
 		if (!batchReadyToResume(requests)) continue;
 		if (requests[0].from.taskId) {
-			// 预算是「人替任务做的决定」：任务在 exhausted，不是等待交棒，走自己的恢复路径。
 			const task = await getTask(requests[0].from.taskId);
-			// 问 fold 的欠账：`exhausted` 欠 `budget`（人替它决定），`closing` 欠 `merge`/`cleanup`。
-			if (task && owes(task, 'budget')) await resumeExhausted(task, requests);
-			else if (task && inClosing(task)) {
-				// 收尾步骤问的问题：答案落定后清掉等待，重跑同一步（P4-3）。
-				await patchTask(task.id, { waitingOn: null });
-				await runClosing(task.id, { answer: requests[0].answer });
+			if (task && inClosing(task)) {
+				// 收尾步骤问的问题：答案落定后回 running，重跑收尾流水线（P1：游标从头，步骤幂等）。
+				await runClosing(task.id, { answer: requests[0].answer, answerBatchId: requests[0].batchId });
 			} else await deliverBatch(requests);
 		} else {
 			// 没有任务的会话（主脑）问的问题：答案直接开它新一轮。
@@ -623,22 +577,33 @@ export async function clearDecisions(
 	return { ids, causes };
 }
 
-/** 转发：原样上浮（不换 id、记 path、可收窄）；没派活者的会话（主脑）直接给用户。 */
+/** 转发：原样上浮（不换 id、记 path、可带 note / defaultOptionId 推荐）；worker 只能给 parent，main 可 to:user。 */
 export async function forwardDecisions(
-	input: { ids: string[]; to?: 'parent' | 'user'; note?: string; optionIds?: string[] },
-	caller: { sessionId: string; taskId: string | null; agent?: string | null },
+	input: { ids: string[]; to?: 'parent' | 'user'; note?: string; defaultOptionId?: string },
+	caller: { sessionId: string; taskId: string | null; agent?: string | null; role?: PrincipalKind },
 ): Promise<{ ids: string[]; to: string }> {
 	if (!Array.isArray(input.ids) || !input.ids.length) throw hubError('E_ARGS', '要给出要转发的决策 id');
 	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
+	const principal = principalOf(
+		{ sessionId: caller.sessionId, kind: caller.role, taskId: caller.taskId, agent: caller.agent ?? null },
+		task ? 'worker' : 'main',
+	);
+	// 与 ask 同一套路由判定：main 带任务 to=user 也落 user；worker 无任务不能 to=user；无父会话 E_NO_PARENT。
+	const to = resolveDecisionTo(principal, task, input.to, 'forward');
 	const parentSessionId = task?.parent.sessionId ?? null;
-	const to = input.to ?? (parentSessionId ? 'parent' : 'user');
 	const forwarded: DecisionRequest[] = [];
 	for (const id of input.ids) {
 		forwarded.push(
 			await forwardRequest(
 				id,
-				{ to, note: input.note, optionIds: input.optionIds },
-				{ sessionId: caller.sessionId, kind: 'agent', agent: caller.agent ?? null, parentSessionId },
+				{ to, note: input.note, defaultOptionId: input.defaultOptionId },
+				{
+					sessionId: caller.sessionId,
+					kind: 'agent',
+					agent: caller.agent ?? null,
+					parentSessionId,
+					role: caller.role,
+				},
 			),
 		);
 	}
@@ -659,12 +624,11 @@ export async function forwardDecisions(
 	return { ids: forwarded.map((request) => request.id), to };
 }
 
-/** 过期扫描（ticker）：有默认值自动答，没有标 stale；落定的批次投递回 origin。 */
 /**
  * 决策 aging（P3-4）：挂满 30 分钟还没答，就在派活者的收件箱里放一条 system 消息。
  *
- * 为什么需要：决策没有 `expiresAt` 就永远 pending，而列表又按新到旧排——
- * 卡住的会悄悄沉底，任务停在 `waiting` 谁也不知道。这条提醒不叫醒、只落收件箱：
+ * 为什么需要：决策没有过期时间，不答就一直 pending，而列表又按等最久排前——
+ * 卡住的没人处理，任务停在 `waiting`。这条提醒不叫醒、只落收件箱：
  * 它是一条提醒，不是新指令。
  *
  * 一张卡只提醒一次（`nudgedAt` 幂等）；同一批里只要有一条提醒过就整批跳过。
@@ -675,6 +639,8 @@ export async function ageDecisions(now = Date.now()): Promise<string[]> {
 	const pending = await listRequests({ status: 'pending', limit: 200 });
 	const batches = new Map<string, DecisionRequest[]>();
 	for (const request of pending) {
+		// 只提醒活着的 pending：请求方已结束 / 不再等答案（等 sweep 清）的不刷提醒。
+		if (decisionClearCause(await clearFactsFor(request)) !== null) continue;
 		const list = batches.get(request.batchId) ?? [];
 		list.push(request);
 		batches.set(request.batchId, list);
@@ -708,39 +674,43 @@ export async function ageDecisions(now = Date.now()): Promise<string[]> {
 	return nudged;
 }
 
-export async function expireDecisions(now = Date.now()): Promise<string[]> {
-	const changed = await expireDue(now);
-	if (!changed.length) return [];
-	const delivered = new Set<string>();
-	for (const request of changed) {
-		if (delivered.has(request.batchId)) continue;
-		const requests = await batchRequests(request.batchId);
-		if (!batchReadyToResume(requests)) continue;
-		delivered.add(request.batchId);
-		if (requests[0].from.taskId) await deliverBatch(requests);
-		else await deliverToSession(requests[0].from.sessionId, requests[0].from.agent, renderDecisionResume(requests));
+/**
+ * 决策自动清理（ticker + 启动对账）：只清「请求方任务终态/丢失、会话不在、任务已不在等答案」
+ * 的 pending；写 cleared + cause/reason。活着的 pending 一条不动。
+ */
+export async function sweepDecisions(): Promise<string[]> {
+	const pending = await listRequests({ status: 'pending', limit: 200 });
+	const cleared: string[] = [];
+	for (const request of pending) {
+		const facts = await clearFactsFor(request);
+		const cause = decisionClearCause(facts);
+		if (!cause) continue;
+		await clearRequest(
+			request.id,
+			{ cause, reason: decisionClearReason(cause, facts) },
+			{ sessionId: 'decision-sweep', kind: 'system' },
+		);
+		cleared.push(request.id);
 	}
-	return changed.map((request) => request.id);
+	return cleared;
 }
 
-/** waitingOn 的一句人话：谁在挡着、挡在什么上。 */
-function waitingWho(waiting: Task['waitingOn']): string {
+/** waitingFor 的一句人话：谁在等谁、等什么。 */
+function waitingWho(waiting: Task['waitingFor']): string {
 	if (!waiting) return '?';
-	const { kind, owner, ref } = waiting;
-	if (kind === 'approval') return '审批（要在前台点）';
-	if (kind === 'queue') return ref ? `${ref} 收尾` : '前一个写任务';
-	if (kind === 'decision') return owner === 'user' ? '用户决策' : '派活者决策';
-	if (kind === 'budget') return '用户定预算';
-	if (kind === 'worker') return ref ? `执行者 ${ref}` : '执行者';
-	return owner === 'user' ? '用户' : owner === 'main' ? '派活者' : 'hub';
+	const { by, action, ref } = waiting;
+	const who = by === 'main' ? '派活者' : by === 'user' ? '用户' : by === 'worker' ? (ref ? `执行者 ${ref}` : '执行者') : '系统';
+	if (waiting.reason === 'approval') return '审批（要在前台点）';
+	if (action === 'answer') return `${who}的答案`;
+	if (action === 'send') return `${who}发话恢复`;
+	if (action === 'resume') return '系统续跑';
+	if (action === 'decide') return `${who}决定`;
+	return `${who}的 ${action}`;
 }
 
 /**
  * `hub_status` 的文字视图：任务多的时候只回最近 20 条。
- * `detail: true`（hub_status 查单个任务）= 连暂停的**原值**时间戳一起给，
- * 没有就是 `null`：调用方要能直接判断「请求了没 / 冻了没」，不用拿 `pausedMs` 汇总去猜（K5）。
- * `notes`（按任务 id）= 额外多渲染一行，目前只有孤儿提示（K11）：**只是展示**，
- * 不据此改状态、也不加字段。
+ * `detail: true`（hub_status 查单个任务）= 连时间戳与计时明细一起给（暂停计时早已删除）。
  *
  * 一组任务（K20 接线）：传一个列表就一次读完。`at` = 这一组的读取时刻，所有行共用；
  * 超过一条时末尾多一行合计（单项时不变）。帮 fork 卡 roll-up 留的口就在这里。
@@ -749,7 +719,6 @@ export function renderStatus(
 	tasks: readonly Task[],
 	options: {
 		detail?: boolean;
-		notes?: ReadonlyMap<string, string>;
 		/** 这一组的读取时刻（毫秒）；不给就是现在。一次列表只读一次。 */
 		at?: number;
 		/** 多任务时是否给合计行；默认「多于一个就给」，单项保持老行为。 */
@@ -771,9 +740,9 @@ export function renderStatus(
 			parts.push(`${task.delivery}/${task.stage}`);
 			if (task.worktreeId) parts.push(`worktree=${task.worktreeId}`);
 			if (task.planId && task.stepId) parts.push(`计划 ${task.planId}/${task.stepId}`);
-			// waitingOn 对**所有非终态**都要说：blocked（等人决定）、exhausted（等预算）、
-			// closing（等子任务/决策）、running+approval（等人点审批）都是「停着但没人知道在等谁」。
-			if (task.waitingOn) parts.push(`等${waitingWho(task.waitingOn)}`);
+			// waitingFor 对**所有非终态**都要说：等答案、等决定、等子任务、
+			// running+approval（等人点审批）都是「停着但没人知道在等谁」。
+			if (task.waitingFor) parts.push(`等${waitingWho(task.waitingFor)}`);
 			// activeMs 才是「真在跑」的时长；墙钟会把等人、等审批一起算进去（上次那个 108 分钟就是墙钟）。
 			// 口径和预算判定同源（`activeMsOf`：已结算 + 当前在飞这一轮），不是盘上已结算的那一段；
 			// 同一单在 `hub_status` / TaskView / 预算报文里必须是同一个数字（清单 #3）。
@@ -798,25 +767,14 @@ export function renderStatus(
 						: `计时=${label}`,
 				);
 			}
-			// 暂停的两个时间戳：detail 模式一律给（null 就是 null），列表模式只在真有值时提示。
-			if (detail || task.pauseRequestedAt || task.pausedAt) {
-				if (detail) {
-					parts.push(`pauseRequestedAt=${task.pauseRequestedAt ?? 'null'}`, `pausedAt=${task.pausedAt ?? 'null'}`);
-				} else {
-					if (task.pauseRequestedAt) parts.push(`暂停请求 ${task.pauseRequestedAt}`);
-					if (task.pausedAt) parts.push(`冻结自 ${task.pausedAt}`);
-				}
-			}
-			if (task.closing) parts.push(`收尾在 ${task.closing.step}`);
+			if (task.closing) parts.push('收尾中');
+			if (task.interrupted) parts.push('被重启打断（等续跑）');
 			if (task.error) parts.push(`错误：${clip(task.error, 120)}`);
 			const line = `- ${parts.join(' · ')}  ${clip(task.title, 80)}`;
-			// 额外提示（目前只有孤儿，K11）：一行，跟在任务行后面，不参与状态判断。
-			const extra = options.notes?.get(task.id);
-			const note = extra ? `\n  ${extra}` : '';
-			if (!task.result) return `${line}${note}`;
+			if (!task.result) return line;
 			// warning 是平台加的提醒（机检有出入但没拦收尾），别埋在结果里没人看。
 			const warning = task.result.warning ? `\n  警告：${clip(task.result.warning, 160)}` : '';
-			return `${line}${note}\n  结论：${clip(task.result.did, 120)}${warning}`;
+			return `${line}\n  结论：${clip(task.result.did, 120)}${warning}`;
 		})
 		.join('\n');
 	// 一组任务的合计（K20 接线）：单项时不给，保持 `hub_status <id>` 的老输出。
@@ -827,26 +785,15 @@ export function renderStatus(
 
 export function renderRoster(entries: readonly RosterEntry[]): string {
 	if (!entries.length) return '没有岗位。先从 base fork 一个。';
-	// 已合并退役的卡**不隐藏**（还能回查它干过什么），但排到最后并显式标 `retired`。
-	const live = entries.filter((entry) => !entry.retired);
-	const retired = entries.filter((entry) => entry.retired);
-	const lines = [...live.slice(0, 20), ...retired.slice(0, 10)].map((entry) => {
+	const shown = entries.slice(0, 20);
+	const lines = shown.map((entry) => {
 		const parts = [`${entry.id} · ${entry.kind} · ${entry.domain || 'general'}`];
 		parts.push(entry.spawnable ? `${entry.tools} 工具` : '不可派活');
-		if (entry.retired) {
-			// 「已合并 → 父卡」= 这个岗位的活儿去哪了；没有 `mergedInto`（老数据）退回 `forkOf`。
-			parts.push(`retired · 已合并 → ${entry.mergedInto ?? entry.forkOf ?? '父卡'}`);
-		} else if (entry.ephemeral) {
-			parts.push(`临时（fork of ${entry.forkOf ?? '父卡'}，${entry.workMinutes ?? 0} 分钟）`);
-		}
 		if (entry.active) parts.push(`在岗 ${entry.active}`);
 		const memory = entry.lastMemory ? `最近：${clip(entry.lastMemory.did, 100)}` : '还没有记忆';
 		return `- ${parts.join(' · ')}  ${entry.description || '（无描述）'}  ${memory}`;
 	});
-	const hiddenLive = Math.max(0, live.length - 20);
-	const hiddenRetired = Math.max(0, retired.length - 10);
-	if (hiddenLive || hiddenRetired) {
-		lines.push(`（还有 ${hiddenLive} 张在岗卡、${hiddenRetired} 张 retired 卡未列出）`);
-	}
+	const hidden = Math.max(0, entries.length - shown.length);
+	if (hidden) lines.push(`（还有 ${hidden} 张卡未列出）`);
 	return lines.join('\n');
 }

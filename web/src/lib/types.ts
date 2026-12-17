@@ -854,9 +854,9 @@ export interface SessionSummary {
 	/** 班次会话：属于哪个任务、任务状态（投影标签，只用于展示）；未终结时输入框只读 */
 	taskId?: string | null;
 	taskStatus?: string | null;
-	/** fold 的两个投影（`exec` / `debt`）：归档保护与按钮置灰读它们，不读状态清单。 */
-	taskExec?: string | null;
-	taskDebt?: { owedBy?: string | null; actions?: string[] | null } | null;
+	/** fold 的等待语义与内部标记（P1 的 7 状态模型）：归档保护与按钮置灰读它们。 */
+	taskWaitingFor?: { by?: string; action?: string; reason?: string | null; ref?: string | null } | null;
+	taskInterrupted?: boolean | null;
 	taskLocked?: boolean;
 	/** 归档保护命中时的原因（服务端 `archiveBlock` 原样下发；null = 可归档） */
 	archiveBlock?: ArchiveBlockInfo | null;
@@ -870,8 +870,8 @@ export interface ArchiveBlockInfo {
 	error: string;
 	reason: 'busy' | 'queued' | 'task';
 	queue?: { steering: number; followUp: number };
-	/** 命中的任务：只带 fold 的投影（`exec` / `debt`），不带状态字面量。 */
-	task?: { id: string; exec: string; debt: { owedBy: string; actions: string[] } | null };
+	/** 命中的任务：公开状态 + 等待语义（服务端 `archive-guard.ts` 原样下发）。 */
+	task?: { id: string; status: string; waitingFor: { by?: string; action?: string } | null };
 }
 
 export interface AgentSummary {
@@ -893,7 +893,6 @@ export interface AgentSummary {
 	thinking: string;
 	status: string;
 	parent: string | null;
-	maxActive: number;
 	external: boolean;
 	prompt: string;
 	path: string;
@@ -954,62 +953,26 @@ export interface AgentSharedSection {
 	usedBy: string[];
 }
 
-/** 岗位记忆：MEMORY.md 可编辑，journal 只读（收尾自述的历史）。 */
+/** 岗位记忆：MEMORY.md 可编辑，experience.jsonl 是服务端只追加的经验账本。 */
 export interface AgentMemory {
 	id: string;
 	doc: string;
 	chars: number;
 	max: number;
 	entries: {
-		ts: number;
+		v: 1;
 		taskId: string;
 		agent: string;
+		at: number;
 		outcome: string;
-		did: string;
-		how: string;
-		pitfalls: string[];
-		tools: string[];
+		index: number;
+		text: string;
 	}[];
-}
-
-/** 岗位记忆的一版历史（`GET /api/agents/<id>/memory/history` 的行，**不含正文**）。 */
-export interface AgentMemoryVersion {
-	/** `<epochms>-<sha8>` */
-	id: string;
-	at: number;
-	hash: string;
-	chars: number;
-	bytes: number;
-	/** 上一版 id；第一版是 null。 */
-	parent: string | null;
-	/** 服务端枚举之外的值也要能显示（前端不许回落成「手动」）。 */
-	reason: string;
-	by: { agent: string | null; taskId: string | null };
-	/** 只在 reason='rollback' 时出现：回滚的目标版本 id。 */
-	rollbackOf?: string;
-	note?: string;
-	/** false = 正文已被保留策略清掉（index 行还在）：能看见，取不回，也不能回滚。 */
-	available: boolean;
-}
-
-export interface AgentMemoryHistory {
-	id: string;
-	versions: AgentMemoryVersion[];
-}
-
-export interface AgentMemoryVersionBody {
-	id: string;
-	versionId: string;
-	text: string;
-	bytes: number;
-}
-
-/** 回滚的响应：当前快照 + 这次追加的版本信息（历史永不改写）。 */
-export interface AgentMemoryRollback extends AgentMemory {
-	versionId: string;
-	rollbackOf: string;
-	/** true = 目标版已经等于当前文件，这次只是幂等追加。 */
-	idempotent?: boolean;
+	state?: {
+		v: 1;
+		compactedThrough: number;
+		lastCompactedAt: number | null;
+	};
 }
 
 export interface AgentSkillRef {
@@ -1017,13 +980,6 @@ export interface AgentSkillRef {
 	state: string;
 	version: string;
 	main: string;
-}
-
-export interface AgentMergeChange {
-	field: 'tools' | 'skills' | 'sections' | 'sectionTexts' | 'prompt' | 'model' | 'thinking' | 'description' | 'domain' | 'mcp';
-	label: string;
-	from: string;
-	to: string;
 }
 
 export interface SendResponse {

@@ -112,7 +112,6 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 				mcp: asStringList(input.mcp),
 				excludeTools: asStringList((input as any).excludeTools),
 				kind: asString((input as any).kind),
-				memoryAgentId: asString((input as any).kind) === 'domain' || asString((input as any).kind) === 'variant' ? id : '',
 				model: modelKey,
 				skillPaths,
 				skillTrust: skillEntries.map((entry) => `${entry.name}:${entry.trust}`),
@@ -148,7 +147,6 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 			mcpEnabled: null,
 			taskId: asTask ? 'preview-task' : undefined,
 			cardKind: kind,
-			memoryAgentId: kind === 'domain' || kind === 'variant' ? id : undefined,
 		},
 		// 预览不连 MCP：loader 不该为了看一眼工具去起 stdio 子进程。
 		mcpEnabled: false,

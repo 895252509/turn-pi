@@ -132,7 +132,6 @@ export type OmitReason =
 	| 'mcp-off'
 	| 'no-task'
 	| 'task-session'
-	| 'no-agent-memory'
 	| 'discovery-unavailable';
 
 export interface OmittedTool {
@@ -243,8 +242,6 @@ export interface ToolFacts {
 	taskId?: string;
 	/** 卡类型：主脑即使没领任务也要能提问/回答（它没有父会话，直接问用户）。 */
 	cardKind?: string;
-	/** 这个会话有岗位记忆时（domain / variant）才装 hub_memory。 */
-	memoryAgentId?: string;
 }
 
 export interface EffectiveTools {
@@ -268,27 +265,16 @@ export function applyToolFacts(
 	const omitted: OmittedTool[] = [];
 	let tools = [...selection.tools];
 
-	// 记忆事实：hub_memory 跟着岗位走。卡里写了但没有岗位记忆 = 不装，并记原因。
-	if (byName.has('hub_memory')) {
-		if (facts.memoryAgentId && !tools.includes('hub_memory')) tools = [...tools, 'hub_memory'];
-		else if (!facts.memoryAgentId && tools.includes('hub_memory')) {
-			tools = tools.filter((name) => name !== 'hub_memory');
-			omitted.push({ name: 'hub_memory', reason: 'no-agent-memory' });
-		}
-	}
-
-	// 班次事实：hub_report / hub_say 跟着任务走；hub_ask / hub_answer / hub_forward 除了领了
+	// 班次事实：hub_report 跟着任务走；hub_ask / hub_answer / hub_forward 除了领了
 	// 任务的班次，主脑也要有（它没有父会话，提问直接对用户）。卡里写了但不满足条件 = 不装。
 	const isOrchestrator = facts.cardKind === 'orchestrator';
 	const taskFacts: { name: string; allow: boolean }[] = [
 		{ name: 'hub_report', allow: Boolean(facts.taskId) },
-		{ name: 'hub_say', allow: Boolean(facts.taskId) },
 		{ name: 'hub_ask', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_answer', allow: Boolean(facts.taskId) || isOrchestrator },
 		{ name: 'hub_forward', allow: Boolean(facts.taskId) || isOrchestrator },
-		// 验收与额度只有主脑能做：「谁派的活谁验收」，预算是主脑的钱。
-		{ name: 'hub_accept', allow: isOrchestrator },
-		{ name: 'hub_budget', allow: isOrchestrator },
+		// 验收权限走 can(principal, 'accept', task)：普通任务只允许直接派发会话（main 或领任务的 worker）验收。
+		{ name: 'hub_accept', allow: Boolean(facts.taskId) || isOrchestrator },
 	];
 	for (const { name, allow } of taskFacts) {
 		if (!byName.has(name)) continue;

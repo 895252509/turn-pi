@@ -8,13 +8,13 @@
  *   1. 任务进终态才写、一个任务一行（内存里重复调用 + 换进程重启都不重复写）；
  *   2. 脏行跳过并计数，坏数据不拖垮报表；
  *   3. 四维聚合（agent / stage / stepId / planId）与手算一致，缺 tokens / activeMs=0 不进均值；
- *   4. 行字段对得上任务（tokens / calls / activeMs / wallMs / rejects / budgetFlags）；
+ *   4. 行字段对得上任务（tokens / calls / activeMs / wallMs / rejects）；
  *   5. `report-hub-metrics.mjs --json` 输出可解析，人读模式不报错；
  *   6. 跑到一半 cancel：进终态前先结算 activeMs（不是 0），缺值显示 `—` 而不是 0.0m / NaN。
  *   7. 根计划维度：`rootPlanIdFor` 沿父链解析（链长 3 / 环 / 父已关闭）、旧行兼容、
  *      子计划的消耗归到根的桶里，报表多一张「按根计划」表；
- *   8. 5.2：冻结后直接取消 → `pausedMs` 补上冻结段，`elapsedMs = endedAt − startedAt − pausedMs`
- *      不含冻结段（写进 metrics.jsonl 的那一行也要是结算后的值）。
+ *   8. 5.2（P1 改口径）：等待中直接取消 → 没有暂停计时了，`elapsedMs = endedAt − startedAt`
+ *      （等待段就是普通墙钟的一部分；「真正在跑」只由 `activeMs` 按轮累计表达）。
  *
  * 退出码：断言失败 → 1。
  */
@@ -40,50 +40,53 @@ const hubStore = await import(join(root, 'server/hub/task-store.ts'));
 const hubPlans = await import(join(root, 'server/hub/plan-store.ts'));
 const plansDir = join(process.env.PI_HUB_DIR, 'plans');
 
-/** 直接写计划 json（绕过 createPlan：测试要造环、造已关闭的父计划）。 */
-/**
- * 写一份计划**结构**（`plans/<id>/plan.json`）：状态不落盘，所以漏斗只需要结构 + 父链；
- * 关闭状态靠 `judgments.jsonl` 里的 close 判断（metrics 的根计划解析不看它，但保持格式一致）。
- */
+/** 直接写计划 json（绕过 createPlan：测试要造环、造已关闭的父计划）。新格式：显式清单。 */
 function writePlan(id, extra = {}) {
 	const dir = join(plansDir, id);
 	mkdirSync(dir, { recursive: true });
-	const { close, ...rest } = extra;
+	const now = Date.now();
+	const { closed = null, ownerTaskId = null } = extra;
 	writeFileSync(
 		join(dir, 'plan.json'),
 		`${JSON.stringify(
 			{
-				v: 1,
 				id,
-				parentSessionId: 'web-main',
 				goal: `测试计划 ${id}`,
+				ownerTaskId,
 				delivery: 'git',
-				parentPlanId: null,
-				parentStepId: null,
+				steps: [
+					{
+						id: 'step-1',
+						title: '开发',
+						owner: 'worker',
+						verify: '',
+						dependsOn: [],
+						note: '',
+						doneAt: null,
+						cancelledAt: null,
+					},
+				],
+				closed,
 				supersedesPlanId: null,
-				createdAt: Date.now(),
-				updatedAt: Date.now(),
-				createdBy: null,
-				context: null,
-				template: 'git',
-				rootPlanId: id,
-				rev: 1,
-				nudgeAt: null,
-				steps: [{ id: 'step-1', title: '开发', kind: 'develop', owner: 'worker', dependsOn: [], criteria: [], verify: '', note: '' }],
-				...rest,
+				createdAt: now,
+				updatedAt: now,
 			},
 			null,
 			2,
 		)}\n`,
 		'utf8',
 	);
-	if (close) {
-		writeFileSync(
-			join(dir, 'judgments.jsonl'),
-			`${JSON.stringify({ kind: 'close', outcome: close.outcome, reason: close.reason, by: close.by, at: close.at, rev: 2 })}\n`,
-			'utf8',
-		);
-	}
+}
+
+/** 让 ownerTaskId → 任务所属计划 的链有依据：建一个直接落盘的任务（不跑状态机）。 */
+async function ownerTask(planId, goal = '计划归属任务') {
+	return hubStore.createTask({
+		goal,
+		agent: 'agent-owner',
+		parent,
+		planId,
+		stepId: 'step-1',
+	});
 }
 
 const failures = [];
@@ -123,9 +126,10 @@ async function terminalTask(input) {
 		activeMs: input.activeMs ?? 0,
 		usage: { tokens: input.tokens ?? null, calls: input.calls ?? 0 },
 		rejects: input.rejects ?? 0,
-		...(input.closing ? { closing: input.closing } : {}),
-		...(input.budgetFlags ? { budgetFlags: input.budgetFlags } : {}),
 	});
+	// P1：done 只能从「收尾流水线在跑」来 —— 先走 closing 事件再落地（旧断言直接 running→done，
+	// 那是无验收的 done，新 fold 拒绝）。
+	if ((input.status ?? 'done') === 'done') await hubStore.transition(task.id, 'closing', {}, nextNow());
 	await hubStore.transition(task.id, input.status ?? 'done', {}, nextNow());
 	return hubStore.getTask(task.id);
 }
@@ -138,7 +142,6 @@ const a1done = await terminalTask({
 	tokens: 1_000,
 	calls: 4,
 	activeMs: 60_000,
-	budgetFlags: { overTokens: true, firstSeenAt: clock - 5_000 },
 });
 const a1done2 = await terminalTask({
 	goal: 'a1 二单',
@@ -169,7 +172,6 @@ const a2cancelled = await terminalTask({
 	activeMs: 60_000,
 	status: 'cancelled',
 	rejects: 2,
-	closing: { step: 'merge', retries: 0, data: { steps: [{ step: 'merge', ms: 1_200 }] } },
 });
 
 function readLines() {
@@ -191,13 +193,11 @@ await ok('终态写一行：字段与任务对得上，非终态不写', async (
 	assert.equal(row.calls, 4);
 	assert.equal(row.activeMs, 60_000);
 	assert.ok(row.wallMs >= 2_000, 'wallMs = endedAt - createdAt');
-	assert.equal(row.budgetFlags.overTokens, true);
 	const failed = rows.find((item) => item.taskId === a2failed.id);
 	assert.equal(failed.tokens, null, '没有可信用量就是 null，不是 0');
 	assert.equal(failed.status, 'failed');
 	const cancelled = rows.find((item) => item.taskId === a2cancelled.id);
 	assert.equal(cancelled.rejects, 2);
-	assert.deepEqual(cancelled.closingSteps, [{ step: 'merge', ms: 1_200 }], '收尾轨迹有就带上');
 
 	// 非终态不写：建一个 running 任务，行数不变。
 	const running = await hubStore.createTask({ goal: '还在跑', agent: 'agent-a1', parent, now: nextNow() });
@@ -342,61 +342,59 @@ await ok('cancel 进终态：正在跑的那一轮结算进 activeMs，缺值不
 	assert.ok((line.match(/—/g) ?? []).length >= 3, `tokens/任务、tokens/分钟、active 均值都该是占位符：${line}`);
 });
 
-await ok('5.2 冻结→取消：pausedMs 补上冻结段，elapsedMs 扣掉冻结（数字相加 = 墙钟）', async () => {
-	// 夹具：跑了 90s 的墙钟里，最后 21679ms 是冻结（同 V1 实测 t-mwyt1ty5-b43f），然后被取消。
-	const task = await hubStore.createTask({ goal: '冻着取消', agent: 'agent-freeze', parent, now: nextNow() });
+await ok('5.2（P1 改口径）等待→取消：没有暂停计时了，elapsedMs = 墙钟，activeMs 只算轮次', async () => {
+	// 旧断言（冻结段补 pausedMs / elapsedMs 扣冻结）随暂停计时一起删：P1 的 elapsedMs 就是墙钟。
+	// 由谁接住「等待不算在跑」：activeMs 只累计轮次（check-hub-active-ms 锁这一点）。
+	const task = await hubStore.createTask({ goal: '等着被取消', agent: 'agent-freeze', parent, now: nextNow() });
 	await hubStore.transition(task.id, 'running', {}, nextNow());
 	const pausedAt = nextNow();
 	await hubStore.patchTask(task.id, { startedAt: pausedAt - 90_000, activeMs: 90_000 });
-	await hubStore.transition(task.id, 'paused', { pausedAt }, pausedAt);
+	await hubStore.transition(task.id, 'waiting', { waitingFor: { by: 'main', action: 'send', reason: '夹具暂停' } }, pausedAt);
 	const cancelledAt = pausedAt + 21_679;
 	const cancelled = await hubStore.transition(task.id, 'cancelled', {}, cancelledAt);
-	assert.equal(cancelled.pausedAt, null, '取消后不该还写着冻结时间戳');
-	assert.equal(cancelled.pausedMs, 21_679, '冻结段要并进 pausedMs（修前是 0）');
+	assert.equal(cancelled.status, 'cancelled');
+	assert.equal(cancelled.waitingFor, null, '落地后不该还挂着等待语义');
 
 	const row = JSON.parse(readLines().at(-1));
 	assert.equal(row.taskId, task.id);
 	assert.equal(row.status, 'cancelled');
-	assert.equal(row.pausedMs, 21_679);
-	assert.equal(row.elapsedMs, 90_000, 'elapsedMs = endedAt − startedAt − pausedMs');
-	assert.equal(row.pausedMs + row.elapsedMs, cancelled.endedAt - cancelled.startedAt, '两段相加 = 墙钟');
+	assert.equal('pausedMs' in row, false, 'P1 的 metrics 行没有 pausedMs 字段');
+	assert.equal(row.elapsedMs, cancelledAt - (pausedAt - 90_000), 'elapsedMs = endedAt − startedAt（等待段不扣）');
+	assert.equal(row.activeMs, 90_000, 'activeMs 还是只算跑过的轮次');
 });
 
 /* ------------------------------ 根计划维度（E1） ------------------------------ */
 
-await ok('rootPlanIdFor：链长 3 解析到顶，父计划已关闭仍能解析', async () => {
-	writePlan('p-chain-root', { rootPlanId: 'p-chain-root' });
-	writePlan('p-chain-mid', {
-		parentPlanId: 'p-chain-root',
-		parentStepId: 'step-1',
-		rootPlanId: 'p-chain-root',
-		close: { outcome: 'done', reason: '做完关了', evidence: [], derivedAtClose: null, by: 'main', at: clock },
-	});
-	writePlan('p-chain-leaf', {
-		parentPlanId: 'p-chain-mid',
-		parentStepId: 'step-1',
-		rootPlanId: 'p-chain-root',
-	});
-	await hubPlans.loadPlans();
-	assert.equal(hubPlans.rootPlanIdFor('p-chain-leaf'), 'p-chain-root', 'hierarchical 三级要走到顶');
-	assert.equal(hubPlans.rootPlanIdFor('p-chain-mid'), 'p-chain-root');
-	assert.equal(hubPlans.rootPlanIdFor('p-chain-root'), 'p-chain-root', '顶层计划根 = 自己');
-	assert.equal(hubPlans.rootPlanIdFor('p-not-exist'), null, '不认识的计划：null，调用方退回自己');
-	// 关闭不改变父子关系：mid 已关闭（close.outcome 存在），leaf 仍能走到 root。
-	assert.ok((await hubPlans.getPlan('p-chain-mid')).close?.outcome === 'done', 'mid 确实是已关闭的父计划');
+await ok('rootPlanIdFor：沿 ownerTaskId→任务所属计划解析到顶（三级），父已关闭仍能解析', async () => {
+	const rootId = 'p-chain-root';
+	const midId = 'p-chain-mid';
+	const leafId = 'p-chain-leaf';
+	writePlan(rootId, { ownerTaskId: null });
+	const midTask = await ownerTask(rootId, 'mid 归属任务');
+	writePlan(midId, { ownerTaskId: midTask.id, closed: { outcome: 'done', reason: '做完关了', at: clock, by: 'main' } });
+	const leafTask = await ownerTask(midId, 'leaf 归属任务');
+	writePlan(leafId, { ownerTaskId: leafTask.id });
+	await hubPlans.reloadPlans();
+	assert.equal(await hubPlans.rootPlanIdFor(leafId), rootId, '三级要走到顶');
+	assert.equal(await hubPlans.rootPlanIdFor(midId), rootId);
+	assert.equal(await hubPlans.rootPlanIdFor(rootId), rootId, '顶层计划根 = 自己');
+	assert.equal(await hubPlans.rootPlanIdFor('p-not-exist'), null, '不认识的计划：null，调用方退回自己');
+	assert.ok((await hubPlans.getPlan(midId)).close?.outcome === 'done', 'mid 确实是已关闭的父计划');
 });
 
 await ok('rootPlanIdFor：环（A→B→A / 自己指自己）不抛、不死循环、重复解析稳定', async () => {
-	writePlan('p-cycle-a', { parentPlanId: 'p-cycle-b', parentStepId: 'step-1' });
-	writePlan('p-cycle-b', { parentPlanId: 'p-cycle-a', parentStepId: 'step-1' });
-	writePlan('p-cycle-self', { parentPlanId: 'p-cycle-self', parentStepId: 'step-1' });
-	await hubPlans.loadPlans();
-	// 环里无论停在哪，返回值必须是环成员之一，且重复调用一致。
-	const fromA = hubPlans.rootPlanIdFor('p-cycle-a');
+	const aTask = await ownerTask('p-cycle-b', 'A 归属任务');
+	const bTask = await ownerTask('p-cycle-a', 'B 归属任务');
+	const selfTask = await ownerTask('p-cycle-self', 'self 归属任务');
+	writePlan('p-cycle-a', { ownerTaskId: aTask.id });
+	writePlan('p-cycle-b', { ownerTaskId: bTask.id });
+	writePlan('p-cycle-self', { ownerTaskId: selfTask.id });
+	await hubPlans.reloadPlans();
+	const fromA = await hubPlans.rootPlanIdFor('p-cycle-a');
 	assert.ok(['p-cycle-a', 'p-cycle-b'].includes(fromA), `环里要停在环成员上：${fromA}`);
-	assert.equal(hubPlans.rootPlanIdFor('p-cycle-a'), fromA, '同一个起点重复解析结果稳定');
-	assert.equal(hubPlans.rootPlanIdFor('p-cycle-self'), 'p-cycle-self', '自己指自己：停在它自己');
-	assert.equal(hubPlans.rootPlanIdFor('p-cycle-b'), 'p-cycle-a', '反向起点也停住，不转圈');
+	assert.equal(await hubPlans.rootPlanIdFor('p-cycle-a'), fromA, '同一个起点重复解析结果稳定');
+	assert.equal(await hubPlans.rootPlanIdFor('p-cycle-self'), 'p-cycle-self', '自己指自己：停在它自己');
+	assert.equal(await hubPlans.rootPlanIdFor('p-cycle-b'), 'p-cycle-a', '反向起点也停住，不转圈');
 });
 
 await ok('旧行兼容：缺 rootPlanId 读作 planId（planId 也没就是 null）', async () => {
@@ -435,13 +433,10 @@ await ok('旧行兼容：缺 rootPlanId 读作 planId（planId 也没就是 null
 });
 
 await ok('根计划桶：子计划的 tokens 归到根（父子两行合并），planId 维度保持单列', async () => {
-	writePlan('p-root-tokens');
-	writePlan('p-child-tokens', {
-		parentPlanId: 'p-root-tokens',
-		parentStepId: 'step-1',
-		rootPlanId: 'p-root-tokens',
-	});
-	await hubPlans.loadPlans();
+	writePlan('p-root-tokens', { ownerTaskId: null });
+	const childOwner = await ownerTask('p-root-tokens', '子计划 owner 任务');
+	writePlan('p-child-tokens', { ownerTaskId: childOwner.id });
+	await hubPlans.reloadPlans();
 	const rootTask = await terminalTask({
 		goal: '根计划一单',
 		agent: 'agent-root',

@@ -6,7 +6,7 @@
  * 漏一个字段就是「预览说装了、真会话没有」。
  *
  * 两条规则语义（不要混）：
- *   grant  = 事实满足就授予，即使 CARD 没选（hub_report / hub_memory）
+ *   grant  = 事实满足就授予，即使 CARD 没选（hub_report / hub_ask）
  *   filter = 只在已选范围内过滤（readonly / mcp-off / codemode-off）
  *
  * `null` 表示「调用方不知道」（预览还没选工作区），不是 false：
@@ -25,8 +25,6 @@ export interface CapabilityFacts {
 	taskId?: string;
 	/** 卡类型：主脑即使没领任务也要能提问/回答。 */
 	cardKind?: string;
-	/** 这个会话有岗位记忆（domain / variant）才装 hub_memory。 */
-	memoryAgentId?: string;
 }
 
 export interface CapabilityResult {
@@ -71,26 +69,15 @@ type Rule = GrantRule | FilterRule;
 const RULES: Rule[] = [
 	{
 		mode: 'grant',
-		tool: 'hub_memory',
-		when: (facts) => Boolean(facts.memoryAgentId),
-		reason: 'no-agent-memory',
-	},
-	{
-		mode: 'grant',
 		tool: 'hub_report',
 		when: (facts) => Boolean(facts.taskId),
 		reason: 'no-task',
 	},
 	{
 		mode: 'grant',
-		tool: 'hub_say',
-		when: (facts) => Boolean(facts.taskId),
-		reason: 'no-task',
-	},
-	{
-		mode: 'grant',
 		tool: 'hub_accept',
-		when: (facts) => facts.cardKind === 'orchestrator',
+		// 验收权限走 can(principal, 'accept', task)：普通任务只允许直接派发会话（main 或领任务的 worker）验收。
+		when: (facts) => Boolean(facts.taskId) || facts.cardKind === 'orchestrator',
 		reason: 'no-task',
 	},
 	{

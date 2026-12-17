@@ -10,8 +10,8 @@ import {
 	createTask,
 	endTurn,
 	getTask,
+	inClosing,
 	isActive,
-	isFrozen,
 	isQueued,
 	isTerminal,
 	listTasks,
@@ -27,11 +27,9 @@ import {
 	startTurn,
 	transition,
 } from './task-store.ts';
-import { activeMsOf, pausedMsOf } from './timer.ts';
 import type {
 	IsolationMode,
 	Task,
-	TaskBudget,
 	TaskDelivery,
 	TaskIsolation,
 	TaskStage,
@@ -39,91 +37,46 @@ import type {
 	TaskResult,
 	TaskStatus,
 	TaskUsage,
-	TaskWaitingOn,
+	TaskWaitingFor,
 } from './task-store.ts';
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
-import { getPlan, listPlans } from './plan-store.ts';
+import { createPlan, getPlan } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
-import { STEP_KINDS } from './plan-fold.ts';
-import type { PlanStepKind } from './plan-fold.ts';
 import { cascadeCancel } from './cascade.ts';
 import type { CascadeResult } from './cascade.ts';
 import { deps } from './contracts.ts';
 import { emitTask, taskView } from './task-view.ts';
-import { budgetEnforceEnabled, ensureExhaustedDecision, exhaustTask } from './budget.ts';
 export { emitTask, taskView } from './task-view.ts';
 export type { TaskView } from './task-view.ts';
 import type { HubCard, HubChat } from './contracts.ts';
 import { clip, hubError, positiveInt } from './util.ts';
+import { can, principalOf } from './can.ts';
+import type { CanCaller, PrincipalKind } from './can.ts';
 import { taskPrompt } from './prompts.ts';
 import type { PromptContext } from './prompts.ts';
 import { handoffLines } from './handoff.ts';
-import { randomBytes } from 'node:crypto';
-import { CANCELLED_DID, SECRET_RE, appendMemoryEntry, memoryEvidence, memoryList, memoryText } from './memory.ts';
-import { recordUnreportedAndMove } from './fork-merge.ts';
+import { PR_DELIVERY_SKILL, resolveApprovedSkill } from '../delivery-skill.ts';
+import { memoryEvidence, memoryList, memoryText } from './memory.ts';
+import { abortMemoryCompaction, finalizeMemoryCompaction } from './memory-compaction.ts';
 // 计量统一入口（K20）：`hub_status` / 越界报文 / 交卷快照都从这里取数，不再各自读 `task.usage`。
 import { renderUsage, usageBreakdownOf, usageSnapshot } from './usage.ts';
 import type { UsageSnapshot, UsageStatsLike } from './usage.ts';
 import { commitTask } from './lifecycle.ts';
-import { appendInbox, normalizeEvidence, upsertInboxEntry } from './inbox.ts';
-import type { InboxEntry } from './inbox.ts';
+import { appendInbox } from './inbox.ts';
+import { clearRequest, listRequests, pendingDecisionsForTaskTree } from './decisions.ts';
 
 /* ------------------------------ 纯判定 ------------------------------ */
-
-/**
- * 单卡并发上限：**恒为 1**（P0b）。
- *
- * 不再读卡的 `maxActive`（只有 `maxActive = 0 = 不可激活` 还留着语义）：上限写在每张卡的 YAML 里，
- * 谁写个 2 就能把两个班次挤到一张卡上——上限不该是配置。要并行请 fork 一张临时卡
- * （fork / merge 生命周期尚未实现，判据见 `docs/plan_hub-card-fork-merge.md`）或换一张已有卡。
- */
-const PER_CARD_CAP = 1;
 
 export interface SpawnFacts {
 	tasks: readonly Task[];
 	parentSessionId: string;
 	agent: string;
-	/** 目标卡自己的 maxActive：**只用于 `maxActive = 0 = 不可激活`**，不再决定单卡并发（恒为 1）。 */
-	agentMaxActive: number;
 	depth: number;
-	/** 这个任务只会排队、不起会话：不占全局并发额度。卡忙那道照查（见 `cardQueue`）。 */
+	/** 这个任务只会排队、不起会话：不占全局并发额度。 */
 	queueing?: boolean;
-	/** 调用方显式 `queue: true`：卡忙时排队而不是报错（报文里的第二条出路）。 */
-	cardQueue?: boolean;
 }
 
-export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children' | 'agent-busy'; message: string };
-
-/**
- * 卡忙报文：三条出路一次说清（fork / queue:true / 换卡），别让模型自己猜该等还是该换卡。
- * 和「工作区写锁忙」是两件事：后者排队（物理约束），前者必须显式选择。
- */
-export function agentBusyMessage(agent: string, active: number): string {
-	return (
-		`岗位 ${agent} 已有 ${active} 个班次在跑（单卡恒 ${PER_CARD_CAP}，卡的 maxActive 不再放宽）：三条出路——` +
-		'① fork 一张临时卡专门跑它（`fork:{from:<这张卡>}`，卡上最后一个任务收尾时自动把记忆合并回父卡）；' +
-		'② 加 queue:true 显式排队，等这张卡空出来自动起；' +
-		'③ hub_roster 换一张已有的卡'
-	);
-}
-
-/**
- * 退役卡的派活报文：说清「它把活儿干完了、记忆在哪儿、下一单去哪儿」，不给「重试一下」的错路。
- * `mergedInto` 是父卡 id；老数据只有 `forkOf` 时退一步用它（同一个父卡）。
- *
- * 「记忆已经搬回父卡」这句现在由 `finalizeForkCard` 兜底：`retired` 只由它写，而它一定跑在
- * 搬家之后（`reconcileForkCards` 的偏序），所以看到 `retired` 就可以这么说。
- */
-export function retiredMessage(card: HubCard): string {
-	const parent = card.mergedInto ?? card.forkOf ?? null;
-	return (
-		`岗位 ${card.id} 已退役（retired）：它是临时卡，` +
-		(parent ? `记忆已经合并回父卡 ${parent}` : '记忆已经合并回父卡') +
-		'，不能再派活。' +
-		(parent ? `要继续这个方向就去 hub_spawn agent:'${parent}'；` : '去 hub_roster 找它的父卡；') +
-		'要并行请从父卡重新 fork 一张临时卡（不要复用退役卡）'
-	);
-}
+export type SpawnDenial = { ok: false; code: 'depth' | 'live' | 'children'; message: string };
 
 /** 派活前的上限检查；返回原因而不是布尔，UI/工具可以直接回给模型。 */
 export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: true } | SpawnDenial {
@@ -141,33 +94,7 @@ export function checkSpawnLimits(facts: SpawnFacts, limits = HUB_LIMITS): { ok: 
 	if (children >= limits.maxChildren) {
 		return { ok: false, code: 'children', message: `这个会话派出的班次已达上限（${limits.maxChildren}）` };
 	}
-	// 卡忙**始终**检查：工作区锁忙导致的排队（`queueing`）不能把「两个班次挤一张卡」变成合法。
-	// `queue:true` 只是把「报错」换成「排队」，闸门本身一点不放宽。
-	const sameAgent = live.filter((task) => task.agent === facts.agent).length;
-	if (sameAgent >= PER_CARD_CAP && facts.cardQueue !== true) {
-		return { ok: false, code: 'agent-busy', message: agentBusyMessage(facts.agent, sameAgent) };
-	}
 	return { ok: true };
-}
-
-/**
- * 等审批时**不算超时**：`cred_use` 挂着等人点，人睡一觉不该把任务判死。
- * 调用方传 `pendingApprovalSessionIds()` 的结果。
- */
-export function isTaskTimedOut(
-	task: Task,
-	now = Date.now(),
-	options: { approvalPending?: boolean } = {},
-): boolean {
-	if (task.exec !== 'running' || options.approvalPending) return false;
-	// 只算模型真在跑的时间：等答案、等审批、停机都不该烧预算。
-	return activeMsOf(task, now) > task.budget.maxMs;
-}
-
-/** 软预算：轮内停不了 provider 流，只能拦住下一次发话。 */
-export function isTaskOverBudget(task: Task, extraTokens = 0): boolean {
-	if (!task.budget.maxTokens) return false;
-	return (task.usage.tokens ?? 0) + extraTokens > task.budget.maxTokens;
 }
 
 export interface SpawnCaller {
@@ -177,17 +104,17 @@ export interface SpawnCaller {
 	/** 派活者的卡 id / 领域；写进 parent，叫醒时用来重开父会话。 */
 	agent?: string | null;
 	domain?: string | null;
+	/** 权限身份（main / worker / system）；缺省按 worker（旧调用都是会话自身）。 */
+	kind?: PrincipalKind;
 }
 
 /**
- * 任务归属：`spawnTask` **只接收**归属，不再自己决定归属（P0b）。
- *
- *  - `{ planId, stepId }`：落在某个计划的某一步上（内部委派把父任务的这一对原样继承下去）；
- *  - `{ direct: true }`：显式声明「这次派活没有计划归属」（只有 agent 模块直开对话那一支用）。
- *
- * 「忘了传」是**类型错误**：运行期不再有「没给 planId 就自动建一个计划」的兜底。
+ * 任务归属（P3 显式清单）：
+ *  - `{ planId, stepId }`：显式落点（内部委派继承父任务同一对）；
+ *  - `{ auto: true }`（兼容内部旧 `{ direct: true }`）：缺失归属时由 spawn 自动建
+ *    `ownerTaskId=caller.taskId`（main 为 null）的最简计划并绑定。
  */
-export type SpawnBinding = { planId: string; stepId: string } | { direct: true };
+export type SpawnBinding = { planId: string; stepId: string } | { auto: true } | { direct: true };
 
 export interface SpawnInput {
 	goal: string;
@@ -201,15 +128,13 @@ export interface SpawnInput {
 	workspaceId?: string;
 	/** 共享目录也允许真并发：默认不开，开了后果自负。 */
 	allowShared?: boolean;
-	/**
-	 * 卡忙时排队而不是报错（默认 false = 当场报 `E_LIMIT_AGENT-BUSY` 并给三条出路）。
-	 * 和 `allowShared` 不是一回事：`allowShared` 是无视工作区写锁，`queue` 是「等卡空出来」。
-	 */
-	queue?: boolean;
+	/** 系统内部班次（定时记忆压缩）：默认不列、不占 maxLive、report 后 system 自动 accept、不写 lessons。 */
+	internal?: boolean;
 	/** 交付方式与流程位置；不传时按工作区/岗位自动判断，保持旧调用兼容。 */
 	delivery?: TaskDelivery;
 	stage?: TaskStage;
-	budget?: Partial<TaskBudget>;
+	/** 内部收尾委托：任务建好、发出首条 prompt 之前把关联落盘（恢复时能复用同一子任务）。 */
+	onCreated?: (task: Task) => Promise<void> | void;
 }
 
 export interface SpawnResult {
@@ -259,63 +184,8 @@ function isolationReason(
 }
 
 /**
- * 步骤 kind ↔ 它能承载的任务 stage（`null` = 主脑自己的步骤，不接任务）。
- *
- * 为什么 review / investigate / verify / spike 都承载 `develop`：审核要动手跑命令（fetch 分支、
- * 在临时树里跑判据、读 diff、贴证据），它就是 **develop 形态**的任务，只是产出是结论不是代码；
- * 走 `merge` / `cleanup` 那两档 stage 才需要 base 共享目录和 git 权限。
- *
- * 旧的 `step.kind === stage` 逼出了「计划里写着 review，实际承载它的是一个叫 review-run 的
- * develop 假步骤」——计划和事实对不上，每审一轮还多一个假步骤。
- */
-export const STEP_STAGE_ALLOWED: Record<PlanStepKind, TaskStage | null> = {
-	dispatch: null,
-	develop: 'develop',
-	accept: null,
-	merge: 'merge',
-	cleanup: 'cleanup',
-	review: 'develop',
-	investigate: 'develop',
-	verify: 'develop',
-	spike: 'develop',
-};
-
-/**
- * kind ↔ stage 对照表的一句话版本：**由 `STEP_STAGE_ALLOWED` 派生，不手写**。
- *
- * 手写一份文案就等于偷偷多一份真相：改表不改文案没人红。分组顺序跟 `STEP_KINDS` 一致
- * （同一 stage 下的 kind 按值域顺序排），所以输出稳定、可以在回归里整串比对。
- */
-export function stageTableText(): string {
-	const byStage = new Map<TaskStage, PlanStepKind[]>();
-	const unbound: PlanStepKind[] = [];
-	for (const kind of STEP_KINDS) {
-		const stage = STEP_STAGE_ALLOWED[kind];
-		if (!stage) {
-			unbound.push(kind);
-			continue;
-		}
-		const list = byStage.get(stage);
-		if (list) list.push(kind);
-		else byStage.set(stage, [kind]);
-	}
-	const parts = [...byStage].map(([stage, kinds]) => `${kinds.join(' / ')} → stage=${stage}`);
-	if (unbound.length) parts.push(`${unbound.join(' / ')} 由主脑自己做，不承载任务`);
-	return parts.join('；');
-}
-
-/** `E_PLAN_STAGE` 的报文：先给这一步的可选值，再给整张对照表（表从 `STEP_STAGE_ALLOWED` 现算）。 */
-function stageMismatchMessage(step: { id: string; kind: PlanStepKind }, stage: TaskStage): string {
-	const allowed = STEP_STAGE_ALLOWED[step.kind];
-	const allowedText = allowed ? `这一步的可选 stage：${allowed}` : '这一步由主脑自己执行，不承载任务（可选 stage：无）';
-	return `步骤 ${step.id} 是 ${step.kind}，不能跑 ${stage} 任务：${allowedText}。kind ↔ stage 对照：${stageTableText()}`;
-}
-
-/**
- * 显式归属的校验，**不写计划、也不挑步骤**（P0b）：归属由调用方给，spawn 只核对它成立。
- *
- * 挑步骤以前是「默认绑第一个同 stage 未决步骤」——那是运行期推定：推错了任务照样跑，
- * 收尾时才发现绑错步。现在缺什么由 `resolveSpawnBinding` 一次报清，这里一步都不猜。
+ * 显式归属校验：计划存在 / 未关闭 / 交付方式一致 / 步骤存在 / 未终结 / 有权派活。
+ * 子计划关系由 ownerTaskId 推导；worker 可以派在自己拥有的计划，或自己当前执行的同一步骤下。
  */
 async function validateSpawnBinding(
 	binding: { planId: string; stepId: string },
@@ -324,120 +194,76 @@ async function validateSpawnBinding(
 ): Promise<{ planId: string; stepId: string }> {
 	const plan = await getPlan(binding.planId);
 	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${binding.planId}`);
-	if (plan.parentSessionId !== caller.sessionId) {
-		throw hubError('E_FORBIDDEN', '只能绑定自己主脑会话的计划');
-	}
-	if (plan.close) {
+	if (plan.closed) {
 		throw hubError(
 			'E_PLAN_CLOSED',
-			`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
+			`计划 ${plan.id} 已关闭（${plan.closed.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
 		);
-	}
-	// 只拦终态（done / cancelled）；已关闭的更早一步按 `close` 拦，不在这里重复（:250）。
-	// **blocked 必须放行**：`blocked` 是「计划还活着、只是卡住」，正是最该允许往里面派解阻塞任务的状态。
-	// 步骤层本来就不拦 blocked 步（下面只拦 removed / done / skipped），计划层拦它等于多拦一层，
-	// 会造出死锁：计划 blocked → 禁派活 → 产生不了 running 步 → `derivePlanStatus` 的 `&& !running` 永远成立。
-	// 派进去后该步派生 running，计划就自动派生回 active，不需要谁去「解除 blocked」。
-	if (plan.status === 'done' || plan.status === 'cancelled') {
-		throw hubError('E_PLAN_STATE', `计划 ${plan.id} 已经是 ${plan.status}（终态），不能派新任务：要接着干请新开计划`);
 	}
 	if (plan.delivery !== facts.delivery) {
 		throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${facts.delivery}`);
 	}
 	const step = plan.steps.find((item) => item.id === binding.stepId);
 	if (!step) throw hubError('E_PLAN_STEP_NOT_FOUND', `计划 ${plan.id} 没有步骤：${binding.stepId}`);
-	// 不是「kind 等于 stage」：一个 kind 只承载一种 stage，但几种 kind 承载同一种 stage
-	// （对照表见 `STEP_STAGE_ALLOWED`）。非法组合照样拒，报文要说清可选值。
-	if (STEP_STAGE_ALLOWED[step.kind] !== facts.stage) {
-		throw hubError('E_PLAN_STAGE', stageMismatchMessage(step, facts.stage));
+	const principal = principalOf(caller, 'main');
+	const ownerTask = plan.ownerTaskId ? await getTask(plan.ownerTaskId).catch(() => undefined) : undefined;
+	const callerTask = caller.taskId ? await getTask(caller.taskId).catch(() => undefined) : undefined;
+	const ownsPlan = can(principal, 'spawn', { plan, ownerTask: ownerTask ?? null });
+	const currentStep = Boolean(
+		callerTask && callerTask.planId === plan.id && callerTask.stepId === binding.stepId,
+	);
+	if (!ownsPlan && !currentStep) {
+		throw hubError(
+			'E_PLAN_FORBIDDEN',
+			`无权在计划 ${plan.id} 的步骤 ${step.id} 上派活：只有计划所有者或正在执行该步骤的班次可以派`,
+		);
 	}
-	// 已软删（P2）的步不再接收任务：它的判断 / 历史还在，但已经不在范围里了。
-	if (step.removed) {
-		throw hubError('E_PLAN_STEP_STATE', `步骤 ${step.id} 已被移除（${step.removed.reason}）：不能再往它派任务`);
-	}
-	if (step.status === 'done' || step.status === 'skipped') {
-		// 不只说「不行」：终态步接不了活，得说清该往哪儿干（清单 #15，对齐 `:268` / `:98` 的写法）。
-		// 注意这里**不能**建议 dropStep：已 done 的步删不了（`plan-store.ts` 报 `E_PLAN_STEP_DONE`），
-		// 所以出路是「加新步承接」或「换一个还没终态的步」。
+	if (step.status === 'done' || step.status === 'cancelled') {
 		throw hubError(
 			'E_PLAN_STEP_STATE',
-			`步骤 ${step.id} 已经是 ${step.status}，不能再派任务（这一步已收口，往里派活等于改写历史）；要接着干：` +
-				`hub_plan update plan=${plan.id} step=${step.id} addStep={…} reason=… 加一步新的承接（已完成的步不能 dropStep），` +
-				`或 hub_plan read plan=${plan.id} 看还有哪些未终态的步可以派`,
+			`步骤 ${step.id} 已经是 ${step.status}，不能再派任务；要接着干先 hub_plan reopen plan=${plan.id} step=${step.id}`,
 		);
 	}
 	return { planId: plan.id, stepId: step.id };
 }
 
-/** 计划里「未终态」的步骤（fold 出来的生效状态）：缺 stepId 时的候选清单。 */
-async function openStepCandidates(plan: HubPlan): Promise<string[]> {
-	return plan.steps.flatMap((step) => {
-		if (step.status === 'done' || step.status === 'skipped') return [];
-		return [`${step.id}（${step.kind} · ${step.status}）`];
-	});
-}
-
 /**
- * 工具层参数 → 归属：**一次往返把缺的参数和候选说清**，绝不推定（P0b）。
- *
- *  - 没有 `planId`（又不声明 direct）→ `E_PLAN_REQUIRED`，报文列最近 3 个 active 计划；
- *  - 有 `planId` 没 `stepId` → `E_PLAN_STEP_REQUIRED`，报文列该计划所有未终态步骤；
- *  - 只有 `stepId` → `E_PLAN_STEP`（不知道是哪个计划）。
- *
- * 这里只读计划；能不能真绑由 `spawnTask` 的 `validateSpawnBinding` 再核一遍
- * （所有权 / 已关闭 / 交付方式 / stage，错误码沿用既有语义）。
+ * 工具层参数 → 归属：显式给了 `planId + stepId` 就用它；缺任意一个返回 `{ auto: true }`，
+ * 由 `spawnTask` 自动建最简计划并绑定（ownerTaskId = caller.taskId / main null）。
  */
 export async function resolveSpawnBinding(
 	input: { planId?: string; stepId?: string },
-	caller: SpawnCaller,
+	_caller: SpawnCaller,
 ): Promise<SpawnBinding> {
 	const planId = input.planId?.trim();
 	const stepId = input.stepId?.trim();
-	if (!planId) {
-		if (stepId) throw hubError('E_PLAN_STEP', 'stepId 必须和 planId 一起给：只给 stepId 不知道绑到哪个计划');
-		const plans = await listPlans({ parentSessionId: caller.sessionId, limit: 20 });
-		const active = plans.filter((plan) => plan.status === 'active' && !plan.close).slice(0, 3);
-		const listed = active.map((plan) => `${plan.id}（${clip(plan.goal.replace(/\s+/g, ' ').trim(), 60)}）`);
-		throw hubError(
-			'E_PLAN_REQUIRED',
-			'派活必须写清归属：planId（+ stepId）没给，运行期不再自动建计划。' +
-				(listed.length
-					? `最近 ${listed.length} 个 active 计划：${listed.join('；')}`
-					: '当前没有 active 计划：先 hub_plan create 再派活'),
-		);
-	}
-	const plan = await getPlan(planId);
-	if (!plan) throw hubError('E_PLAN_NOT_FOUND', `计划不存在：${planId}`);
-	if (plan.close) {
-		throw hubError(
-			'E_PLAN_CLOSED',
-			`计划 ${plan.id} 已关闭（${plan.close.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
-		);
-	}
-	if (!stepId) {
-		const open = await openStepCandidates(plan);
-		throw hubError(
-			'E_PLAN_STEP_REQUIRED',
-			`计划 ${plan.id} 给了 planId 但没给 stepId（不再默认绑第一个未决步骤）：` +
-				(open.length ? `未终态步骤：${open.join('；')}` : '这个计划没有未终态步骤'),
-		);
-	}
-	return { planId: plan.id, stepId };
+	if (planId && stepId) return { planId, stepId };
+	return { auto: true };
+}
+
+/** 自动建最简计划：一步（id=work），ownerTaskId 按调用方身份（main null / 其余 caller.taskId）。 */
+async function createAutoPlan(
+	input: { goal: string; title?: string; delivery: TaskDelivery },
+	caller: SpawnCaller,
+): Promise<SpawnBinding> {
+	const ownerTaskId = caller.kind === 'main' ? null : (caller.taskId ?? null);
+	const plan = await createPlan({
+		goal: input.goal || input.title || '自动计划',
+		delivery: input.delivery,
+		ownerTaskId,
+		steps: [{ id: 'work', title: input.title?.trim() || '执行', owner: 'worker' }],
+	});
+	return { planId: plan.id, stepId: 'work' };
 }
 
 /**
- * 谁真占着工作区的串行写槽（K7）：只有「随时会接着写」的那几个状态。
+ * 谁真占着工作区的串行写槽（K7）：**只由 `running` 持有**（P1 最小核心，spec §A.4）。
  *
- *  - `running`：正在写；`waiting` / `blocked`：班次还在，一句 `hub_send` 就回 running；
- *  - **`paused` 不占槽**：冻结就是「这一轮停在这里等人」，再算它占着槽，槽就被永久钉死了
- *    —— 孙任务被冻时，主脑既不是派活者（`hub_send` / `hub_cancel` 都是 E_FORBIDDEN），
- *    谁也放不掉槽（实测 `t-mwyt6gmc-3c2a` 占着 `/workspace`）。
- *
- * 故意不直接用 `isLive`：那个判定回答的是「班次还在不在」（防重复派活，paused 必须是 true），
- * 跟「占不占写权」是两件事，合在一起写就必然出 K7。
+ * 等待（`waiting`）不占槽：暂停 / 交棒 / 阻塞都是「这一轮停在这里等人」，再算它占着槽，
+ * 槽就被永久钉死了（实测 `t-mwyt6gmc-3c2a` 占着 `/workspace`）。
  */
-function holdsSerialSlot(task: Pick<Task, 'exec' | 'debt'>): boolean {
-	return task.exec === 'running' || owes(task, 'answer', 'decide', 'fix');
+function holdsSerialSlot(task: Pick<Task, 'status'>): boolean {
+	return task.status === 'running';
 }
 
 async function serialWriter(workspaceId: string | null, exceptId?: string): Promise<Task | undefined> {
@@ -505,21 +331,10 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
 		.filter((task) => (task.workspaceId ?? null) === workspaceId && isQueued(task))
 		.sort((a, b) => a.createdAt - b.createdAt);
 	if (!scoped.length) return null;
-	// 卡忙的排队任务不能被提上来：提上来就是把两个班次挤到同一张卡上（单卡恒 1，K18）。
-	// 这里只**跳过**它、不报错，也不空转重试：pump 只在事件里跑（收尾 / 取消 / 超时 / 心跳），
-	// 这张卡一空出来，下一次 pump 自然就把它提上去了——不会绕成死循环。
-	const busyAgents = new Set(
-		(await listTasks({ limit: 1000 })).filter((task) => occupiesSlot(task)).map((task) => task.agent),
-	);
-	// 共享目录的写任务必须按 FIFO：队首的卡忙就都别动（否则后来的会插队写同一棵树）。
-	// 其余（worktree / 只读）各占各的目录，挑最早那个卡空着的提。
+	// 共享目录的写任务必须按 FIFO：队首就是它（P1 删卡忙闸门后，提不上来的唯一原因是写锁还被人占着，
+	// 而那种情况在上面的 `serialWriter` 已经挡掉了）。其余（worktree / 只读）各占各的目录。
 	const serialHead = scoped.find((task) => task.isolation.write && task.isolation.mode === 'shared');
-	const next =
-		serialHead && !busyAgents.has(serialHead.agent)
-			? serialHead
-			: scoped.find(
-					(task) => !(task.isolation.write && task.isolation.mode === 'shared') && !busyAgents.has(task.agent),
-				);
+	const next = serialHead ?? scoped[0];
 	if (!next) return null;
 	// 读队列到起班之间它可能已经被取消/被别的 pump 提走：只认还在 queued 的，别把终态任务拉起来。
 	if ((await getTask(next.id))?.status !== 'queued') return null;
@@ -547,7 +362,7 @@ async function pumpOne(workspaceId: string | null): Promise<string | null> {
  *
  * 只认本轮 `settled.outcome === 'error' | 'aborted'` 且任务仍在 running；不记 nudgedAt、
  * 不催 hub_report（那不是「忘了收尾」）。为了避免超时死循环：连续失败按指数退避，
- * 超过上限就转 blocked 并在 `error` 留痕，等主脑 / 人决定，而不是逼 worker 报完成。
+ * 超过上限就转 waiting{by:'main', action:'decide'} 并在 `error` 留痕，等主脑 / 人决定，而不是逼 worker 报完成。
  */
 const RESUME_AFTER_ERROR_PROMPT = '继续工作：上一轮因 API 失败或异常中断，请从中断处继续完成任务。';
 
@@ -581,14 +396,16 @@ function interruptedResumeLimits(): { maxResumes: number; baseDelayMs: number } 
 	return { maxResumes, baseDelayMs };
 }
 
-async function resumeAfterInterruptedTurn(task: Task, chat: HubChat, outcome: 'error' | 'aborted'): Promise<void> {
+async function resumeAfterInterruptedTurn(
+	task: Task,
+	chat: HubChat,
+	outcome: 'error' | 'aborted',
+): Promise<void> {
 	const current = await getTask(task.id).catch(() => undefined);
 	if (!current || current.status !== 'running') {
 		resetInterruptedResume(task.id);
 		return;
 	}
-	// 暂停请求优先：这一轮结束本来就要冻结，别用「继续工作」把暂停顶掉。
-	if (current.pauseRequestedAt) return;
 	let existing = interruptedResumeStates.get(task.id);
 	if (!existing) {
 		existing = { failures: 0, timer: null };
@@ -605,15 +422,18 @@ async function resumeAfterInterruptedTurn(task: Task, chat: HubChat, outcome: 'e
 		const reason = `连续 ${state.failures} 轮因 API 失败/异常中断（${outcome}），自动续跑已达上限 ${maxResumes} 次，停止自动续跑，等主脑/人决定`;
 		interruptedResumeStates.delete(task.id);
 		process.stderr.write(`[hub] 任务 ${task.id} ${reason}\n`);
-		const blocked = await transition(
+		const stopped = await transition(
 			task.id,
-			'blocked',
-			{ error: reason },
+			'waiting',
+			{
+				error: reason,
+				waitingFor: { by: 'main', action: 'decide', reason: clip(reason, 200) },
+			},
 			Date.now(),
-			{ reason: `API 失败/异常中断自动续跑达上限 ${maxResumes} 次` },
+			{ by: 'system', ref: 'error-resume-limit', reason },
 		).catch(() => undefined);
-		if (blocked) {
-			emitTask(blocked, 'blocked');
+		if (stopped) {
+			emitTask(stopped, 'waiting');
 			await pumpQueuedSerial().catch(() => undefined);
 		}
 		return;
@@ -625,7 +445,7 @@ async function resumeAfterInterruptedTurn(task: Task, chat: HubChat, outcome: 'e
 		void (async () => {
 			if (interruptedResumeStates.get(task.id) !== state) return;
 			const latest = await getTask(task.id).catch(() => undefined);
-			if (!latest || latest.status !== 'running' || latest.pauseRequestedAt) return;
+			if (!latest || latest.status !== 'running') return;
 			void chat.prompt(RESUME_AFTER_ERROR_PROMPT, 'followUp').catch(() => undefined);
 		})();
 	};
@@ -664,8 +484,7 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 		cancelPendingInterruptedResume(task.id);
 		void startTurn(task.id, at).catch(() => undefined);
 	});
-	// 轮次结束：先结算这一轮，再消化暂停请求（安全点 = 这一轮的边界）。
-	// 两步必须在同一个回调里串着做：分开注册时 endTurn 与 transition 会抢着写同一份快照。
+	// 轮次结束：结算这一轮（`activeMs` 只累计轮次）。
 	chat.on?.('settled', () => {
 		void (async () => {
 			const turned = sawTurn;
@@ -673,24 +492,19 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 			const settled = await endTurn(task.id).catch(() => undefined);
 			if (!turned && settled === false) {
 				// 这一轮结束了却没有开着的轮次（`turn` 根本没记到）。
-				// 终态 / 轮次边界冻结（`settlePause`）会在 `transition` 里先结算，那里 `endTurn`
+				// 终态 / 进入等待会在 `transition` 里先结算，那里 `endTurn`
 				// 返回 false 是正常的，所以这两类不算「没测到」。
 				const current = await getTask(task.id);
 				if (current && !isTerminal(current)) {
 					await markTimerUnhooked(task.id, 'settled 时 turn 一次都没记到（钩子没生效）').catch(() => undefined);
 				}
 			}
-			await settlePause(task.id, { ref: 'turn-boundary' }).catch((error) => {
-				process.stderr.write(
-					`[hub] 暂停消化失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
-				);
-			});
 		})();
 	});
 	chat.on?.('settled', syncUsage);
 	// 收尾兜底：模型可能直接答完就停，不调 hub_report。先提醒一次，再不行就交给人。
 	// 只在**正常答完（completed）**且未收尾时催 hub_report；API 失败/异常中断（error/aborted）
-	// 不是「忘了收尾」，走自动续跑（带退避与连续失败上限），不记 nudgedAt、不催报、不因此转 blocked。
+	// 不是「忘了收尾」，走自动续跑（带退避与连续失败上限），不记 nudgedAt、不催报、不因此转 waiting。
 	let settling = false;
 	chat.on?.('settled', (payload) => {
 		const outcome = payload?.outcome ?? 'completed';
@@ -706,8 +520,6 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 			try {
 				const current = await getTask(task.id);
 				if (!current || current.status !== 'running') return;
-				// 有暂停请求就别再催交卷了：这一次停顿是主脑要的，不是 worker 忘了收尾。
-				if (current.pauseRequestedAt) return;
 				if (!current.nudgedAt) {
 					await markReportNudged(task.id);
 					await chat
@@ -718,12 +530,21 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 						.catch(() => undefined);
 					return;
 				}
-				// 提醒过还是没收尾：停在 blocked，让人在 Hub 里决定续跑还是取消。
-				const blocked = await transition(task.id, 'blocked', { error: 'worker 未调用 hub_report' }).catch(
-					() => undefined,
-				);
-				if (blocked) {
-					emitTask(blocked, 'blocked');
+				if (current.internal) {
+					const failed = await transition(task.id, 'failed', { error: 'internal 任务未调用 hub_report' }).catch(() => undefined);
+					if (failed) emitTask(failed, 'failed');
+					return;
+				}
+				// 提醒过还是没收尾：转 waiting（等主脑决定续跑还是取消），别再烧 token。
+				const waiting = await transition(
+					task.id,
+					'waiting',
+					{ waitingFor: { by: 'main', action: 'decide', reason: 'worker 未调用 hub_report' } },
+					Date.now(),
+					{ reason: 'worker 未调用 hub_report：转等待，让人决定续跑还是取消' },
+				).catch(() => undefined);
+				if (waiting) {
+					emitTask(waiting, 'waiting');
 					await pumpQueuedSerial().catch(() => undefined);
 				}
 			} finally {
@@ -736,23 +557,85 @@ export function attachTaskLifecycle(task: Task, chat: HubChat): void {
 
 /**
  * 派活提示词的补充内容。两样东西主脑以前只能手抄进 goal：
- *  - 计划里这一步骤的验收判据（`step.criteria`：P3 起判断在 `step.acceptance`，判据在 `criteria`）；
+ *  - 计划里这一步骤的备注（显式清单 `step.note`）；
  *  - 现场快照（`handoff.ts`，base / worktree / 上游的真实状态）。
  * 全部 best-effort：读不到就不注入，不能因为快照读不出来就派不出活。
  */
-async function promptContext(task: Task): Promise<PromptContext> {
+/**
+ * 只在真正属于代码交付的 Hub 任务上按需读取交付技能：普通聊天 / internal 压缩 / shared / 无关任务都不算。
+ * 还要求派单时有明确的 git 交付信号（`deliveryExplicit`）：仅因 Git 工作区 + 写工具默认推断出的
+ * git/develop 仍走原工作流，但不把纯文字等非交付任务自动当代码交付；不靠 goal 文本关键词猜。
+ */
+function isCodeDeliveryTask(task: Task): boolean {
+	if (task.internal === true) return false;
+	if (task.delivery !== 'git' || task.deliveryExplicit !== true) return false;
+	return task.stage === 'develop' || task.stage === 'merge' || task.stage === 'cleanup';
+}
+
+function deliverySkillNotice(status: string, name: string, reason: string): string {
+	const manual = `未自动注入正文；既有技能库与手动调用机制（如卡已钉住 ${name} 时的 /skill:${name}）保持不变。`;
+	if (status === 'missing') return `交付技能 ${name} 缺失（${reason}）：${manual}`;
+	if (status === 'modified') return `交付技能 ${name} 当前内容与审核哈希不一致（${reason}）：${manual}`;
+	if (status === 'unreviewed') return `交付技能 ${name} 未审核（${reason}）：${manual}请让用户审核该版本。`;
+	if (status === 'blocked') return `交付技能 ${name} 已禁用（${reason}）：${manual}`;
+	if (status === 'manual-only') return `交付技能 ${name} 为手动限定（${reason}）：${manual}`;
+	return `交付技能 ${name} 不可用（${reason}）：${manual}`;
+}
+
+async function deliverySkillContext(
+	task: Task,
+	card: HubCard,
+): Promise<Pick<PromptContext, 'deliverySkill' | 'deliverySkillNotice'>> {
+	if (!isCodeDeliveryTask(task)) return {};
+	const ref = String(card.deliverySkill ?? '').trim();
+	if (!ref) return {};
+	// 卡级引用目前只认 pr-delivery；未知引用给出可区分提示，绝不擅自换别的技能。
+	if (ref !== PR_DELIVERY_SKILL) {
+		return {
+			deliverySkillNotice: `卡引用的交付技能 ${ref} 不是受支持的 pr-delivery：未自动注入正文；既有手动机制保持不变。`,
+		};
+	}
+	try {
+		const resolved = await resolveApprovedSkill(ref);
+		if (resolved.status === 'ready' && resolved.content && resolved.treeHash) {
+			return {
+				deliverySkill: {
+					name: resolved.name,
+					treeHash: resolved.treeHash,
+					content: resolved.content,
+				},
+			};
+		}
+		return {
+			deliverySkillNotice: deliverySkillNotice(resolved.status, resolved.name || ref, resolved.reason),
+		};
+	} catch (error) {
+		return {
+			deliverySkillNotice: deliverySkillNotice(
+				'unavailable',
+				ref,
+				error instanceof Error ? error.message : String(error),
+			),
+		};
+	}
+}
+
+async function promptContext(task: Task, card: HubCard): Promise<PromptContext> {
 	const acceptance = await acceptanceOf(task).catch(() => undefined);
 	const handoff = await handoffLines(task).catch(() => []);
+	const delivery = await deliverySkillContext(task, card).catch(() => ({}));
 	return {
 		...(acceptance?.length ? { acceptance } : {}),
 		...(handoff.length ? { handoff } : {}),
+		...delivery,
 	};
 }
 
 async function acceptanceOf(task: Task): Promise<string[] | undefined> {
 	if (!task.planId || !task.stepId) return undefined;
 	const plan = await getPlan(task.planId).catch(() => undefined);
-	return plan?.steps.find((step) => step.id === task.stepId)?.criteria;
+	const note = plan?.steps.find((step) => step.id === task.stepId)?.note?.trim();
+	return note ? [note] : undefined;
 }
 
 /** 把任务真正跑起来：建会话（必要时 worktree）、转 running、挂钩子、发首条消息。 */
@@ -773,17 +656,22 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	const reuseWorktree = task.worktreeId ?? undefined;
 	// 交付方式在派活时已经定死：开发任务在 worktree，合并/清理在 base。
 	// 旧任务没有 delivery 字段，normalizeTask 会按 worktreeId 反推。
-	const mode: IsolationMode = reuseWorktree
-		? 'worktree'
-		: task.delivery === 'git' && task.stage === 'develop'
+	const internal = task.internal === true;
+	const mode: IsolationMode = internal
+		? 'shared'
+		: reuseWorktree
 			? 'worktree'
-			: 'shared';
-	const isolation: TaskIsolation = {
-		mode,
-		reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git, task.stage),
-		write: wantsWrite,
-		blockedBy: null,
-	};
+			: task.delivery === 'git' && task.stage === 'develop'
+				? 'worktree'
+				: 'shared';
+	const isolation: TaskIsolation = internal
+		? { mode: 'shared', reason: 'internal 系统任务（不占 maxLive / 不占工作区写锁）', write: false, blockedBy: null }
+		: {
+				mode,
+				reason: reuseWorktree ? `复用 worktree ${reuseWorktree}` : isolationReason(workspace, git, task.stage),
+				write: wantsWrite,
+				blockedBy: null,
+			};
 
 	let chat: HubChat;
 	try {
@@ -827,7 +715,7 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	// 首条消息不 await（一轮可能跑几分钟）；但提示词要先补上验收判据和现场快照。
 	// 上下文在返回前取：快照是几条 git 查询（几十毫秒），派活结果里看到的提示词
 	// 必须就是 worker 真收到的那一版。
-	const context = await promptContext(running).catch((): PromptContext => ({}));
+	const context = internal ? ({} as PromptContext) : await promptContext(running, card).catch((): PromptContext => ({}));
 	chat.prompt(taskPrompt(running, context), 'prompt').catch(async (error) => {
 		await transition(task.id, 'failed', { error: clipError(error) }).catch(() => undefined);
 		emitTask((await getTask(task.id)) ?? running, 'failed');
@@ -863,52 +751,28 @@ export async function spawnTask(
 	input: SpawnInput,
 	caller: SpawnCaller,
 ): Promise<SpawnResult> {
-	const { readCard, listCards, forkCard, countAgents, patchCardMeta, workspaceInfo, isWriteTool, emit } = deps();
+	const { readCard, forkCard, countAgents, workspaceInfo, isWriteTool, emit } = deps();
 
 	let card: HubCard | undefined;
 	if (input.fork) {
 		if (input.agent) throw hubError('E_ARGS', 'agent 和 fork 只能二选一');
-		// `description` 是 fork 的必填项：它是「为什么 fork、只做哪一件事」——没有它，临时卡
-		// 会变成 roster 里一堆没人认识的岗位（fork 太便宜就会长草）。
+		// `description` 是 fork 的必填项：一句话说清「为什么 fork、只做哪一件事」。
 		const description = String(input.fork.description ?? '').trim();
 		if (!description) {
-			throw hubError(
-				'E_FORK',
-				'fork 必须写 description：一句话说清「为什么 fork、只做哪一件事」（临时卡合并回父卡后，它就是这张卡的全部来历）',
-			);
+			throw hubError('E_FORK', 'fork 必须写 description：一句话说清「为什么 fork、只做哪一件事」');
 		}
 		const from = String(input.fork.from ?? 'base').trim() || 'base';
-		// `from` 从「只能是 base」放宽成任意已有卡：非 base 的 fork 出临时卡（`ephemeral`），
-		// base 的 fork 出新岗位（`agent-cards.ts` 的口径：`base → domain` 永不合并回 base）。
+		// `from` 可以是任意已有卡：一次性复制父卡配置并快照父卡 MEMORY.md，生成普通新卡。
 		const parent = await readCard(from);
 		// base 是内置原型：离线夹具里不落盘也要能 fork（旧行为不收紧）。
 		if (!parent && from !== 'base') {
 			throw hubError(
 				'E_FORK',
-				`未知岗位：${from}；先 hub_roster 看现有卡（按 domain / description 选），或从 base fork（fork:{from:'base', …}）`,
-			);
-		}
-		if (parent?.retired) throw hubError('E_AGENT_RETIRED', retiredMessage(parent));
-		// fork 深度限 1：父卡本身是临时卡（fork 出来的）就不能再 fork——临时工只做一件事，
-		// 要更深的分化就改父卡或从 base 新建岗位（不会靠一层层 fork 长出一棵没人能管的树）。
-		if (parent && (parent.ephemeral === true || parent.forkOf)) {
-			throw hubError(
-				'E_AGENT_FORK_DEPTH',
-				`fork 深度限 1：${from} 本身就是 fork 出来的临时卡（forkOf=${parent.forkOf ?? '—'}），不能再 fork；` +
-					'要做另一件事就把它合并回去（最后一个任务收尾会自动合），再从父卡 fork 一张新的',
-			);
-		}
-		// 存活临时卡上限：`maxAgents=50` 太宽，没合的临时卡会默默堆成一堆。
-		const liveEphemeral = (await listCards()).filter((item) => item.ephemeral === true && item.retired !== true).length;
-		if (liveEphemeral >= HUB_LIMITS.maxEphemeral) {
-			throw hubError(
-				'E_AGENT_FORK_LIMIT',
-				`存活临时卡已达上限（${HUB_LIMITS.maxEphemeral}）：先把手头的临时卡合并回去（最后一个任务收尾会自动合并），` +
-					'或者继续用已有的卡；fork 不是并行的唯一办法',
+				`未知岗位：${from}；先 hub_status roster:true 看现有卡（按 domain / description 选），或从 base fork（fork:{from:'base', …}）`,
 			);
 		}
 		if ((await countAgents()) >= HUB_LIMITS.maxAgents) {
-			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先合并或退役再 fork`);
+			throw hubError('E_AGENTS', `岗位总数已达上限（${HUB_LIMITS.maxAgents}），先清理不用的岗位再 fork`);
 		}
 		card = await forkCard({
 			from,
@@ -924,25 +788,45 @@ export async function spawnTask(
 		if (!card) {
 			throw hubError(
 				'E_CARD',
-				`未知岗位：${input.agent}；先 hub_roster 看现有卡（按 domain / description 选），` +
+				`未知岗位：${input.agent}；先 hub_status roster:true 看现有卡（按 domain / description 选），` +
 					'没有合适的再从 base fork（hub_spawn fork:{from:\'base\', …}）',
 			);
 		}
-		// 退役的临时卡不能再派活：它已经把记忆合并回父卡，接着派只会把新的经验写进一张
-		// 不会再被合并的卡里。报文指向父卡，不让人去「重启这张卡」。
-		if (card.retired === true) throw hubError('E_AGENT_RETIRED', retiredMessage(card));
 	}
 
 	if (card.kind !== 'domain' && card.kind !== 'variant') {
 		throw hubError('E_CARD', `${card.id} 是 ${card.kind}，不接任务（只有 domain / variant 能开班）`);
 	}
-	if (!(card.maxActive > 0)) {
-		// 这是卡的配置，不是调用方参数：说清改哪里、或者换卡（清单 #15）。
+	// 卡启停只看 status（active / inactive）：inactive 的卡不能开班。
+	if (card.status === 'inactive') {
 		throw hubError(
 			'E_CARD',
-			`${card.id} 的 maxActive=0，不能开班：它的卡配置写着不可激活（runtime/agents/${card.id}/CARD.md 的 maxActive）；` +
-				'要开班得把那张卡的 maxActive 改成 >0（或让主脑改），或者 hub_roster 换一张能开班的卡',
+			`${card.id} 已停用（status=inactive），不能开班：把 runtime/agents/${card.id}/CARD.md 的 status 改回 active（或让主脑改），` +
+				'或者 hub_status roster:true 换一张能开班的卡',
 		);
+	}
+
+	if (input.internal) {
+		// 系统内部班次：跳过工作区/交付校验与 maxLive（不占并发额度、不进工作区写锁）。
+		const task = await createTask({
+			goal: input.goal,
+			title: input.title,
+			agent: card.id,
+			parent: {
+				sessionId: caller.sessionId,
+				taskId: caller.taskId,
+				agent: caller.agent?.trim() || null,
+				domain: caller.domain?.trim() || null,
+			},
+			internal: true,
+			depth: 1,
+			delivery: 'shared',
+			stage: 'develop',
+			planId: null,
+			stepId: null,
+			isolation: { mode: 'shared', reason: 'internal 系统任务（不占 maxLive / 不占工作区写锁）', write: false, blockedBy: null },
+		});
+		return launchTask(task.id, card);
 	}
 
 	const callerTask = caller.taskId ? await getTask(caller.taskId) : undefined;
@@ -1034,9 +918,21 @@ export async function spawnTask(
 		}
 	}
 
-	// 归属由调用方给（`SpawnBinding`）：spawn 只核对它成立，不挑步骤、也不建计划。
-	// `{ direct: true }` = 明确声明没有计划归属（agent 模块直开对话那一支），任务 planId/stepId 留空。
-	const bound = 'direct' in binding ? null : await validateSpawnBinding(binding, caller, { delivery, stage });
+	// 归属：显式 pair 校验后用；缺失（auto / 旧 direct）自动建最简单计划并绑定。
+	const explicitBinding =
+		'planId' in binding && binding.planId && 'stepId' in binding && binding.stepId ? binding : null;
+	// 明确派单信号（已有参数/计划上下文）优先：不靠 goal 文本关键词猜。
+	const explicitGitDelivery =
+		delivery === 'git' &&
+		(input.delivery === 'git' ||
+			input.stage !== undefined ||
+			input.worktree === true ||
+			Boolean(input.intoWorktree) ||
+			(explicitBinding
+				? (await getPlan(explicitBinding.planId).catch(() => undefined))?.delivery === 'git'
+				: false));
+	const boundPair = explicitBinding ?? (await createAutoPlan({ goal: input.goal, title: input.title, delivery }, caller));
+	const bound = await validateSpawnBinding(boundPair, caller, { delivery, stage });
 	// 开发任务在 worktree；合并/清理在 base 共享目录；shared 交付永远不开树。
 	const mode: IsolationMode = input.intoWorktree
 		? 'worktree'
@@ -1050,25 +946,19 @@ export async function spawnTask(
 		const holder = mode === 'shared' && wantsWrite && !input.allowShared ? await serialHolder(workspace?.id ?? null) : undefined;
 		const blockedBy = holder ? holder.id : null;
 		const tasks = await listTasks({ limit: 1000 });
-		// 卡忙（同一张卡已有 occupiesSlot 的任务）和「工作区写锁忙」是两件事：
-		//  - 卡忙 → 当场报 E_LIMIT_AGENT-BUSY（报文给三条出路），除非调用方显式 queue:true；
-		//  - 写锁忙 → 排队（物理约束，fork 也绕不过去，报文走 queued 分支）。
-		const cardBusy = tasks.find((task) => occupiesSlot(task) && task.agent === card.id);
-		const queueOnCard = Boolean(cardBusy) && input.queue === true;
 		// 排队任务只占「每会话子数」，不占全局并发额度——它还没起会话。
+		// P1：卡忙闸门（PER_CARD_CAP / E_LIMIT_AGENT-BUSY）已删——并发额度只由 maxLive + workspace 串行锁管。
 		const limit = checkSpawnLimits({
 			tasks,
 			parentSessionId: caller.sessionId,
 			agent: card.id,
-			agentMaxActive: card.maxActive,
 			depth,
-			queueing: Boolean(blockedBy) || queueOnCard,
-			cardQueue: input.queue === true,
+			queueing: Boolean(blockedBy),
 		});
 		if (!limit.ok) throw hubError(`E_LIMIT_${limit.code.toUpperCase()}`, limit.message);
 
-		// 排队等谁：优先工作区写者（真的会挡住写盘），其次卡上那个班次（queue:true 才排队）。
-		const waitFor = blockedBy ?? (queueOnCard ? cardBusy!.id : null);
+		// 排队等谁：工作区写者（真的会挡住写盘）。
+		const waitFor = blockedBy;
 
 		const task = await createTask({
 			goal: input.goal,
@@ -1082,9 +972,10 @@ export async function spawnTask(
 			},
 			depth,
 			delivery,
+			deliveryExplicit: explicitGitDelivery,
 			stage,
-			planId: bound?.planId ?? null,
-			stepId: bound?.stepId ?? null,
+			planId: bound.planId,
+			stepId: bound.stepId,
 			workspaceId: workspace?.id ?? null,
 			worktreeId: input.intoWorktree ?? null,
 			isolation: {
@@ -1093,22 +984,20 @@ export async function spawnTask(
 				write: wantsWrite,
 				blockedBy: waitFor,
 			},
-			budget: input.budget,
 		});
-
-		// 临时卡落 `forkTaskId`：这个 id 建卡时还不知道（任务还没建），建完才能回写。
-		// 写失败只记 stderr：卡上少了这个指针只是「查不到是哪一单 fork 的」，不该把派活卡死。
-		if (card.ephemeral === true && patchCardMeta) {
-			await patchCardMeta(card.id, { forkTaskId: task.id }).catch((error) => {
-				process.stderr.write(
-					`[hub] 临时卡 ${card.id} 写 forkTaskId 失败：${error instanceof Error ? error.message : String(error)}\n`,
-				);
-			});
+		if (input.onCreated) {
+			try {
+				await input.onCreated(task);
+			} catch (error) {
+				// 关联落盘失败就不能起会话/发首条 prompt：否则恢复端不知道这次已经派过工。
+				await transition(task.id, 'cancelled', { error: clipError(error) }).catch(() => undefined);
+				throw error;
+			}
 		}
 
 		if (waitFor) {
 			await patchTask(task.id, {
-				waitingOn: { kind: 'queue', ref: waitFor, owner: 'worker', since: Date.now() },
+				waitingFor: { by: 'worker', action: 'send', ref: waitFor },
 			}).catch(() => undefined);
 			emit('hub_task', { type: 'queued', task: taskView((await getTask(task.id)) ?? task) });
 			return {
@@ -1142,21 +1031,66 @@ export interface SendInput {
 /** 往自己派出的班次发话；忙时默认排队，不让模型撞「这一轮还没结束」。 */
 export async function sendToTask(
 	input: SendInput,
-	caller: { sessionId: string },
+	caller: CanCaller,
 ): Promise<{ taskId: string; status: TaskStatus; mode: string }> {
 	const { registry, wire } = deps();
 	const task = await getTask(input.task);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
-	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己派出的班次发话');
+	if (!can(principalOf(caller), 'send', { task })) throw hubError('E_FORBIDDEN', '只能给自己派出的班次发话');
 	if (isTerminal(task)) throw hubError('E_TERMINAL', `任务已结束（${task.status}），不能再发话`);
-	if (isTaskOverBudget(task) && budgetEnforceEnabled()) {
-		throw hubError(
-			'E_BUDGET',
-			`任务 ${task.id} 已超出 token 预算（${renderUsage(usageSnapshot({ task }), { detail: true })}，上限 ${task.budget.maxTokens}），不能再发话：先用 hub_budget 加额度（或 wrap:true 只给收尾余量），然后再发话。`,
-		);
-	}
 	const text = String(input.text ?? '').trim();
 	if (!text) throw hubError('E_TEXT', '要发的内容不能为空');
+	// 等答案的任务不归 hub_send 管：答案走 hub_answer / hub_forward（spec §B#3 / §E）。
+	if (task.status === 'waiting' && task.waitingFor?.action === 'answer') {
+		throw hubError(
+			'E_STATE',
+			`任务 ${task.id} 在等决策答案（${task.waitingFor.ref ?? '无 ref'}）：请用 hub_answer / hub_forward 回答，不能用 hub_send 续跑。`,
+		);
+	}
+	// 收尾中的等待（等子任务 / 人工处理 / 安全核对）不是暂停恢复：普通 hub_send 不能清等待，
+	// 否则会把原报告 result 清空并绕过收尾守卫。普通任务的暂停恢复（waiting send）不受影响。
+	if (inClosing(task) && task.status === 'waiting') {
+		const waiting = task.waitingFor;
+		const ordinaryPause = waiting?.by === 'main' && waiting?.action === 'send';
+		if (!ordinaryPause) {
+			const target = waiting?.by && waiting?.action
+				? `（等 ${waiting.by} 的 ${waiting.action}${waiting.reason ? `：${waiting.reason}` : ''}）`
+				: '';
+			const next =
+				waiting?.by === 'user' && waiting?.action === 'decide'
+					? '人工处理后由直接派发会话用 hub_accept 重新验收'
+					: waiting?.by === 'worker' && waiting?.action === 'decide'
+						? '先验收指定的子任务（hub_accept），不能用 hub_send 续跑'
+						: '按等待事项处理后再继续';
+			throw hubError(
+				'E_STATE',
+				`任务 ${task.id} 正在收尾等待${target}：普通 hub_send 不能清除收尾等待或丢掉原报告；${next}。`,
+			);
+		}
+	}
+	// 排队期被级联暂停的任务还没有会话：恢复时重新起班（resumed 带新 sessionId），再补恢复消息。
+	// 恢复前同样要现查共享写槽：waiting 不占槽，期间可能已有别的写任务在跑；被占就报冲突并
+	// 保持 waiting（不改状态、不抢写），等写槽空了再恢复。
+	if (task.status === 'waiting' && !task.sessionId) {
+		if (task.isolation.write && task.isolation.mode === 'shared') {
+			const holder = await serialWriter(task.workspaceId ?? null, task.id);
+			if (holder) {
+				throw hubError(
+					'E_WORKSPACE_BUSY',
+					`工作区 ${task.workspaceId ?? '（无）'} 上还有写任务 ${holder.id}（${holder.status}）在推进，先不恢复 ${task.id}：等它结束再 hub_send；要抢写就用 hub_cancel 它。`,
+				);
+			}
+		}
+		const launched = await launchTask(task.id);
+		const resumed = (await getTask(task.id)) ?? task;
+		const launchedChat = launched.sessionId ? registry.find(launched.sessionId) : undefined;
+		if (launchedChat) {
+			const now = Date.now();
+			const body = `${resumeBrief(resumed, now)}${text}`;
+			launchedChat.prompt(body, 'prompt').catch(() => undefined);
+		}
+		return { taskId: task.id, status: 'running', mode: 'prompt' };
+	}
 	let chat = task.sessionId ? registry.find(task.sessionId) : undefined;
 	if (!chat && task.sessionId) {
 		chat = await registry.open({
@@ -1168,18 +1102,17 @@ export async function sendToTask(
 		wire(chat);
 	}
 	if (!chat) throw hubError('E_NO_SESSION', '任务还没有班次会话');
-	// 重开 / 复用的会话都挂回同一套轮次钩子：`hub_send` 续跑（interrupted / blocked）与
-	// 暂停恢复的那一轮同样要记 activeMs；漏挂的会话会变成「在跑但没人记账」（activeMs 永远 0，
-	// 而 `budget.ts` 又拿它判时间预算）。`prompt` 之前挂：`turn` 是同步 emit 的。
+	// 重开 / 复用的会话都挂回同一套轮次钩子：`hub_send` 续跑的那一轮同样要记 activeMs；
+	// 漏挂的会话会变成「在跑但没人记账」（activeMs 永远 0）。`prompt` 之前挂：`turn` 是同步 emit 的。
 	attachSessionHooks(task, chat);
 
 	const mode = input.mode ?? (chat.busy ? 'followUp' : 'prompt');
 	let body = text;
-	if (isFrozen(task)) {
-		// 恢复：累加冻结时长，回到 running（会话不重开，模型上下文还在）。
+	if (task.status === 'waiting') {
+		// 恢复：回到 running（会话不重开，模型上下文还在）。
 		// 断点摘要由系统注入——主脑会漏、会写错，恢复后的第一句必须自己带上现场。
-		// K7 的代价：paused 不占串行写槽，冻结期间同一工作区可能已经有别的写任务在跑。
-		// 恢复前现查一次：真有人写着就报冲突、任务继续冻着（不改状态、不抢写），
+		// K7 的代价：waiting 不占串行写槽，等待期间同一工作区可能已经有别的写任务在跑。
+		// 恢复前现查一次：真有人写着就报冲突、任务继续等着（不改状态、不抢写），
 		// 否则两个写任务会在同一个共享目录里同时改文件。
 		if (task.isolation.write && task.isolation.mode === 'shared') {
 			const holder = await serialWriter(task.workspaceId ?? null, task.id);
@@ -1191,34 +1124,22 @@ export async function sendToTask(
 			}
 		}
 		const now = Date.now();
-		const reason = task.pauseReason?.trim() || '未说明';
 		body = `${resumeBrief(task, now)}${text}`;
-		// 冻结累计由 fold 从 `froze` / `thawed` 两行现算（不再由调用方传 pausedMs）：
-		// 前端 `elapsed()` 读的是同一个值，两边不会各算一遍。
+		// 续跑时清掉上一次的结论：它是「停在这里」的记录，不是这次的结果；
+		// 同时重置收尾提醒，给 worker 一次重新收尾的机会。
 		await transition(
 			task.id,
 			'running',
-			{
-				pauseRequestedAt: null,
-				pauseReason: null,
-				waitingOn: null,
-				error: null,
-				result: null,
-				nudgedAt: null,
-			},
+			{ error: null, result: null, nudgedAt: null },
 			now,
-			{ ref: 'resume', reason: `恢复（暂停原因：${reason}）` },
+			{ ref: 'resume', reason: `恢复（等待：${task.waitingFor ? `${task.waitingFor.by} 的 ${task.waitingFor.action}` : '未知'}）` },
 		);
-	} else if (owes(task, 'resume') || owes(task, 'decide', 'fix')) {
-		// 续跑时清掉上一次的结论：它是「停在这里」的记录，不是这次的结果；
-		// 同时重置收尾提醒，给 worker 一次重新收尾的机会。
-		await transition(task.id, 'running', { error: null, result: null, nudgedAt: null });
 	}
 	chat.prompt(body, mode).catch(() => undefined);
 	return { taskId: task.id, status: 'running', mode };
 }
 
-/* ------------------------------ 暂停（安全点冻结，P2d1） ------------------------------ */
+/* ------------------------------ 暂停（P1：立即转 waiting） ------------------------------ */
 
 export interface PauseInput {
 	task: string;
@@ -1226,48 +1147,27 @@ export interface PauseInput {
 }
 
 /**
- * 回执状态（三态，**不是**状态机上的 `TaskStatus`）：只描述这一次 hub_pause 调用做了什么。
- *  - `pause-requested`：当场在跑 → 只写了请求，等这一轮结束（或超时）再冻结；
- *  - `paused`：当场没在跑 → 直接冻结（`ref=pause-request`）；
- *  - `already`：之前已经暂停 / 已经请求过 → 幂等返回，不重复注入、不改时间戳。
+ * `hub_pause` 的回执（P1 新语义，spec §A.4 / §B#5）：暂停 = 立即 abort 当前轮并转
+ * `waiting{by:'main', action:'send'}`。旧的三态回执（`PauseStatus` / 旧 `PauseResult` /
+ * `settlePause` / 120s 超时 / turn-boundary）已随暂停计时模型一起删除——这里不是它们的
+ * 复活：名字按 §B#5 的「新回执可改名」叫 `PauseReceipt`，形状只有
+ * `{taskId, status:'waiting', waitingFor}`（P2 加工具层职责时再补 `cascade?`）。
  */
-export type PauseStatus = 'pause-requested' | 'paused' | 'already';
+export interface PauseCascade {
+	/** 被级联暂停的后代数（不含根任务）。 */
+	tasks: number;
+	/** 被级联暂停的后代 taskId（按发现顺序）。 */
+	paused: string[];
+	/** 看了但没动的后代数（已经 waiting / 终态 / 其它）。 */
+	skipped: number;
+}
 
-/**
- * `hub_pause` 的回执（K5）：调用方按字段判断「请求了没 / 冻了没 / 注入了没」，不用解析中文。
- * 两个时间戳一律取自任务 JSON 原值（`task-store.ts` 的 `pauseRequestedAt` / `pausedAt`），
- * 没有就是 `null` —— 别用 0 冒充（0 会被读成「1970 年冻过」）。
- */
-export interface PauseResult {
+export interface PauseReceipt {
 	taskId: string;
-	/** 回执三态：这一次调用做成了哪一件事（见 `PauseStatus`）。 */
-	status: PauseStatus;
-	/** 状态机上的任务状态（running / paused）：回执状态不能替代它。 */
-	taskStatus: TaskStatus;
-	/** true = 之前已经暂停 / 已经请求过（幂等：没重复注入、没重置超时）。 */
-	already: boolean;
-	/** 是否真的注入了「停止」指令（会话没在跑时直接冻结，不注入）。 */
-	injected: boolean;
-	/** 待消化的暂停请求时间戳；null = 没有未消化的请求。 */
-	pauseRequestedAt: number | null;
-	/** 真正冻结的时间戳；null = 当前不在冻结。 */
-	pausedAt: number | null;
-	/** 主脑给的暂停原因（任务 JSON 里的 `pauseReason`）；没写就省略。 */
-	reason?: string;
-}
-
-/** 请求发出后这么久还没停稳 → abort（每次现读，测试能改）。 */
-function pauseTimeoutMs(): number {
-	return positiveInt(process.env.PI_HUB_PAUSE_TIMEOUT_MS, 120_000);
-}
-
-/** 一任务一个一次性定时器，不是新的常驻循环（ticker 已经够多了）。 */
-const pauseTimers = new Map<string, NodeJS.Timeout>();
-
-function clearPauseTimer(taskId: string): void {
-	const timer = pauseTimers.get(taskId);
-	if (timer) clearTimeout(timer);
-	pauseTimers.delete(taskId);
+	status: 'waiting';
+	waitingFor: TaskWaitingFor;
+	/** 有后代被级联暂停时给出（§A.4）；没有后代或都已是 waiting 时不带。 */
+	cascade?: PauseCascade;
 }
 
 function humanTime(ms: number): string {
@@ -1281,8 +1181,10 @@ function humanTime(ms: number): string {
  * 由系统注入（不让主脑手写）：它看不到 worker 的 history，手写必漏。
  */
 export function resumeBrief(task: Task, now = Date.now()): string {
-	const at = task.pausedAt ?? now;
-	const reason = task.pauseReason?.trim() || '未说明';
+	// 等待起点 = 最近一条进入 waiting 的 history（没有就用 updatedAt）。
+	const waited = [...(task.history ?? [])].reverse().find((entry) => entry.s === 'waiting');
+	const at = waited?.t ?? task.updatedAt ?? now;
+	const reason = task.waitingFor?.reason?.trim() || '未说明';
 	const history = (task.history ?? []).slice(-3).map((entry) => {
 		const ref = entry.ref ? `(${entry.ref})` : '';
 		return `${humanTime(entry.t)} ${entry.s}${ref}`;
@@ -1301,299 +1203,173 @@ export function resumeBrief(task: Task, now = Date.now()): string {
 }
 
 /**
- * 系统消化暂停请求：running → paused。
+ * 暂停（P1 新语义）：running → `waiting{by:'main', action:'send'}`，**立即 abort 当前轮**
+ * （保留会话与上下文，本轮 usage / 计时由轮次钩子结算）。
  *
- * `ref` 说明停在哪一步：`turn-boundary`（这一轮正常结束，安全点）/ `pause-request`
- * （请求时本来就没在跑，直接冻结）/ `pause-timeout-abort`（等太久没停稳，abort 后冻结）。
- * 导出给「轮次结束」回调与测试用；状态只由这里写，主脑只写 `pauseRequestedAt`。
- */
-export async function settlePause(taskId: string, meta: { ref: string; now?: number }): Promise<Task | null> {
-	const now = meta.now ?? Date.now();
-	clearPauseTimer(taskId);
-	const task = await getTask(taskId);
-	if (!task) return null;
-	if (task.exec !== 'running' || !task.pauseRequestedAt) {
-		// 5.1：请求还没消化任务就走了（worker 收到「停止」先 hub_report）。那一轮的边界不会再来，
-		// 顺手清干净；不然 `done` 任务上永久挂着一个消化不掉的暂停请求。
-		if (task.pauseRequestedAt) {
-			await patchTask(taskId, { pauseRequestedAt: null, pauseReason: null }).catch(() => undefined);
-		}
-		return null;
-	}
-	const paused = await transition(
-		taskId,
-		'paused',
-		{
-			pauseRequestedAt: null,
-			// 冻结后就不在等审批 / 等决策了：这些等待点属于「在跑」的那一轮，恢复后会重新对账。
-			waitingOn: null,
-		},
-		now,
-		{ ref: meta.ref },
-	);
-	emitTask(paused, 'paused');
-	// 冻结必须腾出并发额度：paused 仍是 live，但不再占 maxLive；顺带推一下串行队列。
-	// 全量扫（不只是自己的工作区）：`queue:true` 排下的任务可能在别的卡 / 别的目录等这张卡。
-	void pumpQueuedSerial().catch(() => undefined);
-	return paused;
-}
-
-/** 超时升级：到点还没停稳（`chat.busy` 仍为 true）就 abort，再落成 paused。 */
-function schedulePauseTimeout(taskId: string): void {
-	clearPauseTimer(taskId);
-	const timer = setTimeout(() => {
-		pauseTimers.delete(taskId);
-		void (async () => {
-			const task = await getTask(taskId).catch(() => undefined);
-			if (!task || task.exec !== 'running' || !task.pauseRequestedAt) return;
-			const chat = task.sessionId ? deps().registry.find(task.sessionId) : undefined;
-			await chat?.abort().catch(() => undefined);
-			await settlePause(taskId, { ref: 'pause-timeout-abort' }).catch((error) => {
-				process.stderr.write(
-					`[hub] 暂停超时升级失败 ${taskId}：${error instanceof Error ? error.message : String(error)}\n`,
-				);
-			});
-		})();
-	}, pauseTimeoutMs());
-	timer.unref?.();
-	pauseTimers.set(taskId, timer);
-}
-
-/**
- * 暂停 = 安全点冻结。语义定死的，别改：
- *  - 停在「当前工具调用返回后、下一次模型调用前」：**不 abort 正在进行的调用**（会留下半截产物）；
- *  - 会话不销毁：恢复用同一个 session，模型上下文还在；
- *  - 状态迁移仍由系统写：这里只写 `pauseRequestedAt` / `pauseReason`，`status` 还是 running。
+ * 只接受 running；已经是「等主脑 send」的 waiting 幂等返回；queued 还没起会话
+ * （没东西可停）→ E_PAUSE_STATE，让主脑改用 hub_cancel。其它状态同样是 E_PAUSE_STATE。
  *
- * 只接受 running；paused 幂等返回「已经暂停」；queued 还没起会话（没东西可冻结）→ E_PAUSE_STATE，
- * 让主脑改用 hub_cancel。其它状态同样是 E_PAUSE_STATE。
+ * 级联暂停（spec §A.4）：根任务暂停时 abort 其 running/queued 后代并全部转 waiting
+ * （`waitingFor.ref = pausedBy=<根任务 id>`）；已是 waiting 的后代不动。恢复不自动级联。
  */
-export async function pauseTask(input: PauseInput, caller: { sessionId: string }): Promise<PauseResult> {
+export async function pauseTask(input: PauseInput, caller: CanCaller): Promise<PauseReceipt> {
 	const { registry } = deps();
 	const task = await getTask(input.task);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${input.task}`);
-	if (task.parent.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能暂停自己派出的班次');
-	if (isFrozen(task)) {
-		// 已经冻着：幂等回执（status=already），时间戳原样带出，不重置、不重复注入。
-		return pauseIdempotent(task);
+	if (!can(principalOf(caller), 'pause', { task })) throw hubError('E_FORBIDDEN', '只能暂停自己派出的班次');
+	if (task.status === 'waiting' && task.waitingFor?.by === 'main' && task.waitingFor?.action === 'send') {
+		// 已经在等主脑恢复：幂等返回，不重复写事件。
+		return { taskId: task.id, status: 'waiting', waitingFor: task.waitingFor };
 	}
-	if (isQueued(task)) {
+	if (task.status !== 'running') {
 		throw hubError(
 			'E_PAUSE_STATE',
-			`任务 ${task.id} 还没起会话（queued），没有可冻结的一轮；要放弃请用 hub_cancel。`,
+			`任务 ${task.id} 当前是 ${task.status}${task.status === 'queued' ? '（还没起会话，要放弃请用 hub_cancel）' : ''}，只有 running 能暂停（恢复用 hub_send）。`,
 		);
 	}
-	if (task.exec !== 'running') {
-		throw hubError(
-			'E_PAUSE_STATE',
-			`任务 ${task.id} 当前是 ${task.status}，只有 running 能在安全点暂停（冻结后恢复用 hub_send）。`,
-		);
-	}
-	if (task.pauseRequestedAt) {
-		// 已经请求过、还在等这一轮停稳：幂等，不重复注入（重复 steer 会污染当前轮）。
-		return pauseIdempotent(task);
-	}
-	const now = Date.now();
-	const reason = clip(String(input.reason ?? '').trim(), 200) || null;
-	// 只写请求，不改状态：改状态是系统消化的那一步。
-	await patchTask(task.id, { pauseRequestedAt: now, pauseReason: reason });
+	const reason = clip(String(input.reason ?? '').trim(), 200);
+	// 立即 abort 当前轮（spec §A.4：不等安全点）；会话保留，模型上下文还在。
 	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
-	if (!chat?.busy) {
-		// 当前没在跑（两轮之间 / 会话不在内存）：不用等轮次边界，直接冻结。
-		const frozen = await settlePause(task.id, { ref: 'pause-request', now });
-		return {
-			taskId: task.id,
-			status: 'paused',
-			taskStatus: frozen?.status ?? 'paused',
-			already: false,
-			injected: false,
-			// 冻结后的原值：settlePause 清掉了请求标记、写上了 pausedAt。
-			pauseRequestedAt: frozen?.pauseRequestedAt ?? null,
-			pausedAt: frozen?.pausedAt ?? now,
-			...(frozen?.pauseReason ? { reason: frozen.pauseReason } : {}),
-		};
-	}
-	const stop =
-		`主脑要求暂停（原因：${reason ?? '未说明'}）。立刻停止：不要再发起新的工具调用，` +
-		'把已做完的部分和停在哪一步写清楚，结束本轮。';
-	let injected = false;
-	try {
-		// steer = 插进当前轮，不 abort；中断正在进行的调用会留下半截产物。
-		await sendToTask({ task: task.id, text: stop, mode: 'steer' }, caller);
-		injected = true;
-	} catch (error) {
-		// 预算 / 文本等闸门不该把暂停卡死：仍然按超时升级处理（到点 abort）。
-		process.stderr.write(
-			`[hub] 暂停指令注入失败 ${task.id}：${error instanceof Error ? error.message : String(error)}\n`,
-		);
-	}
-	schedulePauseTimeout(task.id);
-	// 时间戳读回写入后的任务 JSON：回执里的是原值，不是这里的内存变量。
-	const requested = await getTask(task.id);
-	return {
-		taskId: task.id,
-		status: 'pause-requested',
-		taskStatus: requested?.status ?? task.status,
-		already: false,
-		injected,
-		pauseRequestedAt: requested?.pauseRequestedAt ?? now,
-		pausedAt: requested?.pausedAt ?? null,
-		...(requested?.pauseReason ? { reason: requested.pauseReason } : {}),
-	};
+	await chat?.abort?.().catch(() => undefined);
+	const waitingFor: TaskWaitingFor = { by: 'main', action: 'send', ...(reason ? { reason } : {}) };
+	const paused = await transition(
+		task.id,
+		'waiting',
+		{ waitingFor },
+		Date.now(),
+		{ reason: reason || '主脑暂停' },
+	);
+	emitTask(paused, 'waiting');
+	const cascade = await pauseDescendants(paused, reason);
+	// 暂停必须腾出并发额度：waiting(send) 不再占 maxLive；顺带推一下串行队列。
+	void pumpQueuedSerial().catch(() => undefined);
+	return { taskId: task.id, status: 'waiting', waitingFor, ...(cascade ? { cascade } : {}) };
 }
 
-/** 幂等回执（status=already）：时间戳全部取任务 JSON 原值，注入标记恒为 false（没有重复下发）。 */
-function pauseIdempotent(task: Task): PauseResult {
-	return {
-		taskId: task.id,
-		status: 'already',
-		taskStatus: task.status,
-		already: true,
-		injected: false,
-		pauseRequestedAt: task.pauseRequestedAt,
-		pausedAt: task.pausedAt,
-		...(task.pauseReason ? { reason: task.pauseReason } : {}),
-	};
+/**
+ * 级联暂停后代：沿 `parent.taskId` 找到所有后代；只动 `running` / `queued` 的，
+ * 已是 `waiting`（或 reported / 终态）的不动。`ref` 记 `pausedBy=<根任务 id>`。
+ */
+async function pauseDescendants(root: Task, reason: string): Promise<PauseCascade | undefined> {
+	const { registry } = deps();
+	const all = await listTasks({ limit: 1000 });
+	const children = new Map<string, Task[]>();
+	for (const item of all) {
+		const parentId = item.parent.taskId;
+		if (!parentId) continue;
+		const bucket = children.get(parentId) ?? [];
+		bucket.push(item);
+		children.set(parentId, bucket);
+	}
+	const visited = new Set<string>([root.id]);
+	const queue = [root.id];
+	const descendants: Task[] = [];
+	while (queue.length) {
+		const current = queue.shift()!;
+		for (const child of children.get(current) ?? []) {
+			if (visited.has(child.id)) continue;
+			visited.add(child.id);
+			descendants.push(child);
+			queue.push(child.id);
+		}
+	}
+	const result: PauseCascade = { tasks: 0, paused: [], skipped: 0 };
+	const ref = `pausedBy=${root.id}`;
+	for (const descendant of descendants) {
+		if (descendant.status !== 'running' && descendant.status !== 'queued') {
+			result.skipped += 1;
+			continue;
+		}
+		if (descendant.status === 'running') {
+			const chat = descendant.sessionId ? registry.find(descendant.sessionId) : undefined;
+			await chat?.abort?.().catch(() => undefined);
+		}
+		try {
+			const waiting = await transition(
+				descendant.id,
+				'waiting',
+				{
+					waitingFor: {
+						by: 'main',
+						action: 'send',
+						...(reason ? { reason } : {}),
+						ref,
+					},
+				},
+				Date.now(),
+				{ by: 'system', ref, reason: `父任务 ${root.id} 暂停（级联）` },
+			);
+			emitTask(waiting, 'waiting');
+			result.tasks += 1;
+			result.paused.push(descendant.id);
+		} catch {
+			result.skipped += 1;
+		}
+	}
+	return result.tasks || result.skipped ? result : undefined;
 }
 
 /** `cancelTask` 的返回：任务本身 + 级联统计（P2d2，可选字段，UI / 工具层用来显示「顺带停了几个」）。 */
 export type CancelledTask = Task & { cascade?: CascadeResult };
 
-/** 孤儿事实：两种成因分开记，文案各说各的（不给人留「父任务 id 是 null 但说父任务」的歧义）。 */
-export type OrphanFacts =
-	| {
-			/** 派它的**任务**不会再被推进了。 */
-			cause: 'parent-stopped';
-			parentTaskId: string;
-			parentStatus: TaskStatus | null;
-	  }
-	| {
-			/** 派它的**会话**是同角色的另一个（`parent.taskId === null`）：没有父任务，会话自己没了。 */
-			cause: 'session-only';
-			parentTaskId: null;
-			parentStatus: null;
-			parentSessionId: string;
-			parentAgent: string;
-			taskId: string;
-			taskStatus: TaskStatus;
-	  };
-
-/**
- * 主脑卡的 id：`server/agent-cards.ts` 固定用 `'main'` 解析 `runtime/mainAgent/CARD.md`。
- * 只有这个角色的会话之间可以互相收尸——执行岗位（`agent-docs` / `agent-turn-pi-core` …）
- * 各有自己的上级链路，跨会话派活仍按原规则（`E_FORBIDDEN`）。
- */
-const ORCHESTRATOR_AGENT = 'main';
-
-/**
- * 父任务「**不会再被推进**」的状态（K11 的孤儿判据）。
- *
- * 比 `isTerminal`（`done` / `failed` / `cancelled`，见 `task-store.ts` 的 `TERMINAL`）多算
- * **`interrupted`**：进程重启打断之后没人再推它，派活者会话也跟着没了——「A 崩了，B 谁管」
- * 恰恰是要堵的那个洞，所以不能只认终态（重启打断会记 `interrupted` + `ref=process-restart`，
- * 见 `docs/known-issues.md` 的 P12 / K10）。
- *
- * **`exhausted` 有意不算**：它还能被 `hub_budget` 加时推回 `running`，责任链没断；
- * 这时候提前把它的子任务判成孤儿，就等于在「爹可能又活过来」的时候放开取消权。
- * `reported` 同样不算：成果等着验收，人还要接着判。
- */
-/**
- * 判据改成问 fold：落地了（`isTerminal`）或者被重启打断（欠 `resume`）都算「不会再被推进」。
- * 不再列状态字面量：`exhausted` / `reported` 天然不算（前者欠 `budget`、后者欠 `accept`）。
- */
-function parentStopped(task: Task): boolean {
-	return isTerminal(task) || owes(task, 'resume');
+/** 父任务还有未答子决策时不能收尾/验收（spec §E）：报错列出待答项。 */
+async function pendingChildDecisions(taskId: string): Promise<string[]> {
+	const [tasks, requests] = await Promise.all([
+		listTasks({ limit: 1000 }),
+		listRequests({ status: 'pending', limit: 200 }),
+	]);
+	return pendingDecisionsForTaskTree(taskId, tasks, requests).map((request) => `${request.id}（${request.question}）`);
 }
 
-/**
- * 孤儿（K11）：派它的任务（或派它的那个**会话**）已经没了，可班次还活着。
- *
- * 现场一：主脑派 A，A 派 B；A `done` 收尾后 A 的会话结束，B 谁的话都不听——
- * `cancelTask` / `sendToTask` 都只认 `task.parent.sessionId`，主脑（不是 B 的派活者）
- * 对 B 只能吃 `E_FORBIDDEN`（实测 `t-mwyt6gmc-3c2a`）。
- *
- * 现场二（第三种形态）：**同一编排角色、不同会话**。`parent = { sessionId: '01a21c5e-…',
- * taskId: null, agent: 'main' }` —— 它不是孙任务，是另一个 `main` 会话（V1 实测时用
- * `POST /api/chat {agentId:'main'}` 造的驱动会话）派的活。那个会话结束后，任务同样谁也不管。
- *
- * 判据（只用盘上的事实，不猜）：
- *  - `parent.taskId` 非 `null`：这个班次是被某个**任务**派出去的，才会出现「爹先走了」；
- *    那个任务要么已经查不到（被清理 / 换过 runtime 目录），要么 `status` 在 `PARENT_STOPPED`
- *    里（`done` / `failed` / `cancelled` / `interrupted`）——父班次不会再动了，替它收尸的人也就没了；
- *  - `parent.taskId === null` 且 `parent.agent` 是**编排角色**（`main`）且 `parent.sessionId` 不是
- *    调用者：同角色的会话边界不跨人（`hub_cancel` 本来就只有编排卡能调），所以这种「会话直派、
- *    但派活会话不是本会话」的班次也算孤儿（成因 `session-only`）；
- *  - 其余 `parent.taskId === null`（本会话直派、或执行岗位自己的会话直派）**不算孤儿**：
- *    没有「派活者先走了」这条事实依据，守卫照旧（执行岗位的跨会话仍然 `E_FORBIDDEN`）。
- */
-export async function orphanOf(task: Task, caller: { sessionId: string }): Promise<OrphanFacts | null> {
-	const parentTaskId = task.parent.taskId;
-	if (!parentTaskId) {
-		// 第三种形态：没有父任务可查，只能从「谁派的」这条事实判——同一编排角色、不同会话。
-		const parentAgent = task.parent.agent;
-		const parentSessionId = task.parent.sessionId;
-		if (parentAgent !== ORCHESTRATOR_AGENT) return null;
-		if (!parentSessionId || parentSessionId === caller.sessionId) return null;
-		return {
-			cause: 'session-only',
-			parentTaskId: null,
-			parentStatus: null,
-			parentSessionId,
-			parentAgent,
-			taskId: task.id,
-			taskStatus: task.status,
-		};
+/** 取消父任务时把它的 pending 决策一起清掉（级联取消子任务后也要清）。 */
+async function clearPendingDecisionsForTree(rootId: string, reason: string): Promise<void> {
+	const tasks = await listTasks({ limit: 1000 });
+	const tree = new Set<string>([rootId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const task of tasks) {
+			const parentId = task.parent.taskId;
+			if (!parentId || tree.has(task.id) || !tree.has(parentId)) continue;
+			tree.add(task.id);
+			grew = true;
+		}
 	}
-	const parent = await getTask(parentTaskId).catch(() => undefined);
-	if (parent && !parentStopped(parent)) return null;
-	return { cause: 'parent-stopped', parentTaskId, parentStatus: parent?.status ?? null };
-}
-
-/** 孤儿的一句话提示（`hub_status` 单任务渲染用）：只说事实 + 给处置手段，不改任何状态。 */
-export function orphanNote(orphan: OrphanFacts): string {
-	if (orphan.cause === 'session-only') {
-		// 这个形态**没有父任务**：说清了是「派活会话」，别让人去找一个不存在的 t-xxx。
-		const sid = orphan.parentSessionId;
-		const short = sid.length > 8 ? `${sid.slice(0, 8)}…` : sid;
-		return `孤儿：派活会话 ${short} 不是本会话（同角色 ${orphan.parentAgent} 的另一个会话，任务 ${orphan.taskId} 已 ${orphan.taskStatus}），可以 hub_cancel 收尸`;
+	// 级联取消按计划收集的任务可能不在 parent.taskId 链上：已经终态的请求方任务也一并清掉。
+	for (const task of tasks) if (isTerminal(task)) tree.add(task.id);
+	const requests = await listRequests({ status: 'pending', limit: 200 });
+	for (const request of requests) {
+		if (!request.from.taskId || !tree.has(request.from.taskId)) continue;
+		await clearRequest(
+			request.id,
+			{ cause: 'task-ended', reason },
+			{ sessionId: 'hub-cancel', kind: 'system' },
+		).catch(() => undefined);
 	}
-	const parent = orphan.parentStatus ? `已 ${orphan.parentStatus}` : '已不存在';
-	return `孤儿：父任务 ${orphan.parentTaskId} ${parent}（不归你管，但可以 hub_cancel 收尸）`;
 }
 
 /**
  * 取消：先 abort 再落状态；终态幂等返回，不重复写。
  *
- * 谁能取消：**自己派出的班次**，以及**孤儿**（K11，`orphanOf`）——派它的父任务不会再被推进
- * （`done` / `failed` / `cancelled` / `interrupted`，或已不在盘上），或者派它的会话是同角色的
- * 另一个 `main` 会话（`parent.taskId === null`，`session-only`），派活者会话跟着结束了，
- * 不收尸就没人能收。只放开取消：
- * `sendToTask` 仍然只认派活者（能收尸 ≠ 能接手指挥）。
+ * 谁能取消：`can(principal, 'cancel', task)`——主脑全部；worker 只能取消自己派出的班次。
+ * 孤儿清理由主脑的全局取消权 + 级联取消覆盖，不再单独维护孤儿判据。
  *
  * 落状态之后、pump 之前**级联取消**它派生出来的活（`cascade.ts`）：根任务被放弃时，
  * 它开出来的子计划里的班次不能变成孤儿继续烧钱。级联失败不回滚取消——根任务已经是
  * 终态，这里只是收拾残局，失败只写 stderr。
  */
-export async function cancelTask(taskId: string, caller: { sessionId: string }): Promise<CancelledTask> {
+export async function cancelTask(taskId: string, caller: CanCaller): Promise<CancelledTask> {
 	const { registry } = deps();
 	const task = await getTask(taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${taskId}`);
-	if (task.parent.sessionId !== caller.sessionId && !(await orphanOf(task, caller))) {
-		throw hubError(
-			'E_FORBIDDEN',
-			'只能取消自己派出的班次：这个班次不是本会话派出的，它的父任务还没结束，不归你管',
-		);
+	if (!can(principalOf(caller), 'cancel', { task })) {
+		throw hubError('E_FORBIDDEN', '只能取消自己派出的班次：这个班次不是本会话派出的，不归你管');
 	}
 	if (isTerminal(task)) return task;
-	// 取消会吞掉未结算的暂停：先把定时器收掉，别让超时升级再对一个已取消的任务动手。
-	clearPauseTimer(task.id);
 	const chat = task.sessionId ? registry.find(task.sessionId) : undefined;
 	if (chat?.busy) await chat.abort().catch(() => undefined);
 	const cancelled = await transition(task.id, 'cancelled', { error: null });
 	chat?.setHubLocked?.(false);
-	// 取消也是「收尾」：卡自己的 journal 先补一条（D10：没交卷也要有），再把整卡搬去父卡。
-	// 兄弟任务各自走 `cascade.ts` 的同一条路；重复调用的幂等靠 `(taskId, outcome)`，不靠卡上的锚点。
-	await recordUnreportedAndMove(cancelled, CANCELLED_DID);
 	const cascade = await cascadeCancel(cancelled, 'hub_cancel', {
 		stopSession: async (sessionId, abort) => {
 			const target = registry.find(sessionId);
@@ -1601,27 +1377,23 @@ export async function cancelTask(taskId: string, caller: { sessionId: string }):
 			if (abort && target.busy) await target.abort().catch(() => undefined);
 			target.setHubLocked?.(false);
 		},
-		clearPauseTimer,
 	}).catch((error) => {
 		process.stderr.write(
 			`[hub] 任务 ${cancelled.id} 的取消级联失败：${error instanceof Error ? error.message : String(error)}\n`,
 		);
 		return undefined;
 	});
+	await clearPendingDecisionsForTree(cancelled.id, `任务 ${cancelled.id} 已取消（${caller.sessionId}）`);
 	void pumpQueuedSerial().catch(() => undefined);
 	return cascade ? { ...cancelled, cascade } : cancelled;
 }
 
 /**
- * 预算扫除：`cred_use` 挂着等审批时不算超时（人睡一觉不该把任务判死）。
- * **默认只记账**（`PI_HUB_BUDGET_ENFORCE=1` 才硬停）：越界写 `budgetFlags` + 首次越界发一条 inbox，
- * 不改状态、不 abort、不建卡。硬停模式维持旧行为：超时 / 超 token → `exhausted`
- * 并给用户建「加时 / 收尾 / 放弃」的决策卡；只 abort 不删会话，人还能打开看它跑到哪了。
- *
- * 顺带做两件「盘上有、状态里没有」的对账（每轮 60 秒）：
+ * 心跳扫除（P1：预算扫除已删——预算模型随最小核心移除，spec §A.4）。
+ * 现在每跳只做两件「盘上有、状态里没有」的对账：
  *   1. 用量：模型只在一轮结束时才写 usage，跑的时候主脑在 `hub_status` 里看不到在烧多少；
- *      这里直接问 `chat.stats()`，让 token 预算变成真能生效的东西（而不是只拦下一次 hub_send）。
- *   2. 等审批：`cred_use` 挂着时任务仍是 `running`，主脑说不出「在等谁」——补 `waitingOn`。
+ *      这里直接问 `chat.stats()`，让用量变成真能看见的东西。
+ *   2. 等审批：`cred_use` 挂着时任务仍是 `running`，主脑说不出「在等谁」——补 `waitingFor`。
  */
 export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 	const { registry, isApprovalPending } = deps();
@@ -1632,91 +1404,24 @@ export async function sweepHubTimeouts(now = Date.now()): Promise<string[]> {
 			if (task.sessionId) registry.find(task.sessionId)?.setHubLocked?.(false);
 			continue;
 		}
-		// 已经在等用户决定：只补建卡（建卡那次失败能自愈），不再重复停任务。
-		if (owes(task, 'budget')) {
-			await ensureExhaustedDecision(task).catch(() => undefined);
-			continue;
-		}
 		const approvalPending = task.sessionId ? isApprovalPending(task.sessionId) : false;
-		let current = await syncApprovalWait(task, approvalPending);
-		current = await syncUsage(current, current.sessionId ? registry.find(current.sessionId) : undefined);
-		const overTime = isTaskTimedOut(current, now, { approvalPending });
-		// token 预算：软预算以前只能拦住「下一次 hub_send」，单轮长任务永远碰不到它。
-		const overTokens = isTaskOverBudget(current);
-		if (!overTime && !overTokens) continue;
-		// 默认只记账（`PI_HUB_BUDGET_ENFORCE=1` 才硬停）：超预算不等于活该停下，
-		// abort 掉正在产出的一轮代价比多烧几个 token 大得多。这里只把越界写进任务，
-		// 首次越界给派活者一条 inbox —— 人想看的时候收件箱里有一句话，不用去翻日志。
-		if (!budgetEnforceEnabled()) {
-			await noteBudgetOverrun(current, { overTokens, overTime }, now).catch(() => undefined);
-			continue;
-		}
-		if (overTokens && !overTime) {
-			process.stderr.write(
-				`[hub] 任务 ${current.id} 超出 token 预算（${renderUsage(usageSnapshot({ task: current }, now), { detail: true })} / 上限 ${current.budget.maxTokens}），停成 exhausted\n`,
-			);
-		}
-		// 预算用尽不是失败：停成 exhausted，给用户一张「加时 / 收尾 / 放弃」的卡。
-		const exhausted = await exhaustTask(current, now).catch(() => null);
-		if (!exhausted) continue;
-		void pumpQueuedSerial().catch(() => undefined);
-		timedOut.push(current.id);
+		const current = await syncApprovalWait(task, approvalPending);
+		await syncUsage(current, current.sessionId ? registry.find(current.sessionId) : undefined);
 	}
 	return timedOut;
 }
 
 /**
- * 只记账：预算越界时不动状态机、不 abort、不建卡，只写 `budgetFlags`。
- * 提示只发一次（`firstSeenAt` 已经存在就不再发）：sweep 每 60 秒一跳，重复提示就是刷屏。
- */
-async function noteBudgetOverrun(
-	task: Task,
-	over: { overTokens: boolean; overTime: boolean },
-	now = Date.now(),
-): Promise<void> {
-	const firstSeenAt = task.budgetFlags?.firstSeenAt ?? now;
-	const alreadyNoticed = Boolean(task.budgetFlags?.firstSeenAt);
-	await patchTask(task.id, {
-		budgetFlags: {
-			...(task.budgetFlags?.overTokens || over.overTokens ? { overTokens: true } : {}),
-			...(task.budgetFlags?.overTimes || over.overTime ? { overTimes: true } : {}),
-			firstSeenAt,
-		},
-	});
-	if (alreadyNoticed) return;
-	// 用量走统一入口（K20）：数字、四项明细、读取时刻一起给。
-	// 这条报文只发一次（`firstSeenAt` 守卫，重复提示就是刷屏），所以它**天生是快照**：
-	// 明写「首次越界那一刻」+ 指向 hub_status 看当前值，而不是让读的人把旧数字当现值。
-	const snapshot = usageSnapshot({ task }, now);
-	const used = snapshot.total == null ? '?' : String(Math.round(snapshot.total));
-	const details = [
-		over.overTokens ? `${used}/${task.budget.maxTokens} tokens` : '',
-		over.overTime ? `${Math.round(activeMsOf(task, now) / 60_000)}/${Math.round(task.budget.maxMs / 60_000)} 分钟` : '',
-	]
-		.filter(Boolean)
-		.join('、');
-	await appendInbox(task.parent.sessionId, {
-		v: 2,
-		id: `msg-budget-flag-${task.id}`,
-		kind: 'system',
-		seq: 0,
-		at: now,
-		taskId: task.id,
-		text: `任务「${clip(task.title || task.goal || task.id, 60)}」预算越界（${details}）：默认只记账、没停任务（PI_HUB_BUDGET_ENFORCE=1 才硬停）。要加额度用 hub_budget，要收尾用 hub_accept / hub_cancel。\n用量快照（首次越界那一刻，at=${snapshot.at}）：${renderUsage(snapshot, { detail: true })}。之后 token 还会涨，当前值以 hub_status 为准（同一个计量入口，带读取时刻）。`,
-	}).catch(() => undefined);
-}
-
-/**
- * 等审批要能写进状态：`running` 但 `waitingOn=approval`，主脑的 hub_status / Hub 页
- * 才答得出「停在哪、为什么停、该谁动」。审批结束（点了 / 超时）把 waitingOn 清掉。
- * 只管 `running`：别把收尾等决策、等子任务的 waitingOn 误清。
+ * 等审批要能写进状态：`running` 但 `waitingFor{action:'decide', reason:'approval'}`，
+ * 主脑的 hub_status / Hub 页才答得出「停在哪、为什么停、该谁动」。
+ * 审批结束（点了 / 超时）把 waitingFor 清掉。只管 `running`：别把等待中的任务误清。
  */
 async function syncApprovalWait(task: Task, pending: boolean): Promise<Task> {
-	if (task.exec !== 'running') return task;
-	const waiting = task.waitingOn?.kind === 'approval';
+	if (task.status !== 'running') return task;
+	const waiting = task.waitingFor?.reason === 'approval';
 	if (pending === waiting) return task;
 	const patched = await patchTask(task.id, {
-		waitingOn: pending ? { kind: 'approval', owner: 'user', since: task.waitingOn?.since ?? Date.now() } : null,
+		waitingFor: pending ? { by: 'user', action: 'decide', reason: 'approval' } : null,
 	}).catch(() => undefined);
 	return patched ?? task;
 }
@@ -1741,7 +1446,7 @@ async function recordSessionUsage(
  * 写盘由 `recordUsage` 去重：数字没变就不落盘。
  */
 async function syncUsage(task: Task, chat?: HubChat): Promise<Task> {
-	if (task.exec !== 'running' || !chat) return task;
+	if (task.status !== 'running' || !chat) return task;
 	const snapshot = await recordSessionUsage(task.id, chat.stats?.()).catch(() => null);
 	if (!snapshot || snapshot.total == null) return task;
 	return (await getTask(task.id)) ?? task;
@@ -1762,7 +1467,7 @@ const agedTasks = new Set<string>();
 /**
  * 任务 aging：决策有 aging，任务以前没有。
  *
- * `reported`（等验收）、`blocked` / `interrupted`（等续跑）都是「停着但没人在看」的状态：
+ * `reported`（等验收）、`waiting`（等决定 / 等续跑）都是「停着但没人在看」的状态：
  * 主脑可能已经关了页面、也可能忘了这一单。这里在派活者收件箱里留一条 system 消息
  * （不叫醒），让它下一次发话时能看见。只提醒一次（内存去重；重启后再提醒一次可接受）。
  */
@@ -1782,7 +1487,7 @@ export async function ageTasks(now = Date.now()): Promise<string[]> {
 			? '已经交卷，等你验收'
 			: owes(task, 'resume')
 				? '被重启打断，等续跑'
-				: `停在 blocked（${task.error ?? '没写原因'}）`;
+				: `停在等待（${task.error ?? '没写原因'}）`;
 		await appendInbox(task.parent.sessionId, {
 			v: 2,
 			id: `msg-task-aging-${task.id}`,
@@ -1847,7 +1552,7 @@ export interface HubTickJob {
 
 /**
  * 中枢心跳。默认只做本模块自己能做的事（超时扫除、串行队列补跑）；
- * 需要跨模块的跳（如决策过期扫描）由调用方通过 `extraJobs` 注入。
+ * 需要跨模块的跳（如决策自动清理 / aging）由调用方通过 `extraJobs` 注入。
  *
  * 2026-11-20 事故：这里曾经直接调用 `expireDecisions()` 却没 import（它在
  * decisions-flow.ts，而那个模块反过来 import 本模块，静态加 import 会成环）。
@@ -1886,94 +1591,6 @@ export function stopHubTicker(): void {
 	ticker = undefined;
 }
 
-export interface SayInput {
-	text: string;
-	notify?: 'later' | 'now';
-	evidence?: unknown;
-}
-
-export interface SayResult {
-	id: string;
-	taskId: string;
-	/** 命中了限频窗口，并被合并进上一条。 */
-	merged: boolean;
-	/** 实际生效的通知方式（`now` 配额用完会降级成 `later`）。 */
-	notify: 'later' | 'now';
-}
-
-/** 每任务 1 条 / 窗口；窗口内的新内容合并进同一条（保留最新 + 计数）。 */
-const sayWindows = new Map<string, { id: string; at: number; count: number }>();
-/** `now` 配额：每任务最多叫醒父会话 N 次，用完自动降级成 later。 */
-const nowUsed = new Map<string, number>();
-
-/**
- * 执行者 → 派活者的非阻塞消息：进父会话 inbox，默认不叫醒。
- * 不写记忆、不动任务状态：它不是交卷。
- */
-export async function sayToTask(
-	input: SayInput,
-	caller: { sessionId: string; taskId: string | null },
-): Promise<SayResult> {
-	const task = caller.taskId ? await getTask(caller.taskId) : undefined;
-	if (!task) throw hubError('E_NO_TASK', '先有任务才能 hub_say：它只能发给派你活的会话');
-	if (task.sessionId && task.sessionId !== caller.sessionId) {
-		throw hubError('E_FORBIDDEN', '只能给自己的班次发消息');
-	}
-	const text = clip(String(input.text ?? '').trim(), 500);
-	if (!text) throw hubError('E_TEXT', '要说的话不能为空');
-	if (SECRET_RE.test(text)) throw hubError('E_SECRET', '消息里像是密钥，先删掉再发');
-	const evidence = normalizeEvidence(input.evidence);
-	const now = Date.now();
-	const window = sayWindows.get(task.id);
-
-	let entry: InboxEntry;
-	let merged = false;
-	if (window && now - window.at < HUB_LIMITS.sayMinInterval) {
-		merged = true;
-		window.count += 1;
-		entry = {
-			v: 2,
-			id: window.id,
-			kind: 'say',
-			seq: 0,
-			at: now,
-			taskId: task.id,
-			agent: task.agent,
-			text,
-			merged: window.count,
-			...(evidence.length ? { evidence } : {}),
-		};
-		await upsertInboxEntry(task.parent.sessionId, entry);
-	} else {
-		entry = {
-			v: 2,
-			id: `msg-say-${now.toString(36)}-${randomBytes(2).toString('hex')}`,
-			kind: 'say',
-			seq: 0,
-			at: now,
-			taskId: task.id,
-			agent: task.agent,
-			text,
-			...(evidence.length ? { evidence } : {}),
-		};
-		await appendInbox(task.parent.sessionId, entry);
-		sayWindows.set(task.id, { id: entry.id, at: now, count: 1 });
-	}
-
-	let notify: 'later' | 'now' = input.notify === 'now' ? 'now' : 'later';
-	if (notify === 'now') {
-		const used = nowUsed.get(task.id) ?? 0;
-		if (used >= HUB_LIMITS.nowQuota) notify = 'later';
-		else nowUsed.set(task.id, used + 1);
-	}
-	if (notify === 'now') {
-		void wakeSession(task.parent.sessionId, { agent: task.parent.agent, domain: task.parent.domain }).catch(
-			() => undefined,
-		);
-	}
-	return { id: entry.id, taskId: task.id, merged, notify };
-}
-
 export interface ReportInput {
 	outcome?: TaskOutcome;
 	did?: string;
@@ -1981,12 +1598,14 @@ export interface ReportInput {
 	pitfalls?: unknown;
 	tools?: unknown;
 	evidence?: unknown;
+	lessons?: unknown;
 	cost?: { tokens?: number; ms?: number };
 }
 
 function normalizeReport(input: ReportInput): TaskResult {
 	const outcomes: TaskOutcome[] = ['done', 'partial', 'blocked', 'failed'];
 	const outcome = outcomes.includes(input.outcome as TaskOutcome) ? (input.outcome as TaskOutcome) : 'done';
+	const lessons = memoryList(input.lessons, 8, 2000);
 	const result: TaskResult = {
 		outcome,
 		did: memoryText(input.did, 2000, '结论'),
@@ -1994,6 +1613,7 @@ function normalizeReport(input: ReportInput): TaskResult {
 		pitfalls: memoryList(input.pitfalls, 8, 200),
 		tools: memoryList(input.tools, 20, 60),
 		evidence: memoryEvidence(input.evidence),
+		...(lessons.length ? { lessons } : {}),
 	};
 	if (!result.did) throw hubError('E_REPORT', 'did 不能为空：写清这次交付了什么');
 	if (input.cost && (Number.isFinite(input.cost.tokens) || Number.isFinite(input.cost.ms))) {
@@ -2024,12 +1644,12 @@ function reportText(task: Task): string {
  */
 export async function reportTask(
 	input: ReportInput,
-	caller: { sessionId: string; taskId: string },
+	caller: CanCaller & { taskId: string },
 ): Promise<{ taskId: string; status: TaskStatus; late?: boolean }> {
 	const { registry, emit } = deps();
 	const task = await getTask(caller.taskId);
 	if (!task) throw hubError('E_NOT_FOUND', `任务不存在：${caller.taskId}`);
-	if (task.sessionId !== caller.sessionId) throw hubError('E_FORBIDDEN', '只能给自己的班次收尾');
+	if (!can(principalOf(caller), 'report', { task })) throw hubError('E_FORBIDDEN', '只能给自己的班次收尾');
 	const result = normalizeReport(input);
 
 	// 终态之后的迟到交卷（P4-1）：记下来、通知派活者，但不改状态。
@@ -2055,10 +1675,18 @@ export async function reportTask(
 		return { taskId: task.id, status: task.status, late: true };
 	}
 
+	const pendingChild = await pendingChildDecisions(task.id);
+	if (pendingChild.length) {
+		throw hubError(
+			'E_STATE',
+			`任务 ${task.id} 还有未答子决策：${pendingChild.join('、')}；先用 hub_answer / hub_forward 处理再收尾`,
+		);
+	}
+
 	// 交卷 ≠ 验收（P4-1）：done/partial 交给 `hub_accept` 决定是否收尾；
-	// blocked/failed 是 worker 自己认输，仍然是终态。
-	const status: TaskStatus =
-		result.outcome === 'blocked' ? 'blocked' : result.outcome === 'failed' ? 'failed' : 'reported';
+	// failed 是 worker 自己认输（终态）；blocked 转 `waiting{by:'main', action:'decide'}`
+	// （P1：等主脑决定续跑 / 收尾 / 取消，不再是公开状态）。
+	const status: TaskStatus = result.outcome === 'failed' ? 'failed' : result.outcome === 'blocked' ? 'waiting' : 'reported';
 	const now = Date.now();
 
 	const chat = registry.find(caller.sessionId);
@@ -2092,24 +1720,9 @@ export async function reportTask(
 
 	const next = await commitTask({
 		// 提交前必须成功的写入：失败时任务仍在 running，worker 可以重试。
-		// journal 按 taskId+outcome 去重，inbox 按 message id 去重，重试不会写两遍。
+		// inbox 按 message id 去重，重试不会写两遍。
 		beforeCommit: async () => {
-			// 记忆只记「真正结束」的失败/阻塞；正常交卷的记忆在验收通过时写（P4-5），
-			// 打回的稿子不该进岗位记忆。
-			if (result.outcome === 'blocked' || result.outcome === 'failed') await appendMemoryEntry({
-				v: 1,
-				ts: now,
-				taskId: task.id,
-				agent: task.agent,
-				workspaceId: task.workspaceId,
-				outcome: result.outcome,
-				did: result.did,
-				how: result.how,
-				pitfalls: result.pitfalls,
-				tools: result.tools,
-				evidence: result.evidence,
-				...(result.cost ? { cost: result.cost } : {}),
-			});
+			// 经验账本不在这里写：只由 `transition` 在 accept→done / failed 终态单写者落账（§D.2）。
 			await appendInbox(task.parent.sessionId, {
 				v: 2,
 				// report 用 task+outcome 拼 id：重投同一条时幂等，不会出现两份「done」。
@@ -2133,6 +1746,9 @@ export async function reportTask(
 					error: result.outcome === 'failed' ? 'worker reported failure' : null,
 					inboxedAt: now,
 					usage,
+					...(status === 'waiting'
+						? { waitingFor: { by: 'main' as const, action: 'decide', reason: clip(result.did, 200) } }
+						: {}),
 				},
 				now,
 				// 交卷是干活那班的动作：事实层记 by=worker（系统自己迁移才是 system）。
@@ -2154,7 +1770,59 @@ export async function reportTask(
 			);
 		},
 	});
+	if (next.internal) {
+		return finishInternalReport(next, now, result);
+	}
 	return { taskId: next.id, status: next.status };
+}
+
+/**
+ * internal 任务（系统内部班次）的收尾：
+ *  - reported：校验压缩结果（hash / MEMORY.md）→ 成功推进水位线并 `system` 自动 accept → done；
+ *    校验失败还原旧 MEMORY.md、任务落 failed（不推进水位线）；
+ *  - blocked（waiting）：还原旧文件并落 failed（别停在那里等主脑）；
+ *  - failed：`transition` 已还原旧文件，直接返回。
+ */
+async function finishInternalReport(
+	task: Task,
+	now: number,
+	result: TaskResult,
+): Promise<{ taskId: string; status: TaskStatus; late?: boolean }> {
+	const emit = deps().emit;
+	if (task.status === 'waiting') {
+		await abortMemoryCompaction(task, 'internal 任务报告 blocked，放弃本轮');
+		const failed = await transition(task.id, 'failed', { error: 'internal 任务报告 blocked', waitingFor: null });
+		emit('hub_task', { type: 'failed', task: taskView(failed) });
+		return { taskId: failed.id, status: failed.status };
+	}
+	if (task.status !== 'reported') return { taskId: task.id, status: task.status };
+	const verdict = await finalizeMemoryCompaction(task, { now, success: result.outcome !== 'failed' });
+	if (!verdict.ok) {
+		const failed = await transition(
+			task.id,
+			'failed',
+			{ error: `记忆压缩校验失败：${clip(verdict.reason ?? '未知原因', 300)}` },
+			Date.now(),
+			{ by: 'system', ref: 'memory-compaction:invalid' },
+		);
+		emit('hub_task', { type: 'failed', task: taskView(failed) });
+		return { taskId: failed.id, status: failed.status };
+	}
+	try {
+		const { runClosing } = await import('./closing.ts');
+		const done = await runClosing(task.id, { historyBy: 'system' });
+		return { taskId: done.id, status: done.status };
+	} catch (error) {
+		const failed = await transition(
+			task.id,
+			'failed',
+			{ error: `internal 自动验收失败：${clip(error instanceof Error ? error.message : String(error), 300)}` },
+			Date.now(),
+			{ by: 'system', ref: 'memory-compaction:auto-accept' },
+		);
+		emit('hub_task', { type: 'failed', task: taskView(failed) });
+		return { taskId: failed.id, status: failed.status };
+	}
 }
 
 /**

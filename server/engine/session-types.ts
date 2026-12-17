@@ -98,7 +98,8 @@ export type RetryEvent =
 /**
  * 一轮结束时的真实结果：`completed` 是正常答完（含 max_tokens 截断）；
  * `error` 是模型/API 失败（超时、5xx、重试耗尽等）；`aborted` 是用户或进程主动中断。
- * 中枢的收尾兜底只认 `completed`，失败/中断由 `attachTaskLifecycle` 走自动续跑。
+ * 中枢的收尾兜底只认 `completed`（见 `server/hub/spawn.ts`），失败/中断由 `attachTaskLifecycle`
+ * 走自动续跑，异常结束不能催 hub_report。
  */
 export type TurnOutcome = 'completed' | 'error' | 'aborted';
 
