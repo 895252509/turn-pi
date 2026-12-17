@@ -50,6 +50,7 @@
 		"check:agent-spec": "node scripts/check-agent-spec.mjs",
 		"check:shared-sections": "node scripts/check-shared-sections.mjs",
 		"check:tools": "node scripts/check-tools.mjs",
+		"check:teachers": "node scripts/check-teachers.mjs",
 		"check:skills": "node scripts/check-skills.mjs",
 		"check:hub": "node scripts/check-hub.mjs",
 		"check:hub-plan": "node scripts/check-hub-plan.mjs",

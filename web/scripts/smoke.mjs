@@ -833,6 +833,55 @@ const agentToolsMock = [
 	{ name: 'read', label: 'Read', description: 'read files' },
 ];
 const agentSkillsMock = [{ id: 'bundle-a', state: 'active', version: '3', main: 'read → report', injected: true }];
+let teachersMock = [];
+let teacherPerTurnLimitMock = 2;
+const teacherSaveCalls = [];
+const teacherDeleteCalls = [];
+const teacherLimitCalls = [];
+let teacherClearCalls = 0;
+let teacherCallsMock = [
+	{
+		at: now - 5000,
+		sessionId: 'sess-teacher',
+		teacherId: 'strict-reviewer',
+		model: 'opencode/beam-free',
+		brief: '请严格评审这份 diff',
+		ok: true,
+		output: '先看致命问题：缺少边界检查。',
+		imageCount: 0,
+		durationMs: 128,
+	},
+];
+const teacherLimitsMock = {
+	perTurnLimitMin: 0,
+	perTurnLimitMax: 5,
+	defaultPerTurnLimit: 2,
+	maxOutputTokensMin: 64,
+	maxOutputTokensMax: 32768,
+	defaultMaxOutputTokens: 1024,
+	maxImages: 4,
+	maxImageBytes: 5 * 1024 * 1024,
+	skillCountMax: 20,
+	briefMax: 12000,
+	tokenWarnThreshold: 8000,
+	callLogLimit: 200,
+	platformTokens: 100,
+};
+const teacherViewMock = (teacher) => ({
+	...teacher,
+	supportsImages: teacher.model === 'opencode/basic',
+	skillCount: Array.isArray(teacher.skills) ? teacher.skills.length : 0,
+	estimatedInjectedTokens: 321,
+	tokenBreakdown: { platform: 100, systemPrompt: 120, skills: 101, total: 321 },
+	skillWarnings: [],
+	overTokenWarning: false,
+});
+const teacherPayloadMock = () => ({
+	version: 1,
+	perTurnLimit: teacherPerTurnLimitMock,
+	teachers: teachersMock.map(teacherViewMock),
+	limits: teacherLimitsMock,
+});
 let sharedSectionsMock = [
 	{
 		name: 'product-facts',
@@ -1079,6 +1128,46 @@ globalThis.fetch = async (url, options = {}) => {
 	if (path === '/api/agents/save') {
 		agentSaveCalls.push(body);
 		return json({ ...agentsMock[1], ...body.card });
+	}
+	if (path === '/api/teachers' && method === 'GET') {
+		return json(teacherPayloadMock());
+	}
+	if (path === '/api/teachers/save' && method === 'POST') {
+		teacherSaveCalls.push(body);
+		const input = body?.teacher ?? {};
+		const saved = {
+			id: input.id || 'teacher-mock01',
+			name: input.name ?? '',
+			description: input.description ?? '',
+			model: input.model ?? 'opencode/beam-free',
+			...(input.thinking ? { thinking: input.thinking } : {}),
+			systemPrompt: input.systemPrompt ?? '',
+			skills: Array.isArray(input.skills) ? input.skills : [],
+			enabled: input.enabled !== false,
+			maxOutputTokens: Number(input.maxOutputTokens) || 1024,
+		};
+		const index = teachersMock.findIndex((item) => item.id === saved.id);
+		if (index >= 0) teachersMock = teachersMock.map((item) => (item.id === saved.id ? saved : item));
+		else teachersMock = [...teachersMock, saved];
+		return json({ ok: true, saved: teacherViewMock(saved), ...teacherPayloadMock() });
+	}
+	if (path === '/api/teachers/delete' && method === 'POST') {
+		teacherDeleteCalls.push(body);
+		teachersMock = teachersMock.filter((item) => item.id !== body?.id);
+		return json({ ok: true, ...teacherPayloadMock() });
+	}
+	if (path === '/api/teachers/limit' && method === 'POST') {
+		teacherLimitCalls.push(body);
+		teacherPerTurnLimitMock = Number(body?.perTurnLimit);
+		return json({ ok: true, ...teacherPayloadMock() });
+	}
+	if (path === '/api/teachers/calls' && method === 'GET') {
+		return json({ calls: teacherCallsMock, limit: 200 });
+	}
+	if (path === '/api/teachers/calls/clear' && method === 'POST') {
+		teacherClearCalls += 1;
+		teacherCallsMock = [];
+		return json({ ok: true, calls: [] });
 	}
 	if (path === '/api/jobs') return json(jobsMock);
 	if (path === '/api/mcp' && method === 'GET') return json(mcpSnapshotMock());
@@ -4114,7 +4203,7 @@ await waitFor('Home 恢复默认', () => $('.app').style.getPropertyValue('--pan
 
 // ---------- 最左模块 rail / 上下文列 ----------
 assert($('.rail-nav') !== null, '桌面端有最左模块导航');
-assert($$('.rail-nav-btn[data-module]').length === 6, '模块导航有 6 个模块');
+assert($$('.rail-nav-btn[data-module]').length === 7, '模块导航有 7 个模块');
 assert($('.rail-nav-btn[data-module="chat"]')?.getAttribute('aria-current') === 'page', '对话模块高亮');
 assert($('.rail-nav #rail-settings-toggle') !== null, '设置入口在 rail 底部');
 assert($('.rail-nav #conn') !== null, '连接状态在 rail 底部');
@@ -4197,7 +4286,7 @@ await waitFor('点 rail 回到对话', () => $('.chat') !== null);
 assert($('.session-row') !== null, '回到对话后会话列表还在');
 
 // ---------- rail：小字标签 / 宽条切换 ----------
-assert($$('.rail-nav-btn[data-module]').length === 6, 'rail 有 6 个模块按钮');
+assert($$('.rail-nav-btn[data-module]').length === 7, 'rail 有 7 个模块按钮');
 assert(text('.rail-nav-btn[data-module="chat"] .rail-nav-label') === '对话', '模块按钮带小字标签');
 assert(text('.rail-nav-btn[data-module="skills"] .rail-nav-label') === '技能', '技能标签文案');
 assert(text('.rail-nav-btn[data-module="jobs"] .rail-nav-label') === '定时任务', '长标签也完整渲染（靠省略号兜底）');
@@ -4343,6 +4432,62 @@ useButton.click();
 await waitFor('回到对话模块', () => $('.chat') !== null);
 assert(window.localStorage.getItem('turnpi-agent') === 'agent-hr', '选中的 Agent 模板落盘（下一条新对话用它）');
 await waitFor('对话 rail 高亮回来', () => $('.rail-nav-btn[data-module="chat"]')?.getAttribute('aria-current') === 'page');
+
+// ---------- 老师模块：rail 入口 / 空列表 / 主从配置 / 调用记录 ----------
+assert($('.rail-nav-btn[data-module="teachers"] .rail-nav-label')?.textContent === '老师', 'rail 有「老师」入口');
+$('.rail-nav-btn[data-module="teachers"]').click();
+await waitFor('切到老师模块', () => $('#module-teachers') !== null);
+await waitFor('老师配置加载', () => text('#module-teachers').includes('还没有老师'));
+assert(window.location.hash === '#/teachers', '老师模块写回 hash');
+assert($('.rail-nav-btn[data-module="teachers"]')?.getAttribute('aria-current') === 'page', '老师模块高亮');
+assert($('#module-teachers .teachers-empty-list')?.textContent.includes('还没有老师'), '空列表有清晰提示');
+assert($('#teachers-limit')?.value === '2', '全局每轮上限默认 2');
+assert(!text('#module-teachers').includes('codemode'), '老师页不出现 codemode 专属配置');
+assert(!text('#module-teachers').includes('MCP'), '老师页不出现 MCP 专属配置');
+assert(!text('#module-teachers').includes('fork'), '老师页不出现 fork 专属配置');
+assert($$('#module-teachers .tool-toggle').length === 0, '老师页没有 Agent 的工具勾选配置');
+$('#teacher-new').click();
+await waitFor('新建老师表单', () => $('#teacher-name') !== null);
+assert($('#teacher-description') !== null, '老师页有描述字段');
+assert($('#teacher-model')?.tagName === 'SELECT', '老师页有模型选择');
+const teacherModelOptions = $$('#teacher-model option').map((option) => option.textContent ?? '');
+assert(teacherModelOptions.length >= 3 && teacherModelOptions.every((label) => !label.includes('（')), '模型选择只列当前可见启用模型');
+assert(teacherModelOptions.some((label) => label.includes('支持视觉')), '模型选择显示视觉能力');
+assert($('#teacher-thinking')?.tagName === 'SELECT', '老师页有 thinking 字段');
+assert($('#teacher-prompt')?.tagName === 'TEXTAREA', '老师页有系统提示词字段');
+assert($('#teacher-enabled')?.type === 'checkbox', '老师页有启用开关');
+assert($('#teacher-max-output')?.type === 'number', '老师页有 maxOutputTokens 字段');
+assert($$('#module-teachers .teachers-skill-checkbox').length === 3, '已安装技能多选列出技能');
+assert(text('#module-teachers').includes('预计注入'), '显示预计注入 token');
+assert(text('#module-teachers').includes('SKILL.md') && text('#module-teachers').includes('references/') && text('#module-teachers').includes('scripts/'), '明确说明只注入 SKILL.md、不加载 references/scripts');
+assert(text('#module-teachers').includes('无工具'), '明确说明老师无工具');
+setInput('#teacher-name', '严格评审老师');
+setInput('#teacher-description', '只挑致命问题');
+setInput('#teacher-prompt', '严格评审，只基于材料。');
+$('#module-teachers .teachers-skill-checkbox[data-skill="review"]').click();
+await waitFor('技能正文加载并更新 token 估算', () => text('.teachers-token-estimate').includes('技能'), 3000);
+assert(text('.teachers-token-estimate').includes('预计注入'), '估算面板显示技能 token');
+$('#teacher-save').click();
+await waitFor('保存老师', () => teacherSaveCalls.length === 1, 3000);
+assert(teacherSaveCalls[0].teacher.name === '严格评审老师', '保存提交名称');
+assert(teacherSaveCalls[0].teacher.model === 'opencode/beam-free', '保存提交选中的模型');
+assert(teacherSaveCalls[0].teacher.skills.includes('review'), '保存提交所选技能');
+assert(teacherSaveCalls[0].teacher.maxOutputTokens === 1024, '未改 maxOutputTokens 用保守默认 1024');
+await waitFor('保存后列表出现老师', () => $$('.teachers-pick').length === 1 && text('.teachers-pick').includes('严格评审老师'));
+assert($('.teachers-pick.on') !== null, '保存后选中新建的老师');
+await waitFor('调用记录加载', () => text('.teachers-call').includes('请严格评审这份 diff'));
+assert(text('.teachers-call').includes('先看致命问题'), '调用记录显示老师回复');
+$('.teachers-logs-refresh').click();
+$('.teachers-logs-clear').click();
+await waitFor('清空调用记录', () => teacherClearCalls === 1 && text('.teachers-logs').includes('还没有调用记录'));
+assert(teacherClearCalls === 1, '清空调用记录调用 /api/teachers/calls/clear');
+setInput('#teachers-limit', '0');
+$('#teachers-limit-save').click();
+await waitFor('保存每轮上限', () => teacherLimitCalls.length === 1);
+assert(teacherLimitCalls[0].perTurnLimit === 0, '每轮上限支持设为 0（禁用）');
+$('.rail-nav-btn[data-module="chat"]').click();
+await waitFor('从老师模块回到对话', () => $('.chat') !== null);
+assert($('#module-teachers') === null, '离开老师模块卸载页面');
 
 // ---------- 长历史：所有已完成轮次都折叠成一行，点击展开 ----------
 const longHistory = [];
@@ -4929,7 +5074,7 @@ await window.happyDOM.setViewport({ width: 390, height: 844 });
 await waitFor('切到移动端', () => $('.rail-nav') === null);
 assert($('.rail-nav') === null, '移动端不渲染常驻 rail');
 assert($('#rail-mods') !== null, '移动端抽屉里有模块条');
-assert($$('#rail-mods .rail-mods-btn').length === 6, '模块条有 6 个模块');
+assert($$('#rail-mods .rail-mods-btn').length === 7, '模块条有 7 个模块');
 assert($$('#rail-settings-toggle').length === 1, '设置入口全屏只渲染一份（无重复 id）');
 assert($('.rail-foot #rail-settings-toggle') !== null, '移动端设置入口在抽屉底部');
 $('#menu').click();
@@ -4939,7 +5084,7 @@ await waitFor('移动端从模块条切到技能', () => $('#skills-view') !== n
 await waitFor('移动端技能列表加载', () => $('#skills-list .skills-source-row') !== null && $('.skill-card') !== null);
 assert($('.rail.open') === null, '切模块后抽屉自动关上');
 assert($('#skills-view #rail-mods') !== null, '移动端技能模块也有模块条（能走回去）');
-assert($$('#skills-view #rail-mods .rail-mods-btn').length === 6, '技能页模块条同样是 6 项');
+assert($$('#skills-view #rail-mods .rail-mods-btn').length === 7, '技能页模块条同样是 7 项');
 assert(window.location.hash === '#/skills', '移动端模块条也写 hash');
 assert($('#skills-view .skills-rail') === null, '移动端市场筛选在抽屉里，不占主面板');
 window.location.hash = '#/jobs';

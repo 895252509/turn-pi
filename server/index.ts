@@ -97,6 +97,15 @@ import { HUB_PAGE_DEFAULT, HUB_PAGE_MAX, listPage, pageParam } from './hub/util.
 import { toolNamesWithTag } from './tools.ts';
 import { auditSkill, installSkill, listSkills, readInstalledSkill, refreshSkills, removeSkill, SkillError } from './skills.ts';
 import {
+	clearTeacherCalls,
+	deleteTeacher,
+	readTeacherCalls,
+	saveTeacher,
+	teacherView,
+	teachersPayload,
+	updatePerTurnLimit,
+} from './teachers.ts';
+import {
 	deleteMcpServer,
 	MCP_ENABLED,
 	McpConfigError,
@@ -952,6 +961,79 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			} catch (error) {
 				const status = Number((error as any)?.status) || (error instanceof SkillError ? error.status : 400);
 				return json(res, status, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		/* -------------------------------- 老师 -------------------------------- */
+
+		if (req.method === 'GET' && path === '/api/teachers') {
+			try {
+				const payload = await teachersPayload();
+				const id = url.searchParams.get('id')?.trim();
+				if (id) {
+					const teacher = payload.teachers.find((item) => item.id === id);
+					if (!teacher) return json(res, 404, { error: `老师不存在：${id}` });
+					return json(res, 200, { teacher, perTurnLimit: payload.perTurnLimit, limits: payload.limits });
+				}
+				return json(res, 200, payload);
+			} catch (error) {
+				return json(res, 500, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/teachers/save') {
+			const body = await readBody(req);
+			try {
+				const result = await saveTeacher(body.teacher ?? body);
+				const payload = await teachersPayload();
+				const saved = (await teacherView(result.teacher.id)) ?? result.teacher;
+				return json(res, 200, { ok: true, teacher: saved, saved, ...payload });
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/teachers/delete') {
+			const body = await readBody(req);
+			try {
+				await deleteTeacher(body.id);
+				return json(res, 200, { ok: true, ...(await teachersPayload()) });
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/teachers/limit') {
+			const body = await readBody(req);
+			try {
+				await updatePerTurnLimit(body.perTurnLimit);
+				return json(res, 200, { ok: true, ...(await teachersPayload()) });
+			} catch (error) {
+				return json(res, Number((error as any)?.status) || 400, {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+
+		if (req.method === 'GET' && path === '/api/teachers/calls') {
+			try {
+				const calls = (await readTeacherCalls()).slice().reverse();
+				return json(res, 200, { calls, limit: 200 });
+			} catch (error) {
+				return json(res, 500, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/teachers/calls/clear') {
+			try {
+				await clearTeacherCalls();
+				return json(res, 200, { ok: true, calls: [] });
+			} catch (error) {
+				return json(res, 500, { error: error instanceof Error ? error.message : String(error) });
 			}
 		}
 

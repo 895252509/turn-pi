@@ -8,9 +8,9 @@
  * 视图列表故意不收 'settings'：设置是深度配置的弹窗，不是平级模块。
  */
 
-export type AppView = 'chat' | 'skills' | 'agents' | 'hub' | 'mcp' | 'jobs';
+export type AppView = 'chat' | 'skills' | 'agents' | 'teachers' | 'hub' | 'mcp' | 'jobs';
 
-export const APP_VIEWS = ['chat', 'skills', 'agents', 'hub', 'mcp', 'jobs'] as const satisfies readonly AppView[];
+export const APP_VIEWS = ['chat', 'skills', 'agents', 'teachers', 'hub', 'mcp', 'jobs'] as const satisfies readonly AppView[];
 
 export const DEFAULT_VIEW: AppView = 'chat';
 
@@ -18,6 +18,7 @@ export const VIEW_LABELS: Record<AppView, string> = {
 	chat: '对话',
 	skills: '技能',
 	agents: 'Agent',
+	teachers: '老师',
 	hub: '中枢',
 	mcp: 'MCP',
 	jobs: '定时任务',
