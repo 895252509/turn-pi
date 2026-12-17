@@ -11,6 +11,7 @@
 import { getRuntime } from './model-runtime.ts';
 import { resolveSecret } from './credentials.ts';
 import { getCustomProviderRecord, type CustomProviderRecord } from './providers.ts';
+import { readProviderConfig } from './provider-config.ts';
 
 export interface QuotaBalanceDetail {
 	label: string;
@@ -584,6 +585,26 @@ async function buildContext(providerId: string): Promise<{ context?: QuotaContex
 				sources: [],
 				warnings: [],
 				error: '供应商不存在',
+			},
+		};
+	}
+
+	// 内置供应商停用覆盖（同 id 有自定义记录时以自定义为准）不探测额度；自定义停用同样跳过。
+	const configState = await readProviderConfig();
+	const builtinDisabled =
+		!record && configState.builtinOverrides[providerId]?.enabled === false;
+	if (record?.enabled === false || builtinDisabled) {
+		return {
+			result: {
+				providerId,
+				status: 'error',
+				reachable: false,
+				checkedAt: Date.now(),
+				balances: [],
+				windows: [],
+				sources: [],
+				warnings: [],
+				error: '供应商已停用，跳过额度探测',
 			},
 		};
 	}

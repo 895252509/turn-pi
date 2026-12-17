@@ -20,7 +20,7 @@ import {
 } from './agent/spec.ts';
 import { availableSkills } from './skill-blocks.ts';
 import { loadSkillComposition } from './skills.ts';
-import { getRuntime } from './model-runtime.ts';
+import { getRuntime, modelBlockedReason } from './model-runtime.ts';
 import { cachedToolSpecs } from './tool-discovery.ts';
 import { createAssemblySession, resolveAssembly } from './agent-assembly.ts';
 import { taskPrompt } from './hub/prompts.ts';
@@ -56,8 +56,11 @@ export async function previewAgent(input: Partial<AgentCard> & { id: string }, f
 	// 模型解析失败是 400，不是 degraded：预览不调模型，凭据问题通常不会在这里暴露。
 	const runtime = await getRuntime();
 	const [provider, ...rest] = modelKey.split('/');
-	const model = runtime.getModel(provider, rest.join('/'));
+	const modelId = rest.join('/');
+	const model = runtime.getModel(provider, modelId);
 	if (!model) throw Object.assign(new Error(`未知模型：${modelKey}`), { status: 400 });
+	const blocked = await modelBlockedReason(provider, modelId);
+	if (blocked) throw Object.assign(new Error(`模型不可用：${modelKey}（${blocked}）`), { status: 400 });
 
 	const warnings: string[] = [];
 	if ((Array.isArray(input.mcp) ? input.mcp : []).length) {

@@ -2269,7 +2269,8 @@ body.settings-open { overflow: hidden; }
 	padding: 0; border: 1px solid var(--line); border-radius: 8px;
 	background: transparent; color: var(--muted); cursor: pointer;
 }
-.provider-back:hover { border-color: var(--accent); color: var(--accent); }
+.provider-back:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.provider-back:disabled { opacity: 0.45; cursor: default; }
 .provider-back svg { width: 15px; height: 15px; }
 .provider-editor-head h3 { margin: 0; font-size: 14px; line-height: 1.4; }
 .provider-editor-head p { margin: 3px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
@@ -2417,6 +2418,9 @@ body.settings-open { overflow: hidden; }
 .provider-model-limit.invalid input { border-color: var(--danger, #e0645c); }
 .provider-model-limit-error { color: var(--danger, #e0645c); font-size: 9.5px; font-style: normal; white-space: nowrap; }
 .provider-model-select { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.provider-model-row input:focus-visible + .provider-model-check { outline: 2px solid var(--accent); outline-offset: 2px; }
+.provider-builtin-editor .provider-model-row { padding: 9px; }
+.provider-builtin-editor .provider-model-list { max-height: 320px; }
 .provider-model-flags { flex: none; display: flex; align-items: center; gap: 4px; }
 .provider-model-flag {
 	padding: 3px 7px; border: 1px solid var(--line); border-radius: 5px;

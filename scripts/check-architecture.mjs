@@ -65,8 +65,10 @@ function lineOf(text, index) {
 }
 
 // ── R1：L0 叶子不得 import 任何其它 server 模块 ─────────────────────────────
+// 例外：providers.ts ⇄ model-runtime.ts 的共享配置/状态统一走 provider-config.ts，
+// 所以 model-runtime 只允许依赖 provider-config，provider-config 只允许依赖 paths。
 {
-	const leaves = ['paths.ts', 'model-runtime.ts', 'agent-defaults.ts', 'agent/types.ts'];
+	const leaves = ['paths.ts', 'agent-defaults.ts', 'agent/types.ts'];
 	for (const name of leaves) {
 		const file = join(serverDir, name);
 		const text = source.get(file);
@@ -77,7 +79,16 @@ function lineOf(text, index) {
 		const imports = localImports(text);
 		if (imports.length) bad('R1', rel(file), `叶子模块 import 了 ${imports.join(', ')}`);
 	}
-	ok('R1 L0 叶子不依赖其它 server 模块');
+	const modelRuntime = source.get(join(serverDir, 'model-runtime.ts'));
+	const modelImports = localImports(modelRuntime ?? '').filter((spec) => spec !== './provider-config.ts');
+	if (modelImports.length) bad('R1', 'server/model-runtime.ts', `只允许依赖 provider-config.ts，实际 import 了 ${modelImports.join(', ')}`);
+	const providerConfig = source.get(join(serverDir, 'provider-config.ts'));
+	if (!providerConfig) bad('R1', 'server/provider-config.ts', '共享配置模块不存在');
+	else {
+		const configImports = localImports(providerConfig).filter((spec) => spec !== './paths.ts');
+		if (configImports.length) bad('R1', 'server/provider-config.ts', `只允许依赖 paths.ts，实际 import 了 ${configImports.join(', ')}`);
+	}
+	ok('R1 L0 叶子不依赖其它 server 模块（model-runtime ⇄ providers 经 provider-config 解环）');
 }
 
 // ── R2：hub/* 不得 import chat/* / agents.ts ────────────────────────────────

@@ -5,7 +5,10 @@
  *   node scripts/check-provider-models.mjs [--json]
  *
  * 覆盖：
+ *   0. providers.json 旧数组 / 仅 providers 兼容；builtinOverrides 坏条目宽容丢弃；
  *   1. 保存的 contextWindow / maxTokens 原样写进 providers.json 并能读回；
+ *   5b. 内置供应商启用开关/隐藏模型黑名单/刷新：卡片计数、/api/models 过滤、同 id 自定义优先、
+ *       未知旧 hidden ID 保留、全部隐藏拒绝、非法保存不落盘、builtinOverrides 不被自定义路径覆盖；
  *   2. toRuntimeConfig 把已保存值透传给运行时；未声明时才落到 128_000 / 16_384
  *      兜底常量（常量本身被钉住，防止有人把兜底当真实值改掉语义）；
  *   3. 保存路径严格校验：非正整数 / 超范围（上下文 1k–10M、最大输出 1–1M）
@@ -15,7 +18,7 @@
  * 隔离：PI_PROVIDER_CONFIG / PI_RUNTIME_DIR / PI_CODING_AGENT_DIR 全部指到临时目录，
  * 不读也不写真实 runtime 配置；ModelRuntime 只在进程内注册，离线可跑。
  */
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,21 +28,30 @@ const sandbox = mkdtempSync(join(tmpdir(), 'check-provider-models-'));
 process.env.PI_PROVIDER_CONFIG = join(sandbox, 'providers.json');
 process.env.PI_RUNTIME_DIR = join(sandbox, 'runtime');
 process.env.PI_CODING_AGENT_DIR = join(sandbox, 'agent');
+process.env.PI_SESSION_DIR = join(sandbox, 'sessions');
 process.env.PI_OFFLINE = '1';
+// 干净 env -i 下也要能展示内置卡片（含 deepseek 恢复语义断言）；只在未提供时补 dummy。
+process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || 'sk-probe-builtin';
+process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || 'sk-probe-anthropic';
+process.env.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || 'sk-probe-deepseek';
 
 const { reportGate } = await import('./lib/gate.mjs');
 const providers = await import(`${root}/server/providers.ts`);
 const {
+	deleteCustomProvider,
 	saveCustomProvider,
+	saveBuiltinProviderConfig,
 	getCustomProviderRecord,
 	listProviders,
+	readProviderConfig,
 	refreshProviderModels,
 	setCustomProviderEnabled,
+	setProviderEnabled,
 	toRuntimeConfig,
 	FALLBACK_CONTEXT_WINDOW,
 	FALLBACK_MAX_TOKENS,
 } = providers;
-const { getRuntime, listModels } = await import(`${root}/server/model-runtime.ts`);
+const { getRuntime, listModels, allowedRuntimeModels, modelBlockedReason } = await import(`${root}/server/model-runtime.ts`);
 const { providerQuota } = await import(`${root}/server/quota.ts`);
 
 const failures = [];
@@ -54,6 +66,85 @@ const base = {
 	baseUrl: 'https://provider-models.invalid/v1',
 	apiKeyEnv: 'PROVIDER_MODELS_TEST_KEY',
 };
+
+// ---- 0. 旧配置兼容与坏覆盖宽容 ----
+{
+	const legacyArray = [
+		{
+			id: 'probe-legacy-array',
+			name: '旧数组',
+			api: base.api,
+			baseUrl: base.baseUrl,
+			apiKeyEnv: 'PROBE_LEGACY_KEY',
+			models: [{ id: 'legacy-a' }],
+			enabled: true,
+			useBuiltinModels: false,
+			createdAt: 1,
+			updatedAt: 1,
+		},
+	];
+	writeFileSync(process.env.PI_PROVIDER_CONFIG, JSON.stringify(legacyArray) + '\n');
+	const arrayRecord = await getCustomProviderRecord('probe-legacy-array');
+	check(arrayRecord?.id === 'probe-legacy-array' && arrayRecord?.models?.[0]?.id === 'legacy-a', '旧数组格式 providers.json 读入不报错');
+	await deleteCustomProvider('probe-legacy-array');
+
+	const legacyProvidersOnly = {
+		version: 1,
+		providers: [
+			{
+				id: 'probe-legacy-object',
+				name: '仅 providers',
+				api: base.api,
+				baseUrl: base.baseUrl,
+				apiKeyEnv: 'PROBE_LEGACY_KEY',
+				models: [{ id: 'legacy-b' }],
+				enabled: true,
+				useBuiltinModels: false,
+				createdAt: 1,
+				updatedAt: 1,
+			},
+		],
+	};
+	writeFileSync(process.env.PI_PROVIDER_CONFIG, JSON.stringify(legacyProvidersOnly) + '\n');
+	const objectRecord = await getCustomProviderRecord('probe-legacy-object');
+	check(objectRecord?.id === 'probe-legacy-object' && objectRecord?.models?.[0]?.id === 'legacy-b', '只有 providers（无 builtinOverrides）的文件读入不报错');
+	await deleteCustomProvider('probe-legacy-object');
+
+	writeFileSync(
+		process.env.PI_PROVIDER_CONFIG,
+		JSON.stringify({
+			version: 1,
+			providers: [],
+			builtinOverrides: {
+				openai: { disabledModels: 'not-array' },
+				anthropic: { enabled: 'yes' },
+				deepseek: { enabled: false, disabledModels: ['good-model', 'good-model'], updatedAt: 123 },
+				zai: { disabledModels: ['ok-model', 123] },
+				'moonshotai': 'bad',
+				'bad id!': { enabled: false },
+			},
+		}) + '\n',
+	);
+	const badOverridesState = await readProviderConfig();
+	check(badOverridesState.records.length === 0, '坏覆盖文件里的 providers 仍正常读');
+	check(
+		!('openai' in badOverridesState.builtinOverrides) &&
+			!('anthropic' in badOverridesState.builtinOverrides) &&
+			!('zai' in badOverridesState.builtinOverrides),
+		'字段类型/元素非法的覆盖单条丢弃，不拖垮整份配置',
+	);
+	check(
+		badOverridesState.builtinOverrides.deepseek?.enabled === false &&
+			JSON.stringify(badOverridesState.builtinOverrides.deepseek?.disabledModels) === JSON.stringify(['good-model']) &&
+			badOverridesState.builtinOverrides.deepseek?.updatedAt === 123,
+		'合法覆盖保留并去重',
+	);
+	check(
+		!('moonshotai' in badOverridesState.builtinOverrides) && !('bad id!' in badOverridesState.builtinOverrides),
+		'非对象/非法键的覆盖被宽容丢弃',
+	);
+	writeFileSync(process.env.PI_PROVIDER_CONFIG, JSON.stringify({ version: 1, providers: [], builtinOverrides: {} }) + '\n');
+}
 
 // ---- 1. 已声明值：原样进 providers.json 并读回 ----
 await saveCustomProvider({
@@ -126,7 +217,6 @@ check(declaredCard?.models?.[0]?.contextWindow === 1_000_000, '/api/providers �
 check(declaredCard?.models?.[0]?.maxTokens === 200_000, '/api/providers 卡片模型带 maxTokens');
 
 // ---- 5. 内置供应商：真实运行时刷新远端目录，不转自定义 ----
-process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || 'sk-probe-builtin';
 const builtinBefore = (await listProviders()).find((card) => card.id === 'openai');
 check(builtinBefore?.kind === 'builtin', 'openai 内置供应商卡片身份是 builtin');
 const builtinSelectBefore = (await listModels()).filter((model) => model.provider === 'openai').map((model) => model.id);
@@ -225,6 +315,232 @@ check(
 	(await listModels()).some((model) => model.provider === 'openai' && model.id === 'probe-openai-remote'),
 	'内置刷新失败保留旧模型目录',
 );
+
+// ---- 5b. 内置供应商启用开关、隐藏模型名单与刷新 ----
+const anthropicCatalogBefore = (runtimeForRefresh.getModels('anthropic') ?? []).map((model) => String(model.id));
+check(anthropicCatalogBefore.length >= 2, `内置 anthropic 目录至少两个模型（实际 ${anthropicCatalogBefore.length}）`);
+const anthropicCardBefore = (await listProviders()).find((card) => card.id === 'anthropic');
+check(
+	anthropicCardBefore?.kind === 'builtin' &&
+		anthropicCardBefore?.enabled === true &&
+		anthropicCardBefore?.models?.length === anthropicCatalogBefore.length &&
+		typeof anthropicCardBefore?.models?.[0]?.name === 'string',
+	'内置卡片返回完整模型目录（含 id/name 等字段）',
+);
+check(
+	Array.isArray(anthropicCardBefore?.disabledModels) && anthropicCardBefore.disabledModels.length === 0,
+	'内置卡片带 disabledModels 选择字段',
+);
+const anthropicSelectBefore = (await listModels()).filter((model) => model.provider === 'anthropic').map((model) => model.id);
+check(anthropicSelectBefore.length === anthropicCatalogBefore.length, '/api/models 初始包含 anthropic 全部模型');
+
+const disabledCards = await setProviderEnabled('anthropic', false);
+const anthropicDisabledCard = disabledCards.find((card) => card.id === 'anthropic');
+check(
+	anthropicDisabledCard?.kind === 'builtin' &&
+		anthropicDisabledCard.enabled === false &&
+		anthropicDisabledCard.modelCount === anthropicCatalogBefore.length &&
+		anthropicDisabledCard.modelTotal === anthropicCatalogBefore.length,
+	'停用内置卡片仍 kind=builtin、enabled=false 并保留选择计数/完整目录',
+);
+check(
+	Boolean(runtimeForRefresh.getProvider('anthropic')) &&
+		(runtimeForRefresh.getModels('anthropic') ?? []).length === anthropicCatalogBefore.length,
+	'停用内置不 runtime.unregister 且底层完整目录保留',
+);
+const afterDisableRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	afterDisableRaw.builtinOverrides?.anthropic?.enabled === false &&
+		typeof afterDisableRaw.builtinOverrides?.anthropic?.updatedAt === 'number',
+	'停用内置落盘为 builtinOverrides.enabled=false + updatedAt',
+);
+check(!afterDisableRaw.providers.some((item) => item.id === 'anthropic'), '停用内置不创建自定义记录');
+check(!(await listModels()).some((model) => model.provider === 'anthropic'), '/api/models 排除整体停用的内置供应商');
+check((await listModels()).some((model) => model.provider === 'openai'), '/api/models 仍包含其它启用供应商');
+const disabledQuota = await providerQuota('anthropic');
+check(
+	disabledQuota.status === 'error' && /已停用/.test(disabledQuota.error ?? ''),
+	'服务端额度探测跳过已停用内置供应商',
+);
+
+const reenabledCards = await setProviderEnabled('anthropic', true);
+const anthropicReenabledCard = reenabledCards.find((card) => card.id === 'anthropic');
+check(
+	anthropicReenabledCard?.kind === 'builtin' && anthropicReenabledCard.enabled === true,
+	'重新启用恢复内置卡片（仍不转自定义）',
+);
+check(
+	(await listModels()).filter((model) => model.provider === 'anthropic').length === anthropicCatalogBefore.length,
+	'重新启用后 /api/models 恢复内置模型',
+);
+const afterReenableRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(!afterReenableRaw.providers.some((item) => item.id === 'anthropic'), '重新启用仍不创建自定义记录');
+
+const hiddenA = anthropicCatalogBefore[0];
+const visibleB = anthropicCatalogBefore[1];
+const hideResult = await saveBuiltinProviderConfig({ id: 'anthropic', disabledModels: [hiddenA] });
+const anthropicHiddenCard = hideResult.providers.find((card) => card.id === 'anthropic');
+check(
+	hideResult.ok === true &&
+		anthropicHiddenCard?.modelCount === anthropicCatalogBefore.length - 1 &&
+		anthropicHiddenCard?.modelTotal === anthropicCatalogBefore.length &&
+		anthropicHiddenCard?.models?.length === anthropicCatalogBefore.length &&
+		anthropicHiddenCard?.disabledModels?.includes(hiddenA),
+	'保存隐藏模型后卡片计数/完整目录/disabledModels 更新正确',
+);
+const hiddenSelect = (await listModels()).filter((model) => model.provider === 'anthropic').map((model) => model.id);
+check(!hiddenSelect.includes(hiddenA) && hiddenSelect.includes(visibleB), '/api/models 排除已隐藏模型，其它模型仍可用');
+check(
+	(await modelBlockedReason('anthropic', hiddenA)) === '模型已隐藏' &&
+		(await modelBlockedReason('anthropic', visibleB)) === undefined,
+	'隐藏模型校验给出清晰原因，其他模型放行',
+);
+const afterHideRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	JSON.stringify(afterHideRaw.builtinOverrides?.anthropic?.disabledModels) === JSON.stringify([hiddenA]) &&
+		!afterHideRaw.providers.some((item) => item.id === 'anthropic'),
+	'隐藏名单落盘为 builtinOverrides.disabledModels 且不改 providers',
+);
+
+await saveBuiltinProviderConfig({ id: 'anthropic', disabledModels: [] });
+const afterClearRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	Array.isArray(afterClearRaw.builtinOverrides?.anthropic?.disabledModels) &&
+		afterClearRaw.builtinOverrides.anthropic.disabledModels.length === 0,
+	'全选清空隐藏名单落盘为空数组',
+);
+check((await listModels()).some((model) => model.provider === 'anthropic' && model.id === hiddenA), '重新勾选后模型恢复可用');
+
+await saveBuiltinProviderConfig({ id: 'anthropic', disabledModels: [hiddenA, 'legacy-hidden-id'] });
+const beforeAnthropicRefreshRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	beforeAnthropicRefreshRaw.builtinOverrides?.anthropic?.disabledModels?.includes(hiddenA) &&
+		beforeAnthropicRefreshRaw.builtinOverrides.anthropic.disabledModels.includes('legacy-hidden-id'),
+	'未知/暂不在目录的隐藏 ID 可随名单保存',
+);
+const anthropicNewModel = 'probe-anthropic-new';
+const anthropicRemoteCatalog = {
+	models: [
+		...(runtimeForRefresh.getModels('anthropic') ?? []).map((model) => ({
+			id: model.id,
+			name: model.name,
+			api: model.api,
+			provider: 'anthropic',
+			contextWindow: model.contextWindow,
+			maxTokens: model.maxTokens,
+			reasoning: Boolean(model.reasoning),
+			input: Array.isArray(model.input) ? model.input : ['text'],
+		})),
+		{
+			id: anthropicNewModel,
+			name: 'Probe Anthropic New',
+			api: 'openai-completions',
+			provider: 'anthropic',
+			contextWindow: 128000,
+			maxTokens: 4096,
+			reasoning: false,
+			input: ['text'],
+		},
+	],
+};
+const anthropicFetch = async (url) => {
+	const target = String(url);
+	if (target.startsWith('https://pi.dev/api/models/providers/anthropic')) {
+		return new Response(JSON.stringify(anthropicRemoteCatalog), {
+			status: 200,
+			headers: {
+				'content-type': 'application/json',
+				'last-modified': new Date(Date.now() + 86_400_000).toUTCString(),
+			},
+		});
+	}
+	throw new Error(`unexpected anthropic fetch: ${target}`);
+};
+globalThis.fetch = anthropicFetch;
+let anthropicRefresh;
+try {
+	anthropicRefresh = await refreshProviderModels('anthropic');
+} finally {
+	globalThis.fetch = realFetch;
+}
+check(
+	anthropicRefresh.ok &&
+		anthropicRefresh.kind === 'builtin' &&
+		anthropicRefresh.added.includes(anthropicNewModel),
+	`内置刷新增量发现新模型（added=${JSON.stringify(anthropicRefresh.added)}）`,
+);
+const afterAnthropicRefreshRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(!afterAnthropicRefreshRaw.providers.some((item) => item.id === 'anthropic'), '内置编辑页刷新不创建 custom 记录');
+check(
+	afterAnthropicRefreshRaw.builtinOverrides?.anthropic?.disabledModels?.includes(hiddenA) &&
+		afterAnthropicRefreshRaw.builtinOverrides.anthropic.disabledModels.includes('legacy-hidden-id'),
+	'刷新保留旧隐藏名单（含暂不在目录的未知 ID）',
+);
+const anthropicSelectAfterRefresh = (await listModels()).filter((model) => model.provider === 'anthropic').map((model) => model.id);
+check(
+	!anthropicSelectAfterRefresh.includes(hiddenA) && anthropicSelectAfterRefresh.includes(anthropicNewModel),
+	'刷新发现的新模型默认启用，旧隐藏模型仍不可见',
+);
+
+await saveBuiltinProviderConfig({ id: 'anthropic', disabledModels: [hiddenA] });
+const afterPostRefreshSaveRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+const postRefreshDisabled = afterPostRefreshSaveRaw.builtinOverrides?.anthropic?.disabledModels ?? [];
+check(
+	postRefreshDisabled.includes(hiddenA) &&
+		postRefreshDisabled.includes('legacy-hidden-id') &&
+		!postRefreshDisabled.includes(anthropicNewModel),
+	'刷新后再保存仍保留暂不在目录的旧隐藏 ID，新模型保持启用',
+);
+
+const fullAnthropicCatalog = (runtimeForRefresh.getModels('anthropic') ?? []).map((model) => String(model.id));
+const beforeAllHiddenText = readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8');
+let allHiddenError = null;
+try {
+	await saveBuiltinProviderConfig({ id: 'anthropic', disabledModels: fullAnthropicCatalog });
+} catch (error) {
+	allHiddenError = error;
+}
+check(
+	allHiddenError instanceof Error &&
+		/至少.*启用/.test(allHiddenError.message) &&
+		/启用开关/.test(allHiddenError.message),
+	`全部隐藏被拒绝并提示用启用开关（${allHiddenError?.message?.slice(0, 50) ?? '未报错'}）`,
+);
+check(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8') === beforeAllHiddenText, '全部隐藏被拒绝时不落盘');
+
+const realGetModels = runtimeForRefresh.getModels.bind(runtimeForRefresh);
+let emptyCatalogError = null;
+runtimeForRefresh.getModels = (providerId) => (providerId === 'anthropic' ? [] : realGetModels(providerId));
+try {
+	await saveBuiltinProviderConfig({ id: 'anthropic', disabledModels: [] });
+} catch (error) {
+	emptyCatalogError = error;
+} finally {
+	runtimeForRefresh.getModels = realGetModels;
+}
+check(
+	emptyCatalogError instanceof Error && /模型目录为空/.test(emptyCatalogError.message),
+	'目录为空时保存被拒绝并提示刷新模型列表',
+);
+
+const beforeInvalidSaveText = readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8');
+const invalidBuiltinCases = [
+	[{ id: 'anthropic', disabledModels: 'not-array' }, /字符串数组/, 'disabledModels 非数组'],
+	[{ id: 'anthropic', disabledModels: [123] }, /不合法/, 'disabledModels 含非字符串'],
+	[{ id: 'anthropic', disabledModels: [''] }, /不合法/, 'disabledModels 含空 ID'],
+	[{ id: 'anthropic', disabledModels: ['bad id'] }, /不合法/, 'disabledModels 含空白 ID'],
+	[{ id: 'missing-provider-xyz', disabledModels: [] }, /不存在/, '不存在的内置供应商'],
+];
+for (const [body, pattern, label] of invalidBuiltinCases) {
+	let threw = null;
+	try {
+		await saveBuiltinProviderConfig(body);
+	} catch (error) {
+		threw = error;
+	}
+	check(threw instanceof Error && pattern.test(threw.message), `内置保存严格校验：${label}`);
+}
+check(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8') === beforeInvalidSaveText, '内置保存非法请求不落盘');
 
 // ---- 6. 自定义供应商：保存配置增量拉取、去重持久化、保留手动值 ----
 process.env.PROVIDER_REFRESH_KEY = 'refresh-secret';
@@ -445,6 +761,9 @@ const builtinDeepseekBefore = runtimeForRefresh.getModels('deepseek') ?? [];
 const inheritedA = builtinDeepseekBefore[0];
 const inheritedB = builtinDeepseekBefore[1];
 check(Boolean(inheritedA && inheritedB), '内置 deepseek 目录有 A/B 两个模型可供继承测试');
+// 先给同 id 写入内置停用 + 隐藏覆盖；随后创建自定义记录必须优先于它。
+await setProviderEnabled('deepseek', false);
+await saveBuiltinProviderConfig({ id: 'deepseek', disabledModels: [inheritedA.id] });
 process.env.PROVIDER_CATALOG_KEY = 'catalog-secret';
 await saveCustomProvider({
 	api: 'openai-completions',
@@ -458,6 +777,34 @@ const savedCatalogRecord = await getCustomProviderRecord('deepseek');
 check(
 	savedCatalogRecord?.useBuiltinModels === true && savedCatalogRecord?.models?.length === 0,
 	'自定义连接沿用内置目录时保存为 useBuiltinModels=true 且 models=[]',
+);
+const deepseekCustomCard = (await listProviders()).find((card) => card.id === 'deepseek');
+check(
+	deepseekCustomCard?.kind === 'custom' &&
+		deepseekCustomCard?.enabled === true &&
+		deepseekCustomCard?.disabledModels === undefined,
+	'同 id 自定义记录优先于内置停用/隐藏覆盖（卡片仍是自定义且 enabled）',
+);
+const deepseekCustomVisible = (await listModels()).filter((model) => model.provider === 'deepseek').map((model) => model.id);
+check(
+	deepseekCustomVisible.includes(inheritedA.id) && deepseekCustomVisible.includes(inheritedB.id),
+	'自定义记录存在时内置覆盖不干扰其模型可见性',
+);
+const afterDeepseekCustomRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	afterDeepseekCustomRaw.builtinOverrides?.deepseek?.enabled === false &&
+		afterDeepseekCustomRaw.builtinOverrides.deepseek.disabledModels?.includes(inheritedA.id),
+	'自定义保存不覆盖内置 builtinOverrides',
+);
+let builtinSaveOnCustomError = null;
+try {
+	await saveBuiltinProviderConfig({ id: 'deepseek', disabledModels: [inheritedB.id] });
+} catch (error) {
+	builtinSaveOnCustomError = error;
+}
+check(
+	builtinSaveOnCustomError instanceof Error && /自定义/.test(builtinSaveOnCustomError.message),
+	'同 id 为自定义记录时拒绝内置模型保存接口',
 );
 const inheritedRemote = [
 	{
@@ -494,6 +841,11 @@ check(
 	`继承内置目录收到不完整远端 B/C 只追加 C（added=${JSON.stringify(catalogRefresh.added)}, total=${catalogRefresh.total}）`,
 );
 const afterCatalogRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	afterCatalogRaw.builtinOverrides?.deepseek?.enabled === false &&
+		afterCatalogRaw.builtinOverrides.deepseek.disabledModels?.includes(inheritedA.id),
+	'自定义刷新不覆盖内置 builtinOverrides',
+);
 const catalogRecord = afterCatalogRaw.providers.find((item) => item.id === 'deepseek');
 const catalogIds = (catalogRecord?.models ?? []).map((model) => model.id);
 check(
@@ -534,6 +886,146 @@ const catalogIdsRepeat = (await getCustomProviderRecord('deepseek'))?.models?.ma
 check(
 	catalogIdsRepeat.length === 3 && new Set(catalogIdsRepeat).size === 3,
 	'继承目录重复刷新后仍是去重的 A/B/C',
+);
+// 同 id 自定义停用 + 内置 override：整家不可用，不能回落内置目录。
+await setCustomProviderEnabled('deepseek', false);
+const deepseekDisabledCustomCard = (await listProviders()).find((card) => card.id === 'deepseek');
+check(
+	deepseekDisabledCustomCard?.kind === 'custom' && deepseekDisabledCustomCard?.enabled === false,
+	'同 id 自定义停用后卡片仍为 custom 且 enabled=false',
+);
+check(
+	!(await listModels()).some((model) => model.provider === 'deepseek'),
+	'同 id 自定义停用后 /api/models 不回落内置目录',
+);
+const allowedWhileCustomDisabled = await allowedRuntimeModels();
+check(
+	!allowedWhileCustomDisabled.some((model) => String(model.provider) === 'deepseek'),
+	'同 id 自定义停用后 allowedRuntimeModels 排除其全部模型',
+);
+check(
+	(await modelBlockedReason('deepseek', inheritedA.id)) === '供应商已停用' &&
+		(await modelBlockedReason('deepseek', 'catalog-new-c')) === '供应商已停用',
+	'同 id 自定义停用后 modelBlockedReason 对内置/自定义模型都返回供应商已停用',
+);
+const afterDeepseekDisabledRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	afterDeepseekDisabledRaw.providers.find((item) => item.id === 'deepseek')?.enabled === false &&
+		afterDeepseekDisabledRaw.builtinOverrides?.deepseek?.enabled === false &&
+		afterDeepseekDisabledRaw.builtinOverrides.deepseek.disabledModels?.includes(inheritedA.id),
+	'同 id 自定义停用落盘时保留自定义记录与内置 override 互不覆盖',
+);
+
+const { Session } = await import(`${root}/server/engine/session.ts`);
+let disabledSessionError = null;
+try {
+	const session = await Session.create({
+		id: 'probe-disabled-session',
+		agentId: 'web-probe-disabled',
+		domain: 'general',
+		model: `deepseek/${inheritedA.id}`,
+	});
+	session.dispose?.('test');
+} catch (error) {
+	disabledSessionError = error;
+}
+check(
+	disabledSessionError instanceof Error &&
+		/模型不可用/.test(disabledSessionError.message) &&
+		/供应商已停用/.test(disabledSessionError.message),
+	`同 id 自定义停用后新会话 resolveModel 拒绝内置模型（${disabledSessionError?.message ?? '未报错'}）`,
+);
+let activeSession = null;
+let disabledSetModelError = null;
+try {
+	activeSession = await Session.create({
+		id: 'probe-disabled-setmodel',
+		agentId: 'web-probe-setmodel',
+		domain: 'general',
+		model: 'opencode-go/deepseek-v4.1-flash',
+	});
+	try {
+		await activeSession.setModel(`deepseek/${inheritedA.id}`);
+	} catch (error) {
+		disabledSetModelError = error;
+	}
+} finally {
+	activeSession?.dispose?.('test');
+}
+check(
+	disabledSetModelError instanceof Error &&
+		/模型不可用/.test(disabledSetModelError.message) &&
+		/供应商已停用/.test(disabledSetModelError.message),
+	`同 id 自定义停用后 setModel 拒绝切到内置模型（${disabledSetModelError?.message ?? '未报错'}）`,
+);
+
+const { previewAgent } = await import(`${root}/server/agents.ts`);
+let disabledPreviewError = null;
+try {
+	await previewAgent({ id: 'probe-disabled-preview', kind: 'domain', model: `deepseek/${inheritedA.id}` });
+} catch (error) {
+	disabledPreviewError = error;
+}
+check(
+	disabledPreviewError?.status === 400 &&
+		/模型不可用/.test(disabledPreviewError?.message ?? '') &&
+		/供应商已停用/.test(disabledPreviewError?.message ?? ''),
+	`同 id 自定义停用后 previewAgent 拒绝（${disabledPreviewError?.message ?? '未报错'}）`,
+);
+
+const { saveAgent } = await import(`${root}/server/agent/cards.ts`);
+const disabledWarningCard = await saveAgent({
+	id: 'probe-disabled-warning-card',
+	kind: 'domain',
+	model: `deepseek/${inheritedA.id}`,
+	prompt: '探针',
+});
+check(
+	disabledWarningCard.warnings.some((warning) => warning.includes('当前不可用') && warning.includes('供应商已停用')),
+	`同 id 自定义停用后 agent card 给出停用警告（${JSON.stringify(disabledWarningCard.warnings)}）`,
+);
+
+const { translationModel } = await import(`${root}/server/skill-market.ts`);
+const oldProviderEnv = process.env.PI_PROVIDER;
+const oldModelEnv = process.env.PI_MODEL;
+let skillFallback = null;
+let skillFallbackError = null;
+try {
+	process.env.PI_PROVIDER = 'deepseek';
+	process.env.PI_MODEL = inheritedA.id;
+	skillFallback = await translationModel();
+} catch (error) {
+	skillFallbackError = error;
+} finally {
+	if (oldProviderEnv === undefined) delete process.env.PI_PROVIDER;
+	else process.env.PI_PROVIDER = oldProviderEnv;
+	if (oldModelEnv === undefined) delete process.env.PI_MODEL;
+	else process.env.PI_MODEL = oldModelEnv;
+}
+check(
+	!skillFallbackError &&
+		Boolean(skillFallback) &&
+		skillFallback.model?.provider !== 'deepseek' &&
+		!String(skillFallback.label ?? '').startsWith('deepseek/'),
+	`同 id 自定义停用后 skill-market 回退跳过内置/停用模型（fallback=${skillFallback?.label ?? skillFallbackError?.message ?? '无'}）`,
+);
+
+await deleteCustomProvider('deepseek');
+const deepseekRestoredCard = (await listProviders()).find((card) => card.id === 'deepseek');
+check(
+	deepseekRestoredCard?.kind === 'builtin' &&
+		deepseekRestoredCard?.enabled === false &&
+		deepseekRestoredCard?.disabledModels?.includes(inheritedA.id) &&
+		deepseekRestoredCard?.auth?.configured === true &&
+		(deepseekRestoredCard?.models?.length ?? 0) >= 2,
+	'删除同 id 自定义记录后恢复内置语义与 builtinOverrides（卡片存在且凭据已配置、目录完整）',
+);
+const deepseekSelectAfterRestore = (await listModels())
+	.filter((model) => model.provider === 'deepseek')
+	.map((model) => model.id);
+check(
+	Boolean(deepseekRestoredCard) && deepseekSelectAfterRestore.length === 0,
+	`删除自定义后内置停用覆盖重新拦截 /api/models（deepseek 模型数=${deepseekSelectAfterRestore.length}）`,
 );
 
 // ---- 6c. 并发刷新与刷新途中改配置：配置读-合并-写串行，提交前核对连接参数/停用 ----
@@ -607,6 +1099,11 @@ check(
 	afterConcurrentRaw.providers.some((item) => item.id === 'probe-refresh') &&
 		afterConcurrentRaw.providers.some((item) => item.id === 'probe-declared'),
 	'并发刷新没有覆盖其他供应商记录',
+);
+check(
+	afterConcurrentRaw.builtinOverrides?.anthropic?.disabledModels?.includes(hiddenA) &&
+		afterConcurrentRaw.builtinOverrides?.deepseek?.enabled === false,
+	'自定义并发刷新没有丢失内置 builtinOverrides',
 );
 
 // 刷新途中改连接参数：保存完成后放行网络，刷新必须放弃旧结果
@@ -763,6 +1260,31 @@ check(
 	afterManualRaw.providers.find((item) => item.id === 'probe-refresh')?.models?.some((model) => model.id === 'manual-new'),
 	'手动模型刷新后的新增模型已落盘启用',
 );
+
+// ---- 8. providers.json 落盘结构核对 ----
+{
+	const finalRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+	check(
+		finalRaw.version === 1 &&
+			Array.isArray(finalRaw.providers) &&
+			finalRaw.builtinOverrides &&
+			typeof finalRaw.builtinOverrides === 'object' &&
+			!Array.isArray(finalRaw.builtinOverrides),
+		'providers.json 顶层为 {version, providers, builtinOverrides}',
+	);
+	check(
+		finalRaw.providers.every((item) => !('builtinOverrides' in item) && Array.isArray(item.models)),
+		'自定义记录结构未混入 builtinOverrides 字段',
+	);
+	const anthropicOverride = finalRaw.builtinOverrides.anthropic;
+	check(
+		Boolean(anthropicOverride) &&
+			typeof anthropicOverride.updatedAt === 'number' &&
+			Array.isArray(anthropicOverride.disabledModels) &&
+			anthropicOverride.disabledModels.every((id) => typeof id === 'string'),
+		'内置覆盖落盘字段形状 {disabledModels:string[], updatedAt:number}',
+	);
+}
 
 // ---- 汇报 ----
 const passed = failures.length === 0;

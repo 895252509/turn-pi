@@ -17,8 +17,9 @@ import {
 	initCustomProviders,
 	listProviders,
 	refreshProviderModels,
+	saveBuiltinProviderConfig,
 	saveCustomProvider,
-	setCustomProviderEnabled,
+	setProviderEnabled,
 	testProviderConnection,
 } from './providers.ts';
 import { invalidateQuotaCache, providerQuota } from './quota.ts';
@@ -1269,9 +1270,19 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 		if (req.method === 'POST' && path === '/api/providers/toggle') {
 			const body = await readBody(req);
 			try {
-				const providers = await setCustomProviderEnabled(body.id, body.enabled);
+				const providers = await setProviderEnabled(body.id, body.enabled);
 				invalidateQuotaCache(String(body.id ?? ''));
 				return json(res, 200, { ok: true, providers });
+			} catch (error) {
+				return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+			}
+		}
+
+		if (req.method === 'POST' && path === '/api/providers/builtin') {
+			const body = await readBody(req);
+			try {
+				// body: { id: string, disabledModels: string[] } → { ok: true, providers }
+				return json(res, 200, await saveBuiltinProviderConfig(body));
 			} catch (error) {
 				return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
 			}
@@ -1823,7 +1834,11 @@ async function handler(req: IncomingMessage, res: ServerResponse) {
 			});
 			if (!chat) return json(res, 404, { error: 'session not found' });
 			wire(chat);
-			if (body.model) await chat.setModel(body.model);
+			try {
+				if (body.model) await chat.setModel(body.model);
+			} catch (error) {
+				return json(res, 400, { error: error instanceof Error ? error.message : String(error) });
+			}
 			if (body.thinking) chat.setThinking(body.thinking);
 			return json(res, 200, chat.stats());
 		}

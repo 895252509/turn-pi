@@ -7,6 +7,11 @@
  */
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/pi-ai/compat';
+import {
+	readProviderConfig,
+	isProviderModelVisible,
+	modelBlockReason,
+} from './provider-config.ts';
 
 let runtimePromise: Promise<any> | undefined;
 
@@ -44,9 +49,25 @@ export async function refreshRuntimeProviderModels(providerId: string) {
 	return runtime.refresh({ allowNetwork: true, providers: [providerId], force: true });
 }
 
-export async function listModels(): Promise<ModelInfo[]> {
+/**
+ * 被内置供应商的启用/隐藏覆盖拦截时的原因；自定义记录同 id 时覆盖不生效。
+ * 返回 undefined 表示可见。底层 runtime 的完整目录不裁剪（编辑页和刷新仍要看到全量）。
+ */
+export async function modelBlockedReason(providerId: string, modelId: string): Promise<string | undefined> {
+	const state = await readProviderConfig();
+	return modelBlockReason(state, providerId, modelId);
+}
+
+/** 当前可见的运行时模型对象（/api/models、skill-market 回退等共用一份过滤）。 */
+export async function allowedRuntimeModels(): Promise<any[]> {
 	const runtime = await getRuntime();
+	const state = await readProviderConfig();
 	const models = await runtime.getAvailable();
+	return models.filter((m: any) => isProviderModelVisible(state, String(m.provider ?? ''), String(m.id ?? '')));
+}
+
+export async function listModels(): Promise<ModelInfo[]> {
+	const models = await allowedRuntimeModels();
 	return models
 		.map((m: any) => ({
 			key: `${m.provider}/${m.id}`,

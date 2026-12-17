@@ -70,7 +70,7 @@ import {
 import { worktreeSections } from '../worktree-guidance.ts';
 import { AGENT_DIR, ARCHIVE_DIR, FAVORITES_DIR, SESSION_DIR } from '../paths.ts';
 import { MODEL_ID, PINNED_TOOLS, PROVIDER, TOOLS } from '../agent-defaults.ts';
-import { getRuntime, listModels, type ModelInfo } from '../model-runtime.ts';
+import { getRuntime, listModels, modelBlockedReason, type ModelInfo } from '../model-runtime.ts';
 import { cardById, environmentCard } from '../agent/cards.ts';
 import { createAssemblySession, resolveAssembly } from '../agent-assembly.ts';
 import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from '../tool-discovery.ts';
@@ -606,26 +606,32 @@ export class Session {
 	 * CARD 不可用时告警并回落；用户明确选的模型不可用则直接报错。
 	 * 坏 CARD 不该把会话彻底锁死（预览会显式报错，运行时退一步）。
 	 */
-	private resolveModel(runtime: any): any {
+	private async resolveModel(runtime: any): Promise<any> {
 		// 用户在首条消息前明确选过的模型优先：它比模板默认值更接近当前意图。
 		const override = this.modelOverride?.trim();
 		if (override) {
 			const [provider, ...rest] = override.split('/');
 			const model = runtime.getModel(provider, rest.join('/'));
 			if (!model) throw new Error(`未知模型：${override}`);
+			const blocked = await modelBlockedReason(provider, rest.join('/'));
+			if (blocked) throw new Error(`模型不可用：${override}（${blocked}）`);
 			return model;
 		}
 		const wanted = this.card?.model?.trim();
 		if (wanted) {
 			const [provider, ...rest] = wanted.split('/');
-			const model = runtime.getModel(provider, rest.join('/'));
-			if (model) return model;
+			const modelId = rest.join('/');
+			const model = runtime.getModel(provider, modelId);
+			const blocked = model ? await modelBlockedReason(provider, modelId) : '模型不存在';
+			if (model && !blocked) return model;
 			process.stderr.write(
-				`[chat ${this.id}] 模板 ${this.card?.id} 的模型不可用：${wanted}，回落 ${PROVIDER}/${MODEL_ID}\n`,
+				`[chat ${this.id}] 模板 ${this.card?.id} 的模型不可用：${wanted}${blocked ? `（${blocked}）` : ''}，回落 ${PROVIDER}/${MODEL_ID}\n`,
 			);
 		}
 		const fallback = runtime.getModel(PROVIDER, MODEL_ID);
 		if (!fallback) throw new Error(`Model not available: ${PROVIDER}/${MODEL_ID} (check credentials)`);
+		const blocked = await modelBlockedReason(PROVIDER, MODEL_ID);
+		if (blocked) throw new Error(`模型不可用：${PROVIDER}/${MODEL_ID}（${blocked}）；请重新启用供应商或切换模型`);
 		return fallback;
 	}
 
@@ -642,7 +648,7 @@ export class Session {
 	private async init() {
 		const self = this;
 		const runtime = await getRuntime();
-		const model = this.resolveModel(runtime);
+		const model = await this.resolveModel(runtime);
 
 		// 已有会话以 session header 的 cwd 为准；不能再用服务端默认 workspace 覆盖。
 		const sessionManager = this.sessionPath
@@ -876,6 +882,16 @@ export class Session {
 		});
 		const assembled = await createAssemblySession(resolved);
 		this.session = assembled.session;
+		// 恢复已有会话时 SDK 可能从 session 文件还原旧模型：持久化配置不能绕过内置停用/隐藏。
+		const restoredModel = this.session?.model;
+		if (restoredModel?.provider && restoredModel?.id) {
+			const blocked = await modelBlockedReason(String(restoredModel.provider), String(restoredModel.id));
+			if (blocked) {
+				this.session?.dispose?.();
+				this.session = undefined;
+				throw new Error(`模型不可用：${restoredModel.provider}/${restoredModel.id}（${blocked}）`);
+			}
+		}
 		registerLiveCwd(this.sessionId, this.cwd);
 
 		// MCP 扩展在 session_start 上连服务器，SDK 不会自动 bind（Pi SDK 文档（上游，不在本仓））。
@@ -1329,8 +1345,11 @@ export class Session {
 	async setModel(key: string) {
 		const runtime = await getRuntime();
 		const [provider, ...rest] = key.split('/');
-		const model = runtime.getModel(provider, rest.join('/'));
+		const modelId = rest.join('/');
+		const model = runtime.getModel(provider, modelId);
 		if (!model) throw new Error(`未知模型：${key}`);
+		const blocked = await modelBlockedReason(provider, modelId);
+		if (blocked) throw new Error(`模型不可用：${key}（${blocked}）`);
 		await this.session.setModel(model);
 		return this.stats();
 	}
