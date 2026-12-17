@@ -177,6 +177,75 @@ const escapedDoc = render('| a | b |\n| --- | --- |\n| x \\| y | z |');
 check(escapedDoc.querySelectorAll('td').length === 2, '反引号外的 `\\|` 也是一个单元格', escapedDoc.innerHTML);
 check(escapedDoc.querySelectorAll('td')[0]?.textContent === 'x | y', '反引号外的 `\\|` 还原成字面量', escapedDoc.querySelectorAll('td')[0]?.textContent);
 
+// ---------- 4. 列表：松列表合并 + 有序起始编号 ----------
+const compactOl = render('1. a\n2. b\n3. c');
+check(compactOl.querySelectorAll('ol').length === 1, '紧凑有序列表是一个 ol', compactOl.innerHTML);
+check(compactOl.querySelectorAll('ol > li').length === 3, '紧凑有序列表有 3 个 li', compactOl.innerHTML);
+check(compactOl.querySelector('ol')?.hasAttribute('start') === false, '首项为 1 不输出 start（旧精确输出不变）', compactOl.innerHTML);
+
+const looseOl = render('1. a\n\n2. b\n\n3. c');
+check(looseOl.querySelectorAll('ol').length === 1, '空行分隔的有序松列表仍是一个 ol（不是每项一个 ol）', looseOl.innerHTML);
+check(looseOl.querySelectorAll('ol > li').length === 3, '有序松列表仍输出 3 个 li', looseOl.innerHTML);
+check(
+	[...looseOl.querySelectorAll('ol > li')].map((li) => li.textContent).join('|') === 'a|b|c',
+	'有序松列表内容不丢不乱',
+	[...looseOl.querySelectorAll('ol > li')].map((li) => li.textContent),
+);
+check(looseOl.querySelector('ol')?.hasAttribute('start') === false, '有序松列表首项为 1 不输出 start', looseOl.innerHTML);
+
+const startOl = render('3. c\n\n4. d\n\n5. e');
+check(startOl.querySelectorAll('ol').length === 1, '首项不是 1 的有序松列表仍是一个 ol', startOl.innerHTML);
+check(startOl.querySelector('ol')?.getAttribute('start') === '3', '首项不是 1 时输出 start="3"', startOl.innerHTML);
+check(startOl.querySelectorAll('ol > li').length === 3, 'start=3 列表包含全部 3 项', startOl.innerHTML);
+
+const splitOl = render('1. a\n\n2. b\n\n普通段落\n\n4. d');
+const splitOls = [...splitOl.querySelectorAll('ol')];
+check(splitOls.length === 2, '空行后的普通段落结束当前列表', splitOl.innerHTML);
+check(splitOls[0]?.querySelectorAll('li').length === 2, '段落前列表保留 2 项', splitOl.innerHTML);
+check(splitOl.querySelector('p')?.textContent === '普通段落', '普通段落仍渲染为 p', splitOl.innerHTML);
+check(splitOls[1]?.getAttribute('start') === '4', '段落后的 4. 产生新 ol start="4"', splitOl.innerHTML);
+check(splitOls[1]?.querySelectorAll('li').length === 1 && splitOls[1]?.textContent === 'd', '新列表只含 d', splitOl.innerHTML);
+
+const looseUl = render('- a\n\n- b\n\n* c');
+check(looseUl.querySelectorAll('ul').length === 1, '无序松列表合并为一个 ul', looseUl.innerHTML);
+check(looseUl.querySelectorAll('ul > li').length === 3, '无序松列表保留 3 项', looseUl.innerHTML);
+check(
+	[...looseUl.querySelectorAll('ul > li')].map((li) => li.textContent).join('|') === 'a|b|c',
+	'无序松列表内容不丢不乱',
+	[...looseUl.querySelectorAll('ul > li')].map((li) => li.textContent),
+);
+
+const extraBlank = render('1. a\n\n\n\n2. b\n\n\n3. c\n\n\n');
+check(extraBlank.querySelectorAll('ol').length === 1, '多个空行不终止列表也不死循环', extraBlank.innerHTML);
+check(extraBlank.querySelectorAll('ol > li').length === 3, '多个空行之间仍保留 3 项', extraBlank.innerHTML);
+check(
+	[...extraBlank.querySelectorAll('ol > li')].map((li) => li.textContent).join('|') === 'a|b|c',
+	'多余空行不误吞/不丢内容',
+	[...extraBlank.querySelectorAll('ol > li')].map((li) => li.textContent),
+);
+
+const ulThenPara = render('- a\n\n- b\n\n\n段落\n\n- c');
+const ulParagraphs = [...ulThenPara.querySelectorAll('ul')];
+check(ulParagraphs.length === 2, '无序松列表遇普通段落结束，后续 - 开新列表', ulThenPara.innerHTML);
+check(ulThenPara.querySelector('p')?.textContent === '段落', '无序列表间的段落不被吞掉', ulThenPara.innerHTML);
+check(ulParagraphs[0]?.querySelectorAll('li').length === 2, '无序段落前列表保留 2 项', ulThenPara.innerHTML);
+
+const headingAfterList = render('1. a\n\n2. b\n\n## 标题\n\n- x');
+check(headingAfterList.querySelectorAll('ol').length === 1 && headingAfterList.querySelectorAll('ol > li').length === 2, '空行后的标题结束有序列表', headingAfterList.innerHTML);
+check(headingAfterList.querySelector('h2')?.textContent === '标题', '标题不被列表吞掉', headingAfterList.innerHTML);
+check(headingAfterList.querySelectorAll('ul > li').length === 1, '标题后的无序列表正常渲染', headingAfterList.innerHTML);
+
+const fenceAfterList = render(['1. a', '', '2. b', '', '```js', '3. c', '```', '', '4. d'].join('\n'));
+const fenceOls = [...fenceAfterList.querySelectorAll('ol')];
+check(fenceOls.length === 2, '空行后的围栏结束当前列表，围栏后 4. 开新列表', fenceAfterList.innerHTML);
+check(fenceOls[0]?.querySelectorAll('li').length === 2, '围栏前列表保留 2 项', fenceAfterList.innerHTML);
+check(fenceAfterList.querySelector('.code-block')?.textContent?.includes('3. c') === true, '围栏内的 3. c 仍按代码渲染', fenceAfterList.innerHTML);
+check(fenceOls[1]?.getAttribute('start') === '4' && fenceOls[1]?.textContent === 'd', '围栏后的独立列表尊重首项 start=4', fenceAfterList.innerHTML);
+
+const sameTypeThenOther = render('1. a\n\n- b\n\n- c');
+check(sameTypeThenOther.querySelectorAll('ol').length === 1 && sameTypeThenOther.querySelectorAll('ol > li').length === 1, '有序列表遇到无序类型结束（不跨类型合并）', sameTypeThenOther.innerHTML);
+check(sameTypeThenOther.querySelectorAll('ul').length === 1 && sameTypeThenOther.querySelectorAll('ul > li').length === 2, '无序列表独立合并', sameTypeThenOther.innerHTML);
+
 if (failed) {
 	console.error(`markdown check: ${failed} 项失败`);
 }

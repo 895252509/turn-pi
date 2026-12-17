@@ -252,12 +252,25 @@ export function renderMarkdown(source: string, options?: MarkdownOptions): strin
 			flushParagraph();
 			const ordered = isOl(line);
 			const match = ordered ? isOl : isUl;
+			const itemPattern = ordered ? /^\s*\d+[.)]\s+/ : /^\s*[-*+]\s+/;
+			const startMatch = ordered ? /^\s*(\d+)[.)]\s+/.exec(line) : null;
+			const start = startMatch ? Number(startMatch[1]) : 1;
 			const items: string[] = [];
-			while (i < lines.length && match(lines[i])) {
-				items.push(`<li>${inline(lines[i].replace(ordered ? /^\s*\d+[.)]\s+/ : /^\s*[-*+]\s+/, ''), options)}</li>`);
+			const pushItem = () => {
+				items.push(`<li>${inline(lines[i].replace(itemPattern, ''), options)}</li>`);
 				i += 1;
+			};
+			pushItem();
+			while (i < lines.length) {
+				// 松列表：当前项之后允许一个或多个空行；只有后续首个非空行仍是同一列表类型时才继续。
+				// 若空行后是段落/标题/围栏/另一种列表等，停止并把这些行留给外层处理，不吞其它块。
+				let next = i;
+				while (next < lines.length && isBlank(lines[next])) next += 1;
+				if (next >= lines.length || !match(lines[next])) break;
+				i = next;
+				pushItem();
 			}
-			out.push(ordered ? `<ol>${items.join('')}</ol>` : `<ul>${items.join('')}</ul>`);
+			out.push(ordered ? `<ol${start !== 1 ? ` start="${start}"` : ''}>${items.join('')}</ol>` : `<ul>${items.join('')}</ul>`);
 			continue;
 		}
 
