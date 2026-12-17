@@ -50,6 +50,11 @@ export const WAKES_DIR = resolve(process.env.PI_WAKES_DIR ?? join(RUNTIME_DIR, '
 export const TOOLS_CACHE_FILE = resolve(process.env.PI_TOOLS_CACHE_FILE ?? join(RUNTIME_DIR, 'tools-cache.json'));
 export const TOOL_AUDIT_FILE = resolve(process.env.PI_TOOL_AUDIT_FILE ?? join(RUNTIME_DIR, 'tool-audit.jsonl'));
 
+/** 全局老师配置（独立于 Agent roster / CARD）：`runtime/teachers.json`。 */
+export const TEACHERS_FILE = resolve(process.env.PI_TEACHERS_FILE ?? join(RUNTIME_DIR, 'teachers.json'));
+/** 老师咨询调用记录（最近 200 条）：`runtime/teachers-calls.jsonl`。 */
+export const TEACHERS_CALLS_FILE = resolve(process.env.PI_TEACHERS_CALLS_FILE ?? join(RUNTIME_DIR, 'teachers-calls.jsonl'));
+
 export const WEB_DIR = resolve(process.env.PI_WEB_DIR ?? join(REPO_ROOT, 'web', 'dist'));
 // `package.json` 不在这里拼路径：容器里 `REPO_ROOT` 可能是镜像烘死的副本，
 // 版本号要走 `server/repo-root.ts` 的候选顺序（见该文件头）。

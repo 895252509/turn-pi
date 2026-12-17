@@ -20,6 +20,7 @@ import './styles/diff.css';
 import './styles/splitter.css';
 import './styles/skills.css';
 import './styles/agents.css';
+import './styles/teachers.css';
 import './styles/hub.css';
 import './styles/mcp.css';
 import './styles/theme.css';

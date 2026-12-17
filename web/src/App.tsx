@@ -8,6 +8,7 @@ import { ModuleRail } from '@/components/ModuleRail';
 import { RightPanel } from '@/components/RightPanel';
 import { SkillsSidebar } from '@/components/SkillsSidebar';
 import { SkillsView } from '@/components/SkillsView';
+import { TeachersView } from '@/components/TeachersView';
 import { Sidebar } from '@/components/Sidebar';
 import { Splitter } from '@/components/Splitter';
 import { Toast } from '@/components/Toast';
@@ -178,6 +179,8 @@ export default function App() {
 					<JobsView />
 				) : view === 'agents' ? (
 					<AgentsView />
+				) : view === 'teachers' ? (
+					<TeachersView />
 				) : view === 'hub' ? (
 					<HubView />
 				) : (

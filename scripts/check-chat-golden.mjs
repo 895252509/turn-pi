@@ -51,6 +51,9 @@ const UPDATE = process.env.UPDATE_GOLDEN === '1';
  * `worker` 场景那 12 条是显式卡（tools: [read, grep, find, ls] + 固定自定义工具），未变。
  */
 const RECORD_NOTE = [
+	'2026-12-17（老师基础设施）teacher_list / teacher_consult 进默认自定义工具（main 场景 20→22 个工具，worker 显式卡不变）：system.toolNames 增两项；',
+	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
+	'',
 	'2026-12-16（P2c）can() 权限收敛：hub_accept 也对领了任务的班次注入（派活者验收自己派生的子任务，worker 工具集 10→11），hub_plan 描述/指南与 CARD 同步权限语义；',
 	'重录命令：env -u PI_TOOLS -u PI_MODEL -u PI_PROVIDER -u PI_RUNTIME_DIR UPDATE_GOLDEN=1 node scripts/check-chat-golden.mjs',
 	'',

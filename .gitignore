@@ -20,6 +20,10 @@ runtime/**/lease.json
 runtime/**/state.json
 runtime/providers.json
 runtime/providers.json.tmp
+runtime/teachers.json
+runtime/teachers.json.*.tmp
+runtime/teachers-calls.jsonl
+runtime/teachers-calls.jsonl.*.tmp
 runtime/credentials.json
 runtime/credentials.json.tmp
 runtime/credentials.key

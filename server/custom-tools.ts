@@ -29,6 +29,8 @@ import { SESSION_TODO_ENTRY_TYPE } from './chat/session-meta.ts';
 import { loadTodo, runTodoAction, setTodoCache, type Todo } from './session-todo.ts';
 import { dispatchCommand as dispatchPreviewCommand } from './preview/broker.ts';
 import { withToolName, type ToolMeta } from './tool-types.ts';
+import { consultTeacher, listEnabledTeachersForTool, readTeacherConfig } from './teachers.ts';
+import type { TeacherQuotaPort } from './teacher-quota.ts';
 
 /** 自定义工具拿到的会话事实。注册表用 stub，真会话由 Session 注入。 */
 export interface CustomToolHost {
@@ -51,6 +53,10 @@ export interface CustomToolHost {
 	sessionPath?(): string | undefined;
 	/** 往会话文件追加一条 custom entry（todo 工具落盘用）；返回是否落盘成功，会话没开时可以是空操作（视为成功）。 */
 	appendEntry?(type: string, data: unknown): boolean | void;
+	/** 最近一条用户消息上传的图片（受控副本，teachers 工具用）；没有 = []。 */
+	latestUserImages?(): Array<{ type: 'image'; data: string; mimeType: string }>;
+	/** 每轮老师咨询额度：由 Session 持有并在外部输入边界重置。 */
+	teacherQuota?: TeacherQuotaPort;
 }
 
 const credListMeta = {
@@ -417,6 +423,52 @@ const todoMeta = {
 	defaultOn: true,
 } satisfies ToolMeta;
 
+const teacherListMeta = {
+	name: 'teacher_list',
+	label: 'List teachers',
+	description:
+		'List enabled one-shot teacher models: id, name, description, model, vision support, skill count and estimated injected tokens, plus how many teacher consultations remain in this turn. ' +
+		'Teachers are global (not per-agent cards); they have no tools and never see this session history.',
+	promptSnippet: 'list enabled teacher models and remaining one-shot consultations this turn',
+	promptGuidelines: [
+		'teacher_list 列出当前启用的老师（id/名称/描述/模型/是否支持视觉/技能数量/预计注入 token）以及本轮剩余咨询次数；未配置老师时返回清晰提示。',
+		'teacher_consult 之前先用 teacher_list 看可用老师与本轮剩余次数；每轮额度只在新的外部输入（用户消息、班次 goal/hub_send/hub_answer/定时唤醒）重置，同一轮内连续工具调用不会重置。',
+	],
+	parameters: Type.Object({}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
+const teacherConsultMeta = {
+	name: 'teacher_consult',
+	label: 'Consult a teacher once',
+	description:
+		'Ask one enabled global teacher for a one-shot second opinion. The server calls completeSimple directly without creating an agent session: no tools, no codemode/MCP, no history/CARD/memory/todo/hub rules, and only the selected skills\' SKILL.md bodies are injected. ' +
+		'Returns the teacher opinion plus remaining consultations this turn. imagePaths must stay inside the session cwd; includeLatestUserImages attaches images from the latest user message; the teacher model must support vision.',
+	promptSnippet: 'consult one enabled teacher once (no tools/history; returns opinion + remaining this turn)',
+	promptGuidelines: [
+		'teacher_consult 用 teacher id 调用指定启用的老师，brief 写清要评审/咨询的材料与目标；老师没有工具、只看本次注入的约束+系统提示词+所选技能的 SKILL.md+brief+可选图片。',
+		'teacher_consult 返回老师意见与本轮剩余次数；需要图片时才传 imagePaths（仅会话 cwd 内图片）或 includeLatestUserImages，且老师模型必须支持视觉。',
+		'teacher_consult 的意见由当前模型自行验证后再执行；与你的实际代码/命令证据冲突时以实际证据为准。',
+	],
+	parameters: Type.Object({
+		teacher: Type.String({ description: 'Teacher id from teacher_list.' }),
+		brief: Type.String({ description: 'Question and material for the teacher (≤12000 chars).' }),
+		imagePaths: Type.Optional(
+			Type.Array(Type.String(), {
+				description: 'Optional image files inside the session cwd (≤4 images, png/jpg/jpeg/gif/webp, ≤5MB each).',
+			}),
+		),
+		includeLatestUserImages: Type.Optional(
+			Type.Boolean({ description: 'Attach images uploaded with the latest user message, if any.' }),
+		),
+	}),
+	kind: 'sdk',
+	tags: ['meta'],
+	defaultOn: true,
+} satisfies ToolMeta;
+
 /** 归一化前的元数据：只给 `check-tools` 断言"每条规则都点了自己的名字"。 */
 const RAW_TOOL_META: ToolMeta[] = [
 	credListMeta,
@@ -432,6 +484,8 @@ const RAW_TOOL_META: ToolMeta[] = [
 	browserScrollMeta,
 	wakeMeMeta,
 	todoMeta,
+	teacherListMeta,
+	teacherConsultMeta,
 	...HUB_TOOL_META,
 	// 注册表与执行器共用同一份元数据：guideline 的"点名"归一化在这里做一次，
 	// 两边就不会出现"页面看到的规则"和"模型看到的规则"不一样。
@@ -731,8 +785,86 @@ export function createCustomTools(host: CustomToolHost) {
 		},
 	};
 
+	const fallbackTeacherQuota = (): TeacherQuotaPort => ({
+		async snapshot() {
+			const state = await readTeacherConfig();
+			return { limit: state.perTurnLimit, used: 0, remaining: state.perTurnLimit, turn: 1 };
+		},
+		async reserve() {
+			const state = await readTeacherConfig();
+			const limit = state.perTurnLimit;
+			if (limit <= 0) return { ok: false, reason: 'disabled', limit, used: 0, remaining: 0, turn: 1 };
+			return { ok: true, reservation: 0, limit, used: 0, remaining: Math.max(0, limit - 1), turn: 1 };
+		},
+		async settle(_reservation, success) {
+			const state = await readTeacherConfig();
+			const limit = state.perTurnLimit;
+			const used = success ? 1 : 0;
+			return { limit, used, remaining: Math.max(0, limit - used), turn: 1 };
+		},
+	});
+	const teacherQuota = () => host.teacherQuota ?? fallbackTeacherQuota();
+
+	const teacherList = {
+		...teacherListMeta,
+		async execute() {
+			const [data, quota] = await Promise.all([listEnabledTeachersForTool(), teacherQuota().snapshot()]);
+			const lines = [
+				`本轮剩余咨询次数：${quota.remaining}/${quota.limit}（第 ${quota.turn} 轮）`,
+				data.perTurnLimit === 0 ? '老师咨询当前已禁用（perTurnLimit=0）。' : '',
+				data.warnings.length ? `警告：${data.warnings.join('；')}` : '',
+			].filter(Boolean);
+			if (!data.teachers.length) {
+				lines.push('当前没有启用的老师：请到「老师」页面新建并启用老师后再调用 teacher_consult。');
+			}
+			return {
+				content: [
+					{
+						type: 'text' as const,
+						text: `${lines.join('\n')}\n${JSON.stringify(
+							{
+								perTurnLimit: quota.limit,
+								remaining: quota.remaining,
+								turn: quota.turn,
+								teachers: data.teachers,
+							},
+							null,
+							2,
+						)}`,
+					},
+				],
+				details: undefined,
+			};
+		},
+	};
+
+	const teacherConsult = {
+		...teacherConsultMeta,
+		async execute(_toolCallId: string, params: any) {
+			const result = await consultTeacher({
+				teacherId: String(params?.teacher ?? ''),
+				brief: String(params?.brief ?? ''),
+				imagePaths: params?.imagePaths,
+				includeLatestUserImages: Boolean(params?.includeLatestUserImages),
+				latestUserImages: host.latestUserImages?.() ?? [],
+				cwd: host.cwd,
+				sessionId: host.sessionId,
+				taskId: host.taskId,
+				quota: teacherQuota(),
+			});
+			const sections: string[] = [];
+			if (result.warnings.length) sections.push(`⚠ 技能警告：${result.warnings.join('；')}`);
+			sections.push(`【老师 ${result.teacher.name}（${result.teacher.id}）的意见】\n${result.output}`);
+			sections.push(
+				'提示：以上意见来自一次性、无工具的老师模型，只基于本次提交的材料；请由当前模型自行验证后再执行，如果意见与实际代码/命令证据冲突，以实际证据为准。',
+			);
+			sections.push(`本轮剩余咨询次数：${result.remaining}/${result.limit}（第 ${result.turn} 轮）`);
+			return { content: [{ type: 'text' as const, text: sections.join('\n\n') }], details: undefined };
+		},
+	};
+
 	// 真注册给 SDK 的工具也过一遍归一化：写 guideline 时忘了点名，这里兜住。
-	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserFillSecret, browserScroll, wakeMe, todoTool, ...createHubTools(host)].map(
+	return [credList, credUse, reportFiles, webSearch, webFetch, readFetched, browserSnapshot, browserClick, browserFill, browserFillSecret, browserScroll, wakeMe, todoTool, teacherList, teacherConsult, ...createHubTools(host)].map(
 		withToolName,
 	);
 }

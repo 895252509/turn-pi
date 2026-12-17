@@ -74,6 +74,8 @@ import { getRuntime, listModels, modelBlockedReason, type ModelInfo } from '../m
 import { cardById, environmentCard } from '../agent/cards.ts';
 import { createAssemblySession, resolveAssembly } from '../agent-assembly.ts';
 import { cachedToolSpecs, discoverToolSpecs, toolSpecsSource } from '../tool-discovery.ts';
+import { TeacherTurnQuota, type TeacherQuotaPort } from '../teacher-quota.ts';
+import { readTeacherConfig } from '../teachers.ts';
 import type { AgentCardSpec } from '../agent/types.ts';
 import type {
 	ChatEvents,
@@ -191,6 +193,10 @@ export class Session {
 	private settled = false;
 	/** 本轮结束原因：正常答完 / API 失败 / 异常中断（`settled` 事件带出去）。 */
 	private turnOutcome: TurnOutcome = 'completed';
+	/** 老师咨询每轮额度：外部输入（prompt/steer/followUp）到达时重置，同轮工具调用共享。 */
+	private readonly teacherQuota = new TeacherTurnQuota();
+	/** 最近一条用户消息上传的图片（供 includeLatestUserImages 安全读取）。 */
+	private latestUserImages: PromptImage[] = [];
 	/** 客户端期望的工具集（未按 readonly 过滤）；工作区状态变化时以它为基准重算 */
 	private desiredTools: string[] = [...TOOLS, ...PINNED_CUSTOM_TOOLS, ...DEFAULT_CUSTOM_TOOLS];
 	/** 注册表快照（静态段；发现段由 Agent 页刷新后进缓存）。 */
@@ -799,6 +805,12 @@ export class Session {
 			workspaceId: self.workspaceId,
 			agentId: self.agentId,
 			domain: self.domain,
+			latestUserImages: () => self.latestUserImages.map((image) => ({ ...image })),
+			teacherQuota: {
+				snapshot: () => self.teacherQuotaSnapshot(),
+				reserve: () => self.teacherQuotaReserve(),
+				settle: (reservation: number, success: boolean) => self.teacherQuotaSettle(reservation, success),
+			} as TeacherQuotaPort,
 		};
 		const assemblyInput = {
 			card: this.card,
@@ -882,6 +894,9 @@ export class Session {
 		});
 		const assembled = await createAssemblySession(resolved);
 		this.session = assembled.session;
+		if (!this.latestUserImages.length) {
+			this.latestUserImages = latestUserImagesFromMessages(this.session?.messages);
+		}
 		// 恢复已有会话时 SDK 可能从 session 文件还原旧模型：持久化配置不能绕过内置停用/隐藏。
 		const restoredModel = this.session?.model;
 		if (restoredModel?.provider && restoredModel?.id) {
@@ -985,6 +1000,8 @@ export class Session {
 		}
 		// 生成中：steer 插到当前轮次的下一个 step，followUp 等本轮结束
 		if (this.busy && mode !== 'prompt') {
+			// 外部输入（用户插话 / hub_send / hub_answer / 唤醒）到达：开启新的一轮额度。
+			this.beginTeacherTurn(images);
 			if (mode === 'steer') await this.session.steer(text, images);
 			else await this.session.followUp(text, images);
 			this.lastActiveAt = Date.now();
@@ -993,6 +1010,7 @@ export class Session {
 		}
 		if (this.busy) throw new Error('这一轮还没结束');
 		// 新的一轮：上一轮的「等答案」状态作废（答案就是这一轮的输入）。
+		this.beginTeacherTurn(images);
 		this.awaitingDecision = false;
 		// 上一轮之后工作区可能变成只读（reload/add）；趁没在生成时先对齐白名单。
 		if (this.session) this.applyToolAllowlist();
@@ -1031,6 +1049,28 @@ export class Session {
 			if (!this.settled) this.emit('settled', { outcome: this.turnOutcome });
 			void this.bridge.onSettled();
 		}
+	}
+
+	/** 老师咨询额度：每次外部输入开启新轮，同轮内工具调用不重置。 */
+	private beginTeacherTurn(images?: PromptImage[]): void {
+		this.teacherQuota.beginTurn();
+		this.latestUserImages = normalizePromptImages(images);
+	}
+
+	/** 给 teacher 工具 / 回归用的额度快照；limit 每次从全局 teachers.json 读。 */
+	async teacherQuotaSnapshot() {
+		const state = await readTeacherConfig();
+		return this.teacherQuota.snapshot(state.perTurnLimit);
+	}
+
+	async teacherQuotaReserve() {
+		const state = await readTeacherConfig();
+		return this.teacherQuota.reserve(state.perTurnLimit);
+	}
+
+	async teacherQuotaSettle(reservation: number, success: boolean) {
+		const state = await readTeacherConfig();
+		return this.teacherQuota.settle(reservation, success, state.perTurnLimit);
 	}
 
 	/** `hub_ask` 之后关闸门；答案到达、投递前打开。 */
@@ -1436,6 +1476,41 @@ export function setMemoryDigestProvider(fn: (agentId: string) => Promise<string 
 /** 由 index 注入：未读摘要（叫醒文案，实现在 hub）。 */
 export function setInboxSummaryProvider(fn: (sessionId: string) => Promise<string | null>): void {
 	inboxSummaryProvider = fn;
+}
+
+function normalizePromptImages(images: PromptImage[] | undefined): PromptImage[] {
+	if (!Array.isArray(images)) return [];
+	return images
+		.filter(
+			(image) =>
+				image?.type === 'image' &&
+				typeof image.data === 'string' &&
+				image.data.length > 0 &&
+				typeof image.mimeType === 'string' &&
+				image.mimeType.startsWith('image/'),
+		)
+		.slice(0, 8)
+		.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType }));
+}
+
+/** 重开旧会话时只取最后一条 user 消息里的图片（和最新一条用户消息口径一致）。 */
+function latestUserImagesFromMessages(messages: any): PromptImage[] {
+	if (!Array.isArray(messages)) return [];
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const message = messages[index];
+		if (message?.role !== 'user') continue;
+		const content = Array.isArray(message.content) ? message.content : [];
+		return normalizePromptImages(
+			content
+				.filter((block: any) => block?.type === 'image')
+				.map((block: any) => ({
+					type: 'image' as const,
+					data: String(block.data ?? ''),
+					mimeType: String(block.mimeType ?? ''),
+				})),
+		);
+	}
+	return [];
 }
 
 /** 由 index 注入：叫醒节流参数（与 hub 的 HUB_LIMITS 同源）。 */

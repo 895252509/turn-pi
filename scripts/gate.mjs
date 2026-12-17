@@ -117,6 +117,7 @@ export const REGISTRY = {
 	'check-session-todo': { note: '会话待办：一个激活待办 / 项只标不删 / 完成后锁死 / 落盘读回；钉住 index:null、空更新、insert 夹位置要提示、read 已关闭清单要明说四个回归；断言旧名 plan 与旧持久化键 session-plan 都不再存在' },
 	'check-shared-sections': {},
 	'check-skills': {},
+	'check-teachers': { note: '老师基础设施：teachers.json 严格保存/坏数据宽容/原子并发、teacher_list/teacher_consult 请求形状与无工具无历史、技能 SKILL.md 注入与缺失警告、图片 cwd/视觉限制、调用日志 200 条与写失败隔离、Session 每轮额度边界（普通 prompt 与 hub goal/followUp/steer）' },
 	'check-tools': {},
 	'check-turn-context': {},
 	'check-wakeme': {},

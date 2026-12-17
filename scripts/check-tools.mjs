@@ -59,6 +59,7 @@ ok('顺序稳定（内置 → 内置扩展 → SDK 自定义）', JSON.stringify
 	'read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'codemode',
 	'cred_list', 'cred_use', 'report_files', 'web_search', 'web_fetch', 'read_fetched',
 	'browser_snapshot', 'browser_click', 'browser_fill', 'browser_fill_secret', 'browser_scroll', 'wake_me', 'todo',
+	'teacher_list', 'teacher_consult',
 	'hub_spawn', 'hub_status', 'hub_send', 'hub_cancel', 'hub_pause', 'hub_report', 'hub_accept',
 	'hub_plan', 'hub_ask', 'hub_answer', 'hub_forward',
 ]), names.join(','));
