@@ -1894,6 +1894,20 @@ initHub({
 	// 班次会话的轮次钩子：正常派活由 spawn 自己挂，启动自动续跑（K12）重开的会话从这里挂回来。
 	attachTaskSession: (task, chat) => attachTaskLifecycle(task, chat),
 	archiveSession: async (sessionId) => setSessionArchived(sessionId, true),
+	sessionFacts: async () => {
+		const [sessions, archived] = await Promise.all([listSessions(), readArchivedSessionRecords()]);
+		const live = new Map(chats.all().map((chat) => [chat.sessionId, chat] as const));
+		return sessions.map((session) => {
+			const chat = live.get(session.id);
+			return {
+				id: session.id,
+				cwd: session.cwd,
+				archived: Boolean(session.archived) || archived.has(session.id),
+				busy: Boolean(chat?.busy),
+				active: Boolean(session.taskLocked) || Boolean(chat?.busy),
+			};
+		});
+	},
 	isApprovalPending: (sessionId) => pendingApprovalSessionIds().includes(sessionId),
 	emit: (event, payload) => broadcast('hub', event, payload),
 });

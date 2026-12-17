@@ -88,6 +88,9 @@ export const REGISTRY = {
 		note: '任务侧事件日志 + fold：12 情形映射表 / 只追加（旧行字节不变）/ 迁移 dry-run+幂等+备份+by:migrated / 消费方不再列状态清单 / why 行号 / 隔离实例',
 	},
 	'check-hub-plan-close': {},
+	'check-hub-plan-resources': {
+		note: 'P4 计划关闭资源闭环：动态收集 tasks/worktrees/sessions；正常树自动清理+会话归档；异常默认 E_PLAN_RESIDUE，backup 校验 bundle/patch/untracked/manifest 后删、discard 无备份强删；活跃任务/busy 会话必拒；失败不写 closed、重试幂等',
+	},
 	'check-hub-startup-recover': {},
 	'check-hub-state-truth': { note: '同一事实一套算法：计时四态 / 活动=activeMsOf / 重启丢段标未挂上 / 冻结含 pausedAt / 版本唯一真相' },
 	'check-hub-ticker': {},

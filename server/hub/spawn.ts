@@ -40,7 +40,7 @@ import type {
 	TaskWaitingFor,
 } from './task-store.ts';
 import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
-import { createPlan, getPlan } from './plan-store.ts';
+import { createPlan, getPlan, isPlanClosing } from './plan-store.ts';
 import type { HubPlan } from './plan-store.ts';
 import { cascadeCancel } from './cascade.ts';
 import type { CascadeResult } from './cascade.ts';
@@ -199,6 +199,9 @@ async function validateSpawnBinding(
 			'E_PLAN_CLOSED',
 			`计划 ${plan.id} 已关闭（${plan.closed.outcome}）：不能往已关闭的计划派任务；要接着干请新开计划（supersedes 指过去）`,
 		);
+	}
+	if (isPlanClosing(plan.id)) {
+		throw hubError('E_PLAN_CLOSING', `计划 ${plan.id} 正在关闭清理中，不能派新任务；完成后重试或新开计划`);
 	}
 	if (plan.delivery !== facts.delivery) {
 		throw hubError('E_PLAN_DELIVERY', `计划是 ${plan.delivery} 工作流，任务却是 ${facts.delivery}`);
@@ -673,6 +676,11 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 				blockedBy: null,
 			};
 
+	const worktreeLink = {
+		planId: task.planId ?? undefined,
+		stepId: task.stepId ?? undefined,
+		taskId: task.id,
+	};
 	let chat: HubChat;
 	try {
 		chat = await registry.start({
@@ -682,6 +690,8 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 			workspaceId: workspace?.id,
 			worktree: mode === 'worktree' && !reuseWorktree ? {} : undefined,
 			worktreeId: reuseWorktree,
+			// 树与计划的归属通过独立字段传，保持 opts.worktree 既有形状（{}）不变。
+			worktreeLink: mode === 'worktree' ? worktreeLink : undefined,
 			card,
 			hub: { taskId: task.id, parentSessionId: task.parent.sessionId, depth: task.depth },
 		});
@@ -699,11 +709,16 @@ async function launchTask(taskId: string, known?: HubCard): Promise<SpawnResult>
 	// worktree 注册表记下计划归属（P1）：树 / 回填 / 审计都靠它反查，不猜。
 	// 注册表里没有这棵树（测试桩 / 手工会话）就跳过：这不是派活的关键路径。
 	if (chat.worktreeId && getWorktree(chat.worktreeId)) {
-		await bindWorktreeSession(chat.worktreeId, chat.sessionId, {
-			planId: running.planId ?? undefined,
-			stepId: running.stepId ?? undefined,
-			taskId: running.id,
-		}).catch((error) => {
+		await bindWorktreeSession(
+			chat.worktreeId,
+			chat.sessionId,
+			{
+				planId: running.planId ?? undefined,
+				stepId: running.stepId ?? undefined,
+				taskId: running.id,
+			},
+			{ allowRebind: true },
+		).catch((error) => {
 			process.stderr.write(
 				`[hub] worktree 计划归属写入失败 ${chat.worktreeId}：${error instanceof Error ? error.message : String(error)}\n`,
 			);
@@ -933,6 +948,15 @@ export async function spawnTask(
 				: false));
 	const boundPair = explicitBinding ?? (await createAutoPlan({ goal: input.goal, title: input.title, delivery }, caller));
 	const bound = await validateSpawnBinding(boundPair, caller, { delivery, stage });
+	if (input.intoWorktree) {
+		const target = getWorktree(input.intoWorktree);
+		if (target?.planId && target.planId !== bound.planId) {
+			throw hubError(
+				'E_WORKTREE',
+				`worktree ${target.id} 属于计划 ${target.planId}，不能被计划 ${bound.planId} 的任务覆盖关联`,
+			);
+		}
+	}
 	// 开发任务在 worktree；合并/清理在 base 共享目录；shared 交付永远不开树。
 	const mode: IsolationMode = input.intoWorktree
 		? 'worktree'

@@ -41,6 +41,7 @@ import type {
 } from './task-fold.ts';
 import { forbiddenPatchKeys, parseTaskEvents, serializeTaskEvent } from './task-format.ts';
 import { warner, writeAndSync } from './store-io.ts';
+import { bindWorktreeSession, getWorktree } from '../worktrees.ts';
 import { HUB_PAGE_DEFAULT, clip, hubError, isTaskId, newTaskId, pageLimit, pageOffset, positiveInt, serialQueue } from './util.ts';
 
 /* ------------------------------ 类型面（对外形状不变） ------------------------------ */
@@ -1194,6 +1195,19 @@ async function resumeInterrupted(task: Task, now: number): Promise<boolean> {
 			sessionId,
 		});
 		wire(chat);
+		// 恢复路径兜底：旧 worktree 记录可能缺计划归属；按任务事实补齐（不覆盖别的计划）。
+		if (task.worktreeId && getWorktree(task.worktreeId)) {
+			await bindWorktreeSession(
+				task.worktreeId,
+				task.sessionId ?? chat.sessionId,
+				{ planId: task.planId ?? undefined, stepId: task.stepId ?? undefined, taskId: task.id },
+				{ allowRebind: true },
+			).catch((error) => {
+				process.stderr.write(
+					`[hub] 续跑补齐 worktree 归属失败 ${task.worktreeId}：${error instanceof Error ? error.message : String(error)}\n`,
+				);
+			});
+		}
 		// 重启前残留的那一轮先结掉（零时长 + 标计时不可信），否则 `startTurn` 不会写新的起跑点。
 		await discardInFlightTurn(task);
 		// 钩子必须挂在发话**之前**：`prompt` 同步就 emit `turn`，晚挂会漏掉这一轮的起跑时间。

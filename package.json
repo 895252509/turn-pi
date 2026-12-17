@@ -54,6 +54,7 @@
 		"check:hub": "node scripts/check-hub.mjs",
 		"check:hub-plan": "node scripts/check-hub-plan.mjs",
 		"check:hub-plan-close": "node scripts/check-hub-plan-close.mjs",
+		"check:hub-plan-resources": "node scripts/check-hub-plan-resources.mjs",
 		"check:hub-plan-binding": "node scripts/check-hub-plan-binding.mjs",
 		"check:hub-plan-fold": "node scripts/check-hub-plan-fold.mjs",
 		"check:hub-plan-p3a": "node scripts/check-hub-plan-p3a.mjs",

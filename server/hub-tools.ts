@@ -177,7 +177,9 @@ const PLAN_GUIDELINES = [
 	'hub_plan 的计划是显式清单：plan.json 只有 {id,goal,ownerTaskId,delivery,steps:[{id,title,owner,verify,dependsOn,note,doneAt,cancelledAt}],closed}；步骤状态只看 doneAt / cancelledAt。',
 	'hub_plan 步骤是否终结只看 doneAt / cancelledAt：done 写 doneAt（该 step 上有非终态任务或活跃子计划时拒绝并列出）；reopen 清 doneAt 与 cancelledAt；cancel 写 cancelledAt 并级联取消该 step 未终态任务、递归关闭子计划为 cancelled。',
 	'hub_plan cancel 只取消一个步骤（plan+step 必填），不是在关闭整个计划；要关整个计划用 close outcome=cancelled。',
-	'hub_plan close 写 closed={outcome,reason,at,by}：done 要求所有 step 已终结且无活跃子计划；blocked 不自动取消但会列出活跃子计划；cancelled 级联取消未终态任务并关闭子计划；已关闭只读，要接着干请新开计划并用 supersedes 指过去。',
+	'hub_plan close 写 closed={outcome,reason,at,by} 并做资源闭环：done 要求所有 step 已终结且无活跃（含后代）子计划；blocked 只记录并列出未清理资源；cancelled 先级联取消未终态任务与子计划再清理；已关闭只读，要接着干请新开计划并用 supersedes 指过去。',
+	'hub_plan close 清理计划及已关闭后代计划的资源：归档所有未归档且非 busy 的终态会话（含 failed/cancelled 任务会话与 worktree 目录下残留会话；主脑/父派发/别计划会话不碰）；对计划拥有的 worktree 现查 git 状态，干净且分支已并入 base 的自动删目录+已合并的本地 pi 分支并标 removed；有活跃任务/busy 会话时任何模式都拒绝且不删。',
+	'hub_plan close 遇异常 worktree（脏/未跟踪、未合并独有提交、分支不匹配、删除失败等）默认保留并报 E_PLAN_RESIDUE 逐项列出父计划/worktree/路径/分支/原因/关联任务；派活者重试时可传 abnormal=backup（先打包 git bundle+二进制 patch+未跟踪文件+manifest/sha256 并校验，再 force 删除，备份路径在返回/错误/计划 cleanup.json 审计里）或 abnormal=discard（明确授权无备份强制清理）。',
 	'hub_plan 的计划由 hub_spawn 显式绑定 planId+stepId 或自动建最简计划（ownerTaskId=caller.taskId，main 为 null；step id=work）产生；显式给时校验计划/步骤存在、未关闭、未终结且当前会话有权。',
 	'hub_plan 步骤写了 verify 时，hub_accept 收尾会在 worktree/base 跑它，非 0 转 waiting 等决策；没写 verify 就不验证。',
 	'hub_plan 子计划关系由 ownerTaskId → 任务所属 (planId,stepId) 推导；任务拥有计划（ownerTaskId=task.id）时，accept 前必须先把这些计划 close，否则拒绝并列出。',
@@ -247,6 +249,12 @@ const hubPlanMeta = {
 			}),
 		),
 		reason: Type.Optional(Type.String({ description: 'close / cancel: why (required for close; optional for cancel cascade message).' })),
+		abnormal: Type.Optional(
+			Type.Union([Type.Literal('backup'), Type.Literal('discard')], {
+				description:
+					'close only: how to handle abnormal worktrees (dirty/untracked, unmerged commits, branch mismatch). Omit = keep and reject with E_PLAN_RESIDUE; backup = full verified backup (git bundle + binary patch + untracked files + manifest/sha256 under hub/plans/<planId>/cleanup-backup/) then force-remove; discard = force-remove with no backup. Active tasks / busy sessions always reject.',
+			}),
+		),
 	}),
 	kind: 'sdk',
 	tags: ['meta'],
@@ -563,6 +571,33 @@ function emitPlan(type: 'created' | 'updated', plan: PlanView): void {
 	}
 }
 
+function renderCleanupSummary(cleanup: PlanView['cleanup']): string {
+	if (!cleanup) return '';
+	const lines: string[] = [];
+	if (!cleanup.cleaned && cleanup.outcome === 'blocked') {
+		const counts = cleanup.resources
+			? `计划 ${cleanup.resources.plans.length} 个 / 任务 ${cleanup.resources.tasks} 个 / worktree ${cleanup.resources.worktrees.length} 个 / 会话 ${cleanup.resources.sessions} 个`
+			: '未知';
+		lines.push(`未清理资源：${counts}（blocked 只记录关闭，不清理）`);
+		return lines.join('\n');
+	}
+	lines.push(
+		`清理摘要：归档会话 ${cleanup.sessions.archived.length} 个（已归档 ${cleanup.sessions.alreadyArchived.length} 个跳过）；` +
+			`删除 worktree ${cleanup.worktrees.removed.length} 个；保留 worktree ${cleanup.worktrees.kept.length} 个；` +
+			`备份路径：${cleanup.backups.length ? cleanup.backups.join('、') : '无'}`,
+	);
+	if (cleanup.note) lines.push(`清理说明：${cleanup.note}`);
+	for (const residue of cleanup.residue) {
+		lines.push(
+			`- 异常 worktree：计划 ${residue.planId} · ${residue.worktreeId} · path=${residue.path} · branch=${residue.branch} · task=${residue.taskIds.join(',') || '无'} · ${residue.reasons.join('；')}`,
+		);
+	}
+	for (const failure of cleanup.failures) {
+		lines.push(`- 清理失败（${failure.kind}）${failure.id}：${failure.message}`);
+	}
+	return lines.join('\n');
+}
+
 function renderPlan(plan: PlanView): string {
 	const delivery = plan.delivery === 'git' ? 'git' : 'shared';
 	const closed = plan.closed ? `closed:${plan.closed.outcome} · ` : '';
@@ -588,6 +623,8 @@ function renderPlan(plan: PlanView): string {
 				.join('、')}`,
 		);
 	}
+	const cleanupText = renderCleanupSummary(plan.cleanup);
+	if (cleanupText) lines.push(cleanupText);
 	if (closable) {
 		lines.push(
 			`[待关闭] 所有步骤已终结但还没关闭：hub_plan close plan=${plan.id} outcome=done reason=...（不会自动关）`,
@@ -767,6 +804,12 @@ export function createHubTools(host: HubToolHost) {
 					by,
 					actorSessionId: host.sessionId,
 					actor,
+					abnormal:
+						params?.abnormal === 'backup' || params?.abnormal === 'discard'
+							? params.abnormal
+							: params?.abnormal === undefined || params?.abnormal === null
+								? undefined
+								: String(params.abnormal),
 				});
 				emitPlan('updated', closed);
 				const activeChildren = closed.children.filter((child) => !child.closed);
@@ -774,9 +817,10 @@ export function createHubTools(host: HubToolHost) {
 					closed.closed?.outcome === 'blocked' && activeChildren.length
 						? `活跃子计划：${activeChildren.map((child) => child.planId).join('、')}\n`
 						: '';
+				const summaryLine = renderCleanupSummary(closed.cleanup);
 				return text(
 					`已关闭计划 ${closed.id}（${closed.closed?.outcome}），之后只读。\n${childLine}` +
-						`${await renderPlanWithReality(closed)}`,
+						`${summaryLine ? `${summaryLine}\n` : ''}${await renderPlanWithReality(closed)}`,
 				);
 			}
 			if (op === 'create') {

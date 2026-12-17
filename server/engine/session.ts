@@ -212,6 +212,8 @@ export class Session {
 	codemode: CodemodeMode = 'auto';
 
 	private sessionPath?: string;
+	/** 新会话预生成的 sessionId：worktree 记录创建时要一次性带上会话归属（避免事后补写失败留孤儿）。 */
+	private reservedSessionId?: string;
 	/** 初始 prompt 的 user/message 已由前端乐观渲染，跳过它避免重复 */
 	private ignoreUserMessages = 0;
 	/** 重排队列时暂时压住中间 queue_update，完成后只广播最终快照 */
@@ -253,9 +255,17 @@ export class Session {
 		sessionPath?: string;
 		workspaceId?: string;
 		/** 新会话在隔离 worktree 中创建；已有会话忽略。 */
-		worktree?: { baseRef?: string };
+		worktree?: {
+			baseRef?: string;
+			planId?: string;
+			stepId?: string;
+			taskId?: string;
+			sessionId?: string;
+		};
 		/** 复用已有 worktree（收尾冲突处理用）：不新建分支，直接在那个目录里开会话。 */
 		worktreeId?: string;
+		/** 树与计划的归属（新树 / 复用树都在启动时写全，bind 只做兜底）。 */
+		worktreeLink?: { planId?: string; stepId?: string; taskId?: string };
 		/** 新会话的 codemode 策略；已有会话按自己的工具集来。 */
 		codemode?: CodemodeMode;
 		/** 选中的 AgentTemplate（CARD）。已有会话从 session 里的 custom entry 恢复。 */
@@ -283,17 +293,32 @@ export class Session {
 		if (reused && (reused.state === 'removed' || reused.state === 'missing')) {
 			throw new Error(`worktree 不可用：${reused.id}（${reused.state}）`);
 		}
+		const worktreeLink = {
+			...options.worktreeLink,
+			...(options.worktree?.planId ? { planId: options.worktree.planId } : {}),
+			...(options.worktree?.stepId ? { stepId: options.worktree.stepId } : {}),
+			...(options.worktree?.taskId ? { taskId: options.worktree.taskId } : {}),
+		};
+		const reservedSessionId =
+			!options.sessionPath && options.worktree && !reused
+				? options.worktree.sessionId || randomUUID()
+				: undefined;
 		if (reused && !options.sessionPath) worktree = reused;
 		else if (options.worktree && !options.sessionPath) {
 			worktree = await createWorktree({
 				workspaceId: workspace.id,
 				baseRef: options.worktree.baseRef,
+				planId: worktreeLink.planId,
+				stepId: worktreeLink.stepId,
+				taskId: worktreeLink.taskId,
+				sessionId: reservedSessionId,
 			});
 		}
 
 		const chat = new Session(options.id, options.agentId, options.domain, worktree?.path ?? workspace.root);
 		chat.workspaceId = worktree?.workspaceId ?? workspace.id;
 		chat.worktreeId = worktree?.id;
+		chat.reservedSessionId = reservedSessionId;
 		chat.sessionPath = options.sessionPath;
 		if (options.card) chat.card = options.card;
 		if (options.hub) {
@@ -359,9 +384,15 @@ export class Session {
 				chat.persistHubTask();
 				chat.persistAssembly();
 			}
-			if (worktree && !reused) await bindWorktreeSession(worktree.id, chat.sessionId);
+			if (worktree && !reused) {
+				// 新树创建时已经带上 sessionId / 计划归属；这里只做兜底（例如创建时没给 sessionId）。
+				await bindWorktreeSession(worktree.id, chat.sessionId, worktreeLink, { allowRebind: true });
+			} else if (reused && worktree) {
+				// 复用树（收尾/解冲突）：启动时就写全关联，不留给 spawn 的事后 best-effort bind。
+				await bindWorktreeSession(worktree.id, chat.sessionId, worktreeLink, { allowRebind: true });
+			}
 		} catch (error) {
-			if (worktree) {
+			if (worktree && !reused) {
 				const sessionPath = options.sessionPath ? undefined : chat.sessionPathNow();
 				chat.dispose('worktree-create-failed');
 				if (sessionPath) await unlink(sessionPath).catch(() => undefined);
@@ -616,7 +647,11 @@ export class Session {
 		// 已有会话以 session header 的 cwd 为准；不能再用服务端默认 workspace 覆盖。
 		const sessionManager = this.sessionPath
 			? SessionManager.open(this.sessionPath, SESSION_DIR)
-			: SessionManager.create(this.cwd, SESSION_DIR);
+			: SessionManager.create(
+					this.cwd,
+					SESSION_DIR,
+					this.reservedSessionId ? { id: this.reservedSessionId } : undefined,
+				);
 		if (this.sessionPath) this.cwd = sessionManager.getCwd();
 		// worktree 的 cwd 不在 workspace root 下，必须先按 worktree 反查；
 		// 否则会自动把 /runtime/worktrees/... 登记成一个新的 workspace。

@@ -585,20 +585,26 @@ export async function bindWorktreeSession(
 	id: string,
 	sessionId: string,
 	link: { planId?: string; stepId?: string; taskId?: string } = {},
+	options: { allowRebind?: boolean } = {},
 ): Promise<Worktree> {
 	await initWorktrees();
 	return withLock(async () => {
 		const worktree = getWorktree(id);
 		if (!worktree) throw new Error(`未知 worktree：${id}`);
 		if (worktree.state === 'removed') throw new Error(`worktree 已删除：${id}`);
-		if (worktree.sessionId && worktree.sessionId !== sessionId) {
+		if (worktree.sessionId && worktree.sessionId !== sessionId && !options.allowRebind) {
 			throw new Error(`worktree 已绑定会话 ${worktree.sessionId}，请新建 worktree`);
 		}
 		worktree.sessionId = sessionId;
 		const planId = optionalId(link.planId);
 		const stepId = optionalId(link.stepId);
 		const taskId = optionalId(link.taskId);
-		if (planId) worktree.planId = planId;
+		if (planId) {
+			if (worktree.planId && worktree.planId !== planId) {
+				throw new Error(`worktree ${id} 属于计划 ${worktree.planId}，不能改绑到 ${planId}`);
+			}
+			worktree.planId = planId;
+		}
 		if (stepId) worktree.stepId = stepId;
 		if (taskId) worktree.taskId = taskId;
 		worktree.lastUsedAt = new Date().toISOString();
@@ -708,9 +714,32 @@ export async function mergeWorktree(id: string): Promise<WorktreeMergeResult> {
 	});
 }
 
+export type WorktreeBranchDeleteMode = 'merged' | 'force' | false;
+
+/** 只删 worktree 自己的 pi 分支；公共 / main 分支永远不碰。 */
+async function deleteWorktreeBranch(
+	workspace: Workspace,
+	branch: string,
+	mode: Exclude<WorktreeBranchDeleteMode, false>,
+): Promise<boolean> {
+	if (!branch.startsWith('pi/')) return false;
+	if (!(await refExists(workspace, branch))) return false;
+	// 目录已被删掉但 git worktree 管理数据还挂着：先 prune，否则 branch -d/-D 会报
+	// 「Cannot delete branch ... checked out at <missing>」。这是清理缺失树的关键一步。
+	await git(workspace.root, ['worktree', 'prune']).catch(() => undefined);
+	if (mode === 'merged') {
+		const merged = await git(workspace.root, ['merge-base', '--is-ancestor', branch, 'HEAD'])
+			.then(() => true)
+			.catch(() => false);
+		if (!merged) throw new Error(`分支 ${branch} 未合入工作区 HEAD，不能安全删除`);
+	}
+	await git(workspace.root, ['branch', mode === 'force' ? '-D' : '-d', '--', branch]);
+	return true;
+}
+
 export async function removeWorktree(
 	id: string,
-	options: { force?: boolean; allowMissing?: boolean } = {},
+	options: { force?: boolean; allowMissing?: boolean; deleteBranch?: WorktreeBranchDeleteMode } = {},
 ): Promise<Worktree> {
 	await initWorktrees();
 	return withLock(async () => {
@@ -724,6 +753,10 @@ export async function removeWorktree(
 		// workspace，removeWorktree 直接报错，孤儿记录永远清不掉（/api/health 的
 		// worktrees 计数一直虚高）。目录都不在了，就没有可回收的东西，直接标记即可。
 		if (!available) {
+			if (options.deleteBranch) {
+				const workspace = getWorkspace(worktree.workspaceId);
+				if (workspace) await deleteWorktreeBranch(workspace, worktree.branch, options.deleteBranch);
+			}
 			worktree.state = 'removed';
 			worktree.removedAt = new Date().toISOString();
 			worktree.removedBy = 'explicit';
@@ -755,6 +788,10 @@ export async function removeWorktree(
 			...(options.force ? ['--force'] : []),
 			worktree.path,
 		]);
+		// 分支删除在标 removed 之前做：删分支失败时保留注册表记录状态，重试还能接着删。
+		if (options.deleteBranch) {
+			await deleteWorktreeBranch(workspace, worktree.branch, options.deleteBranch);
+		}
 		worktree.state = 'removed';
 		worktree.removedAt = new Date().toISOString();
 		worktree.removedBy = 'explicit';
