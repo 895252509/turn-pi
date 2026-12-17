@@ -71,6 +71,8 @@ export interface PlanResourceWorktree {
 	relatedTaskIds: string[];
 	source: 'planId' | 'task';
 	links: { path: string; target: string }[];
+	/** 全局引用扫描发现的冲突（别的计划/未归属任务、活跃会话等）：这类树任何模式都不删。 */
+	conflicts: string[];
 }
 
 export interface PlanResourceSession {
@@ -123,6 +125,7 @@ export interface WorktreeCleanupItem {
 	branchExists: boolean;
 	merged: boolean;
 	clean: boolean;
+	conflict?: boolean;
 	removed?: boolean;
 	backedUp?: string;
 }
@@ -321,7 +324,28 @@ export async function collectPlanResources(
 	const taskIdSet = new Set(tasks.map((task) => task.id));
 	const taskByIdScoped = new Map(tasks.map((task) => [task.id, task] as const));
 
+	// 会话事实：仅当注入 sessionFacts 时收集（离线旧夹具没有会话事实，保持兼容）。
+	let sessionFacts: HubSessionFact[] = [];
+	let hasSessionFacts = false;
+	try {
+		const injected = deps().sessionFacts;
+		if (injected) {
+			hasSessionFacts = true;
+			sessionFacts = await injected();
+		}
+	} catch {
+		hasSessionFacts = false;
+	}
+	const ownersBySession = new Map<string, Task[]>();
+	for (const task of allTasks) {
+		if (!task.sessionId) continue;
+		const list = ownersBySession.get(task.sessionId) ?? [];
+		list.push(task);
+		ownersBySession.set(task.sessionId, list);
+	}
+
 	// worktree：先认注册表 planId（权威）；缺失时用 task.worktreeId / worktree.taskId 反查兜底。
+	// 同时扫描全局任务/会话引用：旧数据可能让别的计划/活跃任务共享同一棵树，任何模式都不能误删。
 	const worktrees: PlanResourceWorktree[] = [];
 	const seenWorktrees = new Set<string>();
 	for (const wt of listWorktrees()) {
@@ -354,6 +378,35 @@ export async function collectPlanResources(
 		const relatedTaskIds = sortIds(
 			tasks.filter((task) => task.worktreeId === wt.id || task.id === wt.taskId).map((task) => task.id),
 		);
+		const conflicts: string[] = [];
+		const globalRefs = allTasks.filter((task) => task.worktreeId === wt.id || task.id === wt.taskId);
+		const foreignTasks = globalRefs.filter((task) => !taskIdSet.has(task.id));
+		if (foreignTasks.length) {
+			const activeForeign = foreignTasks.filter((task) => !isTerminal(task));
+			conflicts.push(
+				`共享/旧数据 worktree 仍被其他计划或未归属任务引用：${foreignTasks
+					.map((task) => `${task.id}(${task.status}${task.planId ? `,plan=${task.planId}` : ',plan=null'})`)
+					.join('、')}${activeForeign.length ? `（其中未终态 ${activeForeign.length} 个）` : ''}`,
+			);
+		}
+		if (hasSessionFacts) {
+			for (const fact of sessionFacts) {
+				const inTree = Boolean(fact.cwd && within(fact.cwd, wt.path));
+				if (!inTree && fact.id !== wt.sessionId) continue;
+				const owners = ownersBySession.get(fact.id) ?? [];
+				const foreignOwners = owners.filter((task) => !taskIdSet.has(task.id));
+				const activeForeignOwners = foreignOwners.filter((task) => !isTerminal(task));
+				if (activeForeignOwners.length) {
+					conflicts.push(
+						`树内仍有其他计划/未归属的未终态任务会话 ${fact.id}（task=${activeForeignOwners
+							.map((task) => `${task.id}(${task.status})`)
+							.join('、')}）`,
+					);
+				} else if (fact.busy || fact.active) {
+					conflicts.push(`树内仍有活跃/busy 会话 ${fact.id}`);
+				}
+			}
+		}
 		worktrees.push({
 			id: wt.id,
 			planId: ownerPlanId,
@@ -367,22 +420,11 @@ export async function collectPlanResources(
 			relatedTaskIds,
 			source,
 			links: (wt.links ?? []).map((link) => ({ path: link.path, target: link.target })),
+			conflicts: sortIds(conflicts),
 		});
 	}
 	worktrees.sort((a, b) => a.id.localeCompare(b.id));
 
-	// 会话：仅当注入 sessionFacts 时收集（离线旧夹具没有会话事实，保持兼容）。
-	let sessionFacts: HubSessionFact[] = [];
-	let hasSessionFacts = false;
-	try {
-		const injected = deps().sessionFacts;
-		if (injected) {
-			hasSessionFacts = true;
-			sessionFacts = await injected();
-		}
-	} catch {
-		hasSessionFacts = false;
-	}
 	const sessions: PlanResourceSession[] = [];
 	const protectedSessions = new Set<string>();
 	const foreignTaskSessionIds = new Map<string, string[]>();
@@ -539,7 +581,13 @@ async function inspectWorktree(resource: PlanResourceWorktree): Promise<Worktree
 		branchExists: false,
 		merged: false,
 		clean: true,
+		conflict: false,
 	};
+	if (resource.conflicts?.length) {
+		base.conflict = true;
+		base.normal = false;
+		base.reasons.push(...resource.conflicts);
+	}
 	const workspace = getWorkspace(resource.workspaceId);
 	if (!workspace) {
 		base.normal = false;
@@ -630,6 +678,7 @@ interface BackupManifest {
 		workspaceRoot: string;
 		baseRef?: string;
 		head?: string | null;
+		headRef?: string | null;
 		branches: string[];
 		files: { path: string; sha256: string; size: number; type?: string; target?: string }[];
 	}[];
@@ -689,129 +738,171 @@ async function backupAbnormalWorktrees(
 		throw wrapped;
 	}
 	try {
-	const manifest: BackupManifest = {
-		version: 1,
-		planId,
-		batch,
-		createdAt: now,
-		worktrees: [],
-	};
-	for (const item of items) {
-		const workspace = getWorkspace(item.workspaceId);
-		if (!workspace) throw new Error(`worktree ${item.worktreeId} 所属工作区不存在：${item.workspaceId}`);
-		const wtDir = join(backupDir, item.worktreeId);
-		await mkdir(wtDir, { recursive: true });
-		const resourceBranch = item.branch;
-		const actualBranch = item.actualBranch;
-		const branches = sortIds(
-			[resourceBranch, actualBranch ?? ''].filter((branch) => {
-				if (!branch) return false;
-				if (branch === resourceBranch) return item.branchExists;
-				return true;
-			}),
-		);
-		const existingBranches: string[] = [];
-		for (const branch of branches) {
-			if (await gitOk(workspace.root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])) {
-				existingBranches.push(branch);
-			}
-		}
-		if (!existingBranches.length && item.missing) {
-			throw new Error(`worktree ${item.worktreeId} 目录缺失且没有可打包的本地分支`);
-		}
-		const entry: BackupManifest['worktrees'][number] = {
-			id: item.worktreeId,
-			path: item.path,
-			branch: resourceBranch,
-			actualBranch,
-			reasons: [...item.reasons],
-			taskIds: [...item.taskIds],
-			workspaceRoot: workspace.root,
-			branches: existingBranches,
-			files: [],
+		const manifest: BackupManifest = {
+			version: 1,
+			planId,
+			batch,
+			createdAt: now,
+			worktrees: [],
 		};
-		if (existingBranches.length) {
-			const bundleRel = `${item.worktreeId}/branch.bundle`;
-			const bundleFile = join(backupDir, bundleRel);
-			const refs = existingBranches.map((branch) => `refs/heads/${branch}`);
-			await gitText(workspace.root, ['bundle', 'create', bundleFile, ...refs]);
-			// 校验 bundle 可读、引用齐全。
-			await gitText(workspace.root, ['bundle', 'verify', bundleFile]);
-			const headsRaw = await gitText(workspace.root, ['bundle', 'list-heads', bundleFile]);
-			const heads = new Map<string, string>();
-			for (const line of headsRaw.trim().split('\n').filter(Boolean)) {
-				const [sha, ref] = line.trim().split(/\s+/);
-				if (sha && ref) heads.set(ref, sha);
-			}
-			for (const branch of existingBranches) {
-				const ref = `refs/heads/${branch}`;
-				const tip = (await gitText(workspace.root, ['rev-parse', `refs/heads/${branch}`])).trim();
-				if (heads.get(ref) !== tip) {
-					throw new Error(`bundle 校验失败：${ref} tip 不在 bundle 中（bundle=${heads.get(ref) ?? '缺失'}，实际=${tip}）`);
+		for (const item of items) {
+			const workspace = getWorkspace(item.workspaceId);
+			if (!workspace) throw new Error(`worktree ${item.worktreeId} 所属工作区不存在：${item.workspaceId}`);
+			const wtDir = join(backupDir, item.worktreeId);
+			await mkdir(wtDir, { recursive: true });
+			const resourceBranch = item.branch;
+			const actualBranch = item.actualBranch;
+			const branches = sortIds(
+				[resourceBranch, actualBranch ?? ''].filter((branch) => {
+					if (!branch) return false;
+					if (branch === resourceBranch) return item.branchExists;
+					return true;
+				}),
+			);
+			const existingBranches: string[] = [];
+			for (const branch of branches) {
+				if (await gitOk(workspace.root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])) {
+					existingBranches.push(branch);
 				}
 			}
-			const bundleBody = await readFile(bundleFile);
-			entry.files.push({
-				path: bundleRel,
-				sha256: sha256(bundleBody),
-				size: bundleBody.length,
-				type: 'git-bundle',
-			});
+			const treeExists = !item.missing && existsSync(item.path);
+			const headCommit = treeExists
+				? await gitText(item.path, ['rev-parse', 'HEAD'])
+						.then((out) => out.trim())
+						.catch(() => null)
+				: null;
+			if (!existingBranches.length && item.missing) {
+				throw new Error(`worktree ${item.worktreeId} 目录缺失且没有可打包的本地分支`);
+			}
+			if (treeExists && !headCommit) {
+				throw new Error(`worktree ${item.worktreeId} 读不到 HEAD，无法保证备份可恢复`);
+			}
+			const entry: BackupManifest['worktrees'][number] = {
+				id: item.worktreeId,
+				path: item.path,
+				branch: resourceBranch,
+				actualBranch,
+				reasons: [...item.reasons],
+				taskIds: [...item.taskIds],
+				workspaceRoot: workspace.root,
+				head: headCommit ?? null,
+				headRef: null,
+				branches: existingBranches,
+				files: [],
+			};
+			// detached HEAD / 未在分支上的独有 HEAD 提交也要进 bundle：用临时 ref 指向 HEAD，
+			// 打包后立即删临时 ref；校验 bundle list-heads 里该临时 ref 确实等于 HEAD commit。
+			const tempRef = headCommit
+				? `refs/turn-pi/cleanup-backup/${item.worktreeId}-${batch.replace(/[^A-Za-z0-9_-]/g, '_')}`
+				: null;
+			if (tempRef && headCommit) {
+				await gitText(workspace.root, ['update-ref', tempRef, headCommit]);
+				entry.headRef = tempRef;
+			}
+			try {
+				const bundleRefs = [
+					...existingBranches.map((branch) => `refs/heads/${branch}`),
+					...(tempRef ? [tempRef] : []),
+				];
+				if (bundleRefs.length) {
+					const bundleRel = `${item.worktreeId}/branch.bundle`;
+					const bundleFile = join(backupDir, bundleRel);
+					await gitText(workspace.root, ['bundle', 'create', bundleFile, ...bundleRefs]);
+					await gitText(workspace.root, ['bundle', 'verify', bundleFile]);
+					const headsRaw = await gitText(workspace.root, ['bundle', 'list-heads', bundleFile]);
+					const heads = new Map<string, string>();
+					for (const line of headsRaw.trim().split('\n').filter(Boolean)) {
+						const [sha, ref] = line.trim().split(/\s+/);
+						if (sha && ref) heads.set(ref, sha);
+					}
+					for (const branch of existingBranches) {
+						const ref = `refs/heads/${branch}`;
+						const tip = (await gitText(workspace.root, ['rev-parse', `refs/heads/${branch}`])).trim();
+						if (heads.get(ref) !== tip) {
+							throw new Error(`bundle 校验失败：${ref} tip 不在 bundle 中（bundle=${heads.get(ref) ?? '缺失'}，实际=${tip}）`);
+						}
+					}
+					if (tempRef && headCommit) {
+						if (heads.get(tempRef) !== headCommit) {
+							throw new Error(
+								`bundle 校验失败：HEAD ${headCommit} 未打入 bundle（bundle=${heads.get(tempRef) ?? '缺失'}）`,
+							);
+						}
+					}
+					const bundleBody = await readFile(bundleFile);
+					entry.files.push({
+						path: bundleRel,
+						sha256: sha256(bundleBody),
+						size: bundleBody.length,
+						type: 'git-bundle',
+					});
+				}
+				if (treeExists) {
+					const statusText = await gitText(item.path, ['status', '--porcelain']);
+					const statusRel = `${item.worktreeId}/status.txt`;
+					await writeFile(join(backupDir, statusRel), statusText, 'utf8');
+					entry.files.push({
+						path: statusRel,
+						sha256: sha256(statusText),
+						size: Buffer.byteLength(statusText),
+						type: 'status',
+					});
+					const patch = await gitText(item.path, ['diff', 'HEAD', '--binary'], 128 * 1024 * 1024);
+					const patchRel = `${item.worktreeId}/tracked.patch`;
+					await writeFile(join(backupDir, patchRel), patch, 'utf8');
+					entry.files.push({
+						path: patchRel,
+						sha256: sha256(patch),
+						size: Buffer.byteLength(patch),
+						type: 'binary-patch',
+					});
+					await copyUntracked(item.path, wtDir, entry);
+				}
+			} finally {
+				if (tempRef) await gitText(workspace.root, ['update-ref', '-d', tempRef]).catch(() => undefined);
+			}
+			manifest.worktrees.push(entry);
 		}
-		if (!item.missing && existsSync(item.path)) {
-			const statusText = await gitText(item.path, ['status', '--porcelain']);
-			const statusRel = `${item.worktreeId}/status.txt`;
-			await writeFile(join(backupDir, statusRel), statusText, 'utf8');
-			entry.files.push({
-				path: statusRel,
-				sha256: sha256(statusText),
-				size: Buffer.byteLength(statusText),
-				type: 'status',
-			});
-			entry.head = await gitText(item.path, ['rev-parse', 'HEAD'])
-				.then((out) => out.trim())
-				.catch(() => null);
-			const patch = await gitText(item.path, ['diff', 'HEAD', '--binary'], 128 * 1024 * 1024);
-			const patchRel = `${item.worktreeId}/tracked.patch`;
-			await writeFile(join(backupDir, patchRel), patch, 'utf8');
-			entry.files.push({
-				path: patchRel,
-				sha256: sha256(patch),
-				size: Buffer.byteLength(patch),
-				type: 'binary-patch',
-			});
-			await copyUntracked(item.path, wtDir, entry);
-		}
-		manifest.worktrees.push(entry);
-	}
-	const manifestPath = join(backupDir, 'manifest.json');
-	await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-	// 校验：逐文件哈希、bundle 再 verify、bundle 引用 tip 核对。
-	for (const entry of manifest.worktrees) {
-		const workspaceRoot = entry.workspaceRoot;
-		for (const file of entry.files) {
-			if (file.type === 'symlink') continue;
-			const body = await readFile(join(backupDir, file.path));
-			if (sha256(body) !== file.sha256) {
-				throw new Error(`备份校验失败：${file.path} 哈希不一致`);
+		const manifestPath = join(backupDir, 'manifest.json');
+		await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+		// 校验：逐文件哈希、bundle 再 verify、bundle 引用 tip 核对（含 detached HEAD 临时 ref）。
+		for (const entry of manifest.worktrees) {
+			const workspaceRoot = entry.workspaceRoot;
+			for (const file of entry.files) {
+				if (file.type === 'symlink') {
+					const target = await readlink(join(backupDir, file.path));
+					if (sha256(`symlink:${target}`) !== file.sha256) {
+						throw new Error(`备份校验失败：${file.path} 符号链接目标哈希不一致`);
+					}
+					continue;
+				}
+				const body = await readFile(join(backupDir, file.path));
+				if (sha256(body) !== file.sha256) {
+					throw new Error(`备份校验失败：${file.path} 哈希不一致`);
+				}
+			}
+			const bundleRel = `${entry.id}/branch.bundle`;
+			if (entry.files.some((file) => file.path === bundleRel)) {
+				const bundleFile = join(backupDir, bundleRel);
+				await gitText(workspaceRoot, ['bundle', 'verify', bundleFile]);
+				const headsRaw = await gitText(workspaceRoot, ['bundle', 'list-heads', bundleFile]);
+				const heads = new Map<string, string>();
+				for (const line of headsRaw.trim().split('\n').filter(Boolean)) {
+					const [sha, ref] = line.trim().split(/\s+/);
+					if (sha && ref) heads.set(ref, sha);
+				}
+				for (const branch of entry.branches) {
+					const ref = `refs/heads/${branch}`;
+					if (!heads.has(ref)) throw new Error(`备份校验失败：bundle 缺分支 ${ref}`);
+				}
+				if (entry.head) {
+					const ref = entry.headRef ?? null;
+					if (!ref || heads.get(ref) !== entry.head) {
+						throw new Error(`备份校验失败：bundle 无法还原 HEAD ${entry.head}`);
+					}
+				}
 			}
 		}
-		const bundleRel = `${entry.id}/branch.bundle`;
-		if (entry.files.some((file) => file.path === bundleRel)) {
-			const bundleFile = join(backupDir, bundleRel);
-			await gitText(workspaceRoot, ['bundle', 'verify', bundleFile]);
-			const headsRaw = await gitText(workspaceRoot, ['bundle', 'list-heads', bundleFile]);
-			const heads = new Map<string, string>();
-			for (const line of headsRaw.trim().split('\n').filter(Boolean)) {
-				const [sha, ref] = line.trim().split(/\s+/);
-				if (sha && ref) heads.set(ref, sha);
-			}
-			for (const branch of entry.branches) {
-				const ref = `refs/heads/${branch}`;
-				if (!heads.has(ref)) throw new Error(`备份校验失败：bundle 缺分支 ${ref}`);
-			}
-		}
-	}
 		return { backupDir, manifestPath };
 	} catch (error) {
 		const wrapped = new Error(
@@ -898,7 +989,13 @@ export async function cleanupPlanResources(planId: string, options: CleanupPlanR
 		}
 		summary.note = `拒绝关闭：${parts.join('；')}`;
 		summary.failures.push({ kind: 'active', id: planId, message: parts.join('；') });
-		await writePlanCleanupAudit(planId, summary).catch(() => undefined);
+		try {
+			await writePlanCleanupAudit(planId, summary);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			summary.failures.push({ kind: 'audit', id: planId, message });
+			parts.push(`清理审计落盘失败：${message}`);
+		}
 		const error = hubError('E_PLAN_RESIDUE', `计划 ${planId} 还有活跃资源，不能关闭或删除：${parts.join('；')}`);
 		(error as any).cleanup = summary;
 		throw error;
@@ -951,14 +1048,16 @@ export async function cleanupPlanResources(planId: string, options: CleanupPlanR
 				branchExists: false,
 				merged: false,
 				clean: false,
+				conflict: Boolean(resource.conflicts?.length),
 			});
 		}
 	}
 	summary.worktrees.items = items;
 	summary.worktrees.normal = items.filter((item) => item.normal).map((item) => item.worktreeId);
 	summary.worktrees.abnormal = items.filter((item) => !item.normal).map((item) => item.worktreeId);
-	const normalItems = items.filter((item) => item.normal);
-	const abnormalItems = items.filter((item) => !item.normal);
+	const conflictItems = items.filter((item) => item.conflict);
+	const normalItems = items.filter((item) => !item.conflict && item.normal);
+	const abnormalItems = items.filter((item) => !item.conflict && !item.normal);
 
 	// 4) 正常树：先校验再清理（干净 + 已合并/缺失且无未合并分支），删除自己的 pi 分支。
 	const cleanupFailedItems: WorktreeCleanupItem[] = [];
@@ -981,10 +1080,12 @@ export async function cleanupPlanResources(planId: string, options: CleanupPlanR
 	}
 
 	// 5) 异常树：默认保留并拒绝；backup 先完整备份并校验；discard 无备份强制清理。
-	let residueItems: WorktreeCleanupItem[] = [...cleanupFailedItems];
+	//    冲突树（仍被别的计划/未归属任务/活跃会话引用）任何模式都不删，只保留并报出。
+	let residueItems: WorktreeCleanupItem[] = [...cleanupFailedItems, ...conflictItems];
+	if (conflictItems.length) summary.worktrees.kept.push(...conflictItems.map((item) => item.worktreeId));
 	if (abnormalItems.length) {
 		if (!abnormalMode) {
-			residueItems = abnormalItems;
+			residueItems.push(...abnormalItems);
 			summary.worktrees.kept.push(...abnormalItems.map((item) => item.worktreeId));
 		} else if (abnormalMode === 'backup') {
 			let backupOk = false;
@@ -1018,7 +1119,7 @@ export async function cleanupPlanResources(planId: string, options: CleanupPlanR
 					}
 				}
 			} else {
-				residueItems = abnormalItems;
+				residueItems.push(...abnormalItems);
 				summary.worktrees.kept.push(...abnormalItems.map((item) => item.worktreeId));
 			}
 		} else {
@@ -1051,10 +1152,20 @@ export async function cleanupPlanResources(planId: string, options: CleanupPlanR
 	}));
 	summary.cleaned = !summary.failures.length && !summary.residue.length;
 	if (!summary.cleaned) {
-		summary.note = summary.residue.length
+		const conflictNote = conflictItems.length
+			? '存在跨计划/共享树冲突：树仍被其他计划或活跃会话引用，任何模式都不会删除，需先处理引用方'
+			: '';
+		summary.note = [summary.residue.length
 			? `异常 worktree 需要派活者决定：默认保留；可重试 hub_plan close abnormal=backup（先备份再删）或 abnormal=discard（无备份强制清理）`
-			: '清理过程有失败项，未写 closed；修复后重试可继续（幂等）';
-		await writePlanCleanupAudit(planId, summary).catch(() => undefined);
+			: '清理过程有失败项，未写 closed；修复后重试可继续（幂等）', conflictNote]
+			.filter(Boolean)
+			.join('；');
+		try {
+			await writePlanCleanupAudit(planId, summary);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			summary.failures.push({ kind: 'audit', id: planId, message });
+		}
 		const message =
 			`计划 ${planId} 不能关闭：还有异常资源未清理（不写 closed，可重试）\n` +
 			residueText(residueItems, summary.failures, summary.backups);
@@ -1062,7 +1173,18 @@ export async function cleanupPlanResources(planId: string, options: CleanupPlanR
 		(error as any).cleanup = summary;
 		throw error;
 	}
-	await writePlanCleanupAudit(planId, summary).catch(() => undefined);
+	// 成功清理也必须先把审计侧车写成功；写失败同样阻止写 closed。
+	try {
+		await writePlanCleanupAudit(planId, summary);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		summary.failures.push({ kind: 'audit', id: planId, message });
+		summary.cleaned = false;
+		summary.note = `清理审计落盘失败，不写 closed：${message}`;
+		const wrapped = hubError('E_PLAN_RESIDUE', `计划 ${planId} 清理审计落盘失败，不写 closed：${message}`);
+		(wrapped as any).cleanup = summary;
+		throw wrapped;
+	}
 	return summary;
 }
 
@@ -1073,7 +1195,7 @@ export async function markPlanCleanupClosed(
 	now: number,
 ): Promise<void> {
 	if (!summary) return;
-	await writePlanCleanupAudit(planId, { ...summary, closed: true, closedAt: now }).catch(() => undefined);
+	await writePlanCleanupAudit(planId, { ...summary, closed: true, closedAt: now });
 }
 
 /** blocked 只记录：只读收集资源摘要，不清理、不归档。 */

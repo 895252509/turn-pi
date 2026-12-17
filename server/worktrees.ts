@@ -592,19 +592,19 @@ export async function bindWorktreeSession(
 		const worktree = getWorktree(id);
 		if (!worktree) throw new Error(`未知 worktree：${id}`);
 		if (worktree.state === 'removed') throw new Error(`worktree 已删除：${id}`);
-		if (worktree.sessionId && worktree.sessionId !== sessionId && !options.allowRebind) {
-			throw new Error(`worktree 已绑定会话 ${worktree.sessionId}，请新建 worktree`);
-		}
-		worktree.sessionId = sessionId;
 		const planId = optionalId(link.planId);
 		const stepId = optionalId(link.stepId);
 		const taskId = optionalId(link.taskId);
-		if (planId) {
-			if (worktree.planId && worktree.planId !== planId) {
-				throw new Error(`worktree ${id} 属于计划 ${worktree.planId}，不能改绑到 ${planId}`);
-			}
-			worktree.planId = planId;
+		// 所有校验必须在改任何字段之前完成：抛错后内存/磁盘都必须保持原样（否则后续 touch/save 会把
+		// 外来 sessionId 写盘，collector 还可能把它按 worktree 归属收走归档）。
+		if (worktree.sessionId && worktree.sessionId !== sessionId && !options.allowRebind) {
+			throw new Error(`worktree 已绑定会话 ${worktree.sessionId}，请新建 worktree`);
 		}
+		if (planId && worktree.planId && worktree.planId !== planId) {
+			throw new Error(`worktree ${id} 属于计划 ${worktree.planId}，不能改绑到 ${planId}`);
+		}
+		worktree.sessionId = sessionId;
+		if (planId) worktree.planId = planId;
 		if (stepId) worktree.stepId = stepId;
 		if (taskId) worktree.taskId = taskId;
 		worktree.lastUsedAt = new Date().toISOString();

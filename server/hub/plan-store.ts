@@ -39,7 +39,6 @@ import type { CanCaller } from './can.ts';
 import {
 	cleanupPlanResources,
 	collectPlanResources,
-	markPlanCleanupClosed,
 	readPlanCleanupAudit,
 	summarizeBlockedPlanResources,
 	writePlanCleanupAudit,
@@ -264,11 +263,16 @@ async function mutatePlan(
 	id: string,
 	fn: (stored: PlanStructure) => Promise<PlanStructure> | PlanStructure,
 	actor?: CanCaller | null,
+	options: { allowClosing?: boolean } = {},
 ): Promise<PlanStructure> {
 	await ensurePlansLoaded();
 	return enqueueWrite(async () => {
 		const stored = storedOrThrow(id);
 		await assertPlanAccess(stored, actor);
+		// close 校验/清理期间禁止任何步骤或结构写入，避免把已 done 步骤改回未终结后仍写 closed。
+		if (closingPlans.has(id) && !options.allowClosing) {
+			throw hubError('E_PLAN_CLOSING', `计划 ${id} 正在关闭清理中，不能更新步骤/结构；关闭完成后再操作或新开计划`);
+		}
 		const next = await fn(stored);
 		const stamped: PlanStructure = { ...next, updatedAt: Date.now() };
 		await writePlan(stamped);
@@ -648,6 +652,18 @@ async function closePlanInner(id: string, input: ClosePlanInput): Promise<HubPla
 		if (outcome === 'blocked') {
 			// blocked 保持「只记录」语义：不清理、不归档；返回里说明未清理的资源。
 			summary = await summarizeBlockedPlanResources(id, { actorSessionId: input.actorSessionId ?? null });
+			if (summary) {
+				summary = { ...summary, closed: true, closedAt: now };
+				// 审计落盘失败必须阻止写 closed（不能静默丢审计）。
+				try {
+					await writePlanCleanupAudit(id, summary);
+				} catch (error) {
+					throw hubError(
+						'E_PLAN_RESIDUE',
+						`计划 ${id} 清理审计落盘失败，不写 closed：${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
 			const saved = await mutatePlan(
 				id,
 				(stored) => {
@@ -657,11 +673,8 @@ async function closePlanInner(id: string, input: ClosePlanInput): Promise<HubPla
 					return { ...stored, closed: { outcome, reason, at: now, by } };
 				},
 				input.actor,
+				{ allowClosing: true },
 			);
-			if (summary) {
-				summary = { ...summary, closed: true, closedAt: now };
-				await writePlanCleanupAudit(id, summary).catch(() => undefined);
-			}
 			return withCleanup(foldStored(saved, await planTasks()), summary);
 		}
 		if (outcome === 'done') {
@@ -701,13 +714,35 @@ async function closePlanInner(id: string, input: ClosePlanInput): Promise<HubPla
 			// 先按现有语义级联取消未终态任务 / 子计划，再做资源收口后关闭。
 			const tasks = await planTasks();
 			const boundIds = tasksInPlan(tasks, id).map((task) => task.id);
+			let cascadeError: Error | undefined;
 			if (boundIds.length) {
 				const { cascadeTasksAndPlans } = await import('./cascade.ts');
 				await cascadeTasksAndPlans(boundIds, reason, { by, now }).catch((error) => {
-					process.stderr.write(
-						`[hub] 关闭计划 ${id}（cancelled）的级联失败：${error instanceof Error ? error.message : String(error)}\n`,
-					);
+					cascadeError = error instanceof Error ? error : new Error(String(error));
 				});
+			}
+			// 级联失败/被禁用/子计划关闭失败都不可静默：清理前必须确认后代全关且无未终态任务，
+			// 否则不清理危险资源、不写 closed。
+			const precheck = await collectPlanResources(id, { actorSessionId: input.actorSessionId ?? null });
+			const openDescendants = precheck.plans.filter((plan) => !plan.isRoot && !plan.closed);
+			const allTasks = await planTasks();
+			const treePlanIds = new Set(precheck.plans.map((plan) => plan.id));
+			const activeTreeTasks = allTasks.filter(
+				(task) => task.planId && treePlanIds.has(task.planId) && !isTerminal(task),
+			);
+			if (cascadeError || openDescendants.length || activeTreeTasks.length) {
+				const parts: string[] = [];
+				if (cascadeError) parts.push(`级联执行失败：${cascadeError.message}`);
+				if (openDescendants.length) {
+					parts.push(`未关闭后代计划：${openDescendants.map((plan) => plan.id).join('、')}`);
+				}
+				if (activeTreeTasks.length) {
+					parts.push(`未终态任务：${activeTreeTasks.map((task) => `${task.id}(${task.status})`).join('、')}`);
+				}
+				throw hubError(
+					'E_PLAN_RESIDUE',
+					`计划 ${id} 取消级联未完成，拒绝清理/关闭：${parts.join('；')}`,
+				);
 			}
 			summary = await cleanupPlanResources(id, {
 				outcome,
@@ -718,19 +753,60 @@ async function closePlanInner(id: string, input: ClosePlanInput): Promise<HubPla
 				now,
 			});
 		}
+		// 关闭前先把最终摘要（含 closed 标记）落审计：写失败会在这里抛出，绝不静默写 closed。
+		let finalSummary = summary ? { ...summary, closed: true, closedAt: now } : undefined;
+		if (finalSummary) {
+			try {
+				await writePlanCleanupAudit(id, finalSummary);
+			} catch (error) {
+				throw hubError(
+					'E_PLAN_RESIDUE',
+					`计划 ${id} 清理审计落盘失败，不写 closed：${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
 		const saved = await mutatePlan(
 			id,
 			async (stored) => {
 				if (stored.closed) {
 					throw hubError('E_PLAN_CLOSED', `计划 ${id} 已经关闭；关闭后只读，要接着干请新开计划并 supersedes 指过去`);
 				}
+				// 锁内最终复查：步骤操作/更新可能已在 close 校验与清理期间排队；绝不允许
+				// 「reopened step doneAt=null 且 closed=true」或带活跃任务/未关闭后代写入 closed。
+				if (outcome === 'done') {
+					const pending = stored.steps.filter((step) => openStepOf(step));
+					if (pending.length) {
+						throw hubError(
+							'E_PLAN_CLOSE',
+							`关闭前步骤被改回未终结：${pending.map((step) => step.id).join('、')}；重新终结后再 close`,
+						);
+					}
+				}
+				const recheck = await collectPlanResources(id, { actorSessionId: input.actorSessionId ?? null });
+				const openDesc = recheck.plans.filter((plan) => !plan.isRoot && !plan.closed);
+				if (openDesc.length) {
+					throw hubError(
+						'E_PLAN_OPEN_CHILDREN',
+						`关闭前出现未关闭后代计划：${openDesc.map((plan) => plan.id).join('、')}`,
+					);
+				}
+				if (recheck.activeTasks.length || recheck.activeSessions.length) {
+					const parts: string[] = [];
+					if (recheck.activeTasks.length) {
+						parts.push(`未终态任务：${recheck.activeTasks.map((task) => `${task.id}(${task.status})`).join('、')}`);
+					}
+					if (recheck.activeSessions.length) {
+						parts.push(`活跃会话：${recheck.activeSessions.map((session) => session.id).join('、')}`);
+					}
+					throw hubError('E_PLAN_RESIDUE', `关闭前复核发现活跃资源，不写 closed：${parts.join('；')}`);
+				}
 				return { ...stored, closed: { outcome, reason, at: now, by } };
 			},
 			input.actor,
+			{ allowClosing: true },
 		);
-		await markPlanCleanupClosed(id, summary, now);
 		const view = foldStored(saved, await planTasks());
-		return withCleanup(view, summary ? { ...summary, closed: true, closedAt: now } : undefined);
+		return withCleanup(view, finalSummary);
 	} finally {
 		closingPlans.delete(id);
 	}

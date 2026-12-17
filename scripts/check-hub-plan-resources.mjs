@@ -78,6 +78,7 @@ let sessionState = [];
 let archived = new Set();
 let archiveShouldFail = false;
 let archiveCalls = [];
+let archiveHook = null;
 let sequence = 0;
 contracts.initHub({
 	registry: {
@@ -118,6 +119,7 @@ contracts.initHub({
 		})),
 	archiveSession: async (sessionId) => {
 		archiveCalls.push(sessionId);
+		if (archiveHook) await archiveHook(sessionId);
 		if (archiveShouldFail && sessionId === 's-fail-archive') throw new Error('模拟归档失败');
 		archived.add(sessionId);
 		return { sessionId, archived: true };
@@ -131,6 +133,7 @@ async function ok(name, fn) {
 	resetSessions();
 	archiveShouldFail = false;
 	archiveCalls = [];
+	archiveHook = null;
 	try {
 		await fn();
 		passed += 1;
@@ -139,6 +142,9 @@ async function ok(name, fn) {
 		failures.push(name);
 		console.error('FAIL:', name);
 		console.error('     ', error instanceof Error ? error.stack || error.message : String(error));
+	} finally {
+		archiveHook = null;
+		archiveShouldFail = false;
 	}
 }
 async function rejectionCode(fn, code) {
@@ -699,6 +705,252 @@ await ok('⑪ blocked 维持只记录语义，返回说明未清理资源且不�
 	assert.equal(archived.has('s-blocked'), false);
 	const text = (await planTool().execute('read-blocked', { op: 'read', plan: plan.id })).content[0].text;
 	assert.match(text, /未清理资源/);
+});
+
+
+/* ------------------------------------------------------------------ ⑫ 复审返修：竞态 / detached / bind 污染 / 跨计划共享 / 级联失败 / 审计写失败 */
+
+await ok('⑫ close 清理期间步骤操作被拒（E_PLAN_CLOSING）且最终关闭时步骤仍终结（并发竞态反例）', async () => {
+	const plan = await makePlan('关闭竞态');
+	const task = await makeTask({ planId: plan.id, sessionId: 's-race', terminal: 'cancelled' });
+	const wt = await worktrees.createWorktree({ workspaceId: 'workspace', planId: plan.id, stepId: 'develop', taskId: task.id, sessionId: 's-race' });
+	await finishPlanSteps(plan.id);
+	resetSessions([{ id: 'web-main', cwd: repo }, { id: 's-race', cwd: wt.path }]);
+	let releaseArchive;
+	let signalEntered;
+	const release = new Promise((resolveRelease) => {
+		releaseArchive = resolveRelease;
+	});
+	const entered = new Promise((resolveEntered) => {
+		signalEntered = resolveEntered;
+	});
+	archiveHook = async (sessionId) => {
+		if (sessionId !== 's-race') return;
+		signalEntered();
+		await release;
+	};
+	const closing = planStore.closePlan(plan.id, { outcome: 'done', reason: '正常关闭', actorSessionId: 'web-main' });
+	await entered;
+	await rejectionCode(() => planStore.reopenStep(plan.id, 'develop'), 'E_PLAN_CLOSING');
+	await rejectionCode(() => planStore.doneStep(plan.id, 'develop'), 'E_PLAN_CLOSING');
+	await rejectionCode(() => planStore.updatePlan(plan.id, { goal: '清理中偷改' }), 'E_PLAN_CLOSING');
+	await rejectionCode(() => planStore.cancelStep(plan.id, 'setup'), 'E_PLAN_CLOSING');
+	releaseArchive();
+	const closed = await closing;
+	assert.equal(closed.closed.outcome, 'done');
+	assert.ok(closed.steps.find((step) => step.id === 'develop').doneAt > 0, '关闭后步骤仍是 done（不得 reopened 且 closed）');
+	assert.equal(closed.steps.some((step) => step.doneAt === null && step.cancelledAt !== null), true, '只有 cleanup 是 cancelled');
+	assert.equal(closed.steps.find((step) => step.id === 'setup').doneAt !== null, true);
+});
+
+await ok('⑬ detached HEAD 异常树 backup：HEAD 提交用临时 ref 打入 bundle、可还原，临时 ref 清理干净', async () => {
+	const plan = await makePlan('detached 备份');
+	const task = await makeTask({ planId: plan.id, sessionId: 's-detached', terminal: 'cancelled' });
+	const wt = await worktrees.createWorktree({ workspaceId: 'workspace', planId: plan.id, stepId: 'develop', taskId: task.id, sessionId: 's-detached' });
+	// 分支停在 base；在 detached HEAD 上提交一个分支看不到的独有提交。
+	git(wt.path, ['checkout', '-q', '--detach', 'HEAD']);
+	commitIn(wt.path, 'detached-only.txt', 'detached unique\n', 'detached unique commit');
+	const detachedHead = git(wt.path, ['rev-parse', 'HEAD']);
+	assert.notEqual(detachedHead, git(repo, ['rev-parse', wt.branch]), '独有提交不在原分支上');
+	await finishPlanSteps(plan.id);
+	resetSessions([{ id: 'web-main', cwd: repo }, { id: 's-detached', cwd: wt.path }]);
+	const err = await rejectionCode(
+		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想关', actorSessionId: 'web-main' }),
+		'E_PLAN_RESIDUE',
+	);
+	assert.match(err.message, /detached HEAD/);
+	assert.equal(existsSync(wt.path), true);
+	const closed = await planStore.closePlan(plan.id, { outcome: 'done', reason: '备份', abnormal: 'backup', actorSessionId: 'web-main' });
+	assert.equal(closed.closed.outcome, 'done');
+	const backupDir = closed.cleanup.backups[0];
+	const manifest = JSON.parse(readFileSync(join(backupDir, 'manifest.json'), 'utf8'));
+	const entry = manifest.worktrees[0];
+	assert.equal(entry.head, detachedHead, 'manifest 记录 detached HEAD');
+	assert.ok(entry.headRef && entry.headRef.startsWith('refs/turn-pi/cleanup-backup/'), `manifest 记录临时 ref：${entry.headRef}`);
+	const bundleFile = join(backupDir, wt.id, 'branch.bundle');
+	const heads = git(repo, ['bundle', 'list-heads', bundleFile]);
+	assert.ok(heads.includes(`${detachedHead} ${entry.headRef}`), `bundle 含 detached HEAD 临时 ref：${heads}`);
+	assert.equal(gitStatus(repo, ['show-ref', '--verify', '--quiet', entry.headRef]).status !== 0, true, '临时 ref 不残留');
+	// 从 bundle 真还原该 commit 到全新裸仓库。
+	const bare = join(sandbox, `bare-detached-${Date.now().toString(36)}`);
+	mkdirSync(bare, { recursive: true });
+	git(bare, ['init', '-q', '--bare']);
+	git(bare, ['fetch', '-q', bundleFile, `${entry.headRef}:refs/restore/head`]);
+	assert.equal(gitStatus(bare, ['cat-file', '-e', `${detachedHead}^{commit}`]).status, 0, '可从 bundle 还原 detached HEAD commit');
+	assert.equal(existsSync(wt.path), false);
+	assert.equal(branchExists(wt.branch), false);
+});
+
+await ok('⑭ bindWorktreeSession 跨计划拒绝前不改 sessionId：内存/磁盘不污染，collect 不误收外来会话', async () => {
+	const planA = await makePlan('绑定 A');
+	const planB = await makePlan('绑定 B');
+	const taskA = await makeTask({ planId: planA.id, sessionId: 's-bind-owner', terminal: 'cancelled' });
+	const wt = await worktrees.createWorktree({
+		workspaceId: 'workspace',
+		planId: planA.id,
+		stepId: 'develop',
+		taskId: taskA.id,
+		sessionId: 's-bind-owner',
+	});
+	const diskBefore = JSON.parse(readFileSync(process.env.PI_WORKTREES_FILE, 'utf8'));
+	const before = diskBefore.worktrees.find((item) => item.id === wt.id);
+	assert.equal(before.sessionId, 's-bind-owner');
+	let failed = null;
+	try {
+		await worktrees.bindWorktreeSession(wt.id, 's-foreign', { planId: planB.id, taskId: taskA.id }, { allowRebind: true });
+	} catch (error) {
+		failed = error;
+	}
+	assert.ok(failed, '跨计划改绑必须拒绝');
+	assert.match(failed.message, /属于计划/);
+	assert.equal(worktrees.getWorktree(wt.id).sessionId, 's-bind-owner', '内存 sessionId 不变');
+	assert.equal(worktrees.getWorktree(wt.id).planId, planA.id);
+	const diskAfter = JSON.parse(readFileSync(process.env.PI_WORKTREES_FILE, 'utf8'));
+	const after = diskAfter.worktrees.find((item) => item.id === wt.id);
+	assert.equal(after.sessionId, 's-bind-owner', '磁盘 sessionId 不变');
+	await worktrees.touchWorktree(wt.id);
+	const diskTouch = JSON.parse(readFileSync(process.env.PI_WORKTREES_FILE, 'utf8'));
+	const touched = diskTouch.worktrees.find((item) => item.id === wt.id);
+	assert.equal(touched.sessionId, 's-bind-owner', 'touch 后也不能把外来会话写盘');
+	resetSessions([
+		{ id: 'web-main', cwd: repo },
+		{ id: 's-bind-owner', cwd: wt.path },
+		{ id: 's-foreign', cwd: wt.path },
+	]);
+	const resources = await planResources.collectPlanResources(planA.id, { actorSessionId: 'web-main' });
+	assert.equal(resources.sessions.some((session) => session.id === 's-foreign'), false, '外来会话不被按树归属收集');
+	assert.equal(resources.sessions.some((session) => session.id === 's-bind-owner'), true);
+	await worktrees.removeWorktree(wt.id, { force: true });
+});
+
+await ok('⑮ 旧数据跨计划共享 worktree：别的计划 active 任务/活跃会话仍在用时不删，任何 abnormal 模式都报冲突并保留', async () => {
+	const planA = await makePlan('共享旧计划 A');
+	const planB = await makePlan('共享旧计划 B');
+	const taskA = await makeTask({ planId: planA.id, sessionId: 's-share-a', terminal: 'cancelled' });
+	const taskB = await makeTask({ planId: planB.id, stepId: 'develop', sessionId: 's-share-b', terminal: null });
+	const wt = await worktrees.createWorktree({
+		workspaceId: 'workspace',
+		planId: planA.id,
+		stepId: 'develop',
+		taskId: taskA.id,
+		sessionId: 's-share-a',
+	});
+	// 旧数据形态：plan B 的任务也引用同一棵树（跨计划 intoWorktree 历史遗留）。
+	await taskStore.patchTask(taskB.id, { worktreeId: wt.id });
+	commitIn(wt.path, 'shared.txt', 'shared\n', 'shared commit');
+	await worktrees.mergeWorktree(wt.id);
+	await finishPlanSteps(planA.id);
+	resetSessions([
+		{ id: 'web-main', cwd: repo },
+		{ id: 's-share-a', cwd: wt.path },
+		{ id: 's-share-b', cwd: wt.path },
+	]);
+	for (const abnormal of [undefined, 'backup', 'discard']) {
+		const err = await rejectionCode(
+			() => planStore.closePlan(planA.id, { outcome: 'done', reason: '想关 A', abnormal, actorSessionId: 'web-main' }),
+			'E_PLAN_RESIDUE',
+		);
+		assert.ok(err.message.includes(wt.id), err.message);
+		assert.ok(err.message.includes(taskB.id), `错误要列出其他计划任务 ${taskB.id}：${err.message}`);
+		assert.match(err.message, /其他计划|未终态/);
+		assert.equal(existsSync(wt.path), true, `abnormal=${abnormal ?? '默认'} 不得删共享树`);
+		assert.equal(branchExists(wt.branch), true, '共享分支不得删');
+		assert.equal((await planStore.getPlan(planA.id)).closed, null);
+	}
+	assert.equal((await taskStore.getTask(taskB.id)).status, 'running');
+	// 活跃会话守卫：只剩其他计划终态任务但树内存在 busy 会话，也不能删。
+	await taskStore.transition(taskB.id, 'cancelled', { error: null });
+	resetSessions([
+		{ id: 'web-main', cwd: repo },
+		{ id: 's-share-a', cwd: wt.path },
+		{ id: 's-share-busy', cwd: wt.path, busy: true },
+	]);
+	const busyErr = await rejectionCode(
+		() => planStore.closePlan(planA.id, { outcome: 'done', reason: '再关 A', abnormal: 'discard', actorSessionId: 'web-main' }),
+		'E_PLAN_RESIDUE',
+	);
+	assert.match(busyErr.message, /活跃\/busy 会话|s-share-busy/);
+	assert.equal(existsSync(wt.path), true);
+	// 清理现场，避免影响后续计数。
+	await worktrees.removeWorktree(wt.id, { force: true });
+});
+
+await ok('⑯ cancelled close 级联失败（被禁用）不清理不写 closed；恢复后重试正常关闭并清理', async () => {
+	const parent = await makePlan('级联失败父');
+	const task = await makeTask({ planId: parent.id, stepId: 'develop', sessionId: 's-cascade', terminal: null });
+	const child = await planStore.createPlan({
+		goal: '级联失败子',
+		delivery: 'git',
+		ownerTaskId: task.id,
+		steps: [{ id: 'work', title: '子活', owner: 'worker' }],
+	});
+	const wt = await worktrees.createWorktree({ workspaceId: 'workspace', planId: parent.id, stepId: 'develop', taskId: task.id, sessionId: 's-cascade' });
+	commitIn(wt.path, 'cascade.txt', 'cascade\n', 'cascade commit');
+	await worktrees.mergeWorktree(wt.id);
+	resetSessions([{ id: 'web-main', cwd: repo }, { id: 's-cascade', cwd: wt.path }]);
+	process.env.PI_HUB_CANCEL_CASCADE = '0';
+	try {
+		const err = await rejectionCode(
+			() => planStore.closePlan(parent.id, { outcome: 'cancelled', reason: '取消', actorSessionId: 'web-main' }),
+			'E_PLAN_RESIDUE',
+		);
+		assert.ok(err.message.includes(child.id), err.message);
+		assert.ok(err.message.includes(task.id), err.message);
+		assert.match(err.message, /未关闭后代计划|未终态任务/);
+		assert.equal((await planStore.getPlan(parent.id)).closed, null, '级联未完成不得写 closed');
+		assert.equal((await planStore.getPlan(child.id)).closed, null, '子计划也不能被静默留下后关父');
+		assert.equal((await taskStore.getTask(task.id)).status, 'running', '级联禁用时任务仍 running');
+		assert.equal(existsSync(wt.path), true, '前置校验失败不得清理危险资源');
+		assert.equal(branchExists(wt.branch), true);
+		assert.equal(archived.has('s-cascade'), false);
+	} finally {
+		delete process.env.PI_HUB_CANCEL_CASCADE;
+	}
+	const closed = await planStore.closePlan(parent.id, { outcome: 'cancelled', reason: '取消重试', actorSessionId: 'web-main' });
+	assert.equal(closed.closed.outcome, 'cancelled');
+	assert.equal((await planStore.getPlan(child.id)).closed.outcome, 'cancelled');
+	assert.equal((await taskStore.getTask(task.id)).status, 'cancelled');
+	assert.equal(existsSync(wt.path), false);
+	assert.equal(branchExists(wt.branch), false);
+	assert.equal(archived.has('s-cascade'), true);
+});
+
+await ok('⑰ cleanup.json 审计落盘失败阻止写 closed（done）；修复路径后重试幂等关闭', async () => {
+	const plan = await makePlan('审计写失败');
+	const task = await makeTask({ planId: plan.id, sessionId: 's-audit', terminal: 'cancelled' });
+	const wt = await worktrees.createWorktree({ workspaceId: 'workspace', planId: plan.id, stepId: 'develop', taskId: task.id, sessionId: 's-audit' });
+	commitIn(wt.path, 'audit.txt', 'audit\n', 'audit commit');
+	await worktrees.mergeWorktree(wt.id);
+	await finishPlanSteps(plan.id);
+	resetSessions([{ id: 'web-main', cwd: repo }, { id: 's-audit', cwd: wt.path }]);
+	const auditPath = join(plansDir, plan.id, 'cleanup.json');
+	mkdirSync(auditPath, { recursive: true });
+	const err = await rejectionCode(
+		() => planStore.closePlan(plan.id, { outcome: 'done', reason: '想关闭', actorSessionId: 'web-main' }),
+		'E_PLAN_RESIDUE',
+	);
+	assert.match(err.message, /审计|cleanup\.json/);
+	assert.equal((await planStore.getPlan(plan.id)).closed, null, '审计写失败不得写 closed');
+	assert.equal(existsSync(auditPath), true, 'cleanup.json 目录仍在（模拟写失败现场）');
+	assert.equal((await planStore.getPlan(plan.id)).cleanup, undefined, '审计读不出来（仍是坏目录）');
+	rmSync(auditPath, { recursive: true, force: true });
+	const closed = await planStore.closePlan(plan.id, { outcome: 'done', reason: '重试关闭', actorSessionId: 'web-main' });
+	assert.equal(closed.closed.outcome, 'done');
+	assert.equal(existsSync(auditPath), true);
+	const audit = JSON.parse(readFileSync(auditPath, 'utf8'));
+	assert.equal(audit.closed, true);
+	assert.equal(audit.cleaned, true);
+	assert.equal(archived.has('s-audit'), true);
+
+	// blocked 的审计写失败同样阻止写 closed。
+	const plan2 = await makePlan('blocked 审计写失败');
+	const audit2 = join(plansDir, plan2.id, 'cleanup.json');
+	mkdirSync(audit2, { recursive: true });
+	await assert.rejects(
+		() => planStore.closePlan(plan2.id, { outcome: 'blocked', reason: '等外部', actorSessionId: 'web-main' }),
+		/cleanup\.json|EISDIR|directory|目录/i,
+	);
+	assert.equal((await planStore.getPlan(plan2.id)).closed, null);
 });
 
 rmSync(sandbox, { recursive: true, force: true });
