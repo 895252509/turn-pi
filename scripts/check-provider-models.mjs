@@ -30,6 +30,10 @@ process.env.PI_RUNTIME_DIR = join(sandbox, 'runtime');
 process.env.PI_CODING_AGENT_DIR = join(sandbox, 'agent');
 process.env.PI_SESSION_DIR = join(sandbox, 'sessions');
 process.env.PI_OFFLINE = '1';
+// 干净 env -i 下也要能展示内置卡片（含 deepseek 恢复语义断言）；只在未提供时补 dummy。
+process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || 'sk-probe-builtin';
+process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || 'sk-probe-anthropic';
+process.env.DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || 'sk-probe-deepseek';
 
 const { reportGate } = await import('./lib/gate.mjs');
 const providers = await import(`${root}/server/providers.ts`);
@@ -213,7 +217,6 @@ check(declaredCard?.models?.[0]?.contextWindow === 1_000_000, '/api/providers �
 check(declaredCard?.models?.[0]?.maxTokens === 200_000, '/api/providers 卡片模型带 maxTokens');
 
 // ---- 5. 内置供应商：真实运行时刷新远端目录，不转自定义 ----
-process.env.OPENAI_API_KEY = process.env.OPENAI_API_KEY || 'sk-probe-builtin';
 const builtinBefore = (await listProviders()).find((card) => card.id === 'openai');
 check(builtinBefore?.kind === 'builtin', 'openai 内置供应商卡片身份是 builtin');
 const builtinSelectBefore = (await listModels()).filter((model) => model.provider === 'openai').map((model) => model.id);
@@ -314,7 +317,6 @@ check(
 );
 
 // ---- 5b. 内置供应商启用开关、隐藏模型名单与刷新 ----
-process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || 'sk-probe-anthropic';
 const anthropicCatalogBefore = (runtimeForRefresh.getModels('anthropic') ?? []).map((model) => String(model.id));
 check(anthropicCatalogBefore.length >= 2, `内置 anthropic 目录至少两个模型（实际 ${anthropicCatalogBefore.length}）`);
 const anthropicCardBefore = (await listProviders()).find((card) => card.id === 'anthropic');
@@ -1013,10 +1015,18 @@ const deepseekRestoredCard = (await listProviders()).find((card) => card.id === 
 check(
 	deepseekRestoredCard?.kind === 'builtin' &&
 		deepseekRestoredCard?.enabled === false &&
-		deepseekRestoredCard?.disabledModels?.includes(inheritedA.id),
-	'删除同 id 自定义记录后恢复内置语义与 builtinOverrides',
+		deepseekRestoredCard?.disabledModels?.includes(inheritedA.id) &&
+		deepseekRestoredCard?.auth?.configured === true &&
+		(deepseekRestoredCard?.models?.length ?? 0) >= 2,
+	'删除同 id 自定义记录后恢复内置语义与 builtinOverrides（卡片存在且凭据已配置、目录完整）',
 );
-check(!(await listModels()).some((model) => model.provider === 'deepseek'), '删除自定义后内置停用覆盖重新拦截 /api/models');
+const deepseekSelectAfterRestore = (await listModels())
+	.filter((model) => model.provider === 'deepseek')
+	.map((model) => model.id);
+check(
+	Boolean(deepseekRestoredCard) && deepseekSelectAfterRestore.length === 0,
+	`删除自定义后内置停用覆盖重新拦截 /api/models（deepseek 模型数=${deepseekSelectAfterRestore.length}）`,
+);
 
 // ---- 6c. 并发刷新与刷新途中改配置：配置读-合并-写串行，提交前核对连接参数/停用 ----
 process.env.PROVIDER_CONCURRENT_KEY = 'concurrent-secret';
