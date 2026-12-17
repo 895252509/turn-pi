@@ -6,6 +6,7 @@
  * 供读侧展示、done/close 检查与对账共用。纯函数、零 IO。
  */
 import type { TaskHistoryEntry } from './task-store.ts';
+import type { PlanCleanupSummary } from './plan-resources.ts';
 
 export type PlanDelivery = 'git' | 'shared';
 export type PlanOutcome = 'done' | 'blocked' | 'cancelled';
@@ -92,6 +93,8 @@ export interface PlanView extends PlanStructure {
 	progress: { done: number; total: number };
 	needsClose: boolean;
 	children: PlanChildRef[];
+	/** 关闭/清理审计摘要（侧车 plans/<id>/cleanup.json；不写进 plan.json，旧数据缺省即无）。 */
+	cleanup?: PlanCleanupSummary;
 }
 
 export function isPlanClosed(plan: { closed?: PlanClosed | null; close?: PlanClosed | null }): boolean {

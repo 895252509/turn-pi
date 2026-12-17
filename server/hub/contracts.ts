@@ -45,6 +45,16 @@ export interface HubRegistry {
 	find(key: string): HubChat | undefined;
 }
 
+/** 清理 / 审计用的会话事实（由 index.ts 注入；离线测试可给假实现）。 */
+export interface HubSessionFact {
+	id: string;
+	cwd?: string;
+	archived?: boolean;
+	busy?: boolean;
+	/** 正在执行 / 等续跑等活跃标记；没有就由 busy + 任务状态推导。 */
+	active?: boolean;
+}
+
 export interface HubCard {
 	id: string;
 	kind: string;
@@ -90,6 +100,8 @@ export interface HubDeps {
 	attachTaskSession?(task: Task, chat: HubChat): void;
 	/** 收尾归档：写会话侧的 UI 元数据（hub 不认识 catalog）。 */
 	archiveSession?(sessionId: string): Promise<unknown>;
+	/** 计划关闭清理用的会话事实（id/cwd/archived/busy）：不注入时离线夹具跳过会话清理。 */
+	sessionFacts?(): Promise<HubSessionFact[]>;
 	emit(event: 'hub_task' | 'hub_message' | 'hub_decision' | 'hub_plan', payload: unknown): void;
 }
 

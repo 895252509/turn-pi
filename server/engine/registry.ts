@@ -26,9 +26,17 @@ export class ChatRegistry {
 		agentId: string;
 		domain: string;
 		workspaceId?: string;
-		worktree?: { baseRef?: string };
+		worktree?: {
+			baseRef?: string;
+			planId?: string;
+			stepId?: string;
+			taskId?: string;
+			sessionId?: string;
+		};
 		/** 复用已有 worktree（收尾冲突处理）。 */
 		worktreeId?: string;
+		/** 树与计划的归属（新树 / 复用树都在启动时写全）。 */
+		worktreeLink?: { planId?: string; stepId?: string; taskId?: string };
 		codemode?: CodemodeMode;
 		card?: AgentCardSpec;
 		/** 中枢派活：班次归属。 */
@@ -45,6 +53,7 @@ export class ChatRegistry {
 			workspaceId: options.workspaceId,
 			worktree: options.worktree,
 			worktreeId: options.worktreeId,
+			worktreeLink: options.worktreeLink,
 			codemode: options.codemode,
 			card: options.card,
 			hub: options.hub,
