@@ -776,6 +776,7 @@ let providerModelRefreshFailure = false;
 let providerQuotaFailure = false;
 const providerQuotaCalls = [];
 const providerModelRefreshCalls = [];
+let modelsFetchCount = 0;
 const chatCalls = [];
 const queueCalls = [];
 /** Agent 模块：预览 / 保存的请求体 */
@@ -1221,6 +1222,7 @@ globalThis.fetch = async (url, options = {}) => {
 		return json({ ok: true, credentials: [], leases: 0, sessionGrants: 0, envHydrated: [], importableEnv: [], keySource: 'file' });
 	if (path === '/api/credentials/decision') return json({ ok: true });
 	if (path === '/api/models') {
+		modelsFetchCount += 1;
 		const list = [
 			{ key: 'opencode/beam-free', provider: 'opencode', id: 'beam-free', name: 'Beam Free', contextWindow: 100000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'], defaultThinking: 'medium' },
 			{ key: 'opencode/basic', provider: 'opencode', id: 'basic', name: 'Basic', contextWindow: 8000, reasoning: false, supportsImages: true, thinkingLevels: ['off'], defaultThinking: 'off' },
@@ -2543,14 +2545,28 @@ const opencodeCard = () => $('.provider-card[data-provider-id="opencode"]');
 assert(opencodeCard()?.querySelector('.provider-enable input') !== null, '内置供应商卡片有启用开关');
 assert(opencodeCard()?.querySelector('.provider-card-btn') !== null, '内置供应商卡片有编辑按钮');
 assert(opencodeCard()?.querySelector('.provider-card-btn.danger') === null, '内置供应商卡片不显示删除');
+const modelsBeforeBuiltinDisable = modelsFetchCount;
 opencodeCard()?.querySelector('.provider-enable input')?.click();
 await waitFor('停用内置供应商', () => text('.provider-card[data-provider-id="opencode"] .provider-badge') === '已停用');
+await waitFor('停用内置后模型列表已重载', () => modelsFetchCount > modelsBeforeBuiltinDisable);
 assert(providerToggleBody?.id === 'opencode' && providerToggleBody?.enabled === false, '内置供应商停用请求带上 ID 与目标状态');
 assert(opencodeCard()?.classList.contains('disabled') && !opencodeCard()?.classList.contains('custom'), '停用内置供应商不转成自定义卡片');
 assert(text('.provider-card[data-provider-id="opencode"]').includes('供应商已停用'), '停用内置卡片显示已停用且不探测额度');
 assert(opencodeCard()?.querySelector('.provider-quota-refresh')?.disabled === true, '停用内置卡片禁用额度刷新');
+$('#model-switch')?.click();
+await waitFor('停用内置后打开模型菜单', () => $('#model-switch-menu') !== null);
+assert(
+	!$$('#model-switch-menu .composer-model-option').some(
+		(node) => node.textContent?.includes('Beam Free') || node.textContent?.includes('Basic'),
+	),
+	'停用内置供应商后模型菜单不显示其模型',
+);
+$('#model-switch')?.click();
+await waitFor('关闭停用内置后的模型菜单', () => $('#model-switch-menu') === null);
+const modelsBeforeBuiltinEnable = modelsFetchCount;
 opencodeCard()?.querySelector('.provider-enable input')?.click();
 await waitFor('重新启用内置供应商', () => text('.provider-card[data-provider-id="opencode"] .provider-badge') === '内置');
+await waitFor('重新启用后模型列表已重载', () => modelsFetchCount > modelsBeforeBuiltinEnable);
 assert(providerToggleBody?.enabled === true, '内置供应商可以重新启用');
 opencodeCard()?.querySelector('.provider-card-btn')?.click();
 await waitFor('内置模型编辑页', () => $('#provider-editor') !== null && $('#provider-editor-title')?.textContent?.includes('编辑内置模型'));
@@ -2568,12 +2584,26 @@ const builtinCheckbox = (id) => $(`#provider-model-list input[aria-label="启用
 assert(builtinCheckbox('new-builtin')?.checked === true, '内置模型默认勾选启用');
 builtinCheckbox('new-builtin')?.click();
 await waitFor('取消勾选内置模型', () => builtinCheckbox('new-builtin')?.checked === false);
+const modelsBeforeHideSave = modelsFetchCount;
 $('#provider-save')?.click();
 await waitFor('保存内置模型设置', () => $('#provider-editor') === null);
+await waitFor('隐藏模型后模型列表已重载', () => modelsFetchCount > modelsBeforeHideSave);
 assert(providerBuiltinSaveBody?.id === 'opencode', '内置模型保存请求带供应商 ID');
 assert(JSON.stringify(providerBuiltinSaveBody?.disabledModels) === JSON.stringify(['new-builtin']), '取消勾选的模型保存为隐藏名单');
 assert(text('.toast').includes('已保存内置模型设置'), '保存内置模型设置后显示 toast');
 assert(text('.provider-card[data-provider-id="opencode"]').includes('2 可用 / 84 总计'), '保存隐藏模型后卡片计数立即更新');
+$('#model-switch')?.click();
+await waitFor('隐藏模型后打开模型菜单', () => $('#model-switch-menu') !== null);
+assert(
+	!$$('#model-switch-menu .composer-model-option').some((node) => node.textContent?.includes('New Builtin')),
+	'隐藏模型后模型菜单不显示被隐藏模型',
+);
+assert(
+	$$('#model-switch-menu .composer-model-option').some((node) => node.textContent?.includes('Basic')),
+	'隐藏单个模型不影响其他模型显示',
+);
+$('#model-switch')?.click();
+await waitFor('关闭隐藏模型后的模型菜单', () => $('#model-switch-menu') === null);
 opencodeCard()?.querySelector('.provider-card-btn')?.click();
 await waitFor('再次打开内置模型编辑页', () => $('#provider-editor') !== null);
 assert(builtinCheckbox('new-builtin')?.checked === false && builtinCheckbox('beam-free')?.checked === true, '重新打开保留已保存的隐藏选择');

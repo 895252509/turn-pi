@@ -860,7 +860,8 @@ export function ProviderSettings() {
 						type="button"
 						className="provider-back"
 						aria-label="返回供应商列表"
-						title="返回供应商列表"
+						title={busy !== null ? '处理中…' : '返回供应商列表'}
+						disabled={busy !== null}
 						onClick={closeEditor}
 					>
 						<ArrowLeft aria-hidden="true" />
@@ -992,7 +993,7 @@ export function ProviderSettings() {
 						id="provider-cancel"
 						type="button"
 						className="ghost provider-cancel"
-						disabled={busy === 'save'}
+						disabled={busy !== null}
 						onClick={closeEditor}
 					>
 						取消

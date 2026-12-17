@@ -2269,7 +2269,8 @@ body.settings-open { overflow: hidden; }
 	padding: 0; border: 1px solid var(--line); border-radius: 8px;
 	background: transparent; color: var(--muted); cursor: pointer;
 }
-.provider-back:hover { border-color: var(--accent); color: var(--accent); }
+.provider-back:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.provider-back:disabled { opacity: 0.45; cursor: default; }
 .provider-back svg { width: 15px; height: 15px; }
 .provider-editor-head h3 { margin: 0; font-size: 14px; line-height: 1.4; }
 .provider-editor-head p { margin: 3px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }

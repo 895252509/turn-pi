@@ -763,7 +763,8 @@ function chunkMarkdown(text: string, max = TRANSLATION_CHUNK): string[] {
 	return chunks.length ? chunks : [text];
 }
 
-async function translationModel(): Promise<{ runtime: any; model: any; label: string }> {
+/** 导出给门禁回归验证回退只用可见模型（隐藏/停用供应商不可绕过）。 */
+export async function translationModel(): Promise<{ runtime: any; model: any; label: string }> {
 	const runtime = await getRuntime();
 	const provider = process.env.PI_PROVIDER ?? 'opencode-go';
 	const id = process.env.PI_MODEL ?? 'deepseek-v4.1-flash';

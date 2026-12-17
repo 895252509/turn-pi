@@ -350,9 +350,13 @@ export function withConfigLock<T>(task: () => Promise<T>): Promise<T> {
 	return run;
 }
 
+function customProviderRecord(state: ProviderConfigState, providerId: string): CustomProviderRecord | undefined {
+	return state.records.find((record) => record.id === providerId);
+}
+
 /** 同 id 存在自定义记录时，内置覆盖不生效（自定义优先）。 */
 export function hasCustomProviderRecord(state: ProviderConfigState, providerId: string): boolean {
-	return state.records.some((record) => record.id === providerId);
+	return Boolean(customProviderRecord(state, providerId));
 }
 
 export function isBuiltinOverrideActive(state: ProviderConfigState, providerId: string): boolean {
@@ -360,7 +364,8 @@ export function isBuiltinOverrideActive(state: ProviderConfigState, providerId: 
 }
 
 export function builtinProviderEnabled(state: ProviderConfigState, providerId: string): boolean {
-	if (!isBuiltinOverrideActive(state, providerId)) return true;
+	const record = customProviderRecord(state, providerId);
+	if (record) return record.enabled !== false;
 	return state.builtinOverrides[providerId]?.enabled !== false;
 }
 
@@ -370,18 +375,24 @@ export function builtinDisabledModelSet(state: ProviderConfigState, providerId: 
 	return new Set(Array.isArray(list) ? list : []);
 }
 
-/** 某模型是否允许出现在选择器 / 新会话 / 切换里。自定义记录优先，内置覆盖不干扰它。 */
+/**
+ * 某模型是否允许出现在选择器 / 新会话 / 切换里。
+ * 同 id 自定义记录优先：custom 启用 → 抑制内置覆盖（custom 可见）；custom 停用 → 整家不可用，
+ * 绝不回落到内置目录。只有不存在 custom 记录时才应用 builtinOverrides。
+ */
 export function isProviderModelVisible(state: ProviderConfigState, providerId: string, modelId: string): boolean {
-	if (!isBuiltinOverrideActive(state, providerId)) return true;
+	const record = customProviderRecord(state, providerId);
+	if (record) return record.enabled !== false;
 	const override = state.builtinOverrides[providerId];
 	if (!override) return true;
 	if (override.enabled === false) return false;
 	return !(override.disabledModels ?? []).includes(modelId);
 }
 
-/** 被内置覆盖拦截时的清晰原因；放行返回 undefined。 */
+/** 被自定义/内置覆盖拦截时的清晰原因；放行返回 undefined。 */
 export function modelBlockReason(state: ProviderConfigState, providerId: string, modelId: string): string | undefined {
-	if (!isBuiltinOverrideActive(state, providerId)) return undefined;
+	const record = customProviderRecord(state, providerId);
+	if (record) return record.enabled === false ? '供应商已停用' : undefined;
 	const override = state.builtinOverrides[providerId];
 	if (!override) return undefined;
 	if (override.enabled === false) return '供应商已停用';

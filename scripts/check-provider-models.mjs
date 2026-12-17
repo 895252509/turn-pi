@@ -28,6 +28,7 @@ const sandbox = mkdtempSync(join(tmpdir(), 'check-provider-models-'));
 process.env.PI_PROVIDER_CONFIG = join(sandbox, 'providers.json');
 process.env.PI_RUNTIME_DIR = join(sandbox, 'runtime');
 process.env.PI_CODING_AGENT_DIR = join(sandbox, 'agent');
+process.env.PI_SESSION_DIR = join(sandbox, 'sessions');
 process.env.PI_OFFLINE = '1';
 
 const { reportGate } = await import('./lib/gate.mjs');
@@ -46,7 +47,7 @@ const {
 	FALLBACK_CONTEXT_WINDOW,
 	FALLBACK_MAX_TOKENS,
 } = providers;
-const { getRuntime, listModels, modelBlockedReason } = await import(`${root}/server/model-runtime.ts`);
+const { getRuntime, listModels, allowedRuntimeModels, modelBlockedReason } = await import(`${root}/server/model-runtime.ts`);
 const { providerQuota } = await import(`${root}/server/quota.ts`);
 
 const failures = [];
@@ -884,6 +885,129 @@ check(
 	catalogIdsRepeat.length === 3 && new Set(catalogIdsRepeat).size === 3,
 	'继承目录重复刷新后仍是去重的 A/B/C',
 );
+// 同 id 自定义停用 + 内置 override：整家不可用，不能回落内置目录。
+await setCustomProviderEnabled('deepseek', false);
+const deepseekDisabledCustomCard = (await listProviders()).find((card) => card.id === 'deepseek');
+check(
+	deepseekDisabledCustomCard?.kind === 'custom' && deepseekDisabledCustomCard?.enabled === false,
+	'同 id 自定义停用后卡片仍为 custom 且 enabled=false',
+);
+check(
+	!(await listModels()).some((model) => model.provider === 'deepseek'),
+	'同 id 自定义停用后 /api/models 不回落内置目录',
+);
+const allowedWhileCustomDisabled = await allowedRuntimeModels();
+check(
+	!allowedWhileCustomDisabled.some((model) => String(model.provider) === 'deepseek'),
+	'同 id 自定义停用后 allowedRuntimeModels 排除其全部模型',
+);
+check(
+	(await modelBlockedReason('deepseek', inheritedA.id)) === '供应商已停用' &&
+		(await modelBlockedReason('deepseek', 'catalog-new-c')) === '供应商已停用',
+	'同 id 自定义停用后 modelBlockedReason 对内置/自定义模型都返回供应商已停用',
+);
+const afterDeepseekDisabledRaw = JSON.parse(readFileSync(process.env.PI_PROVIDER_CONFIG, 'utf8'));
+check(
+	afterDeepseekDisabledRaw.providers.find((item) => item.id === 'deepseek')?.enabled === false &&
+		afterDeepseekDisabledRaw.builtinOverrides?.deepseek?.enabled === false &&
+		afterDeepseekDisabledRaw.builtinOverrides.deepseek.disabledModels?.includes(inheritedA.id),
+	'同 id 自定义停用落盘时保留自定义记录与内置 override 互不覆盖',
+);
+
+const { Session } = await import(`${root}/server/engine/session.ts`);
+let disabledSessionError = null;
+try {
+	const session = await Session.create({
+		id: 'probe-disabled-session',
+		agentId: 'web-probe-disabled',
+		domain: 'general',
+		model: `deepseek/${inheritedA.id}`,
+	});
+	session.dispose?.('test');
+} catch (error) {
+	disabledSessionError = error;
+}
+check(
+	disabledSessionError instanceof Error &&
+		/模型不可用/.test(disabledSessionError.message) &&
+		/供应商已停用/.test(disabledSessionError.message),
+	`同 id 自定义停用后新会话 resolveModel 拒绝内置模型（${disabledSessionError?.message ?? '未报错'}）`,
+);
+let activeSession = null;
+let disabledSetModelError = null;
+try {
+	activeSession = await Session.create({
+		id: 'probe-disabled-setmodel',
+		agentId: 'web-probe-setmodel',
+		domain: 'general',
+		model: 'opencode-go/deepseek-v4.1-flash',
+	});
+	try {
+		await activeSession.setModel(`deepseek/${inheritedA.id}`);
+	} catch (error) {
+		disabledSetModelError = error;
+	}
+} finally {
+	activeSession?.dispose?.('test');
+}
+check(
+	disabledSetModelError instanceof Error &&
+		/模型不可用/.test(disabledSetModelError.message) &&
+		/供应商已停用/.test(disabledSetModelError.message),
+	`同 id 自定义停用后 setModel 拒绝切到内置模型（${disabledSetModelError?.message ?? '未报错'}）`,
+);
+
+const { previewAgent } = await import(`${root}/server/agents.ts`);
+let disabledPreviewError = null;
+try {
+	await previewAgent({ id: 'probe-disabled-preview', kind: 'domain', model: `deepseek/${inheritedA.id}` });
+} catch (error) {
+	disabledPreviewError = error;
+}
+check(
+	disabledPreviewError?.status === 400 &&
+		/模型不可用/.test(disabledPreviewError?.message ?? '') &&
+		/供应商已停用/.test(disabledPreviewError?.message ?? ''),
+	`同 id 自定义停用后 previewAgent 拒绝（${disabledPreviewError?.message ?? '未报错'}）`,
+);
+
+const { saveAgent } = await import(`${root}/server/agent/cards.ts`);
+const disabledWarningCard = await saveAgent({
+	id: 'probe-disabled-warning-card',
+	kind: 'domain',
+	model: `deepseek/${inheritedA.id}`,
+	prompt: '探针',
+});
+check(
+	disabledWarningCard.warnings.some((warning) => warning.includes('当前不可用') && warning.includes('供应商已停用')),
+	`同 id 自定义停用后 agent card 给出停用警告（${JSON.stringify(disabledWarningCard.warnings)}）`,
+);
+
+const { translationModel } = await import(`${root}/server/skill-market.ts`);
+const oldProviderEnv = process.env.PI_PROVIDER;
+const oldModelEnv = process.env.PI_MODEL;
+let skillFallback = null;
+let skillFallbackError = null;
+try {
+	process.env.PI_PROVIDER = 'deepseek';
+	process.env.PI_MODEL = inheritedA.id;
+	skillFallback = await translationModel();
+} catch (error) {
+	skillFallbackError = error;
+} finally {
+	if (oldProviderEnv === undefined) delete process.env.PI_PROVIDER;
+	else process.env.PI_PROVIDER = oldProviderEnv;
+	if (oldModelEnv === undefined) delete process.env.PI_MODEL;
+	else process.env.PI_MODEL = oldModelEnv;
+}
+check(
+	!skillFallbackError &&
+		Boolean(skillFallback) &&
+		skillFallback.model?.provider !== 'deepseek' &&
+		!String(skillFallback.label ?? '').startsWith('deepseek/'),
+	`同 id 自定义停用后 skill-market 回退跳过内置/停用模型（fallback=${skillFallback?.label ?? skillFallbackError?.message ?? '无'}）`,
+);
+
 await deleteCustomProvider('deepseek');
 const deepseekRestoredCard = (await listProviders()).find((card) => card.id === 'deepseek');
 check(
