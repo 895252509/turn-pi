@@ -35,6 +35,8 @@ import { loadSkillsFromDir } from '@earendil-works/pi-coding-agent';
 import { reportGate } from './lib/gate.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const LEAVE_WORKING_TREE_ALONE =
+	'工作区里已有的未提交改动不是你的：不要 stash / checkout -- / reset --hard / clean，也不要为了「干净」把它们删掉或提交。要动先问主脑。';
 const sandbox = mkdtempSync(join(tmpdir(), 'turnpi-delivery-skill-'));
 const runtimeDir = join(sandbox, 'runtime');
 const agentsDir = join(sandbox, 'agents');
@@ -861,26 +863,62 @@ await ok('明确 git 交付排队场景保留：排队期不读正文，提升�
 
 /* ------------------------------ ⑨ 真实正文 + 实际阶段提示联合回归 ------------------------------ */
 
-await ok('真实 pr-delivery 正文与实际 develop/merge 阶段提示一致（分阶段、不矛盾）', async () => {
+await ok('真实 pr-delivery 正文与实际 develop/merge 阶段提示一致（新流程、旧规则文案不再出现）', async () => {
 	const realSkillText = readFileSync(join(root, 'skills/pr-delivery/SKILL.md'), 'utf8');
 	const { entry } = await installAndAuditLocal('real-skill', realSkillText);
 	assert.notEqual(entry.specFields.disableModelInvocation, true);
-	assert.doesNotMatch(realSkillText, /开发提 PR/);
-	assert.doesNotMatch(realSkillText, /开发完 → 推分支 → 提 PR/);
-	assert.match(realSkillText, /开发不自行开 PR，合并角色负责推送与 PR/);
-	assert.match(realSkillText, /授权的合并步骤执行者负责 push 已有开发分支/);
+
+	// 新流程必须出现：开发 push+提 PR → 审核独立复验绑定 head SHA → 派活者转达 → 合并者机械 merge commit。
+	assert.match(realSkillText, /① 开发（develop，独立 worktree）[^\n]*改代码 → 跑测试 → commit → push 分支/);
+	assert.match(realSkillText, /创建 PR（五段描述，见 §3）/);
+	assert.match(realSkillText, /只报 PR #、分支\/commit 与一句话/);
+	assert.match(realSkillText, /打回后在同一 worktree\/同一分支\/同一 PR 继续改并 push，不新建 PR/);
+	assert.match(realSkillText, /② 审核（独立临时树）[^\n]*四段结论贴 PR 评论/);
+	assert.match(realSkillText, /通过结论必须绑定被审 head SHA/);
+	assert.match(realSkillText, /评论 API 权限\/网络失败时 Hub 四段报告是正式审核记录/);
+	assert.match(realSkillText, /④ 合并（授权合并角色，base 共享目录）[^\n]*只做机械合并/);
+	assert.match(realSkillText, /核对 PR 当前 head SHA == 审核通过 SHA/);
+	assert.match(realSkillText, /禁止 squash\/rebase、不删分支/);
+	assert.match(realSkillText, /冲突\/被拒\/API 异常立即 blocked 且不动 base/);
+	assert.match(realSkillText, /合并者报冲突 → 派活者转开发者回原 worktree\/原分支解决/);
+	assert.match(realSkillText, /优先 `git merge origin\/<base>`/);
+	assert.match(realSkillText, /如用 rebase 必须 `--force-with-lease`/);
+	assert.match(realSkillText, /交付通道=分支\/本地commit/);
+	assert.match(realSkillText, /开发 push 成功但 PR API 失败/);
+	assert.match(realSkillText, /push 也失败/);
+	assert.match(realSkillText, /不降审核标准、不跳过独立审核/);
 	assert.match(realSkillText, /无树普通 git\/merge 冲突：立即停，不动 base/);
 	assert.match(realSkillText, /仅确实带树执行 mergeStep 的已有自动委派才等待，不重复派/);
 	assert.match(realSkillText, /manual/);
 	assert.match(realSkillText, /merge=abandon/);
+
+	// 旧规则文案不得残留（避免技能里继续教「开发不 push/不开 PR、合并角色负责 push/提 PR」）。
+	const OLD_RULES = [
+		'开发不自行开 PR',
+		'合并角色负责推送',
+		'合并角色负责 push',
+		'不要按旧流程让开发推分支/提 PR',
+		'不 push、不自行开 PR、不合并',
+		'负责 push 已有开发分支',
+		'不要自己 push',
+		'开发不 push',
+		'开发不自行开 PR，合并角色负责推送与 PR',
+	];
+	for (const oldRule of OLD_RULES) {
+		assert.ok(!realSkillText.includes(oldRule), `真实 pr-delivery 不应再出现旧规则文案：${oldRule}`);
+	}
 	assert.equal((await resolveApprovedSkill('pr-delivery')).status, 'ready');
 
 	const dev = await spawnAndPrompt({ agent: newForkCard.id, goal: '开发阶段联合回归', delivery: 'git', stage: 'develop' });
 	assert.ok(dev.prompt.includes('已审核交付技能（pr-delivery'));
 	assert.ok(dev.prompt.includes('这是 git 开发步骤'));
-	assert.match(dev.prompt, /不要自己 push \/ 提 PR \/ 合并/);
-	assert.match(dev.prompt, /不 push、不自行开 PR、不合并/);
-	assert.doesNotMatch(dev.prompt, /开发完 → 推分支 → 提 PR/);
+	assert.match(dev.prompt, /推送开发分支（全限定 HEAD:refs\/heads\/<branch>，ls-remote 复核 sha）并创建 PR（五段描述/);
+	assert.match(dev.prompt, /hub_report 写 PR #、分支\/commit、测试命令与关键输出/);
+	assert.match(dev.prompt, /不要改 base，不要合并/);
+	assert.match(dev.prompt, /打回后在同一 worktree \/ 同一分支 \/ 同一 PR 继续改并 push，不新建 PR/);
+	assert.match(dev.prompt, /交付回退通道写清分支\/commit 与阻断原因/);
+	assert.ok(dev.prompt.includes(LEAVE_WORKING_TREE_ALONE));
+	assert.match(dev.prompt, /用 `sed -n '<行>p'` 复核/);
 
 	const merge = await spawnAndPrompt({
 		agent: newForkCard.id,
@@ -891,13 +929,35 @@ await ok('真实 pr-delivery 正文与实际 develop/merge 阶段提示一致（
 	});
 	assert.ok(merge.prompt.includes('已审核交付技能（pr-delivery'));
 	assert.ok(merge.prompt.includes('这是合并步骤'));
-	assert.match(merge.prompt, /授权的合并步骤执行者负责 push 已有开发分支、提\/更新 PR/);
+	assert.match(merge.prompt, /PR 已由开发创建/);
+	assert.match(merge.prompt, /只做机械合并：核对 PR 当前 head SHA 等于审核通过 SHA、mergeable 且合成面已收敛/);
+	assert.match(merge.prompt, /不重审/);
+	assert.match(merge.prompt, /以 merge commit 合并（禁止 squash \/ rebase、不删分支）/);
+	assert.match(merge.prompt, /GET 复核 merged:true 与 merge_commit_sha/);
+	assert.match(merge.prompt, /不要改业务代码，不要新开 worktree/);
+	assert.match(merge.prompt, /遇到 PR 冲突 \/ merge 被拒 \/ API 异常/);
+	assert.match(merge.prompt, /evidence:\[PR #、当前 base SHA、冲突文件、审核通过 SHA\]/);
+	assert.match(merge.prompt, /不要自己解冲突，不要动 base 工作区/);
 	assert.match(merge.prompt, /复审通过并取得合并授权后再合/);
 	assert.match(merge.prompt, /审核通过不等于合并授权/);
 	assert.match(merge.prompt, /交直接派发会话协调原开发步骤/);
 	assert.match(merge.prompt, /无树普通 git\/merge 冲突：立即停，不动 base/);
 	assert.match(merge.prompt, /仅确实带树执行 mergeStep 的已有自动委派才等待，不重复派/);
 	assert.match(merge.prompt, /技术冲突不要直接问用户/);
+	assert.ok(merge.prompt.includes(LEAVE_WORKING_TREE_ALONE));
+
+	const OLD_PROMPT_RULES = [
+		'不要自己 push / 提 PR / 合并',
+		'push 与 PR 由授权的合并步骤执行者负责',
+		'不 push、不自行开 PR、不合并',
+		'用 git push origin <开发分支> 推送已有分支、提/更新 PR',
+		'授权的合并步骤执行者负责 push 已有开发分支',
+		'遇到 PR 冲突 / push 被拒 / base 同步冲突',
+	];
+	for (const oldRule of OLD_PROMPT_RULES) {
+		assert.ok(!dev.prompt.includes(oldRule), `develop 提示不应再出现旧规则文案：${oldRule}`);
+		assert.ok(!merge.prompt.includes(oldRule), `merge 提示不应再出现旧规则文案：${oldRule}`);
+	}
 });
 
 rmSync(sandbox, { recursive: true, force: true });
