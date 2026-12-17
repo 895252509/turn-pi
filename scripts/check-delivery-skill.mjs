@@ -892,6 +892,62 @@ await ok('真实 pr-delivery 正文与实际 develop/merge 阶段提示一致（
 	assert.match(realSkillText, /manual/);
 	assert.match(realSkillText, /merge=abandon/);
 
+	// 分节锁定关键细则，防止只留摘要行也能全绿（M3b：保留 §5.1 摘要、删光详细复审正文）。
+	const sectionBetween = (startHeading, endHeading) => {
+		const start = realSkillText.indexOf(startHeading);
+		assert.ok(start >= 0, `真实 pr-delivery 缺少章节：${startHeading}`);
+		const end = realSkillText.indexOf(endHeading, start + startHeading.length);
+		assert.ok(end > start, `真实 pr-delivery 章节顺序异常：${startHeading} → ${endHeading}`);
+		return realSkillText.slice(start, end);
+	};
+	const mustInclude = (text, fragment, why) => {
+		assert.ok(text.includes(fragment), `真实 pr-delivery 缺少关键口径（${why}）：${fragment}`);
+	};
+
+	const flowSection = sectionBetween('## 2. 分阶段，证据落在哪', '## 2.1 合并前必须重算「合成面」');
+	const reviewSection = sectionBetween('## 4. 审核评论', '## 5. 打回与上限');
+	const conflictSection = sectionBetween('## 5.1 解冲突之后必须复审', '## 5.2 冲突、提问与重试的边界');
+	const fallbackSection = sectionBetween('## 5.3 回退通道（不降审核标准、不跳过独立审核）', '## 6. 不可协商的几条');
+	const nonNegotiablesSection = sectionBetween('## 6. 不可协商的几条', '## 与其他文档的分工');
+
+	// 审核只回报一句话、派活者只转达；合并者只做机械动作，不重审 / 不改业务代码 / 不新开 worktree。
+	mustInclude(flowSection, '只回报「通过/需改 + PR # + 评论 URL」一句话', '审核只回报一句话');
+	mustInclude(flowSection, '派活者只做转达与协调。', '派活者只做转达与协调');
+	mustInclude(flowSection, '收到审核结论后一句话转达', '派活者一句话转达');
+	mustInclude(flowSection, '合并只做机械动作。', '合并只做机械动作');
+	mustInclude(flowSection, '不重审；', '合并者不重审');
+	mustInclude(flowSection, '不改业务代码、不新开 worktree', '合并者不改业务代码/不新开 worktree');
+	mustInclude(reviewSection, '审核通过必须写明被审 head SHA；评论 API 失败时，这份四段结论放进 Hub 报告，同样是正式审核记录', '审核记录与 head SHA 绑定');
+
+	// §5.1 冲突后必须复审：增量范围、三条取证、受影响测试、新结论绑定新 head SHA、旧通过失效、合并者重试。
+	mustInclude(conflictSection, '**必须复审。**', '§5.1 必须复审');
+	mustInclude(conflictSection, '独立增量复审只审旧 head..新 head 的差额', '§5.1 增量复审范围');
+	mustInclude(conflictSection, '① 交接等价', '§5.1 取证①交接等价');
+	mustInclude(conflictSection, 'git diff <旧 head>..<新 head>', '§5.1 交接等价 diff 范围');
+	mustInclude(conflictSection, '② 争议行逐字', '§5.1 取证②争议行逐字');
+	mustInclude(conflictSection, '正文的 md5 逐字比对', '§5.1 争议行 md5');
+	mustInclude(conflictSection, '③ 合成面重算', '§5.1 取证③合成面重算');
+	mustInclude(conflictSection, '重跑受影响测试', '§5.1 受影响测试');
+	mustInclude(conflictSection, '结论必须绑定**新 head SHA**', '§5.1 新结论绑定新 head SHA');
+	mustInclude(conflictSection, '旧 head 的审核通过自动失效', '§5.1 旧 head 的审核通过自动失效');
+	mustInclude(conflictSection, '派活者再让合并者重试', '§5.1 复审后合并者重试');
+
+	// §5.3 回退通道：两条 PR API 失败通道、push 失败仍独立审本地 commit、评论 API 失败正式记录、交付通道与不降标准。
+	mustInclude(fallbackSection, '开发 push 成功但 PR API 失败', '§5.3 PR API 失败通道');
+	mustInclude(fallbackSection, '可由授权的合并角色补建 PR', '§5.3 通道一：授权合并角色补建 PR');
+	mustInclude(fallbackSection, '审核直接 fetch 该分支并在 Hub 交四段报告（正式审核记录）', '§5.3 通道二：审核 fetch 分支 + Hub 四段报告');
+	mustInclude(fallbackSection, 'push 也失败', '§5.3 push 失败通道');
+	mustInclude(fallbackSection, '审核者仍可在独立临时树审该本地 commit', '§5.3 push 失败仍独立临时树审本地 commit');
+	mustInclude(fallbackSection, '评论 API 失败', '§5.3 评论 API 失败');
+	mustInclude(fallbackSection, 'Hub 四段报告，作为正式审核记录', '§5.3 评论 API 失败以 Hub 四段报告为正式记录');
+	mustInclude(fallbackSection, '恢复后补评论仅建议、不强制、不阻塞', '§5.3 恢复后补评论仅建议不强制不阻塞');
+	mustInclude(fallbackSection, '交付通道=分支/本地commit', '§5.3 报告写交付通道');
+	mustInclude(fallbackSection, '不因通道变化跳过独立审核或降低审核标准', '§5.3 不降审核标准');
+
+	// 200 空 body 不等于合并成功，必须 GET 复核 merged:true 与 merge_commit_sha。
+	mustInclude(nonNegotiablesSection, '`POST /merge` 返回 200 + 空 body ≠ 成功', '§6 POST /merge 200 空 body');
+	mustInclude(nonNegotiablesSection, '`GET /pulls/<n>` 看 `merged:true` + `merge_commit_sha`', '§6 200 空 body 必须 GET 复核');
+
 	// 旧规则文案不得残留（避免技能里继续教「开发不 push/不开 PR、合并角色负责 push/提 PR」）。
 	const OLD_RULES = [
 		'开发不自行开 PR',
