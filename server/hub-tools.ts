@@ -45,9 +45,9 @@ const SPAWN_GUIDELINES = [
 	'hub_spawn 的返回里带 isolation：mode=worktree 才是真隔离；mode=shared 表示这个工作区不是 git，写任务只能一个一个来（后到的会排队，不会报错）。',
 	'hub_spawn 返回 isolation.mode=shared 而你想并行时：先 hub_ask 问用户要不要把这个目录纳入 git，同意了再派一个执行者去建仓库，收到它的 hub_report 之后再派并行任务；不要自己 git init。',
 	'hub_spawn 的 allowShared 不要用来绕过隔离：两个写任务改同一棵树，后收尾的会覆盖前一个，而且两份 report 都会写成功。',
-	'hub_spawn 的 git 交付走五步：派活 → 开发（worktree + 测试 + commit，不自行 push/提 PR）→ 验收 → 合并（授权合并角色 push/提 PR，独立复审通过并获合并授权后再合 + base 验证）→ 清理。非 git 交付走四步：派活 → 开发 → 验收 → 清理，没有合并/PR。',
+	'hub_spawn 的 git 交付走五步：派活 → 开发（worktree + 测试 + commit + push 分支 + 提 PR（五段描述），只报 PR #/分支/commit 与一句话，不合并、不碰 base）→ 验收/审核（直接派发会话转达；独立临时树复验 PR 当前 head SHA，四段结论贴 PR 评论或 Hub 报告，通过结论绑定被审 head SHA；审核者只审不合）→ 合并（授权合并角色在 base 共享目录只做机械合并：核对 PR head SHA == 审核通过 SHA、mergeable、合成面已收敛，以 merge commit 合并，禁止 squash/rebase/删分支，不重审、不改业务代码；冲突/被拒/API 异常立即 blocked 且不动 base，交派活者转开发者回原树解决）→ 清理。非 git 交付走四步：派活 → 开发 → 验收 → 清理，没有合并/PR。',
 	'hub_spawn 派 git 开发任务时传 delivery:\'git\' 和 stage:\'develop\'，并显式传 workspaceId；不要让它在非 git 工作区静默退成 shared。合并任务用 delivery:\'git\' + stage:\'merge\'（在 base 共享目录跑，不再开 worktree），清理任务用 stage:\'cleanup\'。',
-	'hub_spawn 的合并冲突回退：merge 任务应 report blocked 且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 派冲突任务，验收后再重试 merge。',
+	'hub_spawn 的合并冲突回退：merge 任务应 report blocked（PR #、当前 base SHA、冲突文件）且不动 base；主脑先把 develop step 重开为 running，再 hub_spawn({delivery:\'git\', stage:\'develop\', intoWorktree:<原开发树>, planId, stepId:\'develop\'}) 让原开发者在原 worktree/原分支优先 git merge origin/<base>（如 rebase 必须 --force-with-lease）、测试、push 同一分支更新同一 PR；旧 head 审核通过自动失效，必须独立增量复审并绑定新 head SHA，验收后再重试 merge。',
 	'hub_spawn 的 planId + stepId 是可选的显式归属：缺任意一个会自动建 ownerTaskId=caller.taskId（main 为 null）的最简计划（step id=work）并绑定；显式给了就校验计划存在 / 未关闭 / delivery 一致 / 步骤存在未终结且当前会话有权（main 全部；worker 只能自己拥有的计划或自己正在执行的步骤）。',
 	'hub_spawn 并发只受全局 maxLive 与工作区写锁串行约束：同一张卡可以并行多个班次；工作区写锁忙时共享写任务自动排队（FIFO），不报错。',
 	'hub_spawn 的 fork.from 可以是任意已有卡：一次性复制父卡配置并快照父卡 MEMORY.md，生成普通新卡（不复制 experience.jsonl；没有临时卡生命周期/自动合并/退役/深度限制）；description 必填（为什么 fork、只做哪一件事）。首次用 fork 前先 hub_status roster:true 看现有岗位。',
@@ -139,13 +139,13 @@ const hubSpawnMeta = {
 		delivery: Type.Optional(
 			Type.Union([Type.Literal('git'), Type.Literal('shared')], {
 				description:
-					'git = worktree develop + PR/merge; shared = non-git serial directory. Default: inferred from workspace and stage.',
+					'git = worktree develop + push branch + PR / independent review / mechanical merge commit; shared = non-git serial directory. Default: inferred from workspace and stage.',
 			}),
 		),
 		stage: Type.Optional(
 			Type.Union([Type.Literal('develop'), Type.Literal('merge'), Type.Literal('cleanup')], {
 				description:
-					'develop = code + tests + commit in worktree; merge = push/PR/merge in base; cleanup = remove worktree/branches.',
+					'develop = code + tests + commit + push branch + PR in worktree; merge = verify approved head SHA + mechanical merge commit in base; cleanup = remove worktree/branches.',
 			}),
 		),
 		planId: Type.Optional(
