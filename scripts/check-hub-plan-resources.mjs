@@ -17,7 +17,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -781,7 +781,7 @@ await ok('⑬ detached HEAD 异常树 backup：HEAD 提交用临时 ref 打入 b
 	assert.equal(branchExists(wt.branch), false);
 });
 
-await ok('⑭ bindWorktreeSession 跨计划拒绝前不改 sessionId：内存/磁盘不污染，collect 不误收外来会话', async () => {
+await ok('⑭ bindWorktreeSession 任何失败都不污染内存/磁盘/collect：跨计划拒绝 + save() 失败', async () => {
 	const planA = await makePlan('绑定 A');
 	const planB = await makePlan('绑定 B');
 	const taskA = await makeTask({ planId: planA.id, sessionId: 's-bind-owner', terminal: 'cancelled' });
@@ -792,12 +792,16 @@ await ok('⑭ bindWorktreeSession 跨计划拒绝前不改 sessionId：内存/�
 		taskId: taskA.id,
 		sessionId: 's-bind-owner',
 	});
-	const diskBefore = JSON.parse(readFileSync(process.env.PI_WORKTREES_FILE, 'utf8'));
-	const before = diskBefore.worktrees.find((item) => item.id === wt.id);
+	const worktreesFile = process.env.PI_WORKTREES_FILE;
+	const readRecord = () =>
+		JSON.parse(readFileSync(worktreesFile, 'utf8')).worktrees.find((item) => item.id === wt.id);
+	const before = readRecord();
 	assert.equal(before.sessionId, 's-bind-owner');
+	// 跨计划拒绝：使用独有会话名（不被任何任务引用），真正验证不会因 worktree.sessionId 污染而被 collect 收走。
+	const crossForeign = `s-bind-foreign-cross-${Date.now().toString(36)}`;
 	let failed = null;
 	try {
-		await worktrees.bindWorktreeSession(wt.id, 's-foreign', { planId: planB.id, taskId: taskA.id }, { allowRebind: true });
+		await worktrees.bindWorktreeSession(wt.id, crossForeign, { planId: planB.id, taskId: taskA.id }, { allowRebind: true });
 	} catch (error) {
 		failed = error;
 	}
@@ -805,21 +809,51 @@ await ok('⑭ bindWorktreeSession 跨计划拒绝前不改 sessionId：内存/�
 	assert.match(failed.message, /属于计划/);
 	assert.equal(worktrees.getWorktree(wt.id).sessionId, 's-bind-owner', '内存 sessionId 不变');
 	assert.equal(worktrees.getWorktree(wt.id).planId, planA.id);
-	const diskAfter = JSON.parse(readFileSync(process.env.PI_WORKTREES_FILE, 'utf8'));
-	const after = diskAfter.worktrees.find((item) => item.id === wt.id);
-	assert.equal(after.sessionId, 's-bind-owner', '磁盘 sessionId 不变');
-	await worktrees.touchWorktree(wt.id);
-	const diskTouch = JSON.parse(readFileSync(process.env.PI_WORKTREES_FILE, 'utf8'));
-	const touched = diskTouch.worktrees.find((item) => item.id === wt.id);
-	assert.equal(touched.sessionId, 's-bind-owner', 'touch 后也不能把外来会话写盘');
-	resetSessions([
-		{ id: 'web-main', cwd: repo },
-		{ id: 's-bind-owner', cwd: wt.path },
-		{ id: 's-foreign', cwd: wt.path },
-	]);
-	const resources = await planResources.collectPlanResources(planA.id, { actorSessionId: 'web-main' });
-	assert.equal(resources.sessions.some((session) => session.id === 's-foreign'), false, '外来会话不被按树归属收集');
-	assert.equal(resources.sessions.some((session) => session.id === 's-bind-owner'), true);
+	assert.equal(readRecord().sessionId, 's-bind-owner', '磁盘 sessionId 不变');
+
+	// save() 失败（worktrees.json 换成目录）：内存/磁盘/后续 touch/collect 都不变。
+	const saveForeign = `s-bind-foreign-save-${Date.now().toString(36)}`;
+	const originalDisk = readFileSync(worktreesFile, 'utf8');
+	rmSync(worktreesFile, { force: true });
+	mkdirSync(worktreesFile, { recursive: true });
+	try {
+		let saveErr = null;
+		try {
+			await worktrees.bindWorktreeSession(
+				wt.id,
+				saveForeign,
+				{ planId: planA.id, stepId: 'develop', taskId: taskA.id },
+				{ allowRebind: true },
+			);
+		} catch (error) {
+			saveErr = error;
+		}
+		assert.ok(saveErr, 'save 失败必须抛错');
+		const inMem = worktrees.getWorktree(wt.id);
+		assert.equal(inMem.sessionId, 's-bind-owner', 'save 失败后内存 sessionId 未污染');
+		assert.equal(inMem.planId, planA.id);
+		assert.equal(inMem.stepId, 'develop');
+		assert.equal(inMem.taskId, taskA.id);
+		await worktrees.touchWorktree(wt.id);
+		assert.equal(worktrees.getWorktree(wt.id).sessionId, 's-bind-owner', 'touch 后内存 sessionId 仍未污染');
+		resetSessions([
+			{ id: 'web-main', cwd: repo },
+			{ id: 's-bind-owner', cwd: wt.path },
+			{ id: crossForeign, cwd: repo },
+			{ id: saveForeign, cwd: repo },
+		]);
+		const resources = await planResources.collectPlanResources(planA.id, { actorSessionId: 'web-main' });
+		const ids = resources.sessions.map((session) => session.id);
+		assert.equal(ids.includes('s-bind-owner'), true);
+		assert.equal(ids.includes(crossForeign), false, '跨计划拒绝后不收集外来会话');
+		assert.equal(ids.includes(saveForeign), false, 'save 失败后内存不污染，不收集外来会话');
+	} finally {
+		rmSync(worktreesFile, { recursive: true, force: true });
+		writeFileSync(worktreesFile, originalDisk);
+	}
+	const afterRestore = readRecord();
+	assert.equal(afterRestore.sessionId, 's-bind-owner', '恢复磁盘后记录仍是原会话');
+	assert.equal(afterRestore.planId, planA.id);
 	await worktrees.removeWorktree(wt.id, { force: true });
 });
 
@@ -951,6 +985,127 @@ await ok('⑰ cleanup.json 审计落盘失败阻止写 closed（done）；修复
 		/cleanup\.json|EISDIR|directory|目录/i,
 	);
 	assert.equal((await planStore.getPlan(plan2.id)).closed, null);
+});
+
+await ok('⑱ 最终锁内复核失败（并发出现开放子计划）：不写 closed 且 cleanup.json 不谎报 closed:true', async () => {
+	const parent = await makePlan('最终复核失败');
+	const ownerTask = await makeTask({ planId: parent.id, sessionId: 's-final-recheck', terminal: 'cancelled' });
+	const wt = await worktrees.createWorktree({ workspaceId: 'workspace', planId: parent.id, stepId: 'develop', taskId: ownerTask.id, sessionId: 's-final-recheck' });
+	commitIn(wt.path, 'recheck.txt', 'recheck\n', 'recheck commit');
+	await worktrees.mergeWorktree(wt.id);
+	await finishPlanSteps(parent.id);
+	// 先建一个无关草稿计划（不是 parent 的子计划），清理期间把它改成 parent 的开放子计划。
+	const draft = await planStore.createPlan({
+		goal: '并发子计划草稿',
+		delivery: 'git',
+		ownerTaskId: null,
+		steps: [{ id: 'work', title: '子活', owner: 'worker' }],
+	});
+	resetSessions([{ id: 'web-main', cwd: repo }, { id: 's-final-recheck', cwd: wt.path }]);
+	let injected = false;
+	archiveHook = async (sessionId) => {
+		if (sessionId !== 's-final-recheck' || injected) return;
+		injected = true;
+		const file = join(plansDir, draft.id, 'plan.json');
+		const raw = JSON.parse(readFileSync(file, 'utf8'));
+		raw.ownerTaskId = ownerTask.id;
+		writeFileSync(file, JSON.stringify(raw, null, 2) + '\n');
+		await planStore.reloadPlans();
+	};
+	const err = await rejectionCode(
+		() => planStore.closePlan(parent.id, { outcome: 'done', reason: '关闭', actorSessionId: 'web-main' }),
+		'E_PLAN_OPEN_CHILDREN',
+	);
+	assert.ok(err.message.includes(draft.id), err.message);
+	assert.equal((await planStore.getPlan(parent.id)).closed, null, '最终复核失败不得写 closed');
+	assert.equal((await planStore.getPlan(draft.id)).closed, null);
+	const auditPath = join(plansDir, parent.id, 'cleanup.json');
+	assert.equal(existsSync(auditPath), true, '清理摘要已写（可审计）');
+	const audit = JSON.parse(readFileSync(auditPath, 'utf8'));
+	assert.notEqual(audit.closed, true, '最终复核失败不得在 cleanup.json 谎报 closed:true');
+	assert.equal(audit.closed === true, false);
+});
+
+await ok('⑲ closing 锁覆盖 rawClosePlanCancelled 与 createPlan 子计划；释放后原 close 正常关闭', async () => {
+	const plan = await makePlan('关闭锁覆盖');
+	const ownerTask = await makeTask({ planId: plan.id, sessionId: 's-close-lock', terminal: 'cancelled' });
+	const wt = await worktrees.createWorktree({ workspaceId: 'workspace', planId: plan.id, stepId: 'develop', taskId: ownerTask.id, sessionId: 's-close-lock' });
+	commitIn(wt.path, 'lock.txt', 'lock\n', 'lock commit');
+	await worktrees.mergeWorktree(wt.id);
+	await finishPlanSteps(plan.id);
+	resetSessions([{ id: 'web-main', cwd: repo }, { id: 's-close-lock', cwd: wt.path }]);
+	let releaseArchive;
+	let signalEntered;
+	const release = new Promise((resolveRelease) => {
+		releaseArchive = resolveRelease;
+	});
+	const entered = new Promise((resolveEntered) => {
+		signalEntered = resolveEntered;
+	});
+	archiveHook = async (sessionId) => {
+		if (sessionId !== 's-close-lock') return;
+		signalEntered();
+		await release;
+	};
+	const closing = planStore.closePlan(plan.id, { outcome: 'done', reason: '正常关闭', actorSessionId: 'web-main' });
+	await entered;
+	assert.equal(await planStore.rawClosePlanCancelled(plan.id, '并发级联取消'), false, 'closing 中 rawClose 不得改计划');
+	assert.equal((await planStore.getPlan(plan.id)).closed, null);
+	const plansBefore = (await planStore.listPlans({ limit: 1000 })).length;
+	const createErr = await rejectionCode(
+		() =>
+			planStore.createPlan({
+				goal: '并发子计划',
+				delivery: 'git',
+				ownerTaskId: ownerTask.id,
+				steps: [{ id: 'work', title: '子活', owner: 'worker' }],
+			}),
+		'E_PLAN_CLOSING',
+	);
+	assert.match(createErr.message, /正在关闭/);
+	assert.equal((await planStore.listPlans({ limit: 1000 })).length, plansBefore, 'closing 中不能插入子计划');
+	releaseArchive();
+	const closed = await closing;
+	assert.equal(closed.closed.outcome, 'done');
+	assert.equal(archived.has('s-close-lock'), true);
+	const audit = JSON.parse(readFileSync(join(plansDir, plan.id, 'cleanup.json'), 'utf8'));
+	assert.equal(audit.closed, true);
+});
+
+await ok('⑳ 最终审计 closed:true 后 plan.json 写失败：回滚审计不留假关闭；修复后重试成功', async () => {
+	const plan = await makePlan('写盘失败回滚');
+	const task = await makeTask({ planId: plan.id, sessionId: 's-planwrite-fail', terminal: 'cancelled' });
+	const wt = await worktrees.createWorktree({ workspaceId: 'workspace', planId: plan.id, stepId: 'develop', taskId: task.id, sessionId: 's-planwrite-fail' });
+	commitIn(wt.path, 'rollback.txt', 'rollback\n', 'rollback commit');
+	await worktrees.mergeWorktree(wt.id);
+	await finishPlanSteps(plan.id);
+	resetSessions([{ id: 'web-main', cwd: repo }, { id: 's-planwrite-fail', cwd: wt.path }]);
+	const planJson = join(plansDir, plan.id, 'plan.json');
+	const planBackup = join(plansDir, plan.id, 'plan.json.test-backup');
+	let sabotaged = false;
+	archiveHook = async (sessionId) => {
+		if (sessionId !== 's-planwrite-fail' || sabotaged) return;
+		sabotaged = true;
+		renameSync(planJson, planBackup);
+		mkdirSync(planJson, { recursive: true });
+	};
+	let writeErr = null;
+	try {
+		await planStore.closePlan(plan.id, { outcome: 'done', reason: '关闭', actorSessionId: 'web-main' });
+	} catch (error) {
+		writeErr = error;
+	}
+	assert.ok(writeErr, 'plan.json 写失败必须抛错');
+	assert.equal((await planStore.getPlan(plan.id)).closed, null, 'plan 未写 closed');
+	const audit = JSON.parse(readFileSync(join(plansDir, plan.id, 'cleanup.json'), 'utf8'));
+	assert.notEqual(audit.closed, true, 'plan.json 写失败后必须回滚审计 closed 标记');
+	assert.equal(audit.closed, false);
+	rmSync(planJson, { recursive: true, force: true });
+	renameSync(planBackup, planJson);
+	const closed = await planStore.closePlan(plan.id, { outcome: 'done', reason: '重试关闭', actorSessionId: 'web-main' });
+	assert.equal(closed.closed.outcome, 'done');
+	const audit2 = JSON.parse(readFileSync(join(plansDir, plan.id, 'cleanup.json'), 'utf8'));
+	assert.equal(audit2.closed, true);
 });
 
 rmSync(sandbox, { recursive: true, force: true });

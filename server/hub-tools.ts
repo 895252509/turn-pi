@@ -178,7 +178,7 @@ const PLAN_GUIDELINES = [
 	'hub_plan 步骤是否终结只看 doneAt / cancelledAt：done 写 doneAt（该 step 上有非终态任务或活跃子计划时拒绝并列出）；reopen 清 doneAt 与 cancelledAt；cancel 写 cancelledAt 并级联取消该 step 未终态任务、递归关闭子计划为 cancelled。',
 	'hub_plan cancel 只取消一个步骤（plan+step 必填），不是在关闭整个计划；要关整个计划用 close outcome=cancelled。',
 	'hub_plan close 写 closed={outcome,reason,at,by} 并做资源闭环：done 要求所有 step 已终结且无活跃（含后代）子计划；blocked 只记录并列出未清理资源；cancelled 先级联取消未终态任务与子计划，且必须确认后代全关、无未终态任务（级联失败/禁用不清理不写 closed）；已关闭只读，要接着干请新开计划并用 supersedes 指过去。',
-	'hub_plan close 与 update/done/reopen/cancel 共享计划写锁：关闭校验/清理期间步骤操作被拒（E_PLAN_CLOSING），最终写 closed 前锁内复查步骤仍全终结、无未关闭后代、无活跃任务/会话；cleanup.json 审计落盘失败同样阻止写 closed。',
+	'hub_plan close 与 update/done/reopen/cancel 共享计划写锁：关闭校验/清理期间步骤操作、rawClosePlanCancelled 与在关闭计划下新建子计划都会被拒绝/忽略（E_PLAN_CLOSING），最终锁内复查步骤仍全终结、无未关闭后代、无活跃任务/会话后才提交 closed 与 closed:true 审计；cleanup.json 审计落盘失败同样阻止写 closed。',
 	'hub_plan close 清理计划及已关闭后代计划的资源：归档所有未归档且非 busy 的终态会话（含 failed/cancelled 任务会话与 worktree 目录下残留会话；主脑/父派发/别计划会话不碰）；对计划拥有的 worktree 现查 git 状态，干净且分支已并入 base 的自动删目录+已合并的本地 pi 分支并标 removed；有活跃任务/busy 会话时任何模式都拒绝且不删；旧数据共享树若仍被其他计划任务/活跃会话引用，任何模式都不删并按冲突保留报出。',
 	'hub_plan close 遇异常 worktree（脏/未跟踪、未合并独有提交、detached HEAD、分支不匹配、删除失败等）默认保留并报 E_PLAN_RESIDUE 逐项列出父计划/worktree/路径/分支/原因/关联任务；派活者重试时可传 abnormal=backup（先打包 git bundle 含分支与 detached HEAD 临时 ref+二进制 patch+未跟踪文件+manifest/sha256 并校验可还原，再 force 删除，备份路径在返回/错误/计划 cleanup.json 审计里）或 abnormal=discard（明确授权无备份强制清理）。',
 	'hub_plan 的计划由 hub_spawn 显式绑定 planId+stepId 或自动建最简计划（ownerTaskId=caller.taskId，main 为 null；step id=work）产生；显式给时校验计划/步骤存在、未关闭、未终结且当前会话有权。',
@@ -253,7 +253,7 @@ const hubPlanMeta = {
 		abnormal: Type.Optional(
 			Type.Union([Type.Literal('backup'), Type.Literal('discard')], {
 				description:
-					'close only: how to handle abnormal worktrees (dirty/untracked, unmerged commits, branch mismatch). Omit = keep and reject with E_PLAN_RESIDUE; backup = full verified backup (git bundle + binary patch + untracked files + manifest/sha256 under hub/plans/<planId>/cleanup-backup/) then force-remove; discard = force-remove with no backup. Active tasks / busy sessions always reject.',
+					'close only: how to handle abnormal worktrees (dirty/untracked, unmerged commits, detached HEAD, branch mismatch). Omit = keep and reject with E_PLAN_RESIDUE; backup = full verified backup (git bundle including branches + detached HEAD temp ref + binary patch + untracked files + manifest/sha256 under hub/plans/<planId>/cleanup-backup/) then force-remove; discard = force-remove with no backup. Active tasks / busy sessions always reject.',
 			}),
 		),
 	}),

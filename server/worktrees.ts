@@ -166,12 +166,18 @@ function normalizeLinks(raw: any): WorktreeLink[] | undefined {
 	return links.length ? links : undefined;
 }
 
-async function save(): Promise<void> {
-	const payload: WorktreeFile = { version: 1, worktrees };
+async function save(list: Worktree[] = worktrees): Promise<void> {
+	const payload: WorktreeFile = { version: 1, worktrees: list };
 	await mkdir(dirname(WORKTREES_FILE), { recursive: true });
 	const tmp = `${WORKTREES_FILE}.${process.pid}.tmp`;
-	await writeFile(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-	await rename(tmp, WORKTREES_FILE);
+	try {
+		await writeFile(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+		await rename(tmp, WORKTREES_FILE);
+	} catch (error) {
+		// 写盘失败别留下临时文件；内存由调用方决定是否应用（bind 只在 save 成功后改内存）。
+		await rm(tmp, { force: true }).catch(() => undefined);
+		throw error;
+	}
 }
 
 async function load(): Promise<void> {
@@ -603,12 +609,24 @@ export async function bindWorktreeSession(
 		if (planId && worktree.planId && worktree.planId !== planId) {
 			throw new Error(`worktree ${id} 属于计划 ${worktree.planId}，不能改绑到 ${planId}`);
 		}
-		worktree.sessionId = sessionId;
+		const next: Worktree = {
+			...worktree,
+			sessionId,
+			...(planId ? { planId } : {}),
+			...(stepId ? { stepId } : {}),
+			...(taskId ? { taskId } : {}),
+			lastUsedAt: new Date().toISOString(),
+		};
+		// 先在候选副本上写盘；save 成功后才应用到内存对象，失败时内存/磁盘/后续 touch 都不变。
+		const index = worktrees.indexOf(worktree);
+		const candidate = worktrees.slice();
+		candidate[index] = next;
+		await save(candidate);
+		worktree.sessionId = next.sessionId;
 		if (planId) worktree.planId = planId;
 		if (stepId) worktree.stepId = stepId;
 		if (taskId) worktree.taskId = taskId;
-		worktree.lastUsedAt = new Date().toISOString();
-		await save();
+		worktree.lastUsedAt = next.lastUsedAt;
 		return snapshot(worktree);
 	});
 }
