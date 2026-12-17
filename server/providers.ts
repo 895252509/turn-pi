@@ -5,47 +5,35 @@
  *   - apiKey 字段只记环境变量名，运行时交给 Pi 的 $NAME 插值去解析；
  *   - 供应商配置落在 runtime/providers.json，容器重建后仍然存在；
  *   - 保存/删除后立即注册到共享 ModelRuntime，新会话与 /api/models 都能看到。
+ *
+ * 持久化/锁与内置覆盖的读写统一在 provider-config.ts；这里只做运行时注册与 API 编排。
  */
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
 import { getRuntime, refreshRuntimeProviderModels } from './model-runtime.ts';
-import { RUNTIME_DIR } from './paths.ts';
 import { resolveSecret } from './credentials.ts';
+import {
+	CONFIG_PATH,
+	ProviderError,
+	fail,
+	normalizeApi,
+	normalizeBaseUrl,
+	normalizeEnvName,
+	normalizeProviderId,
+	normalizeModels,
+	normalizeDisabledModelsStrict,
+	readProviderConfig,
+	writeProviderConfig,
+	withConfigLock,
+	remoteCapabilities,
+	unique,
+} from './provider-config.ts';
+import type {
+	CustomProviderRecord,
+	ProviderApi,
+	ProviderModelRecord,
+} from './provider-config.ts';
 
-export const PROVIDER_APIS = [
-	'openai-completions',
-	'openai-responses',
-	'anthropic-messages',
-	'google-generative-ai',
-] as const;
-
-export type ProviderApi = (typeof PROVIDER_APIS)[number];
-
-export interface ProviderModelRecord {
-	id: string;
-	name?: string;
-	contextWindow?: number;
-	maxTokens?: number;
-	/** 显式保留 false：用户在设置页关掉的能力不能被下次 /models 拉取覆盖。 */
-	reasoning?: boolean;
-	supportsImages?: boolean;
-}
-
-export interface CustomProviderRecord {
-	id: string;
-	name: string;
-	api: ProviderApi;
-	baseUrl: string;
-	apiKeyEnv: string;
-	models: ProviderModelRecord[];
-	/** false 时保留配置但不注册到运行时。 */
-	enabled?: boolean;
-	/** true 表示沿用 Pi 内置模型目录，models 为空也不覆盖。 */
-	useBuiltinModels?: boolean;
-	createdAt: number;
-	updatedAt: number;
-}
+export * from './provider-config.ts';
 
 export interface ProviderModelOption extends ProviderModelRecord {
 	/** 远程 /models 返回的展示名，没有就和 id 相同。 */
@@ -65,16 +53,16 @@ export interface ProviderCard {
 		source?: string;
 		label?: string;
 	};
-	/** 当前凭证下可用模型数；内置供应商取可用目录，自定义取已保存列表。 */
+	/** 内置取当前勾选启用的模型数（整体停用也保留选择计数），自定义取已保存列表。 */
 	modelCount: number;
 	modelTotal: number;
-	/** 内置供应商恒为启用；自定义供应商可以保留配置但停用。 */
+	/** 内置/自定义都可以保留配置但停用；停用不改 kind。 */
 	enabled?: boolean;
-	/** 自定义供应商的已保存模型；编辑表单直接回填。 */
+	/** 自定义的已保存模型、内置的完整模型目录；编辑页直接回填。 */
 	models?: ProviderModelOption[];
+	/** 内置供应商的隐藏模型黑名单（含暂时不在目录里的旧 ID）。 */
+	disabledModels?: string[];
 }
-
-const CONFIG_PATH = process.env.PI_PROVIDER_CONFIG ?? join(RUNTIME_DIR, 'providers.json');
 
 /**
  * 模型没有声明上下文窗口 / 最大输出时的运行时兜底。
@@ -83,77 +71,6 @@ const CONFIG_PATH = process.env.PI_PROVIDER_CONFIG ?? join(RUNTIME_DIR, 'provide
  */
 export const FALLBACK_CONTEXT_WINDOW = 128_000;
 export const FALLBACK_MAX_TOKENS = 16_384;
-
-/** 保存时的合法范围：上下文窗口 1k–10M tokens，最大输出 1–1M tokens。 */
-const CONTEXT_WINDOW_MIN = 1_000;
-const CONTEXT_WINDOW_MAX = 10_000_000;
-const MAX_TOKENS_MIN = 1;
-const MAX_TOKENS_MAX = 1_000_000;
-
-const CONTEXT_WINDOW_KEYS = ['contextWindow', 'context_window', 'context_length', 'max_context_length', 'max_input_tokens'];
-const MAX_TOKENS_KEYS = ['maxTokens', 'max_output_tokens', 'output_token_limit'];
-
-const API_SET = new Set<string>(PROVIDER_APIS);
-const registered = new Set<string>();
-let initialised = false;
-let initialising: Promise<void> | undefined;
-
-export class ProviderError extends Error {}
-
-function fail(message: string): never {
-	throw new ProviderError(message);
-}
-
-function unique<T>(items: T[]): T[] {
-	return [...new Set(items)];
-}
-
-function normalizeApi(value: unknown): ProviderApi {
-	const api = String(value ?? '').trim();
-	if (!API_SET.has(api)) {
-		fail(`不支持的 API 协议：${api || '（空）'}。可选：${PROVIDER_APIS.join('、')}`);
-	}
-	return api as ProviderApi;
-}
-
-/** 用户可能直接粘贴了完整的 chat 端点；保存前裁回 base URL。 */
-function normalizeBaseUrl(value: unknown, api: ProviderApi): string {
-	let base = String(value ?? '').trim();
-	if (!base) fail('Base URL 不能为空');
-	if (!/^https?:\/\//i.test(base)) fail('Base URL 需要以 http:// 或 https:// 开头');
-	try {
-		new URL(base);
-	} catch {
-		fail('Base URL 格式不正确');
-	}
-	base = base.replace(/\/+$/, '');
-	if (api === 'google-generative-ai') {
-		base = base.replace(/\/models$/i, '');
-	} else {
-		base = base.replace(/\/(?:chat\/completions|responses|messages)$/i, '');
-	}
-	return base.replace(/\/+$/, '');
-}
-
-function normalizeEnvName(value: unknown): string {
-	const name = String(value ?? '').trim();
-	if (!name) fail('API Key 环境变量名不能为空');
-	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-		fail('API Key 环境变量名只能包含字母、数字和下划线，且不能以数字开头');
-	}
-	return name;
-}
-
-function normalizeProviderId(value: unknown): string {
-	const id = String(value ?? '')
-		.trim()
-		.toLowerCase();
-	if (!id) fail('供应商 ID 不能为空');
-	if (!/^[a-z0-9][a-z0-9._-]{0,47}$/.test(id)) {
-		fail('供应商 ID 只能使用小写字母、数字、点、下划线和短横线（最长 48 字符）');
-	}
-	return id;
-}
 
 function toNumber(value: unknown): number | undefined {
 	const n = Number(value);
@@ -164,153 +81,9 @@ function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === 'boolean' ? value : undefined;
 }
 
-/** 按别名顺序取第一个「有值」的原始字段（空串 / null / undefined 视为未提供）。 */
-function pickRawField(item: any, keys: string[]): unknown {
-	for (const key of keys) {
-		const value = item?.[key];
-		if (value !== undefined && value !== null && String(value).trim() !== '') return value;
-	}
-	return undefined;
-}
-
-/**
- * 保存路径专用校验：提供了就必须是范围内的正整数；没提供（undefined）= 未声明。
- * 读旧配置的路径不走这里 —— 那边宽容丢弃坏值，不能让一条坏数据把整个供应商吞掉。
- */
-function normalizeModelLimitStrict(raw: unknown, label: string, min: number, max: number): number | undefined {
-	if (raw === undefined) return undefined;
-	const n = Number(raw);
-	if (!Number.isInteger(n) || n < min || n > max) {
-		fail(`${label}需要 ${min}–${max} 之间的正整数（收到：${String(raw).slice(0, 40)}）`);
-	}
-	return n;
-}
-/** 尽量识别各家 /models 的能力字段；没有声明就留给用户在设置页手动指定。 */
-function remoteCapabilities(item: any): Pick<ProviderModelRecord, 'reasoning' | 'supportsImages'> {
-	const reasoning =
-		toBoolean(item?.reasoning) ??
-		toBoolean(item?.supports_reasoning) ??
-		toBoolean(item?.capabilities?.reasoning) ??
-		toBoolean(item?.capabilities?.thinking);
-	const inputs =
-		item?.input ??
-		item?.inputs ??
-		item?.input_modalities ??
-		item?.modalities?.input ??
-		item?.architecture?.input_modalities;
-	const supportsImages =
-		toBoolean(item?.supportsImages) ??
-		toBoolean(item?.supports_images) ??
-		toBoolean(item?.supportsVision) ??
-		toBoolean(item?.supports_vision) ??
-		toBoolean(item?.vision) ??
-		toBoolean(item?.capabilities?.vision) ??
-		(Array.isArray(inputs) && inputs.some((input) => String(input).toLowerCase() === 'image') ? true : undefined);
-	return { ...(reasoning !== undefined ? { reasoning } : {}), ...(supportsImages !== undefined ? { supportsImages } : {}) };
-}
-
-/** strict=true 用于保存路径（校验并报错）；缺省宽松，用于读取旧 providers.json。 */
-function normalizeModels(value: unknown, strict = false): ProviderModelRecord[] {
-	if (!Array.isArray(value)) return [];
-	const seen = new Set<string>();
-	const models: ProviderModelRecord[] = [];
-	for (const input of value) {
-		const item = typeof input === 'string' ? { id: input } : input && typeof input === 'object' ? (input as any) : null;
-		if (!item) continue;
-		const id = String(item.id ?? item.model ?? '').trim();
-		if (!id || seen.has(id)) continue;
-		seen.add(id);
-		const name = String(item.name ?? item.displayName ?? item.display_name ?? '').trim();
-		const model: ProviderModelRecord = { id };
-		if (name && name !== id) model.name = name;
-		const contextWindow = strict
-			? normalizeModelLimitStrict(pickRawField(item, CONTEXT_WINDOW_KEYS), '上下文窗口', CONTEXT_WINDOW_MIN, CONTEXT_WINDOW_MAX)
-			: toNumber(pickRawField(item, CONTEXT_WINDOW_KEYS));
-		if (contextWindow) model.contextWindow = contextWindow;
-		const maxTokens = strict
-			? normalizeModelLimitStrict(pickRawField(item, MAX_TOKENS_KEYS), '最大输出 tokens', MAX_TOKENS_MIN, MAX_TOKENS_MAX)
-			: toNumber(pickRawField(item, MAX_TOKENS_KEYS));
-		if (maxTokens) model.maxTokens = maxTokens;
-		Object.assign(model, remoteCapabilities(item));
-		models.push(model);
-	}
-	return models;
-}
-
-function normalizeRecord(value: unknown): CustomProviderRecord | null {
-	try {
-		if (!value || typeof value !== 'object') return null;
-		const input = value as any;
-		const api = normalizeApi(input.api);
-		const id = normalizeProviderId(input.id);
-		const models = normalizeModels(input.models);
-		return {
-			id,
-			name: String(input.name ?? '').trim() || id,
-			api,
-			baseUrl: normalizeBaseUrl(input.baseUrl, api),
-			apiKeyEnv: normalizeEnvName(input.apiKeyEnv),
-			models,
-			enabled: input.enabled !== false,
-			// 兼容旧配置：以前保存时必须有模型；空模型列表只可能是内置目录模式。
-			useBuiltinModels: models.length ? false : input.useBuiltinModels !== false,
-			createdAt: toNumber(input.createdAt) ?? Date.now(),
-			updatedAt: toNumber(input.updatedAt) ?? Date.now(),
-		};
-	} catch {
-		return null;
-	}
-}
-
-async function readConfig(): Promise<CustomProviderRecord[]> {
-	try {
-		const raw = await readFile(CONFIG_PATH, 'utf8');
-		const parsed = JSON.parse(raw);
-		const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.providers) ? parsed.providers : [];
-		const seen = new Set<string>();
-		const records: CustomProviderRecord[] = [];
-		for (const item of list) {
-			const record = normalizeRecord(item);
-			if (!record || seen.has(record.id)) continue;
-			seen.add(record.id);
-			records.push(record);
-		}
-		return records;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
-		process.stderr.write(`[providers] 读取 ${CONFIG_PATH} 失败：${error instanceof Error ? error.message : String(error)}\n`);
-		return [];
-	}
-}
-
-let configWriteSeq = 0;
-
-async function writeConfig(records: CustomProviderRecord[]): Promise<void> {
-	await mkdir(dirname(CONFIG_PATH), { recursive: true });
-	const tmp = `${CONFIG_PATH}.${process.pid}.${++configWriteSeq}.tmp`;
-	await writeFile(
-		tmp,
-		JSON.stringify({ version: 1, providers: records }, null, 2) + '\n',
-		'utf8',
-	);
-	await rename(tmp, CONFIG_PATH);
-}
-
-let configMutation: Promise<void> = Promise.resolve();
-
-/**
- * providers.json 的读-改-写串行化：不同卡片并发刷新或与保存/启停/删除同时发生时，
- * 拿到锁后必须重读最新配置再合并，避免各自持有旧快照相互覆盖。
- * 网络探测放在锁外执行，不能占着配置锁等远端。
- */
-function withConfigLock<T>(task: () => Promise<T>): Promise<T> {
-	const run = configMutation.then(task, task);
-	configMutation = run.then(
-		() => undefined,
-		() => undefined,
-	);
-	return run;
-}
+const registered = new Set<string>();
+let initialised = false;
+let initialising: Promise<void> | undefined;
 
 /** 导出给门禁回归（scripts/check-provider-models.mjs）钉住兜底常量与透传行为。 */
 export function toRuntimeConfig(record: CustomProviderRecord) {
@@ -375,7 +148,8 @@ export async function initCustomProviders(): Promise<void> {
 	if (initialised) return;
 	initialising ??= (async () => {
 		try {
-			const records = await readConfig();
+			const state = await readProviderConfig();
+			const records = state.records;
 			await syncRecords(records);
 			initialised = true;
 			if (records.length) {
@@ -397,7 +171,8 @@ export async function listProviders(): Promise<ProviderCard[]> {
 	const counts = new Map<string, number>();
 	for (const model of available) counts.set(model.provider, (counts.get(model.provider) ?? 0) + 1);
 
-	const records = await readConfig();
+	const state = await readProviderConfig();
+	const records = state.records;
 	const recordById = new Map(records.map((record) => [record.id, record]));
 	const providers = runtime.getProviders();
 	const providerIds = new Set(providers.map((provider) => provider.id));
@@ -413,25 +188,54 @@ export async function listProviders(): Promise<ProviderCard[]> {
 				.filter(Boolean),
 		);
 		const status = runtime.getProviderAuthStatus(provider.id);
+		if (record) {
+			cards.push({
+				id: provider.id,
+				name: record.name || provider.name || provider.id,
+				kind: 'custom',
+				api: record.api,
+				apis,
+				baseUrl: record.baseUrl || provider.baseUrl || '',
+				apiKeyEnv: record.apiKeyEnv,
+				auth: {
+					configured: Boolean(status?.configured),
+					source: status?.source,
+					label: status?.label,
+				},
+				modelCount: record.models.length ? record.models.length : (counts.get(provider.id) ?? 0),
+				modelTotal: providerModels.length,
+				enabled: record.enabled !== false,
+				models: record.models.map((model) => ({ ...model, name: model.name ?? model.id })),
+			});
+			continue;
+		}
+		const override = state.builtinOverrides[provider.id] ?? {};
+		const disabledModels = Array.isArray(override.disabledModels) ? [...override.disabledModels] : [];
+		const hidden = new Set(disabledModels);
+		const catalog: ProviderModelOption[] = [];
+		for (const model of providerModels) {
+			const stored = runtimeModelToRecord(model);
+			if (!stored) continue;
+			catalog.push({ ...stored, name: stored.name ?? stored.id });
+		}
 		cards.push({
 			id: provider.id,
-			name: record?.name || provider.name || provider.id,
-			kind: record ? 'custom' : 'builtin',
-			api: record?.api ?? (apis.length === 1 ? apis[0] : undefined),
+			name: provider.name || provider.id,
+			kind: 'builtin',
+			api: apis.length === 1 ? apis[0] : undefined,
 			apis,
-			baseUrl: record?.baseUrl || provider.baseUrl || '',
-			apiKeyEnv: record?.apiKeyEnv,
+			baseUrl: provider.baseUrl || '',
 			auth: {
 				configured: Boolean(status?.configured),
 				source: status?.source,
 				label: status?.label,
 			},
-			modelCount: record?.models.length
-				? record.models.length
-				: (counts.get(provider.id) ?? 0),
+			// 整体停用时仍保留选择计数（与自定义停用一致）；模型目录始终是完整目录。
+			modelCount: catalog.filter((model) => !hidden.has(model.id)).length,
 			modelTotal: providerModels.length,
-			enabled: record ? record.enabled !== false : true,
-			models: record?.models.map((model) => ({ ...model, name: model.name ?? model.id })),
+			enabled: override.enabled !== false,
+			models: catalog,
+			disabledModels,
 		});
 	}
 
@@ -477,7 +281,8 @@ export async function saveCustomProvider(input: unknown): Promise<{ provider: Cu
 	const models = normalizeModels(body.models, true);
 
 	const record = await withConfigLock(async () => {
-		const records = await readConfig();
+		const state = await readProviderConfig();
+		const records = state.records;
 		const index = records.findIndex((item) => item.id === id);
 		const existing = index >= 0 ? records[index] : undefined;
 		const registeredIds = new Set(runtime.getRegisteredProviderIds());
@@ -505,7 +310,7 @@ export async function saveCustomProvider(input: unknown): Promise<{ provider: Cu
 
 		if (index >= 0) records[index] = nextRecord;
 		else records.push(nextRecord);
-		await writeConfig(records);
+		await writeProviderConfig(state);
 		// 编辑一个已停用的供应商时，保存配置不能把它偷偷重新注册。
 		if (nextRecord.enabled !== false) await registerRecord(nextRecord);
 		else await unregisterRecord(nextRecord.id);
@@ -518,38 +323,111 @@ export async function deleteCustomProvider(id: unknown): Promise<ProviderCard[]>
 	await initCustomProviders();
 	const providerId = normalizeProviderId(id);
 	await withConfigLock(async () => {
-		const records = await readConfig();
-		const next = records.filter((record) => record.id !== providerId);
-		if (next.length === records.length) fail(`自定义供应商「${providerId}」不存在`);
-		await writeConfig(next);
+		const state = await readProviderConfig();
+		const next = state.records.filter((record) => record.id !== providerId);
+		if (next.length === state.records.length) fail(`自定义供应商「${providerId}」不存在`);
+		state.records = next;
+		await writeProviderConfig(state);
 		await unregisterRecord(providerId);
 	});
 	return listProviders();
 }
 
+/** 只切换自定义供应商（兼容旧调用）；内置供应商请走 setProviderEnabled。 */
 export async function setCustomProviderEnabled(id: unknown, enabled: unknown): Promise<ProviderCard[]> {
 	await initCustomProviders();
 	const providerId = normalizeProviderId(id);
 	await withConfigLock(async () => {
-		const records = await readConfig();
-		const record = records.find((item) => item.id === providerId);
+		const state = await readProviderConfig();
+		const record = state.records.find((item) => item.id === providerId);
 		if (!record) fail(`自定义供应商「${providerId}」不存在`);
 		const next = enabled !== false;
 		if (record.enabled === next) return;
 		record.enabled = next;
 		record.updatedAt = Date.now();
-		await writeConfig(records);
+		await writeProviderConfig(state);
 		if (next) await registerRecord(record);
 		else await unregisterRecord(providerId);
 	});
 	return listProviders();
 }
 
+/**
+ * 统一启用/停用：同 id 有自定义记录以自定义为准；否则作用于内置供应商的持久覆盖。
+ * 停用内置只改 builtinOverrides，不建自定义记录，也不从运行时 unregister（保留凭据/目录）。
+ */
+export async function setProviderEnabled(id: unknown, enabled: unknown): Promise<ProviderCard[]> {
+	await initCustomProviders();
+	const providerId = normalizeProviderId(id);
+	const next = enabled !== false;
+	const runtime = await getRuntime();
+	await withConfigLock(async () => {
+		const state = await readProviderConfig();
+		const record = state.records.find((item) => item.id === providerId);
+		if (record) {
+			if (record.enabled === next) return;
+			record.enabled = next;
+			record.updatedAt = Date.now();
+			await writeProviderConfig(state);
+			if (next) await registerRecord(record);
+			else await unregisterRecord(providerId);
+			return;
+		}
+		if (!runtime.getProvider(providerId)) fail(`供应商「${providerId}」不存在`);
+		const prev = state.builtinOverrides[providerId] ?? {};
+		if (prev.enabled === next) return;
+		state.builtinOverrides[providerId] = { ...prev, enabled: next, updatedAt: Date.now() };
+		await writeProviderConfig(state);
+	});
+	return listProviders();
+}
+
+/**
+ * 保存内置供应商的隐藏模型黑名单（POST /api/providers/builtin）。
+ * - 严格校验 disabledModels（非数组 / 非法 ID 报错且不落盘）；
+ * - 新目录里的新模型默认启用（黑名单语义），旧名单里暂时不在目录的未知 ID 保留；
+ * - 同 id 存在自定义记录时拒绝（以自定义记录为准）；
+ * - 目录非空时至少保留一个启用模型，全部隐藏要完全停用请用启用开关。
+ */
+export async function saveBuiltinProviderConfig(input: unknown): Promise<{ ok: true; providers: ProviderCard[] }> {
+	await initCustomProviders();
+	if (!input || typeof input !== 'object') fail('内置供应商配置不能为空');
+	const body = input as any;
+	const id = normalizeProviderId(body.id);
+	const requested = normalizeDisabledModelsStrict(body.disabledModels);
+	const runtime = await getRuntime();
+	if (!runtime.getProvider(id)) fail(`内置供应商「${id}」不存在`);
+
+	await withConfigLock(async () => {
+		const state = await readProviderConfig();
+		if (state.records.some((record) => record.id === id)) {
+			fail(`供应商「${id}」当前按自定义配置存在，请使用自定义供应商编辑；内置设置不生效`);
+		}
+		const catalog = (runtime.getModels(id) ?? []).map((model: any) => String(model.id ?? '')).filter(Boolean);
+		if (!catalog.length) {
+			fail(`内置供应商「${id}」的模型目录为空，无法保存启用设置；请先刷新模型列表`);
+		}
+		const catalogSet = new Set(catalog);
+		const prev = state.builtinOverrides[id] ?? {};
+		const oldDisabled = Array.isArray(prev.disabledModels) ? prev.disabledModels : [];
+		const preservedUnknown = oldDisabled.filter((modelId) => !catalogSet.has(modelId));
+		const disabledModels = [...new Set([...preservedUnknown, ...requested])];
+		const hidden = new Set(disabledModels);
+		const enabledCount = catalog.filter((modelId) => !hidden.has(modelId)).length;
+		if (enabledCount < 1) {
+			fail('至少需要保留一个启用的模型；要完全停用该供应商请使用启用开关');
+		}
+		state.builtinOverrides[id] = { ...prev, disabledModels, updatedAt: Date.now() };
+		await writeProviderConfig(state);
+	});
+	return { ok: true, providers: await listProviders() };
+}
+
 /** 配额探测需要拿到自定义供应商的环境变量名和 Base URL。 */
 export async function getCustomProviderRecord(id: string): Promise<CustomProviderRecord | undefined> {
 	await initCustomProviders();
-	const records = await readConfig();
-	return records.find((record) => record.id === id);
+	const state = await readProviderConfig();
+	return state.records.find((record) => record.id === id);
 }
 
 /* ------------------------------------------------------------------ *
@@ -819,7 +697,8 @@ async function refreshCustomProviderModels(record: CustomProviderRecord): Promis
 
 	try {
 		return await withConfigLock(async () => {
-			const records = await readConfig();
+			const state = await readProviderConfig();
+			const records = state.records;
 			const index = records.findIndex((item) => item.id === providerId);
 			if (index < 0) {
 				return {
@@ -891,7 +770,7 @@ async function refreshCustomProviderModels(record: CustomProviderRecord): Promis
 			target.models = [...baseModels, ...additions];
 			target.useBuiltinModels = false;
 			target.updatedAt = Date.now();
-			await writeConfig(records);
+			await writeProviderConfig(state);
 			try {
 				await registerRecord(target);
 			} catch (error) {

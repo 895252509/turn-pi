@@ -196,7 +196,7 @@ interface Draft {
 	models: ProviderModelOption[];
 }
 
-type Editor = { mode: 'add' } | { mode: 'edit'; provider: ProviderCard };
+type Editor = { mode: 'add' } | { mode: 'edit'; provider: ProviderCard } | { mode: 'builtin'; provider: ProviderCard };
 
 const EMPTY_DRAFT = (): Draft => ({
 	id: '',
@@ -330,7 +330,9 @@ export function ProviderSettings() {
 	const [modelQuery, setModelQuery] = useState('');
 	const [manualModel, setManualModel] = useState('');
 	const [notice, setNotice] = useState<Notice | null>(null);
-	const [busy, setBusy] = useState<'test' | 'fetch' | 'save' | 'delete' | 'toggle' | null>(null);
+	const [busy, setBusy] = useState<'test' | 'fetch' | 'save' | 'delete' | 'toggle' | 'refresh' | null>(null);
+	const [builtinModels, setBuiltinModels] = useState<ProviderModelOption[]>([]);
+	const [builtinDisabled, setBuiltinDisabled] = useState<string[]>([]);
 	const [quotas, setQuotas] = useState<Record<string, ProviderQuota>>({});
 	const [quotaBusy, setQuotaBusy] = useState<Record<string, boolean>>({});
 	const [credentialOptions, setCredentialOptions] = useState<CredentialCard[]>([]);
@@ -483,6 +485,14 @@ export function ProviderSettings() {
 		setEditor({ mode: 'edit', provider });
 	};
 
+	const openBuiltinEdit = (provider: ProviderCard) => {
+		setBuiltinModels(provider.models ?? []);
+		setBuiltinDisabled(provider.disabledModels ?? []);
+		setModelQuery('');
+		setNotice(null);
+		setEditor({ mode: 'builtin', provider });
+	};
+
 	const choosePreset = (next: ProviderPreset | null) => {
 		setSelectedPreset(next?.key ?? null);
 		setDraft(
@@ -530,6 +540,23 @@ export function ProviderSettings() {
 		);
 	}, [availableModels, modelQuery]);
 
+	const builtinAvailableModels = useMemo(
+		() => [...builtinModels].sort((a, b) => a.id.localeCompare(b.id)),
+		[builtinModels],
+	);
+	const builtinHidden = useMemo(() => new Set(builtinDisabled), [builtinDisabled]);
+	const builtinFilteredModels = useMemo(() => {
+		const query = modelQuery.trim().toLowerCase();
+		if (!query) return builtinAvailableModels;
+		return builtinAvailableModels.filter(
+			(model) => model.id.toLowerCase().includes(query) || model.name.toLowerCase().includes(query),
+		);
+	}, [builtinAvailableModels, modelQuery]);
+	const builtinEnabledCount = useMemo(
+		() => builtinAvailableModels.filter((model) => !builtinHidden.has(model.id)).length,
+		[builtinAvailableModels, builtinHidden],
+	);
+
 	const selectedIds = useMemo(() => new Set(draft.models.map((model) => model.id)), [draft.models]);
 	const preset = useMemo(
 		() => PROVIDER_PRESETS.find((item) => item.key === selectedPreset) ?? null,
@@ -569,6 +596,90 @@ export function ProviderSettings() {
 			);
 		} catch (error) {
 			showToast(`切换失败：${errorText(error)}`);
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const updateBuiltinHidden = (modelId: string, hidden: boolean) => {
+		setBuiltinDisabled((current) => {
+			if (hidden) return current.includes(modelId) ? current : [...current, modelId];
+			return current.filter((id) => id !== modelId);
+		});
+	};
+
+	/** 全选只清目录内 ID（隐藏名单中暂时不在目录的旧 ID 仍保留，避免刷新/保存时丢失）。 */
+	const selectAllBuiltinModels = () => {
+		const catalogIds = new Set(builtinAvailableModels.map((model) => model.id));
+		setBuiltinDisabled((current) => current.filter((id) => !catalogIds.has(id)));
+	};
+
+	const clearAllBuiltinModels = () => {
+		setBuiltinDisabled((current) => {
+			const next = [...current];
+			for (const model of builtinAvailableModels) if (!next.includes(model.id)) next.push(model.id);
+			return next;
+		});
+	};
+
+	const refreshBuiltinModels = async (providerId: string) => {
+		if (busy !== null) return;
+		setBusy('refresh');
+		setNotice(null);
+		try {
+			const result = await api<ProviderModelsRefreshResult>('/api/providers/models/refresh', {
+				id: providerId,
+			});
+			if (!result?.ok) {
+				setNotice({ tone: 'error', text: `模型列表刷新失败：${errorText(result?.error ?? '未知错误')}` });
+				return;
+			}
+			const cards = await api<ProviderCard[]>('/api/providers');
+			setProviders(cards);
+			const card = cards.find((item) => item.id === providerId);
+			if (card?.models) setBuiltinModels(card.models);
+			setNotice({
+				tone: 'ok',
+				text: result.added?.length
+					? `已刷新模型列表：新增 ${result.added.length} 个模型（默认启用）`
+					: '已刷新模型列表：没有新增模型',
+			});
+		} catch (error) {
+			// 失败保留旧目录与当前勾选/隐藏集合。
+			setNotice({ tone: 'error', text: `模型列表刷新失败：${errorText(error)}` });
+		} finally {
+			setBusy(null);
+		}
+	};
+
+	const saveBuiltinModels = async () => {
+		if (!editor || editor.mode !== 'builtin') return;
+		const provider = editor.provider;
+		setNotice(null);
+		if (!builtinAvailableModels.length) {
+			setNotice({ tone: 'error', text: '模型目录为空，无法保存；请先点击「刷新模型列表」拉取目录' });
+			return;
+		}
+		if (builtinEnabledCount < 1) {
+			setNotice({
+				tone: 'error',
+				text: '至少保留一个启用的模型；要完全停用该供应商，请使用卡片上的启用开关',
+			});
+			return;
+		}
+		setBusy('save');
+		try {
+			const result = await api<{ ok: true; providers: ProviderCard[] }>('/api/providers/builtin', {
+				id: provider.id,
+				disabledModels: builtinDisabled,
+			});
+			setProviders(result.providers);
+			setEditor(null);
+			await loadModels();
+			showToast(`已保存内置模型设置：${provider.name}`);
+		} catch (error) {
+			// 保存失败保留编辑内容与当前勾选。
+			setNotice({ tone: 'error', text: errorText(error) });
 		} finally {
 			setBusy(null);
 		}
@@ -731,6 +842,174 @@ export function ProviderSettings() {
 		} finally {
 			setBusy(null);
 		}
+	};
+
+	const renderBuiltinEditor = () => {
+		if (!editor || editor.mode !== 'builtin') return null;
+		const provider = editor.provider;
+		const disabledProvider = provider.enabled === false;
+		return (
+			<section
+				id="provider-editor"
+				className="provider-editor provider-builtin-editor"
+				aria-labelledby="provider-editor-title"
+			>
+				<header className="provider-editor-head">
+					<button
+						id="provider-cancel-top"
+						type="button"
+						className="provider-back"
+						aria-label="返回供应商列表"
+						title="返回供应商列表"
+						onClick={closeEditor}
+					>
+						<ArrowLeft aria-hidden="true" />
+					</button>
+					<ProviderMark providerId={provider.id} name={provider.name} />
+					<div>
+						<h3 id="provider-editor-title">编辑内置模型：{provider.name}</h3>
+						<p>
+							勾选要启用的模型；取消勾选的模型保存为隐藏名单，之后刷新发现的新模型默认启用。模型能力由 Pi
+							内置目录提供，这里不修改上下文窗口、最大输出、思考或视觉能力。
+						</p>
+					</div>
+				</header>
+
+				<div className="provider-test-row">
+					<button
+						id="provider-refresh-models"
+						type="button"
+						className="ghost provider-secondary"
+						disabled={busy !== null}
+						aria-label="刷新模型列表"
+						onClick={() => void refreshBuiltinModels(provider.id)}
+					>
+						{busy === 'refresh' ? (
+							<Loader2 className="spin" aria-hidden="true" />
+						) : (
+							<RefreshCw aria-hidden="true" />
+						)}
+						刷新模型列表
+					</button>
+					<span className="provider-test-hint">
+						{disabledProvider
+							? '供应商已停用；刷新只更新模型目录，不改变启用开关。'
+							: '从 Pi 内置目录拉取最新模型；已隐藏的模型保持不变。'}
+					</span>
+				</div>
+
+				{notice ? (
+					<div id="provider-notice" className={`provider-status ${notice.tone}`} role="status">
+						{notice.tone === 'error' ? <AlertTriangle aria-hidden="true" /> : <Check aria-hidden="true" />}
+						<span>{notice.text}</span>
+					</div>
+				) : null}
+
+				<section className="provider-models" aria-labelledby="provider-models-title">
+					<header className="provider-models-head">
+						<h4 id="provider-models-title">模型列表</h4>
+						<span>
+							已勾选 <strong>{builtinEnabledCount}</strong> / 共 {builtinAvailableModels.length}
+						</span>
+					</header>
+					<p className="provider-models-note">
+						勾选表示启用该模型；取消勾选会加入隐藏名单。刷新或保存不会丢失暂时不在目录里的旧隐藏 ID。
+					</p>
+
+					{builtinAvailableModels.length ? (
+						<>
+							<div className="provider-model-tools">
+								<div className="provider-model-search">
+									<Search aria-hidden="true" />
+									<input
+										id="provider-model-search"
+										value={modelQuery}
+										placeholder="筛选模型 ID 或名称"
+										aria-label="筛选模型 ID 或名称"
+										autoComplete="off"
+										spellCheck={false}
+										onChange={(event) => setModelQuery(event.target.value)}
+									/>
+								</div>
+								<button
+									id="provider-select-all"
+									type="button"
+									className="provider-text-btn"
+									disabled={busy !== null}
+									onClick={selectAllBuiltinModels}
+								>
+									全选
+								</button>
+								<button
+									id="provider-clear-all"
+									type="button"
+									className="provider-text-btn"
+									disabled={busy !== null}
+									onClick={clearAllBuiltinModels}
+								>
+									清空
+								</button>
+							</div>
+							<div className="provider-model-list" id="provider-model-list">
+								{builtinFilteredModels.map((model) => {
+									const checked = !builtinHidden.has(model.id);
+									const context = contextLabel(model);
+									return (
+										<div key={model.id} className={`provider-model-row${checked ? ' selected' : ''}`}>
+											<label className="provider-model-select">
+												<input
+													type="checkbox"
+													checked={checked}
+													aria-label={`启用模型 ${model.id}`}
+													onChange={() => updateBuiltinHidden(model.id, checked)}
+												/>
+												<span className="provider-model-check" aria-hidden="true">
+													{checked ? <Check /> : null}
+												</span>
+												<span className="provider-model-copy">
+													<strong>{model.name !== model.id ? model.name : model.id}</strong>
+													<small>
+														{model.name !== model.id ? `${model.id} · ` : ''}
+														{context || `上下文未声明（运行时默认 ${FALLBACK_CONTEXT_K}k）`}
+													</small>
+												</span>
+											</label>
+										</div>
+									);
+								})}
+								{!builtinFilteredModels.length ? <p className="provider-model-empty">没有匹配的模型</p> : null}
+							</div>
+						</>
+					) : (
+						<p className="provider-empty-note">
+							模型目录为空，请点击「刷新模型列表」拉取目录；目录为空时无法保存启用设置。
+						</p>
+					)}
+				</section>
+
+				<footer className="provider-editor-footer">
+					<button
+						id="provider-cancel"
+						type="button"
+						className="ghost provider-cancel"
+						disabled={busy === 'save'}
+						onClick={closeEditor}
+					>
+						取消
+					</button>
+					<button
+						id="provider-save"
+						type="button"
+						className="provider-primary"
+						disabled={busy !== null}
+						onClick={() => void saveBuiltinModels()}
+					>
+						{busy === 'save' ? <Loader2 className="spin" aria-hidden="true" /> : <Check aria-hidden="true" />}
+						保存启用设置
+					</button>
+				</footer>
+			</section>
+		);
 	};
 
 	const renderEditor = () => {
@@ -1103,7 +1382,11 @@ export function ProviderSettings() {
 			aria-labelledby="settings-tab-providers"
 		>
 			{editor ? (
-				renderEditor()
+				editor.mode === 'builtin' ? (
+					renderBuiltinEditor()
+				) : (
+					renderEditor()
+				)
 			) : (
 				<>
 					<div className="provider-toolbar">
@@ -1234,45 +1517,47 @@ export function ProviderSettings() {
 											onRefresh={() => void refreshProvider(provider.id)}
 										/>
 
-										{custom ? (
-											<div className="provider-card-actions">
-												<label className="provider-enable" title={disabled ? '重新启用供应商' : '停用供应商（保留配置）'}>
-													<span className="settings-switch">
-														<input
-															type="checkbox"
-															checked={!disabled}
-															disabled={busy !== null}
-															onChange={(event) => void toggleProvider(provider, event.target.checked)}
-														/>
-														<span aria-hidden="true" />
-													</span>
-													<span>{disabled ? '已停用' : '启用'}</span>
-												</label>
-												<span className="provider-actions-spacer" />
-												<button
-													type="button"
-													className="provider-card-btn"
-													disabled={busy !== null}
-													onClick={() => openEdit(provider)}
-												>
-													<Pencil aria-hidden="true" />
-													编辑
-												</button>
+										<div className="provider-card-actions">
+											<label
+												className="provider-enable"
+												title={disabled ? '重新启用供应商' : '停用供应商（保留配置）'}
+											>
+												<span className="settings-switch">
+													<input
+														type="checkbox"
+														checked={!disabled}
+														disabled={busy !== null}
+														aria-label={`${disabled ? '启用' : '停用'}供应商 ${provider.name}`}
+														onChange={(event) => void toggleProvider(provider, event.target.checked)}
+													/>
+													<span aria-hidden="true" />
+												</span>
+												<span>{disabled ? '已停用' : '启用'}</span>
+											</label>
+											<span className="provider-actions-spacer" />
+											<button
+												type="button"
+												className="provider-card-btn"
+												disabled={busy !== null}
+												aria-label={custom ? `编辑供应商 ${provider.name}` : `编辑内置模型 ${provider.name}`}
+												onClick={() => (custom ? openEdit(provider) : openBuiltinEdit(provider))}
+											>
+												<Pencil aria-hidden="true" />
+												{custom ? '编辑' : '编辑模型'}
+											</button>
+											{custom ? (
 												<button
 													type="button"
 													className="provider-card-btn danger"
 													disabled={busy !== null}
+													aria-label={`删除供应商 ${provider.name}`}
 													onClick={() => void removeProvider(provider)}
 												>
 													<Trash2 aria-hidden="true" />
 													删除
 												</button>
-											</div>
-										) : (
-											<div className="provider-card-foot">
-												内置供应商的凭据由服务端环境变量或登录状态提供。
-											</div>
-										)}
+											) : null}
+										</div>
 									</article>
 								);
 							})}

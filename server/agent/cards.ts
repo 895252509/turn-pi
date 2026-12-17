@@ -22,7 +22,7 @@ import {
 } from '../shared-sections.ts';
 import { readMcpFile } from '../mcp.ts';
 import { toolRegistry } from '../tool-discovery.ts';
-import { getRuntime } from '../model-runtime.ts';
+import { getRuntime, modelBlockedReason } from '../model-runtime.ts';
 import { PR_DELIVERY_SKILL } from '../delivery-skill.ts';
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -291,8 +291,14 @@ async function normalizeForWrite(input: Partial<AgentCard> & { id: string }): Pr
 	const model = asString(input.model) || (isEnvironment ? '' : `${PROVIDER}/${MODEL_ID}`);
 	if (model) {
 		const [provider, ...rest] = model.split('/');
+		const modelId = rest.join('/');
 		const runtime = await getRuntime();
-		if (!runtime.getModel(provider, rest.join('/'))) warnings.push(`模型 ${model} 当前不可用`);
+		if (!runtime.getModel(provider, modelId)) {
+			warnings.push(`模型 ${model} 当前不可用`);
+		} else {
+			const blocked = await modelBlockedReason(provider, modelId);
+			if (blocked) warnings.push(`模型 ${model} 当前不可用（${blocked}）`);
+		}
 	}
 	return {
 		id,

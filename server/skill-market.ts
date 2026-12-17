@@ -12,7 +12,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { getRuntime } from './model-runtime.ts';
+import { getRuntime, modelBlockedReason, allowedRuntimeModels } from './model-runtime.ts';
 import { resolveSecret } from './credentials.ts';
 import { listSkills, readInstalledSkill, type SkillEntry, type SkillTrust } from './skills.ts';
 
@@ -768,8 +768,10 @@ async function translationModel(): Promise<{ runtime: any; model: any; label: st
 	const provider = process.env.PI_PROVIDER ?? 'opencode-go';
 	const id = process.env.PI_MODEL ?? 'deepseek-v4.1-flash';
 	let model = runtime.getModel(provider, id);
+	if (model && (await modelBlockedReason(provider, id))) model = undefined;
 	if (!model) {
-		const available = await runtime.getAvailable();
+		// 回退也只用可见模型：已停用内置供应商/已隐藏模型不能被 skill-market 绕过。
+		const available = await allowedRuntimeModels();
 		model = available[0];
 	}
 	if (!model) throw new MarketError('没有可用模型，先在设置里配置供应商', 503);

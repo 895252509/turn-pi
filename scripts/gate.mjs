@@ -98,7 +98,7 @@ export const REGISTRY = {
 	'check-markdown': {},
 	'check-mcp': {},
 	'check-network': { note: 'docker 不可用时声明 skipped' },
-	'check-provider-models': { note: '自定义供应商上下文窗口/最大输出与手动模型刷新：原样落盘、兜底常量、严格校验、内置运行时刷新/继承目录增量合并/并发锁与改配置竞态/额度 GET 只读' },
+	'check-provider-models': { note: '供应商模型与内置启用/勾选：上下文窗口/最大输出落盘校验、内置停用与隐藏模型黑名单、builtinOverrides 兼容/坏覆盖宽容、同 id 自定义优先、刷新与并发不丢失覆盖、/api/models 过滤' },
 	'check-refactor-golden': { note: '装配基线；没有跳过这条路（不需要凭据/模型调用）' },
 	'check-refactor-golden-tamper': { note: '反向：system prompt 改一字节 → 基线必须红；--record 拒绝 specHash 真变更' },
 	'check-reference': {},

@@ -670,10 +670,12 @@ export interface ProviderCard {
 	auth: ProviderAuthInfo;
 	modelCount: number;
 	modelTotal: number;
-	/** 内置供应商恒为启用；自定义供应商可以保留配置但停用。 */
+	/** 内置/自定义都可以保留配置但停用；停用不改 kind。 */
 	enabled?: boolean;
-	/** 自定义供应商的已保存模型；编辑表单直接回填。 */
+	/** 自定义的已保存模型、内置的完整模型目录；编辑表单直接回填。 */
 	models?: ProviderModelOption[];
+	/** 内置供应商的隐藏模型黑名单（含暂时不在目录里的旧 ID）。 */
+	disabledModels?: string[];
 }
 
 export interface ProviderQuotaBalance {

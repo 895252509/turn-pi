@@ -761,8 +761,15 @@ let todoRequests = 0;
 let providerSaveBody = null;
 let providerToggleBody = null;
 let providerCustomEnabled = true;
+/** 内置供应商启用/隐藏模型与编辑页回归。 */
+let providerBuiltinEnabled = { opencode: true, 'opencode-go': true };
+let providerBuiltinDisabledModels = { opencode: [], 'opencode-go': [] };
+let providerBuiltinSaveBody = null;
+let providerBuiltinSaveCalls = 0;
+let providerBuiltinEditorRefreshArmed = false;
 /** 手动刷新额度联动模型回归：各供应商模拟新增/失败/重复刷新。 */
 let providerBuiltinRefreshApplied = false;
+let providerBuiltinEditorRefreshApplied = false;
 let providerGoRefreshApplied = false;
 let providerCustomRefreshApplied = false;
 let providerModelRefreshFailure = false;
@@ -836,27 +843,71 @@ let sharedSectionsMock = [
 const json = (body, status = 200) =>
 	new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
+const providerBuiltinCatalog = (providerId) => {
+	if (providerId === 'opencode') {
+		const models = [
+			{ id: 'beam-free', name: 'Beam Free', contextWindow: 100000, reasoning: true, supportsImages: false },
+			{ id: 'basic', name: 'Basic', contextWindow: 8000, reasoning: false, supportsImages: true },
+		];
+		if (providerBuiltinRefreshApplied) {
+			models.push({ id: 'new-builtin', name: 'New Builtin', contextWindow: 64000, reasoning: true, supportsImages: false });
+		}
+		if (providerBuiltinEditorRefreshApplied) {
+			models.push({ id: 'edit-new-builtin', name: 'Edit New Builtin', contextWindow: 32000, reasoning: false, supportsImages: false });
+		}
+		return models;
+	}
+	const models = [
+		{ id: 'claude-haiku-5-5', name: 'Go Haiku', contextWindow: 200000, reasoning: true, supportsImages: false },
+		{ id: 'go-basic', name: 'Go Basic', contextWindow: 16000, reasoning: false, supportsImages: false },
+	];
+	if (providerGoRefreshApplied) {
+		models.push({ id: 'new-go', name: 'New Go', contextWindow: 128000, reasoning: false, supportsImages: false });
+	}
+	return models;
+};
+
 const providerBuiltinCards = () => [
-	{
-		id: 'opencode',
-		name: 'OpenCode Zen',
-		kind: 'builtin',
-		apis: ['openai-completions', 'anthropic-messages'],
-		auth: { configured: true, source: 'environment', label: 'OPENCODE_API_KEY' },
-		modelCount: providerBuiltinRefreshApplied ? 3 : 2,
-		modelTotal: providerBuiltinRefreshApplied ? 84 : 83,
-		enabled: true,
-	},
-	{
-		id: 'opencode-go',
-		name: 'OpenCode Go',
-		kind: 'builtin',
-		apis: ['openai-completions', 'anthropic-messages'],
-		auth: { configured: true, source: 'environment', label: 'OPENCODE_API_KEY' },
-		modelCount: providerGoRefreshApplied ? 3 : 2,
-		modelTotal: providerGoRefreshApplied ? 30 : 29,
-		enabled: true,
-	},
+	...(() => {
+		const id = 'opencode';
+		const models = providerBuiltinCatalog(id);
+		const disabledModels = [...providerBuiltinDisabledModels[id]];
+		const hidden = new Set(disabledModels);
+		return [
+			{
+				id,
+				name: 'OpenCode Zen',
+				kind: 'builtin',
+				apis: ['openai-completions', 'anthropic-messages'],
+				auth: { configured: true, source: 'environment', label: 'OPENCODE_API_KEY' },
+				modelCount: models.filter((model) => !hidden.has(model.id)).length,
+				modelTotal: 83 + (providerBuiltinRefreshApplied ? 1 : 0) + (providerBuiltinEditorRefreshApplied ? 1 : 0),
+				enabled: providerBuiltinEnabled[id] !== false,
+				models,
+				disabledModels,
+			},
+		];
+	})(),
+	...(() => {
+		const id = 'opencode-go';
+		const models = providerBuiltinCatalog(id);
+		const disabledModels = [...providerBuiltinDisabledModels[id]];
+		const hidden = new Set(disabledModels);
+		return [
+			{
+				id,
+				name: 'OpenCode Go',
+				kind: 'builtin',
+				apis: ['openai-completions', 'anthropic-messages'],
+				auth: { configured: true, source: 'environment', label: 'OPENCODE_API_KEY' },
+				modelCount: models.filter((model) => !hidden.has(model.id)).length,
+				modelTotal: 29 + (providerGoRefreshApplied ? 1 : 0),
+				enabled: providerBuiltinEnabled[id] !== false,
+				models,
+				disabledModels,
+			},
+		];
+	})(),
 ];
 
 const providerCardsMock = (customEnabled = providerCustomEnabled) => {
@@ -1179,10 +1230,18 @@ globalThis.fetch = async (url, options = {}) => {
 			list.push({ key: 'opencode/new-builtin', provider: 'opencode', id: 'new-builtin', name: 'New Builtin', contextWindow: 64000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'low', 'medium', 'high'], defaultThinking: 'medium' });
 		if (providerGoRefreshApplied)
 			list.push({ key: 'opencode-go/new-go', provider: 'opencode-go', id: 'new-go', name: 'New Go', contextWindow: 128000, reasoning: false, supportsImages: false, thinkingLevels: ['off'], defaultThinking: 'off' });
+		if (providerBuiltinEditorRefreshApplied)
+			list.push({ key: 'opencode/edit-new-builtin', provider: 'opencode', id: 'edit-new-builtin', name: 'Edit New Builtin', contextWindow: 32000, reasoning: false, supportsImages: false, thinkingLevels: ['off'], defaultThinking: 'off' });
 		if (providerCustomRefreshApplied && providerSaveBody?.models?.some((model) => model.id === 'custom-new')) {
 			list.push({ key: `${providerSaveBody.id}/custom-new`, provider: providerSaveBody.id, id: 'custom-new', name: 'Custom New', contextWindow: 32000, reasoning: true, supportsImages: false, thinkingLevels: ['off', 'low', 'medium', 'high'], defaultThinking: 'medium' });
 		}
-		return json(list);
+		return json(
+			list.filter(
+				(item) =>
+					providerBuiltinEnabled[item.provider] !== false &&
+					!(providerBuiltinDisabledModels[item.provider] ?? []).includes(item.id),
+			),
+		);
 	}
 	if (path === '/api/providers' && method === 'POST') {
 		providerSaveBody = body;
@@ -1191,7 +1250,19 @@ globalThis.fetch = async (url, options = {}) => {
 	}
 	if (path === '/api/providers/toggle') {
 		providerToggleBody = body;
-		providerCustomEnabled = body?.enabled !== false;
+		if (Object.hasOwn(providerBuiltinEnabled, String(body?.id ?? ''))) {
+			providerBuiltinEnabled[body.id] = body?.enabled !== false;
+		} else {
+			providerCustomEnabled = body?.enabled !== false;
+		}
+		return json({ ok: true, providers: providerCardsMock(providerCustomEnabled) });
+	}
+	if (path === '/api/providers/builtin' && method === 'POST') {
+		providerBuiltinSaveBody = body;
+		providerBuiltinSaveCalls += 1;
+		if (body?.id && body?.disabledModels) {
+			providerBuiltinDisabledModels[body.id] = [...body.disabledModels];
+		}
 		return json({ ok: true, providers: providerCardsMock(providerCustomEnabled) });
 	}
 	if (path === '/api/providers/quota') {
@@ -1230,9 +1301,17 @@ globalThis.fetch = async (url, options = {}) => {
 		const providerId = String(body?.id ?? '');
 		providerModelRefreshCalls.push(providerId);
 		if (providerId === 'opencode') {
-			const added = providerBuiltinRefreshApplied ? [] : ['new-builtin'];
-			providerBuiltinRefreshApplied = true;
-			return json({ ok: true, providerId, kind: 'builtin', added, total: 84 });
+			let added = [];
+			if (!providerBuiltinRefreshApplied) {
+				providerBuiltinRefreshApplied = true;
+				added = ['new-builtin'];
+			} else if (providerBuiltinEditorRefreshArmed && !providerBuiltinEditorRefreshApplied) {
+				providerBuiltinEditorRefreshApplied = true;
+				providerBuiltinEditorRefreshArmed = false;
+				added = ['edit-new-builtin'];
+			}
+			const total = 83 + (providerBuiltinRefreshApplied ? 1 : 0) + (providerBuiltinEditorRefreshApplied ? 1 : 0);
+			return json({ ok: true, providerId, kind: 'builtin', added, total });
 		}
 		if (providerId === 'opencode-go') {
 			if (providerModelRefreshFailure) {
@@ -2459,6 +2538,67 @@ await waitFor('停用自定义供应商', () => text('.provider-card.custom .pro
 assert(providerToggleBody?.id === providerSaveBody?.id, '启停请求带上供应商 ID');
 assert(providerToggleBody?.enabled === false, '启停请求带上目标状态');
 assert($('.provider-card.custom.disabled') !== null, '停用后卡片显示 disabled 状态');
+// ---------- 内置供应商启用开关与模型勾选编辑 ----------
+const opencodeCard = () => $('.provider-card[data-provider-id="opencode"]');
+assert(opencodeCard()?.querySelector('.provider-enable input') !== null, '内置供应商卡片有启用开关');
+assert(opencodeCard()?.querySelector('.provider-card-btn') !== null, '内置供应商卡片有编辑按钮');
+assert(opencodeCard()?.querySelector('.provider-card-btn.danger') === null, '内置供应商卡片不显示删除');
+opencodeCard()?.querySelector('.provider-enable input')?.click();
+await waitFor('停用内置供应商', () => text('.provider-card[data-provider-id="opencode"] .provider-badge') === '已停用');
+assert(providerToggleBody?.id === 'opencode' && providerToggleBody?.enabled === false, '内置供应商停用请求带上 ID 与目标状态');
+assert(opencodeCard()?.classList.contains('disabled') && !opencodeCard()?.classList.contains('custom'), '停用内置供应商不转成自定义卡片');
+assert(text('.provider-card[data-provider-id="opencode"]').includes('供应商已停用'), '停用内置卡片显示已停用且不探测额度');
+assert(opencodeCard()?.querySelector('.provider-quota-refresh')?.disabled === true, '停用内置卡片禁用额度刷新');
+opencodeCard()?.querySelector('.provider-enable input')?.click();
+await waitFor('重新启用内置供应商', () => text('.provider-card[data-provider-id="opencode"] .provider-badge') === '内置');
+assert(providerToggleBody?.enabled === true, '内置供应商可以重新启用');
+opencodeCard()?.querySelector('.provider-card-btn')?.click();
+await waitFor('内置模型编辑页', () => $('#provider-editor') !== null && $('#provider-editor-title')?.textContent?.includes('编辑内置模型'));
+assert($('#provider-cancel-top')?.getAttribute('aria-label') === '返回供应商列表', '内置编辑页返回按钮有 aria-label');
+assert(text('#provider-editor').includes('隐藏名单') && text('#provider-editor').includes('不修改上下文窗口'), '内置编辑页说明隐藏名单与只改启用范围');
+assert($$('#provider-model-list .provider-model-row').length === 3, '内置编辑页展示服务端返回的完整模型目录');
+assert($$('#provider-editor .provider-model-flag').length === 0 && $$('#provider-editor .provider-model-limits').length === 0, '内置编辑页不渲染能力与限制编辑');
+assert($('#provider-refresh-models') !== null && text('#provider-refresh-models').includes('刷新模型列表'), '内置编辑页有刷新模型列表按钮');
+setInput('#provider-model-search', 'new-builtin');
+await waitFor('内置编辑页搜索单个模型', () => $$('#provider-model-list .provider-model-row').length === 1);
+assert(text('#provider-model-list').includes('new-builtin'), '搜索过滤只显示匹配模型');
+setInput('#provider-model-search', '');
+await waitFor('清空内置模型搜索', () => $$('#provider-model-list .provider-model-row').length === 3);
+const builtinCheckbox = (id) => $(`#provider-model-list input[aria-label="启用模型 ${id}"]`);
+assert(builtinCheckbox('new-builtin')?.checked === true, '内置模型默认勾选启用');
+builtinCheckbox('new-builtin')?.click();
+await waitFor('取消勾选内置模型', () => builtinCheckbox('new-builtin')?.checked === false);
+$('#provider-save')?.click();
+await waitFor('保存内置模型设置', () => $('#provider-editor') === null);
+assert(providerBuiltinSaveBody?.id === 'opencode', '内置模型保存请求带供应商 ID');
+assert(JSON.stringify(providerBuiltinSaveBody?.disabledModels) === JSON.stringify(['new-builtin']), '取消勾选的模型保存为隐藏名单');
+assert(text('.toast').includes('已保存内置模型设置'), '保存内置模型设置后显示 toast');
+assert(text('.provider-card[data-provider-id="opencode"]').includes('2 可用 / 84 总计'), '保存隐藏模型后卡片计数立即更新');
+opencodeCard()?.querySelector('.provider-card-btn')?.click();
+await waitFor('再次打开内置模型编辑页', () => $('#provider-editor') !== null);
+assert(builtinCheckbox('new-builtin')?.checked === false && builtinCheckbox('beam-free')?.checked === true, '重新打开保留已保存的隐藏选择');
+providerBuiltinEditorRefreshArmed = true;
+$('#provider-refresh-models')?.click();
+await waitFor('内置编辑页刷新模型列表', () => $$('#provider-model-list .provider-model-row').length === 4);
+assert(providerModelRefreshCalls.includes('opencode'), '内置编辑页刷新调用现有模型刷新接口');
+assert(builtinCheckbox('edit-new-builtin')?.checked === true, '刷新发现的新模型自动勾选启用');
+assert(builtinCheckbox('new-builtin')?.checked === false, '刷新保留当前隐藏集合');
+assert(text('#provider-notice').includes('新增 1 个模型'), '刷新成功提示新增模型');
+$('#provider-save')?.click();
+await waitFor('保存刷新后的内置模型设置', () => $('#provider-editor') === null);
+assert(JSON.stringify(providerBuiltinSaveBody?.disabledModels) === JSON.stringify(['new-builtin']), '刷新后保存保留隐藏名单且不包含新模型');
+assert(text('.provider-card[data-provider-id="opencode"]').includes('3 可用 / 85 总计'), '刷新并在新目录下保存后卡片计数更新');
+opencodeCard()?.querySelector('.provider-card-btn')?.click();
+await waitFor('打开内置模型编辑页做边界校验', () => $('#provider-editor') !== null);
+$('#provider-clear-all')?.click();
+await waitFor('清空内置模型勾选', () => $$('#provider-model-list .provider-model-row.selected').length === 0);
+const saveCallsBeforeAllHidden = providerBuiltinSaveCalls;
+$('#provider-save')?.click();
+await waitFor('全隐藏保存报错', () => text('#provider-notice').includes('至少保留一个启用的模型') && text('#provider-notice').includes('启用开关'));
+assert(providerBuiltinSaveCalls === saveCallsBeforeAllHidden, '全部隐藏时前端拦截不发送保存请求');
+assert($('#provider-editor') !== null && builtinCheckbox('beam-free')?.checked === false, '保存失败保留编辑内容与当前勾选');
+$('#provider-cancel')?.click();
+await waitFor('取消内置模型编辑', () => $('#provider-editor') === null);
 assert($('#quota-ring-settings') !== null, '供应商卡片下面有订阅额度环设置');
 assert($('#quota-ring-preview') !== null, '订阅额度环设置带预览环');
 assert($('#quota-ring-order-30d')?.getAttribute('aria-pressed') === 'true', '默认外 30d / 内 5h');
